@@ -447,6 +447,8 @@ class BishengBuildExt(build_ext):
             "-ltorch_python",
             "-ltiling_api",
             "-lplatform",
+            "-lprofapi",
+            "-lmsprofiler",
         ]
 
         # NOTE: ccache is intentionally NOT supported. bisheng requires `-x asc`

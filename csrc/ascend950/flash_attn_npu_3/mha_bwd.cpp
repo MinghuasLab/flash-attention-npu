@@ -1,5 +1,6 @@
 // Copyright (c) 2026, Minghua Shen.
 
+#include "../../profiling/fa_profile.hpp"
 #include "../attention_window.h"
 #include <atomic>
 #include <cmath>
@@ -923,6 +924,10 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
     // kernel keeps its own boundary. Host TUs never name the ASC dtype
     // types (unavailable to the host frontend for torch >= 2.14 builds).
     const bool is_bf16 = q.dtype() == at::kBFloat16;
+    const fa_profile::TensorInfo profile({&dout, &q, &k, &v, &out, &mask_npu_tensor, &softmax_lse, &cu_q_device,
+                                          &cu_k_device, fa_profile::Tensor(seqused_q_), fa_profile::Tensor(seqused_k_)},
+                                         {&dq, &dk, &dv});
+    const auto profile_start = profile.Begin();
     if (d512_partial) {
         TORCH_CHECK(!deterministic, "Ascend950 v3 bwd: d512Partial requires non-deterministic path");
         launch_fag_d512_partial(launch_args);
@@ -930,6 +935,7 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
         fag_bwd::launch_fag_backward_950(launch_args, column_plan_kind, is_mla, deterministic, launch_single_vec,
                                          is_bf16);
     }
+    profile.Report(profile_start);
 
     if (!includeSoftmaxD) {
         return {dq, dk, dv};
