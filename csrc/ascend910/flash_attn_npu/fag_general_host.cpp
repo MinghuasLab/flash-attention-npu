@@ -315,10 +315,11 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
     gen_args.workspaceDevice = workspaceDevice;
     gen_args.tilingDevice = tilingDevice;
 
-    const fa_profile::DispatchProfile profile(
-        {&dout, &q, &k, &v, &out, &mask_gpu_tensor, &softmax_lse, &seqlenq_gpu_tensor,
-                                  &seqlenk_gpu_tensor, &drop_mask_npu_tensor, alibi_slopes},
-                                 {&dq, &dk, &dv});
+    const fa_profile::DispatchProfile profile(aclStream, blockDim,
+                                              {&dout, &q, &k, &v, &out, &mask_gpu_tensor, &softmax_lse,
+                                               &seqlenq_gpu_tensor, &seqlenk_gpu_tensor, &drop_mask_npu_tensor,
+                                               alibi_slopes},
+                                              {&dq, &dk, &dv});
     if (is_varlen_q) {
         launch_fag_general_dispatch<TND>(is_bf16, gen_args);
     } else {

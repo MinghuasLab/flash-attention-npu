@@ -1,5 +1,6 @@
 // Copyright (c) 2026, Minghua Shen.
 
+#include "../../profiling/fa_aicpu_profile.hpp"
 #include "../../profiling/fa_dispatch_profile.hpp"
 #include <torch/extension.h>
 #include "../attention_window.h"
@@ -143,7 +144,8 @@ static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor
                                    {{"cache_seqlens", &seqlensK}, {"cu_seqlens_q", fa_profile::Tensor(cuSeqlensQ)}},
                                    {&meta}, write);
     auto metadata_task = [curHandle, metaArgs, profile = std::move(profile)]() mutable -> int {
-        profile([&] { fa_aicpu::fa_metadata_v2_launch(&metaArgs, sizeof(metaArgs), curHandle); });
+        fa_profile::LaunchAicpuWithProfile(
+            profile, [&] { fa_aicpu::fa_metadata_v2_launch(&metaArgs, sizeof(metaArgs), curHandle); });
         return 0;
     };
     at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_metadata_v2", metadata_task);
@@ -677,7 +679,7 @@ std::vector<at::Tensor> mha_fwd_kvcache(
                                        }
                                    });
     auto launch_fa_infer = [fwd_args, profile = std::move(profile)]() -> int {
-        profile([&] { launch_fwd(fwd_args); });
+        profile(fwd_args.aclStream, fwd_args.blockDim, [&] { launch_fwd(fwd_args); });
         return 0;
     };
     at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_infer", launch_fa_infer);
@@ -965,7 +967,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
                                        fields << " dropout_p=" << p_dropout << " return_attn_probs=" << return_softmax;
                                    });
     auto launch_fa_infer = [fwd_args, profile = std::move(profile)]() -> int {
-        profile([&] { launch_fwd(fwd_args); });
+        profile(fwd_args.aclStream, fwd_args.blockDim, [&] { launch_fwd(fwd_args); });
         return 0;
     };
     at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_infer", launch_fa_infer);
@@ -1315,7 +1317,7 @@ std::vector<at::Tensor> mha_varlen_fwd(
                    << " max_seqlen_q=" << max_seqlen_q << " max_seqlen_k=" << max_seqlen_k;
         });
     auto launch_fa_infer = [fwd_args, profile = std::move(profile)]() -> int {
-        profile([&] { launch_fwd(fwd_args); });
+        profile(fwd_args.aclStream, fwd_args.blockDim, [&] { launch_fwd(fwd_args); });
         return 0;
     };
     at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_infer", launch_fa_infer);
@@ -1698,10 +1700,11 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     vb_args.dvDevice = dvDevice;
     vb_args.workspaceDevice = workspaceDevice;
     vb_args.tilingDevice = tilingDevice;
-    const fa_profile::DispatchProfile profile(
-        {&dout, &q, &k, &v, &out, &mask_gpu_tensor, &softmax_lse, &seqlenq_gpu_tensor,
-                                  &seqlenk_gpu_tensor, fa_profile::Tensor(alibi_slopes_)},
-                                 {&dq, &dk, &dv});
+    const fa_profile::DispatchProfile profile(aclStream, blockDim,
+                                              {&dout, &q, &k, &v, &out, &mask_gpu_tensor, &softmax_lse,
+                                               &seqlenq_gpu_tensor, &seqlenk_gpu_tensor,
+                                               fa_profile::Tensor(alibi_slopes_)},
+                                              {&dq, &dk, &dv});
     launch_varlen_bwd_dispatch(vb_args);
 
     if (!dq.is_same(dqPacked)) {

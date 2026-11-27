@@ -14,9 +14,10 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
     // the descriptors there so the queued launch owns them even on another thread.
     class DispatchProfile {
       public:
-        DispatchProfile(std::initializer_list<const at::Tensor*> inputs,
+        DispatchProfile(aclrtStream stream, uint32_t block_dim, std::initializer_list<const at::Tensor*> inputs,
                         std::initializer_list<const at::Tensor*> outputs)
-            : profile_(ShareTensors(inputs, outputs)), previous_(std::exchange(current_, this))
+            : profile_(ShareTensors(inputs, outputs)), stream_(stream), block_dim_(block_dim),
+              previous_(std::exchange(current_, this))
         {}
         DispatchProfile(const DispatchProfile&) = delete;
         DispatchProfile& operator=(const DispatchProfile&) = delete;
@@ -32,9 +33,10 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
                 at_npu::native::OpCommand::RunOpApiV2(op_name, fn);
                 return;
             }
-            auto launch = [profile = current_->profile_, fn]() {
+            auto launch = [profile = current_->profile_, stream = current_->stream_, block_dim = current_->block_dim_,
+                           fn]() {
                 int status = 0;
-                LaunchWithProfile(profile, [&] { status = fn(); });
+                LaunchWithProfile(profile, stream, block_dim, [&] { status = fn(); });
                 return status;
             };
             at_npu::native::OpCommand::RunOpApiV2(op_name, launch);
@@ -42,6 +44,8 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
 
       private:
         const std::shared_ptr<const TensorInfo> profile_;
+        const aclrtStream stream_;
+        const uint32_t block_dim_;
         const DispatchProfile* const previous_;
         static inline thread_local const DispatchProfile* current_ = nullptr;
     };

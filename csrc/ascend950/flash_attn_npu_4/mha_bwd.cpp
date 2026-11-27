@@ -465,7 +465,7 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
     const fa_profile::TensorInfo profile({&dout, &q, &k, &v, &out, &mask_npu_tensor, &softmax_lse, &cu_q_device,
                                           &cu_k_device, fa_profile::Tensor(seqused_q_), fa_profile::Tensor(seqused_k_)},
                                          {&dq, &dk, &dv});
-    const auto profile_start = profile.Begin();
+    fa_profile::TensorInfo::LaunchRange profile_range(&profile, stream, launch_cores);
     if (fag_tiling_data.d512Partial != 0) {
         TORCH_CHECK(!deterministic, "Ascend950 v4 bwd: d512Partial requires non-deterministic path");
         launch_fag_d512_partial(launch_args);
@@ -474,7 +474,7 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
         // do not instantiate LaunchPlanned), hence columnPlanKind = 0.
         fag_bwd::launch_fag_backward_950(launch_args, 0U, is_mla, deterministic, launch_single_vec, is_bf16);
     }
-    profile.Report(profile_start);
+    profile_range.Finish();
 
     at::Tensor softmax_d = is_varlen ? at::empty({num_heads, q.size(0)}, q.options().dtype(at::kFloat))
                                      : at::empty({batch_size, num_heads, q_seqlen}, q.options().dtype(at::kFloat));

@@ -1,5 +1,6 @@
 // Copyright (c) 2026, Minghua Shen.
 
+#include "../../profiling/fa_aicpu_profile.hpp"
 #include "../../profiling/fa_dispatch_profile.hpp"
 #include <torch/extension.h>
 #include "../attention_window.h"
@@ -127,7 +128,8 @@ static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor
         "910/FA3/ComputeFAMetadataV3",
         {{"cache_seqlens", &seqlensK}, {"cu_seqlens_q", fa_profile::Tensor(seqlensQ), "seqlens_q"}}, {&meta}, write);
     auto metadata_task = [curHandle, metaArgs, profile = std::move(profile)]() mutable -> int {
-        profile([&] { fa_aicpu::fa_metadata_v3_launch(&metaArgs, sizeof(metaArgs), curHandle); });
+        fa_profile::LaunchAicpuWithProfile(
+            profile, [&] { fa_aicpu::fa_metadata_v3_launch(&metaArgs, sizeof(metaArgs), curHandle); });
         return 0;
     };
     at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_metadata", metadata_task);
@@ -842,7 +844,7 @@ std::vector<at::Tensor> mha_fwd(
             }
         });
     auto launch_fa_infer = [fwd_args, layout, profile = std::move(profile)]() -> int {
-        profile([&] {
+        profile(fwd_args.aclStream, fwd_args.launchBlockDim, [&] {
             switch (layout) {
             case 0:
                 launch_fwd<FaiKenel::inputLayout::TND>(fwd_args);
@@ -1342,10 +1344,11 @@ std::vector<at::Tensor> mha_bwd(
     bwd_args.dvDevice = dvDevice;
     bwd_args.workspaceDevice = workspaceDevice;
     bwd_args.tilingDevice = tilingDevice;
-    const fa_profile::DispatchProfile profile(
-        {&dout, &q, &k, &v, &out, &mask_gpu_tensor, &softmax_lse, &seqlenq_gpu_tensor,
-                                  &seqlenk_gpu_tensor, fa_profile::Tensor(seqused_q_), fa_profile::Tensor(seqused_k_)},
-                                 {&dq, &dk, &dv});
+    const fa_profile::DispatchProfile profile(aclStream, blockDim,
+                                              {&dout, &q, &k, &v, &out, &mask_gpu_tensor, &softmax_lse,
+                                               &seqlenq_gpu_tensor, &seqlenk_gpu_tensor, fa_profile::Tensor(seqused_q_),
+                                               fa_profile::Tensor(seqused_k_)},
+                                              {&dq, &dk, &dv});
     if (is_varlen_q) {
         launch_bwd<TND>(bwd_args);
     } else if (is_bnsd) {
@@ -1541,7 +1544,7 @@ std::vector<at::Tensor> mha_combine(at::Tensor out_partial, at::Tensor lse_parti
     const bool is_bf16 = (out_type == at::kBFloat16);
     fa_profile::TensorInfo profile({&out_partial, &lse_partial}, {&out, return_lse ? &lse_out : nullptr});
     auto launch_combine = [args, is_fp16, is_bf16, profile = std::move(profile)]() -> int {
-        profile([&] {
+        profile(args.aclStream, args.launchBlockDim, [&] {
             if (is_fp16) {
                 launch_combine_fp16(args);
             } else if (is_bf16) {
