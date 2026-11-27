@@ -319,7 +319,7 @@ def _flash_attn_forward(
 # Real metadata contract:
 #
 #   all mask types:
-#       shape = (2376,)
+#       shape = (2368,)
 #
 #   dtype  = torch.uint8
 #   device = NPU

@@ -425,11 +425,6 @@ class MlaDecodePersistRescale {
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
                     CopyLseToGm(gLse, layoutLse, qNThisSubBlock, qSThisSubBlock, totalRowNum);
-                    // FA4 online softmax consumes MTE3_V to warm the m/s state;
-                    // so this rescale must re-signal it, else AIV deadlocks.
-                    const uint32_t taskStateEventId =
-                        (taskStateSlot == 0U) ? EVENT_ID4 : ((taskStateSlot == 1U) ? EVENT_ID6 : EVENT_ID7);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(taskStateEventId);
                 }
             }
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID6);
