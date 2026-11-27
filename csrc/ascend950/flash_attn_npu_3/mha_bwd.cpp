@@ -22,7 +22,7 @@
 // The general and MLA backward kernel templates and their <<<>>> launches
 // live in bwd_launch.cpp (ASC TU); this file is compiled as part of the host
 // TU flash_api.cpp and only marshals tensor data into Bwd950LaunchArgs.
-#include "../bwd_launch.hpp"
+#include "bwd_launch.hpp"
 #include "tiling/platform/platform_ascendc.h"
 #include "torch_npu/csrc/core/npu/CachingHostAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
@@ -33,10 +33,10 @@
 #include "torch_npu/csrc/framework/OpCommand.h"
 #include <cstdlib>
 
-// The AICPU tiling-probe kernel is launched from fa_aicpu_launch.cpp (ASC
-// TU); this file is compiled as part of the host TU flash_api.cpp and must
-// not use ASC launch syntax or the aicpu kernel declarations.
-#include "../../fa_aicpu_launch.hpp"
+// The AICPU tiling-probe kernel is launched from aicpu_launch.cpp (ASC TU);
+// this file is compiled as part of the host TU flash_api.cpp and must not use
+// ASC launch syntax or the aicpu kernel declarations.
+#include "aicpu_launch.hpp"
 
 namespace {
 struct FagAicpuRegistration {
@@ -883,8 +883,8 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
     if (d512_partial) {
         TORCH_CHECK(!deterministic, "Ascend950 v3 bwd: d512Partial requires non-deterministic path");
         launch_fag_d512_partial(fag_d512::MakeD512PartialArgs(
-            stream, launch_cores, dout, q, k, v, out, mask, softmax_lse, cu_q, cu_k, seq_used_q, seq_used_k, dq, dk,
-            dv, workspace, tiling_device, q.dtype() == at::kBFloat16,
+            stream, launch_cores, dout, q, k, v, out, mask, softmax_lse, cu_q, cu_k, seq_used_q, seq_used_k, dq, dk, dv,
+            workspace, tiling_device, q.dtype() == at::kBFloat16,
             is_varlen ? static_cast<uint32_t>(FAGTiling950::Layout::TND)
                       : (is_bnsd ? static_cast<uint32_t>(FAGTiling950::Layout::BNSD)
                                  : static_cast<uint32_t>(FAGTiling950::Layout::BSND)),

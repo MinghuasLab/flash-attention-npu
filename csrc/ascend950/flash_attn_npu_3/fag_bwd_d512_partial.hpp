@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 #include <type_traits>
 
 #include "acl/acl.h"
@@ -40,6 +41,20 @@ struct FagD512PartialLaunchArgs {
     bool isCausal{false};
     bool isSoftcap{false};
 };
+
+// Cross-frontend ABI guard: the host TU builds this struct and the ASC TU
+// fag_bwd_d512_partial.cpp reads it; both toolchains compile this header, so
+// the pinned offsets turn any layout divergence into a compile error instead
+// of a silent cross-frontend mismatch.
+static_assert(offsetof(FagD512PartialLaunchArgs, aclStream) == 0, "cross-frontend launch ABI");
+static_assert(offsetof(FagD512PartialLaunchArgs, launchBlockDim) == 8, "cross-frontend launch ABI");
+static_assert(offsetof(FagD512PartialLaunchArgs, dout) == 16, "cross-frontend launch ABI");
+static_assert(offsetof(FagD512PartialLaunchArgs, tiling) == 136, "cross-frontend launch ABI");
+static_assert(offsetof(FagD512PartialLaunchArgs, dtypeCode) == 144, "cross-frontend launch ABI");
+static_assert(offsetof(FagD512PartialLaunchArgs, layoutCode) == 148, "cross-frontend launch ABI");
+static_assert(offsetof(FagD512PartialLaunchArgs, isCausal) == 152, "cross-frontend launch ABI");
+static_assert(offsetof(FagD512PartialLaunchArgs, isSoftcap) == 153, "cross-frontend launch ABI");
+static_assert(sizeof(FagD512PartialLaunchArgs) == 160, "cross-frontend launch ABI");
 
 // This struct is the only type crossing the host/partial-TU boundary.  Being
 // trivially copyable and standard-layout is what guarantees that the field

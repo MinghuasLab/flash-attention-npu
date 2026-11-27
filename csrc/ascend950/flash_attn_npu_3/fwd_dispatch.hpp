@@ -4,6 +4,8 @@
 #define FWD_DISPATCH_HPP
 
 #include <cstdint>
+#include <cstddef>
+#include <type_traits>
 #include "acl/acl.h"
 #include "kernel_common.hpp" // Format / CacheMode / PageShape / MaskCategory / CacheLayout
 
@@ -41,6 +43,15 @@ struct FwdLaunchArgs {
     uint8_t* v_descale_device = nullptr;
     FwdStorageParams storage;
 };
+
+// Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs
+// consume it; both toolchains compile this header (-std=c++17 on the ASC
+// side, C++17/C++20 on the host side), so these pinned offsets turn any
+// header-region layout divergence into a compile error instead of a silent
+// cross-frontend mismatch.
+static_assert(std::is_trivially_copyable<FwdLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(std::is_standard_layout<FwdLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(offsetof(FwdLaunchArgs, stream) == 24, "cross-frontend launch ABI");
 
 // Per-(dtype, layout) implementation, defined in fwd_dispatch_impl.hpp and
 // explicitly instantiated per (dtype, Format) in

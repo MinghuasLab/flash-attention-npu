@@ -13,12 +13,14 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
+#include <type_traits>
 #include "acl/acl.h"
 
 // The layout enum (KernelCommon::FaiKenel::inputLayout) must be visible here so
 // FwdLaunchArgs can carry it and launch_fwd can dispatch on it. kernel_common.hpp
 // needs kernel_operator.h for __aicore__ / GM_ADDR: kernel TUs take it from
-// kernel_operator.h, host TUs from csrc/host_compat.hpp, so this adds no new
+// kernel_operator.h, host TUs from this extension's host_compat.hpp, so this adds no new
 // CATLASS/kernel-template cost.
 #if defined(__CCE__)
 #include "kernel_operator.h"
@@ -54,6 +56,15 @@ struct FwdLaunchArgs {
     uint8_t* workspaceDevice;
     uint8_t* tilingDevice;
 };
+
+// Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs
+// consume it; both toolchains compile this header (-std=c++17 on the ASC
+// side, C++17/C++20 on the host side), so these pinned offsets turn any
+// header-region layout divergence into a compile error instead of a silent
+// cross-frontend mismatch.
+static_assert(std::is_trivially_copyable<FwdLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(std::is_standard_layout<FwdLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(offsetof(FwdLaunchArgs, alibiSlopesDevice) == 48, "cross-frontend launch ABI");
 
 // Per-(dtype, layout) implementation, defined in autogen/fwd_dispatch_<dtype>_<layout>.cpp.
 // Each TU instantiates one launch_fwd_impl<DType, kLayout> (BSND: 6 FAInfer variants,

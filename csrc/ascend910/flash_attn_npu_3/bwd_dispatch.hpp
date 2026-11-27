@@ -20,6 +20,8 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
+#include <type_traits>
 #include "acl/acl.h"
 
 struct BwdLaunchArgs {
@@ -50,6 +52,26 @@ struct BwdLaunchArgs {
     uint8_t* workspaceDevice;
     uint8_t* tilingDevice;
 };
+
+// Cross-frontend ABI guard: the host TU builds this struct and the autogen
+// ASC TUs consume it; both toolchains compile this header, so the pinned
+// offsets turn any layout divergence into a compile error instead of a
+// silent cross-frontend mismatch.
+static_assert(std::is_trivially_copyable<BwdLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(std::is_standard_layout<BwdLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, blockDim) == 0, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, aclStream) == 8, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, fftsAddr) == 16, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, is_bf16) == 24, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, is_softcap) == 25, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, has_attn_mask) == 26, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, deterministic) == 27, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, original_qk_gt_v) == 28, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, qk_headdim_kernel) == 32, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, v_headdim_kernel) == 36, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, dOutDevice) == 40, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, tilingDevice) == 160, "cross-frontend launch ABI");
+static_assert(sizeof(BwdLaunchArgs) == 168, "cross-frontend launch ABI");
 
 // Per-(dtype, layout) implementation, defined in
 // autogen/bwd_dispatch_<dtype>_<layout>.cpp via bwd_dispatch_common.hpp. Each TU

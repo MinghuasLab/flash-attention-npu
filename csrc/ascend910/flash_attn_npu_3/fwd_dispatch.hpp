@@ -30,10 +30,12 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
+#include <type_traits>
 #include "tilingdata.h"
 #include "acl/acl.h"
 // Host TUs (flash_api.cpp) include this lightweight interface header too;
-// they get the GM_ADDR/__aicore__ vocabulary from csrc/host_compat.hpp
+// they get the GM_ADDR/__aicore__ vocabulary from this extension's host_compat.hpp
 // instead of the ASC-only kernel_operator.h.
 #if defined(__CCE__)
 #include "kernel_operator.h"
@@ -71,6 +73,15 @@ struct FwdLaunchArgs {
     uint8_t* sequsedKVDevice; // per-batch used KV lengths; nullptr when absent
     uint8_t* qvDevice;
 };
+
+// Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs
+// consume it; both toolchains compile this header (-std=c++17 on the ASC
+// side, C++17/C++20 on the host side), so these pinned offsets turn any
+// header-region layout divergence into a compile error instead of a silent
+// cross-frontend mismatch.
+static_assert(std::is_trivially_copyable<FwdLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(std::is_standard_layout<FwdLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(offsetof(FwdLaunchArgs, qDevice) == 48, "cross-frontend launch ABI");
 
 // Per-(dtype, layout) implementation, defined in autogen/fwd_dispatch_<dtype>_<layout>.cpp
 // via fwd_dispatch_impl.hpp. Each TU instantiates one launch_fwd_dtype<DType, kLayout>.

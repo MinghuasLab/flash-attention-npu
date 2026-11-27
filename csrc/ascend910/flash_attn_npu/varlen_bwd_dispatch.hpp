@@ -10,7 +10,9 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include "acl/acl.h"
 
 struct VarlenBwdLaunchArgs {
@@ -37,6 +39,23 @@ struct VarlenBwdLaunchArgs {
     uint8_t* workspaceDevice;
     uint8_t* tilingDevice;
 };
+
+// Cross-frontend ABI guard: this header is compiled by the ASC frontend
+// (-std=c++17) and the host frontend (-std=c++17 or C++20 for torch >= 2.14);
+// the pinned offsets turn any layout divergence on either side into a compile
+// error instead of a silent cross-frontend mismatch.
+static_assert(std::is_trivially_copyable<VarlenBwdLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(std::is_standard_layout<VarlenBwdLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(offsetof(VarlenBwdLaunchArgs, blockDim) == 0, "cross-frontend launch ABI");
+static_assert(offsetof(VarlenBwdLaunchArgs, aclStream) == 8, "cross-frontend launch ABI");
+static_assert(offsetof(VarlenBwdLaunchArgs, fftsAddr) == 16, "cross-frontend launch ABI");
+static_assert(offsetof(VarlenBwdLaunchArgs, is_bf16) == 24, "cross-frontend launch ABI");
+static_assert(offsetof(VarlenBwdLaunchArgs, is_causal) == 25, "cross-frontend launch ABI");
+static_assert(offsetof(VarlenBwdLaunchArgs, is_softcap) == 26, "cross-frontend launch ABI");
+static_assert(offsetof(VarlenBwdLaunchArgs, has_alibi) == 27, "cross-frontend launch ABI");
+static_assert(offsetof(VarlenBwdLaunchArgs, qDevice) == 32, "cross-frontend launch ABI");
+static_assert(offsetof(VarlenBwdLaunchArgs, tilingDevice) == 144, "cross-frontend launch ABI");
+static_assert(sizeof(VarlenBwdLaunchArgs) == 152, "cross-frontend launch ABI");
 
 // Per-dtype implementation, defined in autogen/varlen_bwd_dispatch_<dtype>.cpp.
 // Each TU instantiates only its dtype's FAGVarlenOpt variants (causal / no-mask,

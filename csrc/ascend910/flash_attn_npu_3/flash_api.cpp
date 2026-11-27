@@ -23,7 +23,7 @@
 // Catlass namespace / CATLASS_DEVICE. Both were formerly pulled in transitively
 // by mha_fwd_kvcache.cpp / fag_kernel.cpp, now compiled separately, so include
 // them explicitly here, before kernel_common.hpp / fag_tiling.cpp.
-// Host build: kernel_operator.h is ASC-frontend-only; csrc/host_compat.hpp
+// Host build: kernel_operator.h is ASC-frontend-only; this extension's host_compat.hpp
 // (force-included) provides GM_ADDR and friends instead.
 #if defined(__CCE__)
 #include "kernel_operator.h"
@@ -49,14 +49,18 @@ using fa_window::NormalizeAttentionWindow;
 
 #define CHECK_CONTIGUOUS(x) TORCH_CHECK(x.is_contiguous(), #x " must be contiguous")
 
-// The AICPU metadata kernel is launched from fa_aicpu_launch.cpp (ASC TU);
+// The AICPU metadata kernel is launched from aicpu_launch.cpp (ASC TU);
 // flash_api.cpp is a host TU and must not use ASC launch syntax.
-#include "../../fa_aicpu_launch.hpp"
+#include "aicpu_launch.hpp"
 
 // Host-side implementation of the torch-free OpCommand bridge declared in
-// csrc/op_command_bridge.hpp; the v3 backward dispatch TUs (ASC) call it.
-#include "../../op_command_bridge.hpp"
+// the kernel-side dispatch headers; the v3 backward dispatch TUs (ASC) call
+// it.
 namespace fa_bridge {
+// Host-side mirror of the ASC-side pin: both toolchains compile against the
+// same libstdc++, so the std::function the ASC TUs build must have the same
+// size on the host side; a divergence fails the build instead of the callback.
+static_assert(sizeof(std::function<int()>) == 32, "cross-frontend std::function ABI");
 void run_op_api_v2(const char* op_name, const std::function<int()>& func)
 {
     at_npu::native::OpCommand::RunOpApiV2(op_name, func);
