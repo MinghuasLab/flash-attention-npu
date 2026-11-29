@@ -182,3 +182,5 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
     AscendC::DataStoreBarrier();
     return 0;
 }
+
+#include "fag_aicpu_probe_impl.h"

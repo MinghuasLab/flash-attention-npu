@@ -298,6 +298,27 @@ std::vector<at::Tensor> mha_combine(at::Tensor out_partial, at::Tensor lse_parti
     return {out, lse_out};
 }
 
+namespace {
+std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>>
+mha_bwd_allocating_tnd(const at::Tensor& dout, const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+                       const at::Tensor& out, const at::Tensor& lse, const at::Tensor& cu_q, const at::Tensor& cu_k,
+                       const std::optional<at::Tensor>& used_q, const std::optional<at::Tensor>& used_k,
+                       std::optional<int64_t> max_q, std::optional<int64_t> max_k, std::optional<double> scale,
+                       bool causal, int64_t window_left, int64_t window_right, double softcap, bool deterministic,
+                       int64_t sm_margin, FagAicpuReuse* reuse)
+{
+    if (q.device().type() != at::kPrivateUse1 || q.dim() != 3 || v.dim() == 0 || q.size(-1) != v.size(-1) ||
+        !q.is_contiguous() || !k.is_contiguous() || !v.is_contiguous() || dout.dim() == 0 || out.dim() == 0 ||
+        dout.stride(-1) != 1 || out.stride(-1) != 1 || !lse.is_contiguous()) {
+        return std::nullopt;
+    }
+    auto grads =
+        mha_bwd(dout, q, k, v, out, lse, {}, {}, {}, cu_q, cu_k, used_q, used_k, max_q, max_k, scale, causal,
+                window_left, window_right, softcap, deterministic, sm_margin, 0, reuse, /*includeSoftmaxD=*/false);
+    return std::tuple{std::move(grads[0]), std::move(grads[1]), std::move(grads[2])};
+}
+} // namespace
+
 PYBIND11_MODULE(flash_attn_npu_3_950, m)
 {
     m.doc() = "FlashAttention v3 — Ascend 950 backend";
@@ -308,7 +329,22 @@ PYBIND11_MODULE(flash_attn_npu_3_950, m)
           py::arg("cu_seqlens_k"), py::arg("page_size"), py::arg("causal"), py::arg("has_softcap"),
           py::arg("num_splits"), py::arg("max_seqlen_k"), py::arg("window_size_left"), py::arg("window_size_right"),
           py::arg("quant_mode"), py::arg("cu_seqlens_q") = py::none());
-    m.def("bwd", &mha_bwd, "Backward pass (Ascend 950)");
+    m.def("_fag_aicpu_prefix_status", &FagProbePrefixStatus, py::arg("q"), py::arg("k"), py::arg("max_q"),
+          py::arg("max_k"), py::arg("total_q"), py::arg("total_k"), py::arg("used_q") = py::none(),
+          py::arg("used_k") = py::none(), py::arg("exact_packed") = false);
+    py::class_<FagAicpuReuse>(m, "_FagAicpuReuse")
+        .def(py::init<>())
+        .def_readonly("calls", &FagAicpuReuse::calls)
+        .def_readonly("hits", &FagAicpuReuse::hits)
+        .def_readonly("host_args_launches", &FagAicpuReuse::host_args_launches);
+    m.attr("_fag_optional_softmax_d") = true;
+    m.def("_bwd_allocating_tnd", &mha_bwd_allocating_tnd);
+    m.def("bwd", &mha_bwd, "Backward pass (Ascend 950)", py::arg("dout"), py::arg("q"), py::arg("k"), py::arg("v"),
+          py::arg("out"), py::arg("softmax_lse"), py::arg("dq"), py::arg("dk"), py::arg("dv"), py::arg("cu_seqlens_q"),
+          py::arg("cu_seqlens_k"), py::arg("seqused_q"), py::arg("seqused_k"), py::arg("max_seqlen_q"),
+          py::arg("max_seqlen_k"), py::arg("softmax_scale"), py::arg("is_causal"), py::arg("window_size_left"),
+          py::arg("window_size_right"), py::arg("softcap"), py::arg("deterministic"), py::arg("sm_margin"),
+          py::arg("layout"), py::arg("reuse") = py::none(), py::arg("include_softmax_d") = true);
     m.def("fwd_combine", &mha_combine, "Combine split attention partial outputs", py::arg("out_partial"),
           py::arg("lse_partial"), py::arg("out") = py::none(), py::arg("out_dtype") = py::none(),
           py::arg("cu_seqlens") = py::none(), py::arg("seqused") = py::none(), py::arg("return_lse") = true);

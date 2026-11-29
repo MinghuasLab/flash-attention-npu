@@ -477,6 +477,14 @@ class BishengBuildExt(build_ext):
             "fused_task.h",
             "fwd_resource_plan.h",
             "fwd_tiling_policy.h",
+            "fag_aicpu_probe.h",
+            "fag_aicpu_probe_impl.h",
+            "fag_tiling_abi.h",
+            "fag_tiling.cpp",
+            "fag_ub_layout.hpp",
+            "fag_cast_ub_plan.hpp",
+            "fag_det_schedule_host.hpp",
+            "../../fag_tensor_strides.h",
         ):
             header = os.path.join(src_dir, name)
             if os.path.exists(header):
@@ -659,6 +667,11 @@ class BishengBuildExt(build_ext):
                 "-fPIC",
                 *objs,
                 *link_flags,
+                *(
+                    ["-Wl,--wrap=aclrtRegisterCpuFunc"]
+                    if ext.name == "flash_attn_npu_3_950"
+                    else []
+                ),
                 "-o",
                 ext_fullpath,
             ]
@@ -747,7 +760,8 @@ src_ascend950_v3 += glob.glob(
 )
 # Isolated D>256 128x256 partial-resident bwd kernel (compile-isolated from fag_kernel.cpp).
 src_ascend950_v3 += glob.glob(
-    os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "fag_bwd_d512_partial.cpp"), recursive=True
+    os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "fag_bwd_d512_partial.cpp"),
+    recursive=True,
 )
 src_ascend910_v4 = glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_4", "flash_api.cpp"), recursive=True

@@ -1,11 +1,7 @@
 // Copyright (c) 2026, Minghua Shen.
 
 #include "../attention_window.h"
-// Ascend950 FlashAttention v3 backward scaffold.
-// The host ABI matches the Python v3 backward entry. The device kernel is a
-// no-op placeholder; replace the implementation in fag_kernel.cpp when the
-// real backward algorithm lands.
-
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -23,20 +19,212 @@
 #include "fag_bwd_d512_partial_host.hpp"
 #include "fa_bwd_mla_kernel.cpp"
 #include "tiling/platform/platform_ascendc.h"
+#include "torch_npu/csrc/core/npu/CachingHostAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
+#include "torch_npu/csrc/core/npu/NPUFormat.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 
-std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor out,
-                                at::Tensor softmax_lse, std::optional<at::Tensor> dq_, std::optional<at::Tensor> dk_,
-                                std::optional<at::Tensor> dv_, std::optional<at::Tensor> cu_seqlens_q_,
-                                std::optional<at::Tensor> cu_seqlens_k_, std::optional<at::Tensor> seqused_q_,
-                                std::optional<at::Tensor> seqused_k_, std::optional<int64_t> max_seqlen_q_,
-                                std::optional<int64_t> max_seqlen_k_, std::optional<double> softmax_scale_,
-                                bool is_causal, int64_t window_size_left, int64_t window_size_right, double softcap,
-                                bool deterministic, int64_t sm_margin, int64_t layout)
+#include "fag_aicpu_probe.h"
+#include "torch_npu/csrc/framework/OpCommand.h"
+#include <cstdlib>
+
+extern __global__ __aicpu__ uint32_t ComputeFAGTilingProbe(void* args);
+
+namespace {
+struct FagAicpuRegistration {
+    aclrtContext context = nullptr;
+    aclrtFuncHandle handle = nullptr;
+};
+
+thread_local FagAicpuRegistration fag_aicpu_registration;
+} // namespace
+
+// Wrap the SDK registration call emitted by the CANN compiler in this extension.
+extern "C" aclError __real_aclrtRegisterCpuFunc(aclrtBinHandle, const char*, const char*, aclrtFuncHandle*);
+
+extern "C" aclError __wrap_aclrtRegisterCpuFunc(aclrtBinHandle bin, const char* name, const char* op,
+                                                aclrtFuncHandle* handle)
+{
+    const auto error = __real_aclrtRegisterCpuFunc(bin, name, op, handle);
+    if (error == ACL_SUCCESS && handle != nullptr &&
+        ((name && std::strstr(name, "ComputeFAGTilingProbe")) || (op && std::strstr(op, "ComputeFAGTilingProbe")))) {
+        aclrtContext context = nullptr;
+        if (aclrtGetCurrentContext(&context) == ACL_SUCCESS && context != nullptr) {
+            fag_aicpu_registration = {context, *handle};
+        }
+    }
+    return error;
+}
+
+namespace {
+constexpr uint64_t MAX_CACHED_WORKSPACE_TOTAL = 256 * 1024 * 1024;
+std::atomic<uint64_t> cached_workspace_bytes{0};
+
+struct FagAicpuReuse {
+    std::optional<c10::Stream> stream;
+    at::Tensor device;
+    at::Tensor pinned;
+    at::Tensor workspace;
+    uint64_t workspace_bytes = 0;
+    bool safe = false;
+    uint64_t calls = 0;
+    uint64_t hits = 0;
+    uint64_t host_args_launches = 0;
+
+    FagAicpuReuse() = default;
+    FagAicpuReuse(const FagAicpuReuse&) = delete;
+    FagAicpuReuse& operator=(const FagAicpuReuse&) = delete;
+    ~FagAicpuReuse()
+    {
+        ReleaseWorkspace();
+    }
+    void ReleaseWorkspace()
+    {
+        workspace = at::Tensor{};
+        if (workspace_bytes != 0) {
+            cached_workspace_bytes.fetch_sub(workspace_bytes, std::memory_order_relaxed);
+            workspace_bytes = 0;
+        }
+    }
+
+    bool ReserveWorkspace(uint64_t bytes)
+    {
+        auto total = cached_workspace_bytes.load(std::memory_order_relaxed);
+        while (total <= MAX_CACHED_WORKSPACE_TOTAL - bytes) {
+            if (cached_workspace_bytes.compare_exchange_weak(total, total + bytes, std::memory_order_relaxed)) {
+                workspace_bytes = bytes;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+bool IsFagProbePrefix(const at::Tensor& input)
+{
+    return input.is_contiguous() && at_npu::native::get_npu_format(input) == ACL_FORMAT_ND;
+}
+
+at::Tensor LaunchFagTilingProbe(fag_aicpu::Args args, const at::Tensor& q, const at::Tensor& k,
+                                const std::optional<at::Tensor>& usedQ = std::nullopt,
+                                const std::optional<at::Tensor>& usedK = std::nullopt,
+                                aclrtStream directHandle = nullptr, FagAicpuReuse* reuse = nullptr)
+{
+    const auto bytes = static_cast<int64_t>(args.validateOnly ? sizeof(int32_t) : sizeof(fag_aicpu::Result));
+    auto output = reuse ? reuse->device : at::empty({bytes}, q.options().dtype(at::kByte));
+    args.cacheEnabled = reuse != nullptr;
+    args.info.actualSeqQ = nullptr;
+    args.info.actualSeqKv = nullptr;
+    args.output = reinterpret_cast<uint64_t>(output.data_ptr());
+    args.qPrefixes = reinterpret_cast<uint64_t>(q.const_data_ptr<int32_t>());
+    args.kPrefixes = reinterpret_cast<uint64_t>(k.const_data_ptr<int32_t>());
+    args.usedQ = usedQ ? reinterpret_cast<uint64_t>(usedQ->const_data_ptr<int32_t>()) : 0;
+    args.usedK = usedK ? reinterpret_cast<uint64_t>(usedK->const_data_ptr<int32_t>()) : 0;
+    const auto stream = c10_npu::getCurrentNPUStream();
+    if (directHandle != nullptr) {
+        static const bool use_host_args = [] {
+            const auto* mode = std::getenv("FAG_AICPU_BWD_LAUNCH");
+            return mode == nullptr || std::strcmp(mode, "compiler") != 0;
+        }();
+        aclrtContext context = nullptr;
+        if (use_host_args && fag_aicpu_registration.handle != nullptr &&
+            aclrtGetCurrentContext(&context) == ACL_SUCCESS && context == fag_aicpu_registration.context) {
+            const auto error = aclrtLaunchKernelWithHostArgs(fag_aicpu_registration.handle, 1, directHandle, nullptr,
+                                                             &args, sizeof(args), nullptr, 0);
+            TORCH_CHECK(error == ACL_SUCCESS, "Ascend950 v3 bwd: AICPU launch failed, ACL error ", error);
+            if (reuse != nullptr) {
+                ++reuse->host_args_launches;
+            }
+        } else {
+            ComputeFAGTilingProbe<<<1, nullptr, directHandle>>>(&args, sizeof(args));
+        }
+    } else {
+        const auto handle = stream.stream(false);
+        auto task = [handle, args]() mutable -> int {
+            ComputeFAGTilingProbe<<<1, nullptr, handle>>>(&args, sizeof(args));
+            return 0;
+        };
+        at_npu::native::OpCommand::RunOpApiV2("ascendc_fag_tiling_probe", task);
+    }
+    const at::Tensor* buffers[] = {&q, &k, &output, usedQ ? &*usedQ : nullptr, usedK ? &*usedK : nullptr};
+    for (const auto* buffer : buffers) {
+        if (buffer != nullptr) {
+            c10_npu::NPUCachingAllocator::recordStream(buffer->storage().data_ptr(), stream);
+        }
+    }
+    return output;
+}
+
+void CheckFagAicpuState(int32_t state)
+{
+    if ((state & fag_aicpu::PLAN_READY) != 0) {
+        return;
+    }
+    switch (static_cast<fag_aicpu::Status>(state)) {
+    case fag_aicpu::Status::InvalidBatch:
+        TORCH_CHECK(false, "Ascend950 v3 bwd: batch size must be positive");
+    case fag_aicpu::Status::InvalidStart:
+        TORCH_CHECK(false, "Ascend950 v3 bwd: cu_seqlens must start at zero");
+    case fag_aicpu::Status::NonMonotonic:
+        TORCH_CHECK(false, "Ascend950 v3 bwd: cu_seqlens must be nondecreasing");
+    case fag_aicpu::Status::AboveMax:
+        TORCH_CHECK(false, "Ascend950 v3 bwd: an actual sequence length exceeds max_seqlen");
+    case fag_aicpu::Status::AbovePacked:
+        TORCH_CHECK(false, "Ascend950 v3 bwd: final cu_seqlens values must not exceed packed tensor lengths");
+    case fag_aicpu::Status::InvalidUsedQ:
+        TORCH_CHECK(false, "Ascend950 v3 bwd: seqused_q must lie within the allocated sequence length");
+    case fag_aicpu::Status::InvalidUsedK:
+        TORCH_CHECK(false, "Ascend950 v3 bwd: seqused_k must lie within the allocated sequence length");
+    default:
+        TORCH_CHECK(false, "Ascend950 v3 bwd: arch35 GetFAGTilingParam failed (AICPU status ", state, ")");
+    }
+}
+
+int32_t FagProbePrefixStatus(const at::Tensor& q, const at::Tensor& k, int64_t maxQ, int64_t maxK, int64_t totalQ,
+                             int64_t totalK, const std::optional<at::Tensor>& usedQ,
+                             const std::optional<at::Tensor>& usedK, bool exactPacked)
+{
+    TORCH_CHECK(q.device().type() == at::kPrivateUse1 && q.device() == k.device() && q.scalar_type() == at::kInt &&
+                    k.scalar_type() == at::kInt && q.dim() == 1 && q.sizes() == k.sizes() && q.numel() >= 1 &&
+                    IsFagProbePrefix(q) && IsFagProbePrefix(k) && maxQ >= 0 && maxK >= 0 && totalQ >= 0 && totalK >= 0,
+                "Invalid AICPU FAG prefix probe inputs");
+    const auto validUsed = [&](const std::optional<at::Tensor>& used) {
+        return !used || (used->device() == q.device() && used->scalar_type() == at::kInt && used->dim() == 1 &&
+                         used->numel() == q.numel() - 1 && IsFagProbePrefix(*used));
+    };
+    TORCH_CHECK(validUsed(usedQ) && validUsed(usedK), "Invalid AICPU FAG seqused probe inputs");
+    const c10::OptionalDeviceGuard guard(device_of(q));
+    fag_aicpu::Args args{};
+    args.info.batch = q.numel() - 1;
+    args.info.qSeqlen = maxQ;
+    args.info.kvSeqlen = maxK;
+    args.info.totalQ = totalQ;
+    args.info.totalKv = totalK;
+    args.validateOnly = 1;
+    args.exactPacked = exactPacked;
+    auto result = LaunchFagTilingProbe(args, q, k, usedQ, usedK).to(at::kCPU);
+    int32_t status;
+    std::memcpy(&status, result.const_data_ptr(), sizeof(status));
+    return status;
+}
+} // namespace
+
+static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor out,
+                                       at::Tensor softmax_lse, std::optional<at::Tensor> dq_,
+                                       std::optional<at::Tensor> dk_, std::optional<at::Tensor> dv_,
+                                       std::optional<at::Tensor> cu_seqlens_q_, std::optional<at::Tensor> cu_seqlens_k_,
+                                       std::optional<at::Tensor> seqused_q_, std::optional<at::Tensor> seqused_k_,
+                                       std::optional<int64_t> max_seqlen_q_, std::optional<int64_t> max_seqlen_k_,
+                                       std::optional<double> softmax_scale_, bool is_causal, int64_t window_size_left,
+                                       int64_t window_size_right, double softcap, bool deterministic, int64_t sm_margin,
+                                       int64_t layout, FagAicpuReuse* reuse, bool includeSoftmaxD)
 {
     const c10::OptionalDeviceGuard device_guard(device_of(q));
     const auto current_stream = c10_npu::getCurrentNPUStream();
+    const auto record_pinned_host = [&](const at::Tensor& host) {
+        const auto& storage = host.storage().data_ptr();
+        return at_npu::native::CachingHostAllocator_recordEvent(storage.get(), storage.get_context(), current_stream);
+    };
     const bool is_varlen = cu_seqlens_q_.has_value();
     TORCH_CHECK(layout >= 0 && layout <= 2, "mha_bwd: invalid layout");
     const bool is_bnsd = layout == 2;
@@ -113,9 +301,82 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
     TORCH_CHECK(dout.size(-1) == v_head_dim && out.size(-1) == v_head_dim,
                 "Ascend950 v3 bwd: dout/out head dimension must match v");
 
-    at::Tensor dq = dq_.has_value() ? dq_.value() : at::empty(q.sizes(), q.options());
-    at::Tensor dk = dk_.has_value() ? dk_.value() : at::empty(k.sizes(), k.options());
-    at::Tensor dv = dv_.has_value() ? dv_.value() : at::empty(v.sizes(), v.options());
+    // "required" rejects TND inputs that cannot use AICPU tiling.
+    static const int aicpu_mode = [] {
+        const auto* value = std::getenv("FAG_AICPU_BWD_TILING");
+        if (value == nullptr) {
+            return 0;
+        }
+        return std::strcmp(value, "required") == 0 ? 2 : (std::strcmp(value, "1") == 0 ? 1 : 0);
+    }();
+    bool use_aicpu = false;
+    at::Tensor lengths_cpu;
+    const int32_t* q_lengths = nullptr;
+    const int32_t* kv_lengths = nullptr;
+    const int32_t* used_q = nullptr;
+    const int32_t* used_kv = nullptr;
+    aclError copy_status = ACL_SUCCESS;
+    if (is_varlen) {
+        const at::Tensor& cu_q_tensor = cu_seqlens_q_.value();
+        const at::Tensor& cu_k_tensor = cu_seqlens_k_.value();
+        TORCH_CHECK(cu_q_tensor.dim() == 1 && cu_k_tensor.dim() == 1 && cu_q_tensor.size(0) == batch_size + 1 &&
+                        cu_k_tensor.size(0) == batch_size + 1,
+                    "Ascend950 v3 bwd: cu_seqlens must be 1D tensors of length B + 1");
+        TORCH_CHECK(cu_q_tensor.dtype() == at::kInt && cu_k_tensor.dtype() == at::kInt,
+                    "Ascend950 v3 bwd: cu_seqlens must have dtype int32");
+        TORCH_CHECK(cu_q_tensor.device() == q.device() && cu_k_tensor.device() == q.device(),
+                    "Ascend950 v3 bwd: cu_seqlens must be on the query NPU device");
+        use_aicpu = aicpu_mode != 0 && !deterministic && batch_size <= fag_aicpu::MAX_BATCH &&
+                    IsFagProbePrefix(cu_q_tensor) && IsFagProbePrefix(cu_k_tensor) &&
+                    (!seqused_q_ || IsFagProbePrefix(*seqused_q_)) && (!seqused_k_ || IsFagProbePrefix(*seqused_k_));
+        TORCH_CHECK(aicpu_mode != 2 || use_aicpu, "Required AICPU FAG tiling is unavailable for this TND input");
+        if (!use_aicpu) {
+            const bool shared_prefix = cu_q_tensor.is_same(cu_k_tensor);
+            const int64_t num_lengths = 1 + !shared_prefix + seqused_q_.has_value() + seqused_k_.has_value();
+            lengths_cpu =
+                at::empty({num_lengths, batch_size + 1}, at::device(at::kCPU).dtype(at::kInt).pinned_memory(true));
+            const auto can_copy_directly = [](const at::Tensor& input) {
+                return input.is_contiguous() && at_npu::native::get_npu_format(input) == ACL_FORMAT_ND;
+            };
+            const bool dense_lengths =
+                can_copy_directly(cu_q_tensor) && (shared_prefix || can_copy_directly(cu_k_tensor)) &&
+                (!seqused_q_ || can_copy_directly(*seqused_q_)) && (!seqused_k_ || can_copy_directly(*seqused_k_));
+            // Keep the pinned snapshot alive if stream synchronization fails after submission.
+            const bool raw_copy = dense_lengths && record_pinned_host(lengths_cpu);
+            const auto snapshot_stream = raw_copy ? current_stream.stream(true) : nullptr;
+            auto* host_lengths = lengths_cpu.data_ptr<int32_t>();
+            int64_t next_row = 0;
+            auto copy_lengths = [&](const at::Tensor& input) {
+                const int64_t row = next_row++;
+                auto* destination = host_lengths + row * (batch_size + 1);
+                if (raw_copy) {
+                    if (copy_status == ACL_SUCCESS) {
+                        const size_t bytes = input.nbytes();
+                        copy_status = aclrtMemcpyAsync(destination, bytes, input.const_data_ptr<int32_t>(), bytes,
+                                                       ACL_MEMCPY_DEVICE_TO_HOST, snapshot_stream);
+                    }
+                } else {
+                    lengths_cpu.select(0, row).narrow(0, 0, input.numel()).copy_(input, /*non_blocking=*/true);
+                }
+                return destination;
+            };
+            q_lengths = copy_lengths(cu_q_tensor);
+            kv_lengths = shared_prefix ? q_lengths : copy_lengths(cu_k_tensor);
+            used_q = seqused_q_.has_value() ? copy_lengths(*seqused_q_) : nullptr;
+            used_kv = seqused_k_.has_value() ? copy_lengths(*seqused_k_) : nullptr;
+        }
+    }
+
+    const bool defer_gradients = use_aicpu && !dq_ && !dk_ && !dv_;
+    at::Tensor dq, dk, dv;
+    const auto allocate_gradients = [&] {
+        dq = dq_.has_value() ? dq_.value() : at::empty(q.sizes(), q.options());
+        dk = dk_.has_value() ? dk_.value() : at::empty(k.sizes(), k.options());
+        dv = dv_.has_value() ? dv_.value() : at::empty(v.sizes(), v.options());
+    };
+    if (!defer_gradients) {
+        allocate_gradients();
+    }
     if (is_bnsd) {
 
         TORCH_CHECK(k.sizes().slice(0, 3) == v.sizes().slice(0, 3), "mha_bwd: BNSD k/v must share logical B/S/N shape");
@@ -140,9 +401,11 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
         TORCH_CHECK(tensor.stride(-1) == 1 && tensor.device() == q.device(),
                     "mha_bwd: inputs require contiguous D and the same device");
     }
-    for (const auto& tensor : {dq, dk, dv}) {
-        TORCH_CHECK(tensor.is_contiguous() && tensor.device() == q.device(),
-                    "mha_bwd: gradients must be contiguous BSND/TND on q device");
+    if (!defer_gradients) {
+        for (const auto& tensor : {dq, dk, dv}) {
+            TORCH_CHECK(tensor.is_contiguous() && tensor.device() == q.device(),
+                        "mha_bwd: gradients must be contiguous BSND/TND on q device");
+        }
     }
 
     FAGTiling950::FAGInfo fag_info{};
@@ -206,206 +469,301 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
     fag_info.aicNum = aic_num;
     fag_info.aivNum = aiv_num;
 
-    // Snapshot TND lengths together for host validation and tiling.
-    std::vector<int64_t> actual_seq_q;
-    std::vector<int64_t> actual_seq_kv;
-    int64_t q_packed_end = 0;
-    int64_t kv_packed_end = 0;
-    if (is_varlen) {
-        const at::Tensor& cu_q_tensor = cu_seqlens_q_.value();
-        const at::Tensor& cu_k_tensor = cu_seqlens_k_.value();
-        TORCH_CHECK(cu_q_tensor.dim() == 1 && cu_k_tensor.dim() == 1 && cu_q_tensor.size(0) == batch_size + 1 &&
-                        cu_k_tensor.size(0) == batch_size + 1,
-                    "Ascend950 v3 bwd: cu_seqlens must be 1D tensors of length B + 1");
-        TORCH_CHECK(cu_q_tensor.dtype() == at::kInt && cu_k_tensor.dtype() == at::kInt,
-                    "Ascend950 v3 bwd: cu_seqlens must have dtype int32");
-        TORCH_CHECK(cu_q_tensor.device() == q.device() && cu_k_tensor.device() == q.device(),
-                    "Ascend950 v3 bwd: cu_seqlens must be on the query NPU device");
-        const bool shared_prefix = cu_q_tensor.is_same(cu_k_tensor);
-        const int64_t num_lengths = 1 + !shared_prefix + seqused_q_.has_value() + seqused_k_.has_value();
-        auto lengths_cpu =
-            at::empty({num_lengths, batch_size + 1}, at::device(at::kCPU).dtype(at::kInt).pinned_memory(true));
-        int64_t next_row = 0;
-        auto copy_lengths = [&](const at::Tensor& input) {
-            auto row = lengths_cpu.select(0, next_row++).narrow(0, 0, input.numel());
-            row.copy_(input, /*non_blocking=*/true);
-            return row.data_ptr<int32_t>();
-        };
-        const int32_t* q_lengths = copy_lengths(cu_q_tensor);
-        const int32_t* kv_lengths = shared_prefix ? q_lengths : copy_lengths(cu_k_tensor);
-        const int32_t* used_q = seqused_q_.has_value() ? copy_lengths(*seqused_q_) : nullptr;
-        const int32_t* used_kv = seqused_k_.has_value() ? copy_lengths(*seqused_k_) : nullptr;
-        current_stream.synchronize();
-        q_packed_end = q_lengths[batch_size];
-        kv_packed_end = kv_lengths[batch_size];
-        TORCH_CHECK(q_lengths[0] == 0 && kv_lengths[0] == 0, "Ascend950 v3 bwd: cu_seqlens must start at zero");
-        actual_seq_q.resize(batch_size);
-        actual_seq_kv.resize(batch_size);
-        bool tndAllNonEmpty = batch_size > 0;
-        for (int64_t batch_idx = 0; batch_idx < batch_size; ++batch_idx) {
-            actual_seq_q[batch_idx] = q_lengths[batch_idx + 1] - q_lengths[batch_idx];
-            actual_seq_kv[batch_idx] = kv_lengths[batch_idx + 1] - kv_lengths[batch_idx];
-            if (actual_seq_q[batch_idx] <= 0 || actual_seq_kv[batch_idx] <= 0) {
-                tndAllNonEmpty = false;
-            }
-        }
-        for (int64_t batch_idx = 0; batch_idx < batch_size; ++batch_idx) {
-            TORCH_CHECK(q_lengths[batch_idx + 1] >= q_lengths[batch_idx] &&
-                            kv_lengths[batch_idx + 1] >= kv_lengths[batch_idx],
-                        "Ascend950 v3 bwd: cu_seqlens must be nondecreasing");
-            TORCH_CHECK(q_lengths[batch_idx + 1] - q_lengths[batch_idx] <= q_seqlen &&
-                            kv_lengths[batch_idx + 1] - kv_lengths[batch_idx] <= kv_seqlen,
-                        "Ascend950 v3 bwd: an actual sequence length exceeds max_seqlen");
-        }
-        TORCH_CHECK(q_lengths[batch_size] <= static_cast<int64_t>(fag_info.totalQ) &&
-                        kv_lengths[batch_size] <= static_cast<int64_t>(fag_info.totalKv),
-                    "Ascend950 v3 bwd: final cu_seqlens values must not exceed packed tensor lengths");
-        if (deterministic) {
-            // Deterministic schedules can write gradients directly per active
-            // tile, bypassing the full-buffer zeroed-workspace post pass.
-            // Packed tails have no tiles and must still receive zero gradients.
-            if (q_lengths[batch_size] < static_cast<int64_t>(fag_info.totalQ)) {
-                dq.slice(0, q_lengths[batch_size]).zero_();
-            }
-        }
-        const int64_t kvGradEnd = deterministic ? kv_lengths[batch_size] : static_cast<int64_t>(fag_info.totalKv);
-        if (kvGradEnd < k_sizes[0]) {
-            dk.slice(0, kvGradEnd).zero_();
-        }
-        if (kvGradEnd < v_sizes[0]) {
-            dv.slice(0, kvGradEnd).zero_();
-        }
-        for (int64_t batch_idx = 0; batch_idx < batch_size; ++batch_idx) {
-            if (used_q != nullptr) {
-                TORCH_CHECK(used_q[batch_idx] >= 0 && used_q[batch_idx] <= actual_seq_q[batch_idx],
-                            "Ascend950 v3 bwd: seqused_q must lie within the allocated sequence length");
-            }
-            if (used_kv != nullptr) {
-                TORCH_CHECK(used_kv[batch_idx] >= 0 && used_kv[batch_idx] <= actual_seq_kv[batch_idx],
-                            "Ascend950 v3 bwd: seqused_k must lie within the allocated sequence length");
-            }
-        }
-        if (used_q != nullptr || used_kv != nullptr) {
-            // Used-based trailing trim; totalQ/totalKv stay region totals.
-            uint64_t tail_zero = 0;
-            for (int64_t i = batch_size - 1; i >= 1; --i) {
-                const bool q_empty = used_q != nullptr ? used_q[i] <= 0 : actual_seq_q[i] <= 0;
-                const bool kv_empty = used_kv != nullptr ? used_kv[i] <= 0 : actual_seq_kv[i] <= 0;
-                if (q_empty && kv_empty) {
-                    ++tail_zero;
-                } else {
-                    break;
-                }
-            }
-            fag_info.batch -= tail_zero;
-        }
-        // Host per-batch lengths for the tiler (shortQ maxS1/S2, det BN2S2
-        // prefix). Non-det shortQ needs these so gating is not blocked on a
-        // nullptr actualSeqKv while max_seqlen alone already matches.
-        if (tndAllNonEmpty) {
-            fag_info.actualSeqQ = actual_seq_q.data();
-            fag_info.actualSeqKv = actual_seq_kv.data();
-        }
-        // TND BN2S2: serialize the round/area prefix table.  MHA needs the
-        // swizzle's intra-round uniqueness; GQA uses opst's flat partition.
-        // Causal TND reuses the dense schedule with the causal mask applied
-        // in the epilogue (masked blocks contribute exact zeros), same as
-        // the rectangular BSND causal path.
-        if (deterministic && tndAllNonEmpty &&
-            batch_size + 1 <= static_cast<int64_t>(FAGTiling950::TND_SWIZZLE_PREFIX_NUM)) {
-            fag_info.detSchedule = static_cast<uint32_t>(FAGTiling950::DetSchedule::BN2S2);
-        }
-    }
-
     uint64_t ub_size = 0;
     platform->GetCoreMemSize(platform_ascendc::CoreMemType::UB, ub_size);
     fag_info.ubSize = ub_size;
 
-    // Deterministic shapes must map to the BN2S2 schedule; reject here so the
-    // error is precise and the legacy VecDTM layout is never reached.
-    TORCH_CHECK(!deterministic || fag_info.detSchedule == static_cast<uint32_t>(FAGTiling950::DetSchedule::BN2S2),
-                "Ascend950 v3 bwd: deterministic backward requires the BN2S2 "
-                "schedule for this shape");
-
-    FAGTiling950::FAGTilingData fag_tiling_data{};
-    const bool can_write_dkv_direct =
-        is_varlen &&
-        FAGTiling950::CanWriteDkvDirect(fag_info, actual_seq_q, kv_packed_end, k, v, dk, dv,
-                                        {&q, &out, &dout, &softmax_lse, &dq, &*cu_seqlens_q_, &*cu_seqlens_k_});
-    const int64_t tiling_status = FAGTiling950::GetFAGTilingParam(fag_info, fag_tiling_data, can_write_dkv_direct);
-    TORCH_CHECK(tiling_status == 0, "Ascend950 v3 bwd: arch35 GetFAGTilingParam failed");
-    fag_tiling_data.wideDvDirect =
-        fag_tiling_data.wideDvDirect != 0 ||
-        (can_write_dkv_direct && fag_tiling_data.columnPlanKind == 2U && fag_tiling_data.earlyDkvCast == 0 &&
-         fag_tiling_data.skipDkvClear != 0 && dv.is_contiguous());
-    if (fag_tiling_data.wideDvResident != 0 && fag_tiling_data.legacyVarlenSchedule != 2U && dv.is_contiguous() &&
-        dv.sizes() == v.sizes() && dv.dtype() == v.dtype()) {
-        const std::initializer_list<const at::Tensor*> dvDependencies{
-            &q, &k, &v, &out, &dout, &softmax_lse, &dq, &dk, &*cu_seqlens_q_, &*cu_seqlens_k_};
-        fag_tiling_data.wideDvDirect = std::none_of(dvDependencies.begin(), dvDependencies.end(),
-                                                    [&](const at::Tensor* x) { return dv.is_alias_of(*x); });
-    }
-    const bool tinyShape = is_varlen && can_write_dkv_direct && fag_tiling_data.shortBiDirUniform != 0 &&
-                           fag_info.maskType == FAGTiling950::MaskType::CAUSAL && q.dtype() == at::kBFloat16 &&
-                           batch_size >= 64 && q.size(-1) == 128 && q.sizes() == k.sizes() && q.sizes() == v.sizes() &&
-                           q.sizes() == out.sizes() && q.sizes() == dout.sizes() && dq.sizes() == q.sizes() &&
-                           actual_seq_q[0] == 3 && actual_seq_kv[0] == 3 && q_packed_end == q.size(0) &&
-                           softmax_lse.dim() == 2 && softmax_lse.size(0) == q.size(1) &&
-                           softmax_lse.size(1) == q.size(0);
-    if (tinyShape) {
-        const std::initializer_list<const at::Tensor*> reads{
-            &q, &k, &v, &out, &dout, &softmax_lse, &*cu_seqlens_q_, &*cu_seqlens_k_};
-        const bool dense = std::all_of(reads.begin(), reads.end(),
-                                       [&](const at::Tensor* x) { return x->is_contiguous() && !dq.is_alias_of(*x); });
-        fag_tiling_data.tinyVector = dense && dq.is_contiguous() && dk.is_contiguous() && dv.is_contiguous() &&
-                                     dq.dtype() == q.dtype() && softmax_lse.dtype() == at::kFloat;
-    }
-    // A BAND window can skip every task of a KV column. Private-column
-    // accumulation has no post pass for such columns, so preserve exact zeros.
-    if (is_local && fag_tiling_data.detPrivDkv != 0) {
-        bool hasEmptyKvColumns = !is_varlen && kv_seqlen - q_seqlen > fag_tiling_data.s1Token;
-        for (int64_t b = 0; is_varlen && b < batch_size && !hasEmptyKvColumns; ++b) {
-            hasEmptyKvColumns = actual_seq_kv[b] - actual_seq_q[b] > fag_tiling_data.s1Token;
+    const auto make_input_strides = [&] {
+        for (const auto& tensor : {q, k, v, out, dout}) {
+            TORCH_CHECK(tensor.stride(is_varlen ? 0 : 1) >= tensor.size(-1), "mha_bwd: token rows must not overlap");
         }
-        if (hasEmptyKvColumns) {
-            dk.zero_();
-            dv.zero_();
-        }
-    }
-    if (is_local && fag_tiling_data.dqPostAbsorb != 0) {
-        dq.zero_();
-    }
-    for (const auto& tensor : {q, k, v, out, dout}) {
-        TORCH_CHECK(tensor.stride(is_varlen ? 0 : 1) >= tensor.size(-1), "mha_bwd: token rows must not overlap");
-    }
-    auto tensor_strides = [is_varlen](const at::Tensor& tensor) {
-        return FagTensorStrides{is_varlen ? 0 : tensor.stride(0), tensor.stride(is_varlen ? 0 : 1),
-                                tensor.stride(is_varlen ? 1 : 2)};
+        auto tensor_strides = [is_varlen](const at::Tensor& tensor) {
+            return FagTensorStrides{is_varlen ? 0 : tensor.stride(0), tensor.stride(is_varlen ? 0 : 1),
+                                    tensor.stride(is_varlen ? 1 : 2)};
+        };
+        return FagInputStrides{tensor_strides(q),    tensor_strides(k),   tensor_strides(v),
+                               tensor_strides(dout), tensor_strides(out), 1};
     };
-    fag_tiling_data.inputStrides = {tensor_strides(q),    tensor_strides(k),   tensor_strides(v),
-                                    tensor_strides(dout), tensor_strides(out), 1};
-    // The old in-loop VecDTM deterministic fallback was replaced by the cube
-    // BN2S2 schedule.  Any deterministic shape the tiler cannot map to BN2S2
-    // must fail loudly instead of silently running a non-deterministic loop.
-    if (deterministic) {
-        TORCH_CHECK(fag_tiling_data.detSchedule == static_cast<uint32_t>(FAGTiling950::DetSchedule::BN2S2),
+    std::optional<FAGTiling950::FAGTilingData> host_tiling;
+    int32_t aicpu_state = 0;
+    uint64_t aicpu_workspace = 0;
+    at::Tensor tiling_device;
+    if (use_aicpu) {
+        fag_aicpu::Args args{};
+        args.info = fag_info;
+        args.inputStrides = make_input_strides();
+        const auto& cq = *cu_seqlens_q_;
+        const auto& ck = *cu_seqlens_k_;
+        // Fresh outputs have the matching input metadata and cannot alias live tensors.
+        args.directDkv =
+            k_sizes[0] == v_sizes[0] &&
+            (defer_gradients ? FAGTiling950::AllowsDirectDkvSchedule(fag_info)
+                             : FAGTiling950::MayWriteDkvDirect(fag_info, k, v, dk, dv,
+                                                               {&q, &out, &dout, &softmax_lse, &dq, &cq, &ck}));
+        args.wideDvCompatible = defer_gradients || (dv.sizes() == v.sizes() && dv.dtype() == v.dtype());
+        if (defer_gradients) {
+            args.wideDvNonAliased = true;
+        } else if (args.wideDvCompatible) {
+            const at::Tensor* dependencies[] = {&q, &k, &v, &out, &dout, &softmax_lse, &dq, &dk, &cq, &ck};
+            args.wideDvNonAliased = std::none_of(std::begin(dependencies), std::end(dependencies),
+                                                 [&](const at::Tensor* x) { return dv.is_alias_of(*x); });
+        }
+        if (args.directDkv && is_causal && q.dtype() == at::kBFloat16 && batch_size >= 64 && qk_head_dim == 128 &&
+            q.sizes() == k.sizes() && q.sizes() == v.sizes() && q.sizes() == out.sizes() && q.sizes() == dout.sizes() &&
+            (defer_gradients || (dq.sizes() == q.sizes() && dq.dtype() == q.dtype())) && softmax_lse.dim() == 2 &&
+            softmax_lse.size(0) == q.size(1) && softmax_lse.size(1) == q.size(0) && softmax_lse.dtype() == at::kFloat) {
+            const at::Tensor* reads[] = {&q, &k, &v, &out, &dout, &softmax_lse, &cq, &ck};
+            args.tinyVector = std::all_of(std::begin(reads), std::end(reads), [&](const at::Tensor* x) {
+                return x->is_contiguous() && (defer_gradients || !dq.is_alias_of(*x));
+            });
+        }
+
+        const __uint128_t rowsQ = static_cast<__uint128_t>(fag_info.totalQ) * fag_info.qHeadNum;
+        const __uint128_t rowsKv = static_cast<__uint128_t>(fag_info.totalKv) * fag_info.kvHeadNum;
+        const auto base = rowsQ * (fag_info.qkHeadDim + 2) * sizeof(float);
+        const auto dk_workspace = rowsKv * fag_info.qkHeadDim * sizeof(float);
+        const auto dv_workspace = rowsKv * fag_info.vHeadDim * sizeof(float);
+        const auto full = base + dk_workspace + dv_workspace;
+        TORCH_CHECK(full <= std::numeric_limits<int64_t>::max(),
+                    "Ascend950 v3 bwd: invalid workspace size from tiling");
+        args.baseWorkspace = static_cast<uint64_t>(base);
+        args.dkWorkspace = static_cast<uint64_t>(dk_workspace);
+        args.dvWorkspace = static_cast<uint64_t>(dv_workspace);
+
+        constexpr auto status_bytes = sizeof(int32_t);
+        constexpr auto status_offset = offsetof(fag_aicpu::Result, status);
+        const auto allocate_status = [] {
+            return at::empty({static_cast<int64_t>(status_bytes)},
+                             at::device(at::kCPU).dtype(at::kByte).pinned_memory(true));
+        };
+        if (reuse != nullptr) {
+            const auto stream_key = current_stream.unwrap();
+            if (!reuse->safe || reuse->stream != stream_key) {
+                reuse->safe = false;
+                reuse->ReleaseWorkspace();
+                auto pinned = allocate_status();
+                if (record_pinned_host(pinned)) {
+                    reuse->device = at::zeros({static_cast<int64_t>(sizeof(fag_aicpu::CachedResult))},
+                                              q.options().dtype(at::kByte));
+                    reuse->pinned = std::move(pinned);
+                    reuse->stream = stream_key;
+                    reuse->safe = true;
+                }
+            }
+            if (!reuse->safe) {
+                reuse = nullptr;
+            } else {
+                // Until the same-stream wait completes, discard this entry on a retry.
+                reuse->safe = false;
+            }
+        }
+        auto status_cpu = reuse ? reuse->pinned : allocate_status();
+        const bool raw_status = reuse != nullptr || record_pinned_host(status_cpu);
+        const auto handle = current_stream.stream(true);
+        tiling_device = LaunchFagTilingProbe(args, cq, ck, seqused_q_, seqused_k_, handle, reuse);
+        if (raw_status) {
+            const auto status = aclrtMemcpyAsync(status_cpu.data_ptr(), status_bytes,
+                                                 tiling_device.const_data_ptr<uint8_t>() + status_offset, status_bytes,
+                                                 ACL_MEMCPY_DEVICE_TO_HOST, handle);
+            if (defer_gradients) {
+                allocate_gradients();
+            }
+            current_stream.synchronize();
+            TORCH_CHECK(status == ACL_SUCCESS, "Ascend950 v3 bwd: failed to copy AICPU status, ACL error ", status);
+        } else {
+            if (defer_gradients) {
+                allocate_gradients();
+            }
+            status_cpu = tiling_device.narrow(0, status_offset, status_bytes).to(at::kCPU);
+        }
+        std::memcpy(&aicpu_state, status_cpu.const_data_ptr(), sizeof(aicpu_state));
+        if (reuse != nullptr) {
+            reuse->safe = true;
+            ++reuse->calls;
+            reuse->hits += (aicpu_state & fag_aicpu::PLAN_CACHE_HIT) != 0;
+        }
+        CheckFagAicpuState(aicpu_state);
+        aicpu_workspace = fag_aicpu::WorkspaceSize(args, aicpu_state);
+
+        // In non-deterministic TND the physical K/V tail boundary comes from shapes alone.
+        if (static_cast<int64_t>(fag_info.totalKv) < k_sizes[0]) {
+            dk.slice(0, fag_info.totalKv).zero_();
+        }
+        if (static_cast<int64_t>(fag_info.totalKv) < v_sizes[0]) {
+            dv.slice(0, fag_info.totalKv).zero_();
+        }
+    } else {
+        auto& fag_tiling_data = host_tiling.emplace();
+        // Snapshot TND lengths together for host validation and tiling.
+        std::vector<int64_t> actual_seq_q;
+        std::vector<int64_t> actual_seq_kv;
+        int64_t q_packed_end = 0;
+        int64_t kv_packed_end = 0;
+        if (is_varlen) {
+            current_stream.synchronize();
+            TORCH_CHECK(copy_status == ACL_SUCCESS, "Ascend950 v3 bwd: failed to copy TND lengths, ACL error ",
+                        copy_status);
+            q_packed_end = q_lengths[batch_size];
+            kv_packed_end = kv_lengths[batch_size];
+            TORCH_CHECK(q_lengths[0] == 0 && kv_lengths[0] == 0, "Ascend950 v3 bwd: cu_seqlens must start at zero");
+            actual_seq_q.resize(batch_size);
+            actual_seq_kv.resize(batch_size);
+            bool tndAllNonEmpty = true;
+            for (int64_t batch_idx = 0; batch_idx < batch_size; ++batch_idx) {
+                const int64_t q_length = static_cast<int64_t>(q_lengths[batch_idx + 1]) - q_lengths[batch_idx];
+                const int64_t kv_length = static_cast<int64_t>(kv_lengths[batch_idx + 1]) - kv_lengths[batch_idx];
+                TORCH_CHECK(q_length >= 0 && kv_length >= 0, "Ascend950 v3 bwd: cu_seqlens must be nondecreasing");
+                TORCH_CHECK(q_length <= q_seqlen && kv_length <= kv_seqlen,
+                            "Ascend950 v3 bwd: an actual sequence length exceeds max_seqlen");
+                actual_seq_q[batch_idx] = q_length;
+                actual_seq_kv[batch_idx] = kv_length;
+                tndAllNonEmpty &= q_length != 0 && kv_length != 0;
+            }
+            TORCH_CHECK(q_lengths[batch_size] <= static_cast<int64_t>(fag_info.totalQ) &&
+                            kv_lengths[batch_size] <= static_cast<int64_t>(fag_info.totalKv),
+                        "Ascend950 v3 bwd: final cu_seqlens values must not exceed packed tensor lengths");
+            if (deterministic) {
+                // Deterministic schedules can write gradients directly per active
+                // tile, bypassing the full-buffer zeroed-workspace post pass.
+                // Packed tails have no tiles and must still receive zero gradients.
+                if (q_lengths[batch_size] < static_cast<int64_t>(fag_info.totalQ)) {
+                    dq.slice(0, q_lengths[batch_size]).zero_();
+                }
+            }
+            const int64_t kvGradEnd = deterministic ? kv_lengths[batch_size] : static_cast<int64_t>(fag_info.totalKv);
+            if (kvGradEnd < k_sizes[0]) {
+                dk.slice(0, kvGradEnd).zero_();
+            }
+            if (kvGradEnd < v_sizes[0]) {
+                dv.slice(0, kvGradEnd).zero_();
+            }
+            for (int64_t batch_idx = 0; batch_idx < batch_size; ++batch_idx) {
+                if (used_q != nullptr) {
+                    TORCH_CHECK(used_q[batch_idx] >= 0 && used_q[batch_idx] <= actual_seq_q[batch_idx],
+                                "Ascend950 v3 bwd: seqused_q must lie within the allocated sequence length");
+                }
+                if (used_kv != nullptr) {
+                    TORCH_CHECK(used_kv[batch_idx] >= 0 && used_kv[batch_idx] <= actual_seq_kv[batch_idx],
+                                "Ascend950 v3 bwd: seqused_k must lie within the allocated sequence length");
+                }
+            }
+            if (used_q != nullptr || used_kv != nullptr) {
+                // Used-based trailing trim; totalQ/totalKv stay region totals.
+                uint64_t tail_zero = 0;
+                for (int64_t i = batch_size - 1; i >= 1; --i) {
+                    const bool q_empty = used_q != nullptr ? used_q[i] <= 0 : actual_seq_q[i] <= 0;
+                    const bool kv_empty = used_kv != nullptr ? used_kv[i] <= 0 : actual_seq_kv[i] <= 0;
+                    if (q_empty && kv_empty) {
+                        ++tail_zero;
+                    } else {
+                        break;
+                    }
+                }
+                fag_info.batch -= tail_zero;
+            }
+            // Host per-batch lengths for the tiler (shortQ maxS1/S2, det BN2S2
+            // prefix). Non-det shortQ needs these so gating is not blocked on a
+            // nullptr actualSeqKv while max_seqlen alone already matches.
+            if (tndAllNonEmpty) {
+                fag_info.actualSeqQ = actual_seq_q.data();
+                fag_info.actualSeqKv = actual_seq_kv.data();
+            }
+            // TND BN2S2: serialize the round/area prefix table.  MHA needs the
+            // swizzle's intra-round uniqueness; GQA uses opst's flat partition.
+            // Causal TND reuses the dense schedule with the causal mask applied
+            // in the epilogue (masked blocks contribute exact zeros), same as
+            // the rectangular BSND causal path.
+            if (deterministic && tndAllNonEmpty &&
+                batch_size + 1 <= static_cast<int64_t>(FAGTiling950::TND_SWIZZLE_PREFIX_NUM)) {
+                fag_info.detSchedule = static_cast<uint32_t>(FAGTiling950::DetSchedule::BN2S2);
+            }
+        }
+
+        // Deterministic shapes must map to the BN2S2 schedule; reject here so the
+        // error is precise and the legacy VecDTM layout is never reached.
+        TORCH_CHECK(!deterministic || fag_info.detSchedule == static_cast<uint32_t>(FAGTiling950::DetSchedule::BN2S2),
                     "Ascend950 v3 bwd: deterministic backward requires the BN2S2 "
                     "schedule for this shape");
+
+        const bool can_write_dkv_direct =
+            is_varlen &&
+            FAGTiling950::CanWriteDkvDirect(fag_info, actual_seq_q, kv_packed_end, k, v, dk, dv,
+                                            {&q, &out, &dout, &softmax_lse, &dq, &*cu_seqlens_q_, &*cu_seqlens_k_});
+        const int64_t tiling_status = FAGTiling950::GetFAGTilingParam(fag_info, fag_tiling_data, can_write_dkv_direct);
+        TORCH_CHECK(tiling_status == 0, "Ascend950 v3 bwd: arch35 GetFAGTilingParam failed");
+        fag_tiling_data.wideDvDirect =
+            fag_tiling_data.wideDvDirect != 0 ||
+            (can_write_dkv_direct && fag_tiling_data.columnPlanKind == 2U && fag_tiling_data.earlyDkvCast == 0 &&
+             fag_tiling_data.skipDkvClear != 0 && dv.is_contiguous());
+        if (fag_tiling_data.wideDvResident != 0 && fag_tiling_data.legacyVarlenSchedule != 2U && dv.is_contiguous() &&
+            dv.sizes() == v.sizes() && dv.dtype() == v.dtype()) {
+            const std::initializer_list<const at::Tensor*> dvDependencies{
+                &q, &k, &v, &out, &dout, &softmax_lse, &dq, &dk, &*cu_seqlens_q_, &*cu_seqlens_k_};
+            fag_tiling_data.wideDvDirect = std::none_of(dvDependencies.begin(), dvDependencies.end(),
+                                                        [&](const at::Tensor* x) { return dv.is_alias_of(*x); });
+        }
+        const bool tinyShape = is_varlen && can_write_dkv_direct && fag_tiling_data.shortBiDirUniform != 0 &&
+                               fag_info.maskType == FAGTiling950::MaskType::CAUSAL && q.dtype() == at::kBFloat16 &&
+                               batch_size >= 64 && q.size(-1) == 128 && q.sizes() == k.sizes() &&
+                               q.sizes() == v.sizes() && q.sizes() == out.sizes() && q.sizes() == dout.sizes() &&
+                               dq.sizes() == q.sizes() && actual_seq_q[0] == 3 && actual_seq_kv[0] == 3 &&
+                               q_packed_end == q.size(0) && softmax_lse.dim() == 2 &&
+                               softmax_lse.size(0) == q.size(1) && softmax_lse.size(1) == q.size(0);
+        if (tinyShape) {
+            const std::initializer_list<const at::Tensor*> reads{
+                &q, &k, &v, &out, &dout, &softmax_lse, &*cu_seqlens_q_, &*cu_seqlens_k_};
+            const bool dense = std::all_of(reads.begin(), reads.end(), [&](const at::Tensor* x) {
+                return x->is_contiguous() && !dq.is_alias_of(*x);
+            });
+            fag_tiling_data.tinyVector = dense && dq.is_contiguous() && dk.is_contiguous() && dv.is_contiguous() &&
+                                         dq.dtype() == q.dtype() && softmax_lse.dtype() == at::kFloat;
+        }
+        // A BAND window can skip every task of a KV column. Private-column
+        // accumulation has no post pass for such columns, so preserve exact zeros.
+        if (is_local && fag_tiling_data.detPrivDkv != 0) {
+            bool hasEmptyKvColumns = !is_varlen && kv_seqlen - q_seqlen > fag_tiling_data.s1Token;
+            for (int64_t b = 0; is_varlen && b < batch_size && !hasEmptyKvColumns; ++b) {
+                hasEmptyKvColumns = actual_seq_kv[b] - actual_seq_q[b] > fag_tiling_data.s1Token;
+            }
+            if (hasEmptyKvColumns) {
+                dk.zero_();
+                dv.zero_();
+            }
+        }
+        if (is_local && fag_tiling_data.dqPostAbsorb != 0) {
+            dq.zero_();
+        }
+        fag_tiling_data.inputStrides = make_input_strides();
+        // Deterministic backward requires the BN2S2 schedule.
+        if (deterministic) {
+            TORCH_CHECK(fag_tiling_data.detSchedule == static_cast<uint32_t>(FAGTiling950::DetSchedule::BN2S2),
+                        "Ascend950 v3 bwd: deterministic backward requires the BN2S2 "
+                        "schedule for this shape");
+        }
     }
-    at::Tensor tiling_cpu = at::empty({static_cast<int64_t>(sizeof(FAGTiling950::FAGTilingData))},
-                                      at::device(at::kCPU).dtype(at::kByte).pinned_memory(true));
-    std::memcpy(tiling_cpu.data_ptr<uint8_t>(), &fag_tiling_data, sizeof(FAGTiling950::FAGTilingData));
-    at::Tensor tiling_device = tiling_cpu.to(q.device(), at::kByte, /*non_blocking=*/true);
+
+    at::Tensor tiling_cpu;
+    bool raw_tiling_copy = false;
+    if (host_tiling) {
+        const auto& fag_tiling_data = *host_tiling;
+        tiling_cpu = at::empty({static_cast<int64_t>(sizeof(FAGTiling950::FAGTilingData))},
+                               at::device(at::kCPU).dtype(at::kByte).pinned_memory(true));
+        std::memcpy(tiling_cpu.data_ptr<uint8_t>(), &fag_tiling_data, sizeof(fag_tiling_data));
+        raw_tiling_copy = is_varlen && record_pinned_host(tiling_cpu);
+        tiling_device = raw_tiling_copy ? at::empty(tiling_cpu.sizes(), q.options().dtype(at::kByte))
+                                        : tiling_cpu.to(q.device(), at::kByte, /*non_blocking=*/true);
+    }
 
     // ============================================================
     // FAG workspace (device)
     // ============================================================
-    const uint64_t workspace_size = static_cast<uint64_t>(fag_tiling_data.workspaceSize);
+    const uint64_t workspace_size = use_aicpu ? aicpu_workspace : host_tiling->workspaceSize;
     TORCH_CHECK(workspace_size > 0 && workspace_size <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
                 "Ascend950 v3 bwd: invalid workspace size from tiling");
-    TORCH_CHECK(workspace_size % sizeof(float) == 0 && fag_tiling_data.deltaOffset % sizeof(float) == 0,
+    TORCH_CHECK(workspace_size % sizeof(float) == 0 && (use_aicpu || host_tiling->deltaOffset % sizeof(float) == 0),
                 "Ascend950 v3 bwd: FP32 workspace offsets must be aligned");
     if (deterministic) {
+        const auto& fag_tiling_data = *host_tiling;
         if (fag_tiling_data.detSchedule == static_cast<uint32_t>(FAGTiling950::DetSchedule::BN2S2)) {
             if (fag_tiling_data.detPrivDkv != 0) {
                 TORCH_CHECK(fag_tiling_data.dqOffset % FAGTiling950::GM_ALIGNMENT == 0 &&
@@ -431,8 +789,35 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
                         "512B-aligned and inside the workspace");
         }
     }
-    at::Tensor workspace =
-        at::empty({static_cast<int64_t>(workspace_size / sizeof(float))}, q.options().dtype(at::kFloat));
+    const auto workspace_elements = static_cast<int64_t>(workspace_size / sizeof(float));
+    const auto allocate_workspace = [&] { return at::empty({workspace_elements}, q.options().dtype(at::kFloat)); };
+    at::Tensor workspace;
+    if (use_aicpu && reuse != nullptr) {
+        constexpr uint64_t MAX_CACHED_WORKSPACE = 64 * 1024 * 1024;
+        const bool cacheable_workspace = qk_head_dim <= 256 && v_head_dim <= 256 && fag_info.totalQ <= 8192 &&
+                                         fag_info.totalKv <= 8192 && workspace_size <= MAX_CACHED_WORKSPACE;
+        if (cacheable_workspace && (aicpu_state & fag_aicpu::PLAN_CACHE_HIT) != 0) {
+            if (!reuse->workspace.defined() || reuse->workspace_bytes != workspace_size) {
+                reuse->ReleaseWorkspace();
+                if (reuse->ReserveWorkspace(workspace_size)) {
+                    try {
+                        reuse->workspace = allocate_workspace();
+                        c10_npu::NPUCachingAllocator::recordStream(reuse->workspace.storage().data_ptr(),
+                                                                   current_stream);
+                    } catch (...) {
+                        reuse->ReleaseWorkspace();
+                        throw;
+                    }
+                }
+            }
+            workspace = reuse->workspace;
+        } else {
+            reuse->ReleaseWorkspace();
+        }
+    }
+    if (!workspace.defined()) {
+        workspace = allocate_workspace();
+    }
 
     auto ptr = [](const at::Tensor& tensor) { return static_cast<uint8_t*>(tensor.data_ptr()); };
     // Arch35 FAG device ABI: cumulative lengths have B entries and do not
@@ -468,18 +853,24 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
     // Flush queued PyTorch NPU work (for example tiling, mask and cumulative
     // lengths) before launching the raw mixed AIC/AIV kernel on the ACL stream.
     const auto stream = current_stream.stream(true);
+    if (raw_tiling_copy) {
+        const size_t bytes = tiling_cpu.nbytes();
+        const aclError status = aclrtMemcpyAsync(tiling_device.data_ptr(), bytes, tiling_cpu.const_data_ptr(), bytes,
+                                                 ACL_MEMCPY_HOST_TO_DEVICE, stream);
+        TORCH_CHECK(status == ACL_SUCCESS, "Ascend950 v3 bwd: failed to copy TND tiling, ACL error ", status);
+    }
 
     // The deterministic BN2S2 tiling trims idle cores for small shapes
     // (fag_tiling.cpp): every launched core pays the deterministic prologue
     // and the per-round grid barrier, so launch exactly what the tiling asks
     // for.  Non-deterministic paths keep usedCoreNum == aic_num.
-    const uint32_t launch_cores = (fag_tiling_data.usedCoreNum > 0 && fag_tiling_data.usedCoreNum <= aic_num)
-                                      ? fag_tiling_data.usedCoreNum
-                                      : aic_num;
-
-    // shortQ/shortBiDir: SINGLE_VEC=true → NO_SPLIT Fixpipe + AIV0-only handshake.
-    // All other shapes (neither flag) stay on SPLIT_M dual-AIV.
-    const bool launch_single_vec = (fag_tiling_data.shortQ != 0) || (fag_tiling_data.shortBiDir != 0);
+    const uint32_t host_cores = host_tiling ? host_tiling->usedCoreNum : 0;
+    const uint32_t launch_cores = host_cores > 0 && host_cores <= aic_num ? host_cores : aic_num;
+    // shortQ/shortBiDir use the single-vector handshake.
+    const bool launch_single_vec = use_aicpu ? (aicpu_state & fag_aicpu::PLAN_SINGLE_VEC) != 0
+                                             : (host_tiling->shortQ != 0 || host_tiling->shortBiDir != 0);
+    const uint32_t column_plan_kind = use_aicpu ? aicpu_state & fag_aicpu::PLAN_KIND_MASK : host_tiling->columnPlanKind;
+    const bool d512_partial = use_aicpu ? (aicpu_state & fag_aicpu::PLAN_D512) != 0 : host_tiling->d512Partial != 0;
 
 #define LAUNCH_BWD950(DTYPE, INPUT_LAYOUT, IS_ATTEN_MASK, IS_DETERMINISTIC, IS_SOFTCAP, SINGLE_VEC)                    \
     FlashAttentionV3Bwd950<DTYPE, FAGTiling950::Layout::INPUT_LAYOUT, IS_ATTEN_MASK, IS_DETERMINISTIC, IS_SOFTCAP,     \
@@ -552,13 +943,13 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
         }                                                                                                              \
     } while (0)
 
-    if (fag_tiling_data.columnPlanKind != 0U) {
+    if (column_plan_kind != 0U) {
 #define DISPATCH_FAG_PLANNED(TYPE, CAUSAL)                                                                             \
     FlashAttentionV3Bwd950<TYPE, FAGTiling950::Layout::TND, CAUSAL, false, false, false, true>                         \
         <<<launch_cores, nullptr, stream>>>(ptr(dout), ptr(q), ptr(k), ptr(v), ptr(out), mask, ptr(softmax_lse), cu_q, \
                                             cu_k, seq_used_q, seq_used_k, ptr(dq), ptr(dk), ptr(dv), ptr(workspace),   \
                                             ptr(tiling_device))
-        const bool causalPlan = fag_tiling_data.columnPlanKind == 4U;
+        const bool causalPlan = column_plan_kind == 4U;
         if (q.dtype() == at::kHalf) {
             if (causalPlan) {
                 DISPATCH_FAG_PLANNED(half, true);
@@ -572,7 +963,7 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
         }
 #undef DISPATCH_FAG_PLANNED
     } else {
-        if (fag_tiling_data.d512Partial != 0) {
+        if (d512_partial) {
             TORCH_CHECK(!deterministic, "Ascend950 v3 bwd: d512Partial requires non-deterministic path");
             launch_fag_d512_partial(fag_d512::MakeD512PartialArgs(
                 stream, launch_cores, dout, q, k, v, out, mask, softmax_lse, cu_q, cu_k, seq_used_q, seq_used_k, dq, dk,
@@ -624,6 +1015,9 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
 #undef DISPATCH_BWD950_MLA_FLAGS
 #undef LAUNCH_BWD950_MLA
 
+    if (!includeSoftmaxD) {
+        return {dq, dk, dv};
+    }
     at::Tensor softmax_d = is_varlen ? at::empty({num_heads, q.size(0)}, q.options().dtype(at::kFloat))
                                      : at::empty({batch_size, num_heads, q_seqlen}, q.options().dtype(at::kFloat));
 
