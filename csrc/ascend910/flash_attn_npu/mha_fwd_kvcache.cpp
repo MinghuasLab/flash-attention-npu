@@ -1306,7 +1306,10 @@ __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_A
 
     using L1TileShapeQK = GemmShape<Q_TILE_CEIL, 128, 128>;
     using L0TileShapeQK = GemmShape<128, 128, 128>;
-    using DispatchPolicyQK = Gemm::MmadAtlasA2FAIQKT<PagedCacheFlag, false>;
+    // Only BNSD can push the fused Q head pitch (maxQSeqlen * embed) past the
+    // uint16_t Nd2NzParams::srcDValue limit; BSND / TND carry head_size there
+    // (<= 256), so their QK block keeps the plain single-copy load.
+    using DispatchPolicyQK = Gemm::MmadAtlasA2FAIQKT<PagedCacheFlag, false, inLayout == FaiKenel::inputLayout::BNSD>;
     using QType = Gemm::GemmType<ElementQ, LayoutQ>;
     using KType = Gemm::GemmType<ElementK, LayoutK>;
     using SType = Gemm::GemmType<ElementS, LayoutS>;

@@ -1122,7 +1122,9 @@ __global__ __aicore__ void MlaDecodeGemv(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k
 
     using L1TileShapeQK = GemmShape<Q_TILE_CEIL, 128, 128>;
     using L0TileShapeQK = GemmShape<128, 128, 128>;
-    using DispatchPolicyQK = Gemm::MmadAtlasA2FAIQKT<false, false>;
+    // MLA decode loads Q through the same fused QK block: keep the per-head
+    // copy for BNSD, where the head pitch can exceed the uint16 srcDValue.
+    using DispatchPolicyQK = Gemm::MmadAtlasA2FAIQKT<false, false, INPUT_LAYOUT == FaiKenel::inputLayout::BNSD>;
     using QType = Gemm::GemmType<ElementQ, LayoutQ>;
     using KType = Gemm::GemmType<ElementK, LayoutK>;
     using SType = Gemm::GemmType<ElementS, LayoutS>;

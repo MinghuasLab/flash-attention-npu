@@ -26,13 +26,14 @@
 
 namespace Catlass::Gemm::Block {
 
-template <bool PAGED_CACHE_FLAG_, bool ENABLE_UNIT_FLAG_, class L1TileShape_, class L0TileShape_, class AType_,
-          class BType_, class CType_, class BiasType_, class TileCopy_, class TileMmad_>
-struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1TileShape_, L0TileShape_, AType_, BType_,
-                 CType_, BiasType_, TileCopy_, TileMmad_> {
+template <bool PAGED_CACHE_FLAG_, bool ENABLE_UNIT_FLAG_, bool ND2NZ_SPLIT_HEADS_, class L1TileShape_,
+          class L0TileShape_, class AType_, class BType_, class CType_, class BiasType_, class TileCopy_,
+          class TileMmad_>
+struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_SPLIT_HEADS_>, L1TileShape_,
+                 L0TileShape_, AType_, BType_, CType_, BiasType_, TileCopy_, TileMmad_> {
   public:
     // Type Aliases
-    using DispatchPolicy = MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>;
+    using DispatchPolicy = MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_SPLIT_HEADS_>;
     using ArchTag = typename DispatchPolicy::ArchTag;
     using L1TileShape = L1TileShape_;
     using L0TileShape = L0TileShape_;
@@ -76,6 +77,8 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
     static constexpr uint32_t COORD_DIM0 = 0;
     static constexpr uint32_t COORD_DIM1 = 1;
     static constexpr uint32_t COORD_DIM2 = 2;
+    static constexpr uint32_t ND2NZ_SRC_D_LIMIT = 65535U;
+    static constexpr bool SPLIT_Q_HEADS = DispatchPolicy::ND2NZ_SPLIT_HEADS;
 
     static_assert(std::is_same_v<LayoutC, layout::RowMajor>, "LayoutC only support RowMajor yet!");
 
@@ -156,6 +159,20 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         if (singleGroupHeads == 1U) {
             LayoutA denseSrc(rowNum, segWidth, srcTokenStride);
             copyGmToL1A(dst, gSrc, layoutSeg, denseSrc);
+        } else if constexpr (SPLIT_Q_HEADS) {
+            if (srcHeadStride <= ND2NZ_SRC_D_LIMIT && srcTokenStride <= ND2NZ_SRC_D_LIMIT) {
+                LayoutA headSrc(singleGroupHeads, segWidth, srcHeadStride);
+                copyGmToL1A(dst, gSrc, layoutSeg, headSrc, tokenNumPerGroup, srcTokenStride, tokenNumPerGroup,
+                            BLOCK_SIZE, rowNumRound);
+            } else {
+                // The head pitch (BNSD: maxQSeqlen * embed) exceeds Nd2NzParams::srcDValue (uint16_t)
+                LayoutA denseSrc(tokenNumPerGroup, segWidth, srcTokenStride);
+                for (uint32_t h = 0; h < singleGroupHeads; ++h) {
+                    auto dstH = dst[static_cast<uint32_t>(
+                        layoutAInL1.GetOffset(MakeCoord(static_cast<uint32_t>(h * tokenNumPerGroup), 0U)))];
+                    copyGmToL1A(dstH, gSrc[static_cast<uint64_t>(h) * srcHeadStride], layoutSeg, denseSrc);
+                }
+            }
         } else {
             LayoutA headSrc(singleGroupHeads, segWidth, srcHeadStride);
             copyGmToL1A(dst, gSrc, layoutSeg, headSrc, tokenNumPerGroup, srcTokenStride, tokenNumPerGroup, BLOCK_SIZE,
@@ -190,6 +207,19 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         } else if (singleGroupHeads == 1U) {
             LayoutA denseSrc(rowNum, embed, qTokenStride);
             copyGmToL1A(l1Q, gA, layoutAInL1, denseSrc);
+        } else if constexpr (SPLIT_Q_HEADS) {
+            if (qHeadStride <= ND2NZ_SRC_D_LIMIT && qTokenStride <= ND2NZ_SRC_D_LIMIT) {
+                copyGmToL1A(l1Q, gA, layoutAInL1, layoutSingleANd, tokenNumPerGroup, qTokenStride, tokenNumPerGroup,
+                            BLOCK_SIZE, rowNumRound);
+            } else {
+                // Same per-head copy as loadQSegmentToL1, over the whole embed width.
+                LayoutA denseSrc(tokenNumPerGroup, embed, qTokenStride);
+                for (uint32_t h = 0; h < singleGroupHeads; ++h) {
+                    auto dstH = l1Q[static_cast<uint32_t>(
+                        layoutAInL1.GetOffset(MakeCoord(static_cast<uint32_t>(h * tokenNumPerGroup), 0U)))];
+                    copyGmToL1A(dstH, gA[static_cast<uint64_t>(h) * qHeadStride], layoutAInL1, denseSrc);
+                }
+            }
         } else {
             copyGmToL1A(l1Q, gA, layoutAInL1, layoutSingleANd, tokenNumPerGroup, qTokenStride, tokenNumPerGroup,
                         BLOCK_SIZE, rowNumRound);
