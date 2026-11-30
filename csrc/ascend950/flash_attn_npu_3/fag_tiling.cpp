@@ -7,7 +7,7 @@
 #ifndef FAG_TILING_950_CPP_H
 #define FAG_TILING_950_CPP_H
 
-#include "fag_common.h"
+#include "fag_tiling_abi.h"
 #include "fag_ub_layout.hpp"
 #include "fag_cast_ub_plan.hpp"
 #include "fag_det_schedule_host.hpp"
@@ -252,7 +252,7 @@ void PlanLegacyVarlenColumns(const FAGInfo& info, FAGTilingData& tiling)
     tiling.legacyVarlenSchedule = segments;
 }
 
-void PlanColumnTasks(const FAGInfo& info, FAGTilingData& tiling)
+void PlanColumnTasks(const FAGInfo& info, FAGTilingData& tiling, bool staggerBatches)
 {
     const bool causal = info.maskType == MaskType::CAUSAL;
     if (info.layout != Layout::TND || (!causal && info.maskType != MaskType::NO_MASK) || info.deterministic ||
@@ -317,6 +317,20 @@ void PlanColumnTasks(const FAGInfo& info, FAGTilingData& tiling)
             }
         }
     }
+    // Stagger starting batches to reduce simultaneous atomic dQ updates.
+    if (staggerBatches && !encoder && !causal) {
+        for (uint32_t core = 1; core < tiling.usedCoreNum; core += 2) {
+            auto* begin = tiling.columnPlan[core];
+            auto* end = begin + tiling.columnPlanCount[core];
+            if (begin != end) {
+                const auto split = std::find_if(
+                    begin + 1, end, [batch = *begin >> 8U](uint16_t entry) { return (entry >> 8U) != batch; });
+                if (split != end) {
+                    std::rotate(begin, split, end);
+                }
+            }
+        }
+    }
     tiling.columnPlanKind = encoder ? 3U : (causal ? 4U : 2U);
 }
 
@@ -351,7 +365,7 @@ int64_t CheckLegacyUb(const FAGTilingData& tiling, bool singleVec = false, uint3
 
 } // namespace
 
-int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWriteDkvDirect)
+int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWriteDkvDirect, bool optimizeGqaColumns)
 {
     if (info.batch == 0 || info.qSeqlen == 0 || info.kvSeqlen == 0 || info.totalQ == 0 || info.totalKv == 0 ||
         info.qHeadNum == 0 || info.kvHeadNum == 0 || info.qHeadNum % info.kvHeadNum != 0 || info.qkHeadDim == 0 ||
@@ -397,10 +411,9 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
     tiling.scaleValue = info.scaleValue;
     tiling.softcapValue = info.softcapValue;
 
-    // Default kvTile=128. shortQ keeps 128 (larger kvTile was tried and dropped).
+    // The default and short-query schedules use 128-column KV tiles.
     // VF epilogues use a 128-col chunk loop with row pitch = kvTile.
     // qTile shrinks for short S1. D>256 uses the 128x256 partial schedule.
-    // (A/B: mid-seq qTile=64 deepened lag but slowed S>=1024 ~15–50%.)
     const uint64_t maxHeadDim = std::max(info.qkHeadDim, info.vHeadDim);
     const uint64_t alignedQk = RoundUpU64(info.qkHeadDim, 16);
     const uint64_t alignedV = RoundUpU64(info.vHeadDim, 16);
@@ -518,7 +531,7 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
     tiling.usedCoreNum = info.aicNum; // TODO: 是否需要和实际task取min
     if (!info.deterministic && !singleVec) {
         PlanLegacyVarlenColumns(info, tiling);
-        PlanColumnTasks(info, tiling);
+        PlanColumnTasks(info, tiling, optimizeGqaColumns);
     }
 
     // Deterministic knobs are only meaningful when the deterministic path is
@@ -536,13 +549,10 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
 
     if (!info.deterministic) {
         // Short-Q schedules avoid a separate dK/dV post pass. On the
-        // regular schedule, small dK/dV outputs do not amortize the strided
-        // Fixpipe cast/write (A/B: ungated canWriteDkvDirect slowed mid-seq
-        // ~5%). Use four full KV tiles per AIC as the crossover for the total
-        // packed output, counting KV heads (not query heads).
+        // regular schedule, require four full KV tiles per AIC to amortize
+        // the strided Fixpipe stores.
         constexpr uint64_t MIN_KV_TILES_PER_CORE = 4;
         const uint64_t kvRows = tiling.totalKv * tiling.kvHeadNum;
-        // Gate on full AIC count (A/B: ungating earlyDkv slowed mid-seq ~5%).
         const bool largeDkv = kvRows >= MIN_KV_TILES_PER_CORE * info.aicNum * tiling.kvTile;
         const bool directDkvEligible =
             canWriteDkvDirect && (singleVec || largeDkv) && tiling.legacyVarlenSchedule != 2U;
@@ -620,6 +630,25 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
 
         // Reserve one 64-row FP32 slab and a 16-row conversion buffer per AIV.
         constexpr uint32_t dkUbBytes = 64U * 128U * sizeof(float) + 16U * 128U * sizeof(uint16_t);
+        // Column ownership and full packed coverage allow dK and dV to bypass workspace.
+        const bool columnDirectEligible = optimizeGqaColumns && canWriteDkvDirect && !earlyDkv && !singleVec;
+        const bool plannedDirect = columnDirectEligible && tiling.legacyVarlenSchedule == 1U &&
+                                   (tiling.columnPlanKind == 2U || tiling.columnPlanKind == 4U);
+        const bool uniformGroupedDirect =
+            columnDirectEligible && tiling.legacyVarlenSchedule == 0 && tiling.columnPlanKind == 0 &&
+            tiling.groupSize > 1 && info.layout == Layout::TND && !info.hasUsedLengths && info.qkHeadDim == 128 &&
+            info.vHeadDim == 128 && tiling.qTile == 128 && tiling.kvTile == 128 && info.qSeqlen >= 1024 &&
+            info.qSeqlen == info.kvSeqlen && info.qSeqlen % tiling.qTile == 0 &&
+            info.totalQ == info.batch * info.qSeqlen && info.totalKv == info.totalQ &&
+            (info.maskType == MaskType::NO_MASK || info.maskType == MaskType::CAUSAL) && info.actualSeqQ != nullptr &&
+            info.actualSeqKv != nullptr &&
+            std::all_of(info.actualSeqQ, info.actualSeqQ + info.batch,
+                        [&](int64_t length) { return static_cast<uint64_t>(length) == info.qSeqlen; }) &&
+            std::all_of(info.actualSeqKv, info.actualSeqKv + info.batch,
+                        [&](int64_t length) { return static_cast<uint64_t>(length) == info.kvSeqlen; });
+        if (plannedDirect || uniformGroupedDirect) {
+            tiling.wideDvDirect = 1;
+        }
         const bool uniformSmallMha = tiling.wideDvDirect != 0 && tiling.columnPlanKind == 0 &&
                                      tiling.legacyVarlenSchedule == 0 && tiling.groupSize == 1 && !singleVec &&
                                      info.qkHeadDim == 128 && info.vHeadDim == 128 && tiling.qTile == 128 &&
@@ -627,12 +656,15 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
                                      info.qSeqlen == info.kvSeqlen && info.totalQ == info.batch * info.qSeqlen &&
                                      info.totalKv == info.totalQ && info.actualSeqQ != nullptr &&
                                      info.actualSeqKv != nullptr && CheckLegacyUb(tiling, false, dkUbBytes, true) == 0;
+        const bool plannedInlineDk =
+            (plannedDirect || uniformGroupedDirect) && CheckLegacyUb(tiling, false, dkUbBytes, true) == 0;
         tiling.dkCastInUb =
-            uniformSmallMha &&
-            std::all_of(info.actualSeqQ, info.actualSeqQ + info.batch,
-                        [&](int64_t length) { return static_cast<uint64_t>(length) == info.qSeqlen; }) &&
-            std::all_of(info.actualSeqKv, info.actualSeqKv + info.batch,
-                        [&](int64_t length) { return static_cast<uint64_t>(length) == info.kvSeqlen; });
+            plannedInlineDk ||
+            (uniformSmallMha &&
+             std::all_of(info.actualSeqQ, info.actualSeqQ + info.batch,
+                         [&](int64_t length) { return static_cast<uint64_t>(length) == info.qSeqlen; }) &&
+             std::all_of(info.actualSeqKv, info.actualSeqKv + info.batch,
+                         [&](int64_t length) { return static_cast<uint64_t>(length) == info.kvSeqlen; }));
 
         uint64_t dqWsSize = tiling.totalQ * tiling.qHeadNum * tiling.qkHeadDim * FP32_BYTES;
         uint64_t dkWsSize = (earlyDkv || tiling.dkCastInUb != 0)

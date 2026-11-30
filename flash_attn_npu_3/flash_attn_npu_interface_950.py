@@ -1,6 +1,10 @@
 # Copyright (c) 2023, Tri Dao.
 # Modified by Minghua Shen, 2026.
 
+import atexit
+import os
+import threading
+from collections import OrderedDict
 from typing import Optional, Tuple, Union
 
 import torch
@@ -263,10 +267,8 @@ _flash_attn_forward = _torch_custom_op_wrapper(
 )(_flash_attn_forward_impl)
 
 
-def _can_use_eager_forward(tensors):
-    # The inference API has no backward. Ordinary eager tensors can enter the
-    # same validated implementation directly; tracing/transforms still see the
-    # registered custom op and its fake implementation.
+def _can_use_eager_impl(tensors, *, require_no_grad=True):
+    # Tracing, transforms and tensor overrides use the registered operators.
     if torch.compiler.is_compiling() or torch.jit.is_tracing() or torch.jit.is_scripting():
         return False
     in_dispatch_mode = getattr(_python_dispatch, "is_in_torch_dispatch_mode", None)
@@ -281,7 +283,10 @@ def _can_use_eager_forward(tensors):
         or torch._C._dispatch_tls_is_dispatch_key_included(torch._C.DispatchKey.Functionalize)
     ):
         return False
-    return all(t is None or (type(t) is torch.Tensor and not t.requires_grad) for t in tensors)
+    return all(
+        t is None or (type(t) is torch.Tensor and (not require_no_grad or not t.requires_grad))
+        for t in tensors
+    )
 
 
 @_torch_register_fake_wrapper("flash_attn_npu_3_950_C::_flash_attn_forward")
@@ -453,6 +458,182 @@ def _flash_attn_backward(
             dv.copy_(dv_kernel[..., :v_head_dim])
 
     return softmax_d
+
+
+_AICPU_REUSE_TYPE = getattr(flash_attn_npu_3_950, "_FagAicpuReuse", None)
+_OPTIONAL_SOFTMAX_D = getattr(flash_attn_npu_3_950, "_fag_optional_softmax_d", False)
+_NATIVE_TND_ALLOCATING = getattr(flash_attn_npu_3_950, "_bwd_allocating_tnd", None)
+_AICPU_REUSE = OrderedDict()
+_AICPU_REUSE_ENABLED = _AICPU_REUSE_TYPE is not None and os.environ.get("FAG_AICPU_BWD_TILING") in (
+    "1",
+    "required",
+)
+atexit.register(_AICPU_REUSE.clear)
+
+
+def _aicpu_reuse():
+    key = threading.get_ident()
+    buffer = _AICPU_REUSE.get(key)
+    if buffer is None:
+        if len(_AICPU_REUSE) == 32:
+            _AICPU_REUSE.popitem(last=False)
+        buffer = _AICPU_REUSE_TYPE()
+        _AICPU_REUSE[key] = buffer
+    else:
+        _AICPU_REUSE.move_to_end(key)
+    return buffer
+
+
+def _flash_attn_backward_allocating(
+    dout,
+    q,
+    k,
+    v,
+    out,
+    softmax_lse,
+    cu_q,
+    cu_k,
+    seqused_q,
+    seqused_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    softmax_scale,
+    causal,
+    window_left,
+    window_right,
+    softcap,
+    deterministic,
+    sm_margin,
+):
+    tensors = (dout, q, k, v, out, softmax_lse, cu_q, cu_k, seqused_q, seqused_k)
+    can_allocate_tnd = (
+        cu_q is not None
+        and cu_k is not None
+        and _can_use_eager_impl(tensors, require_no_grad=torch.is_grad_enabled())
+    )
+    if can_allocate_tnd and _NATIVE_TND_ALLOCATING is not None:
+        grads = _NATIVE_TND_ALLOCATING(
+            dout,
+            q,
+            k,
+            v,
+            out,
+            softmax_lse,
+            cu_q,
+            cu_k,
+            seqused_q,
+            seqused_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            softmax_scale,
+            causal,
+            window_left,
+            window_right,
+            softcap,
+            deterministic,
+            sm_margin,
+            _aicpu_reuse() if _AICPU_REUSE_ENABLED else None,
+        )
+        if grads is not None:
+            return grads
+    elif (
+        can_allocate_tnd
+        and q.device.type == "npu"
+        and q.ndim == 3
+        and q.shape[-1] == v.shape[-1]
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and v.is_contiguous()
+        and dout.stride(-1) == 1
+        and out.stride(-1) == 1
+        and softmax_lse.is_contiguous()
+    ):
+        # The native binding owns these fresh outputs, so no Python-side
+        # allocations or mutable custom-op dispatch are needed.
+        buffers = (_aicpu_reuse(),) if _AICPU_REUSE_ENABLED else ()
+        if _OPTIONAL_SOFTMAX_D:
+            dq, dk, dv = flash_attn_npu_3_950.bwd(
+                dout,
+                q,
+                k,
+                v,
+                out,
+                softmax_lse,
+                None,
+                None,
+                None,
+                cu_q,
+                cu_k,
+                seqused_q,
+                seqused_k,
+                max_seqlen_q,
+                max_seqlen_k,
+                softmax_scale,
+                causal,
+                window_left,
+                window_right,
+                softcap,
+                deterministic,
+                sm_margin,
+                _LAYOUT_TND,
+                buffers[0] if buffers else None,
+                False,
+            )
+            return dq, dk, dv
+        dq, dk, dv, _ = flash_attn_npu_3_950.bwd(
+            dout,
+            q,
+            k,
+            v,
+            out,
+            softmax_lse,
+            None,
+            None,
+            None,
+            cu_q,
+            cu_k,
+            seqused_q,
+            seqused_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            softmax_scale,
+            causal,
+            window_left,
+            window_right,
+            softcap,
+            deterministic,
+            sm_margin,
+            _LAYOUT_TND,
+            *buffers,
+        )
+        return dq, dk, dv
+
+    dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+    _flash_attn_backward(
+        dout,
+        q,
+        k,
+        v,
+        out,
+        softmax_lse,
+        cu_q,
+        cu_k,
+        seqused_q,
+        seqused_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        dq,
+        dk,
+        dv,
+        softmax_scale,
+        causal,
+        window_left,
+        window_right,
+        softcap,
+        deterministic,
+        sm_margin,
+    )
+    return dq, dk, dv
 
 
 @_torch_register_fake_wrapper("flash_attn_npu_3_950_C::_flash_attn_backward")
@@ -973,8 +1154,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         if ctx.quant_mode == 1:
             raise NotImplementedError("Ascend950 V3 FP8 supports forward only")
         q, k, v, out, softmax_lse, cu_q, cu_k, seqused_q, seqused_k = ctx.saved_tensors
-        dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-        _flash_attn_backward(
+        dq, dk, dv = _flash_attn_backward_allocating(
             dout,
             q,
             k,
@@ -987,9 +1167,6 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             seqused_k,
             ctx.max_seqlen_q,
             ctx.max_seqlen_k,
-            dq,
-            dk,
-            dv,
             ctx.softmax_scale,
             ctx.causal,
             ctx.window_size[0],
@@ -1319,7 +1496,7 @@ def flash_attn_with_kvcache(
     if (
         scheduler_metadata is not None
         and q.dtype in (torch.float16, torch.bfloat16)
-        and _can_use_eager_forward(
+        and _can_use_eager_impl(
             (
                 q,
                 k_cache,
