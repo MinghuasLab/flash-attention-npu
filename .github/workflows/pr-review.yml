@@ -56,6 +56,20 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           agent --version
 
+      - name: Install pinned CANNBot skills
+        if: steps.prepare.outputs.should_run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          skills_ref='e6c1003c7601a6eda8fd9ba073b6fa3712fb07c2'
+          skills_dir="$RUNNER_TEMP/cannbot-skills"
+          git clone --quiet https://gitcode.com/cann/cannbot-skills.git "$skills_dir"
+          git -C "$skills_dir" checkout --quiet --detach "$skills_ref"
+          test "$(git -C "$skills_dir" rev-parse HEAD)" = "$skills_ref"
+          skill_count="$(find "$skills_dir" -name SKILL.md -type f | wc -l)"
+          echo "CANNBot skills: commit=$skills_ref discovered=$skill_count"
+          echo "skills_dir=$skills_dir" >> "$GITHUB_ENV"
+
       - name: Run read-only Cursor review
         id: review
         if: steps.prepare.outputs.should_run == 'true'
@@ -70,6 +84,7 @@ jobs:
             --expected-head-sha "${{ steps.prepare.outputs.head_sha }}" \
             --expected-base-sha "${{ steps.prepare.outputs.base_sha }}" \
             --model cursor-grok-4.5-high-fast \
+            --skills-dir "$RUNNER_TEMP/cannbot-skills" \
             --output-dir "$RUNNER_TEMP/pr-review-result"
 
       - name: Publish review for the fixed SHA
