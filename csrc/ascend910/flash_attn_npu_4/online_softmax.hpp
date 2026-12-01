@@ -50,7 +50,6 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
     static constexpr uint32_t VECTOR_SIZE = 128;
     static constexpr uint32_t MAX_UB_S_ELEM_NUM = 8192;
 
-    static constexpr uint32_t REDUCE_UB_SIZE = 1024;
     static constexpr uint32_t DIRECT_REDUCED_OFFSET = 6 * UB_UINT8_VECTOR_SIZE / sizeof(float);
     static constexpr uint32_t ROW_OPS_SPEC_MASK_32 = 32;
     static constexpr uint32_t ROW_OPS_SPEC_MASK_4 = 4;
@@ -75,9 +74,9 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
         constexpr uint32_t MASK_UB_TENSOR_OFFSET = 11 * UB_UINT8_BLOCK_SIZE;
         constexpr uint32_t MASK32_UB_TENSOR_OFFSET = 4 * UB_UINT8_BLOCK_SIZE;
         constexpr uint32_t MASK16_UB_TENSOR_OFFSET = 5 * UB_UINT8_BLOCK_SIZE;
-        constexpr uint32_t SOFTCAP_UB_TENSOR_OFFSET = 6 * UB_UINT8_BLOCK_SIZE;
         constexpr uint32_t TV_UB_TENSOR_OFFSET = 10 * UB_UINT8_BLOCK_SIZE;
         constexpr uint32_t LM_UB_TENSOR_OFFSET = 10 * UB_UINT8_BLOCK_SIZE + 8 * UB_UINT8_VECTOR_SIZE;
+        constexpr uint32_t SOFTCAP_UB_TENSOR_OFFSET = LM_UB_TENSOR_OFFSET;
 
         constexpr uint32_t HM_UB_TENSOR_OFFSET = 10 * UB_UINT8_BLOCK_SIZE + 9 * UB_UINT8_VECTOR_SIZE;
         constexpr uint32_t LL_UB_TENSOR_OFFSET =
@@ -137,27 +136,10 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
         AscendC::SetVectorMask<int8_t>(maskValue, maskValue);
     }
 
-    // Unified row reduction (ported from v3 `ada9c3f`). The per-width
-    // specializations this replaces unrolled three separate bodies per call
-    // site, which showed up as aiv_scalar_wait_ib / icache pressure.
     __aicore__ inline void Rowsum(const AscendC::LocalTensor<float>& srcUb, const AscendC::LocalTensor<float>& outUb,
                                   const AscendC::LocalTensor<float>& partial, uint32_t numRowsRound, uint32_t numElems,
                                   uint32_t numElemsAligned)
     {
-        if (numElems == FLOAT_VECTOR_SIZE * 8U) {
-            AscendC::BlockReduceSum<float, false>(partial, srcUb, numRowsRound * numElemsAligned / FLOAT_VECTOR_SIZE, 0,
-                                                  1, 1, 8);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::BlockReduceSum<float, false>(partial[REDUCE_UB_SIZE], partial,
-                                                  numRowsRound * numElemsAligned / FLOAT_BLOCK_SIZE / FLOAT_VECTOR_SIZE,
-                                                  0, 1, 1, 8);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::BlockReduceSum<float, false>(
-                outUb, partial[REDUCE_UB_SIZE], numRowsRound * numElemsAligned / FLOAT_VECTOR_SIZE / FLOAT_VECTOR_SIZE,
-                0, 1, 1, 8);
-            AscendC::PipeBarrier<PIPE_V>();
-            return;
-        }
         const uint32_t partialRowBlocks = CeilDiv(numElems, FLOAT_VECTOR_SIZE);
         const auto reduced = partial[DIRECT_REDUCED_OFFSET];
         for (uint32_t v = 0; v < numElems; v += FLOAT_VECTOR_SIZE) {
@@ -184,20 +166,6 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
                                   const AscendC::LocalTensor<float>& partial, uint32_t numRowsRound, uint32_t numElems,
                                   uint32_t numElemsAligned)
     {
-        if (numElems == FLOAT_VECTOR_SIZE * 8U) {
-            AscendC::BlockReduceMax<float, false>(partial, srcUb, numRowsRound * numElemsAligned / FLOAT_VECTOR_SIZE, 0,
-                                                  1, 1, 8);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::BlockReduceMax<float, false>(partial[REDUCE_UB_SIZE], partial,
-                                                  numRowsRound * numElemsAligned / FLOAT_BLOCK_SIZE / FLOAT_VECTOR_SIZE,
-                                                  0, 1, 1, 8);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::BlockReduceMax<float, false>(
-                outUb, partial[REDUCE_UB_SIZE], numRowsRound * numElemsAligned / FLOAT_VECTOR_SIZE / FLOAT_VECTOR_SIZE,
-                0, 1, 1, 8);
-            AscendC::PipeBarrier<PIPE_V>();
-            return;
-        }
         const uint32_t partialRowBlocks = CeilDiv(numElems, FLOAT_VECTOR_SIZE);
         const auto reduced = partial[DIRECT_REDUCED_OFFSET];
         for (uint32_t v = 0; v < numElems; v += FLOAT_VECTOR_SIZE) {
@@ -304,10 +272,10 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
         AscendC::Adds<float, false>(lsUbTensor[sUbOffset], lsUbTensor[sUbOffset], 1.0f, (uint64_t)0, repeatTimes,
                                     repeatParams);
 
-        AscendC::Duplicate<float, false>(softcapUbTensor, 2 * softcapValue, (uint64_t)0, repeatTimes, 1, 8);
+        AscendC::Duplicate<float, false>(softcapUbTensor, 2 * softcapValue, (uint64_t)0, 1, 1, 8);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Div<float, false>(lsUbTensor[sUbOffset], softcapUbTensor, lsUbTensor[sUbOffset], (uint64_t)0,
-                                   repeatTimes, AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                                   repeatTimes, AscendC::BinaryRepeatParams(1, 1, 1, 8, 0, 8));
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Adds<float, false>(lsUbTensor[sUbOffset], lsUbTensor[sUbOffset], -softcapValue, (uint64_t)0,
                                     repeatTimes, repeatParams);
@@ -423,26 +391,26 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
                       hmUbTensor[rowOffset].template ReinterpretCast<uint32_t>(), rowNumCurLoopRound / FLOAT_BLOCK_SIZE,
                       AscendC::BrcbRepeatParams(1, 8));
         AscendC::PipeBarrier<PIPE_V>();
+        auto sTile = lsUbTensor[sUbOffset];
         // *** ls = ls - hm_block
         for (uint32_t subIdx = 0; subIdx < columnNum / FLOAT_VECTOR_SIZE; ++subIdx) {
-            AscendC::Sub<float, false>(lsUbTensor[sUbOffset][subIdx * FLOAT_VECTOR_SIZE],
-                                       lsUbTensor[sUbOffset][subIdx * FLOAT_VECTOR_SIZE], tvUbTensor, (uint64_t)0,
-                                       rowNumCurLoop,
+            AscendC::Sub<float, false>(sTile[subIdx * FLOAT_VECTOR_SIZE], sTile[subIdx * FLOAT_VECTOR_SIZE], tvUbTensor,
+                                       (uint64_t)0, rowNumCurLoop,
                                        AscendC::BinaryRepeatParams(1, 1, 0, columnNumRound / FLOAT_BLOCK_SIZE,
                                                                    columnNumRound / FLOAT_BLOCK_SIZE, 1));
         }
         if (columnNum % FLOAT_VECTOR_SIZE > 0) {
             SetVecMask(columnNum % FLOAT_VECTOR_SIZE);
-            AscendC::Sub<float, false>(lsUbTensor[sUbOffset][columnNum / FLOAT_VECTOR_SIZE * FLOAT_VECTOR_SIZE],
-                                       lsUbTensor[sUbOffset][columnNum / FLOAT_VECTOR_SIZE * FLOAT_VECTOR_SIZE],
-                                       tvUbTensor, (uint64_t)0, rowNumCurLoop,
+            AscendC::Sub<float, false>(sTile[columnNum / FLOAT_VECTOR_SIZE * FLOAT_VECTOR_SIZE],
+                                       sTile[columnNum / FLOAT_VECTOR_SIZE * FLOAT_VECTOR_SIZE], tvUbTensor,
+                                       (uint64_t)0, rowNumCurLoop,
                                        AscendC::BinaryRepeatParams(1, 1, 0, columnNumRound / FLOAT_BLOCK_SIZE,
                                                                    columnNumRound / FLOAT_BLOCK_SIZE, 1));
             AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
         }
         AscendC::PipeBarrier<PIPE_V>();
         // *** ls = exp(ls)
-        AscendC::Exp<float, false>(lsUbTensor[sUbOffset], lsUbTensor[sUbOffset], (uint64_t)0,
+        AscendC::Exp<float, false>(sTile, sTile, (uint64_t)0,
                                    CeilDiv(rowNumCurLoop * columnNumRound, FLOAT_VECTOR_SIZE),
                                    AscendC::UnaryRepeatParams(1, 1, 8, 8));
         AscendC::PipeBarrier<PIPE_V>();
@@ -466,14 +434,16 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
             AscendC::PipeBarrier<PIPE_V>();
         } else {
             SetVecMask(rowNumCurLoop);
+            auto glTile = glUbTensor[stateRowOffset];
+            auto dmTile = dmUbTensor[dmUbOffsetCurCycle];
+            auto llTile = llUbTensor[rowOffset];
             // *** gl = dm * gl
-            AscendC::Mul<float, false>(glUbTensor[stateRowOffset], dmUbTensor[dmUbOffsetCurCycle],
-                                       glUbTensor[stateRowOffset], (uint64_t)0, 1,
+            AscendC::Mul<float, false>(glTile, dmTile, glTile, (uint64_t)0, 1,
                                        AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             AscendC::PipeBarrier<PIPE_V>();
             // *** gl = ll + gl
-            AscendC::Add<float, false>(glUbTensor[stateRowOffset], glUbTensor[stateRowOffset], llUbTensor[rowOffset],
-                                       (uint64_t)0, 1, AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            AscendC::Add<float, false>(glTile, glTile, llTile, (uint64_t)0, 1,
+                                       AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
         }

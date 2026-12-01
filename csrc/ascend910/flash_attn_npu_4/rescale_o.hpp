@@ -276,6 +276,52 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
         return taskStateSlot == 0 ? EVENT_ID4 : (taskStateSlot == 1 ? EVENT_ID6 : EVENT_ID7);
     }
 
+    // SplitKV writes per-split partial LSE; the combine epilogue rescales
+    // gCombineo against gLseFD, never the final gLse.
+    __aicore__ inline void CopyLseToGmSplitKV(AscendC::GlobalTensor<ElementLse> gCombineLse, uint32_t qNThisSubBlock,
+                                              uint32_t qSBlockSize, uint32_t totalRowNum, uint32_t qHeads_gmlse)
+    {
+        auto lseBroadcastUbTensor = lseStagingUbTensor[FLOAT_VECTOR_SIZE];
+        if (qNThisSubBlock == 0U) {
+            AscendC::DataCopyPad(
+                gCombineLse, lseBroadcastUbTensor,
+                AscendC::DataCopyExtParams(totalRowNum, sizeof(float), 0, (qHeads_gmlse - 1) * sizeof(float), 0));
+            return;
+        }
+        for (uint32_t qNIdx = 0; qNIdx < qNThisSubBlock; qNIdx++) {
+            AscendC::DataCopyPad(
+                gCombineLse[qNIdx], lseBroadcastUbTensor[qNIdx * qSBlockSize * FLOAT_BLOCK_SIZE],
+                AscendC::DataCopyExtParams(qSBlockSize, sizeof(float), 0, (qHeads_gmlse - 1) * sizeof(float), 0));
+        }
+    }
+
+    __aicore__ inline void CopyLseToGm(AscendC::GlobalTensor<ElementLse> gLse, const LayoutLse& layoutLse,
+                                       uint32_t qNThisSubBlock, uint32_t qSThisSubBlock, uint32_t totalRowNum)
+    {
+        uint32_t lseHeadCount = (qNThisSubBlock == 0U) ? 1U : qNThisSubBlock;
+        uint32_t lseSeqLen = totalRowNum / lseHeadCount;
+        uint32_t lseHeadStrideGm = layoutLse.stride(0);
+        bool isLseContiguous = (lseHeadCount == 1U) || (lseHeadStrideGm == lseSeqLen);
+
+        if (isLseContiguous) {
+            AscendC::DataCopyPad(gLse, lseStagingUbTensor,
+                                 AscendC::DataCopyExtParams(1, totalRowNum * sizeof(float), 0, 0, 0));
+        } else if (lseSeqLen % FLOAT_BLOCK_SIZE == 0U) {
+            AscendC::DataCopyPad(gLse, lseStagingUbTensor,
+                                 AscendC::DataCopyExtParams(lseHeadCount, lseSeqLen * sizeof(float), 0,
+                                                            (lseHeadStrideGm - lseSeqLen) * sizeof(float), 0));
+        } else {
+            // FA4 already has aligned broadcast rows in UB. Scatter them directly;
+            // the FA3 GM staging round-trip regresses TND varlen workloads on FA4.
+            auto lseBroadcastUbTensor = lseStagingUbTensor[FLOAT_VECTOR_SIZE];
+            for (uint32_t sIdx = 0; sIdx < lseSeqLen; ++sIdx) {
+                AscendC::DataCopyPad(gLse[sIdx], lseBroadcastUbTensor[sIdx * FLOAT_BLOCK_SIZE],
+                                     AscendC::DataCopyExtParams(lseHeadCount, sizeof(float), lseSeqLen - 1U,
+                                                                (lseHeadStrideGm - 1U) * sizeof(float), 0));
+            }
+        }
+    }
+
     __aicore__ inline void
     SubCoreCompute(AscendC::GlobalTensor<ElementOutput> gOutput, AscendC::GlobalTensor<ElementInput> gInput,
                    AscendC::GlobalTensor<ElementUpdate> gUpdate, AscendC::GlobalTensor<ElementLse> gLse,
@@ -283,7 +329,6 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
                    const LayoutLse& layoutLse, uint32_t qNThisSubBlock, uint32_t qSThisSubBlock, uint32_t totalRowNum,
                    uint32_t isFirstStackTile, uint32_t isLastStackTile, uint32_t curStackTileMod,
                    uint32_t taskStateSlot, uint32_t needRowLoop, uint32_t isLastRowLoop, uint32_t rowOffsetLoop,
-                   uint32_t proTokenIdx, uint32_t proTokenNum, uint32_t epiTokenNum, uint32_t integralHeadNum,
                    const SplitKVParams& splitParams, uint32_t rowOffsetCurLoop, int32_t invalidSuffixStartRow,
                    int32_t invalidPrefixEndRow, uint32_t qSeqlen, uint32_t qSBlockIdx, uint32_t rowNum,
                    uint32_t inRowOffsetThisSubBlock, uint32_t curQNBlockTile, uint32_t oHeadStride)
@@ -316,55 +361,35 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID6);
         if (!isFirstStackTile) {
-            // *** FA4 整块跳过:dm 与 online_softmax 共享同一块 UB(dmUbOffsetCurStackTile
-            //     与 producer 的 dmUbOffsetCurCycle 同一索引),此处只读不改 producer。
-            //     dm 每行 <=1,==1 表示该行 correction 是空操作(本 KV 块没有抬高该行的
-            //     running max —— 无论是精确未变,还是被 online_softmax 的逐行阈值冻结)。
-            //     若本 (tile,row-loop) 内所有行的 dm 都为 1,则 go*dm 恒等于 go,可以跳过
-            //     下面的 Brcb+Mul,直接做 go=lo+go。ReduceMin -> PipeBarrier<PIPE_V> ->
-            //     GetValue 是本仓库既有的向量归约转标量读回惯用法(与逐行 argmax 场景一致)。
-            AscendC::ReduceMin(tvUbTensor, dmUbTensor[dmUbOffsetCurStackTile], tvUbTensor[FLOAT_BLOCK_SIZE], curRowNum);
+            AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
+            AscendC::Brcb(tvUbTensor.ReinterpretCast<uint32_t>(),
+                          dmUbTensor[dmUbOffsetCurStackTile].ReinterpretCast<uint32_t>(),
+                          curRowNumRound / FLOAT_BLOCK_SIZE, AscendC::BrcbRepeatParams(1, 8));
             AscendC::PipeBarrier<PIPE_V>();
-            // D>256 spans several KV stacks, where the v4 running-max freeze is not exact.
-            bool skipRescale = embed <= 256U && tvUbTensor.GetValue(0) >= 1.0f;
-
-            if (!skipRescale) {
-                AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
-                AscendC::Brcb(tvUbTensor.ReinterpretCast<uint32_t>(),
-                              dmUbTensor[dmUbOffsetCurStackTile].ReinterpretCast<uint32_t>(),
-                              curRowNumRound / FLOAT_BLOCK_SIZE, AscendC::BrcbRepeatParams(1, 8));
-                AscendC::PipeBarrier<PIPE_V>();
-            }
             if (needRowLoop) {
                 AscendC::DataCopy(goUbTensor32, gUpdate,
                                   AscendC::DataCopyParams(1, curRowNum * embedRound / FLOAT_BLOCK_SIZE, 0, 0));
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
             }
-            if (!skipRescale) {
-                // *** go = go * dm_block
-                AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
-                for (uint32_t vmul_idx = 0; vmul_idx < embed / FLOAT_VECTOR_SIZE; ++vmul_idx) {
-                    AscendC::Mul<float, false>(goUbTensor32[vmul_idx * FLOAT_VECTOR_SIZE],
-                                               goUbTensor32[vmul_idx * FLOAT_VECTOR_SIZE], tvUbTensor, (uint64_t)0,
-                                               curRowNum,
-                                               AscendC::BinaryRepeatParams(1, 1, 0, embedRound / FLOAT_BLOCK_SIZE,
-                                                                           embedRound / FLOAT_BLOCK_SIZE, 1));
-                }
-                if (embed % FLOAT_VECTOR_SIZE > 0) {
-                    SetMask(embed % FLOAT_VECTOR_SIZE);
-                    AscendC::Mul<float, false>(goUbTensor32[embed / FLOAT_VECTOR_SIZE * FLOAT_VECTOR_SIZE],
-                                               goUbTensor32[embed / FLOAT_VECTOR_SIZE * FLOAT_VECTOR_SIZE], tvUbTensor,
-                                               (uint64_t)0, curRowNum,
-                                               AscendC::BinaryRepeatParams(1, 1, 0, embedRound / FLOAT_BLOCK_SIZE,
-                                                                           embedRound / FLOAT_BLOCK_SIZE, 1));
-                    AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
-                }
-                AscendC::PipeBarrier<PIPE_V>();
+            // *** go = go * dm_block
+            for (uint32_t vmul_idx = 0; vmul_idx < embed / FLOAT_VECTOR_SIZE; ++vmul_idx) {
+                AscendC::Mul<float, false>(goUbTensor32[vmul_idx * FLOAT_VECTOR_SIZE],
+                                           goUbTensor32[vmul_idx * FLOAT_VECTOR_SIZE], tvUbTensor, (uint64_t)0,
+                                           curRowNum,
+                                           AscendC::BinaryRepeatParams(1, 1, 0, embedRound / FLOAT_BLOCK_SIZE,
+                                                                       embedRound / FLOAT_BLOCK_SIZE, 1));
             }
-            // 无论是否跳过 Mul,Add 前都要保证向量掩码为全量(skip 分支没有走到会重置掩码的
-            // Mul/SetMask 代码路径)。
-            AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
+            if (embed % FLOAT_VECTOR_SIZE > 0) {
+                SetMask(embed % FLOAT_VECTOR_SIZE);
+                AscendC::Mul<float, false>(goUbTensor32[embed / FLOAT_VECTOR_SIZE * FLOAT_VECTOR_SIZE],
+                                           goUbTensor32[embed / FLOAT_VECTOR_SIZE * FLOAT_VECTOR_SIZE], tvUbTensor,
+                                           (uint64_t)0, curRowNum,
+                                           AscendC::BinaryRepeatParams(1, 1, 0, embedRound / FLOAT_BLOCK_SIZE,
+                                                                       embedRound / FLOAT_BLOCK_SIZE, 1));
+                AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             // *** go = lo + go
             AscendC::Add<float, false>(goUbTensor32, goUbTensor32, loUbTensor, (uint64_t)0,
@@ -380,7 +405,18 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
         }
 
-        if (isLastStackTile) {
+        if (!isLastStackTile) {
+            if (needRowLoop) {
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID5);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID5);
+                AscendC::DataCopy(gUpdate, goUbTensor32,
+                                  AscendC::DataCopyParams(1, curRowNum * embedRound / FLOAT_BLOCK_SIZE, 0, 0));
+            }
+        } else {
+            uint32_t proTokenIdx = rowOffsetLoop % qSThisSubBlock;
+            uint32_t proTokenNum = AscendC::Std::min(curRowNum, (qSThisSubBlock - proTokenIdx)) % qSThisSubBlock;
+            uint32_t integralHeadNum = (curRowNum - proTokenNum) / qSThisSubBlock;
+            uint32_t epiTokenNum = curRowNum - proTokenNum - integralHeadNum * qSThisSubBlock;
             if (applySink_) {
                 ApplyLearnableSink(curRowNum, stateRowOffset, rowOffsetLoop, embed, embedRound, qSThisSubBlock);
             }
@@ -425,9 +461,7 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
                 }
             }
             uint32_t rowStart = qSBlockIdx * VECTOR_SIZE + rowOffsetCurLoop;
-            uint32_t subBlockStart = (qNThisSubBlock == 0U)
-                                         ? rowStart
-                                         : (rowStart >= qSeqlen ? rowStart - rowStart / qSeqlen * qSeqlen : rowStart);
+            uint32_t subBlockStart = (qNThisSubBlock == 0U) ? rowStart : qSBlockIdx * VECTOR_SIZE + proTokenIdx;
             if (!splitParams.isSplitkv) {
                 if (qNThisSubBlock == 0U) {
                     ClearInvalidOutputRows(0U, rowStart, curRowNum, invalidSuffixStartRow, invalidPrefixEndRow, qSeqlen,
@@ -467,11 +501,6 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
 
             if constexpr (LSE_MODE_ == LseModeT::OUT_ONLY) {
                 if (isLastRowLoop) {
-                    uint32_t lseHeadCount = (qNThisSubBlock == 0U) ? 1U : qNThisSubBlock;
-                    uint32_t lseSeqLen = totalRowNum / lseHeadCount;
-                    uint32_t lseHeadStrideGm = layoutLse.stride(0);
-                    bool isLseContiguous = (lseHeadCount == 1U) || (lseHeadStrideGm == lseSeqLen);
-
                     // WAR: the LSE store of the matching task-state slot may still be
                     // draining on MTE3; wait right before the staging buffer is rewritten.
                     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(TaskStateEventId(taskStateSlot));
@@ -496,36 +525,10 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
 
                     if (splitParams.isSplitkv) {
-                        // SplitKV writes per-split partial LSE; the combine epilogue
-                        // rescales gCombineo against gLseFD, never the final gLse.
-                        if (qNThisSubBlock == 0U) {
-                            AscendC::DataCopyPad(splitParams.gCombineLse, lseBroadcastUbTensor,
-                                                 AscendC::DataCopyExtParams(totalRowNum, sizeof(float), 0,
-                                                                            (qHeads_gmlse - 1) * sizeof(float), 0));
-                        } else {
-                            for (uint32_t qNIdx = 0; qNIdx < qNThisSubBlock; qNIdx++) {
-                                AscendC::DataCopyPad(splitParams.gCombineLse[qNIdx],
-                                                     lseBroadcastUbTensor[qNIdx * qSBlockSize * FLOAT_BLOCK_SIZE],
-                                                     AscendC::DataCopyExtParams(qSBlockSize, sizeof(float), 0,
-                                                                                (qHeads_gmlse - 1) * sizeof(float), 0));
-                            }
-                        }
-                    } else if (isLseContiguous) {
-                        AscendC::DataCopyPad(gLse, lseUbTensor,
-                                             AscendC::DataCopyExtParams(1, totalRowNum * sizeof(float), 0, 0, 0));
-                    } else if (lseSeqLen % FLOAT_BLOCK_SIZE == 0U) {
-                        AscendC::DataCopyPad(gLse, lseUbTensor,
-                                             AscendC::DataCopyExtParams(lseHeadCount, lseSeqLen * sizeof(float), 0,
-                                                                        (lseHeadStrideGm - lseSeqLen) * sizeof(float),
-                                                                        0));
+                        CopyLseToGmSplitKV(splitParams.gCombineLse, qNThisSubBlock, qSBlockSize, totalRowNum,
+                                           qHeads_gmlse);
                     } else {
-                        // FA4 already has aligned broadcast rows in UB. Scatter them directly;
-                        // the FA3 GM staging round-trip regresses TND varlen workloads on FA4.
-                        for (uint32_t sIdx = 0; sIdx < lseSeqLen; ++sIdx) {
-                            AscendC::DataCopyPad(gLse[sIdx], lseBroadcastUbTensor[sIdx * FLOAT_BLOCK_SIZE],
-                                                 AscendC::DataCopyExtParams(lseHeadCount, sizeof(float), lseSeqLen - 1U,
-                                                                            (lseHeadStrideGm - 1U) * sizeof(float), 0));
-                        }
+                        CopyLseToGm(gLse, layoutLse, qNThisSubBlock, qSThisSubBlock, totalRowNum);
                     }
                     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(TaskStateEventId(taskStateSlot));
                 }
@@ -553,28 +556,13 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
                         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
                         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
 
-                        if (qNThisSubBlock == 0U) {
-                            AscendC::DataCopyPad(splitParams.gCombineLse, lseBroadcastUbTensor,
-                                                 AscendC::DataCopyExtParams(totalRowNum, sizeof(float), 0,
-                                                                            (qHeads_gmlse - 1) * sizeof(float), 0));
-                        } else {
-                            for (uint32_t qNIdx = 0; qNIdx < qNThisSubBlock; qNIdx++) {
-                                AscendC::DataCopyPad(splitParams.gCombineLse[qNIdx],
-                                                     lseBroadcastUbTensor[qNIdx * qSBlockSize * FLOAT_BLOCK_SIZE],
-                                                     AscendC::DataCopyExtParams(qSBlockSize, sizeof(float), 0,
-                                                                                (qHeads_gmlse - 1) * sizeof(float), 0));
-                            }
-                        }
+                        CopyLseToGmSplitKV(splitParams.gCombineLse, qNThisSubBlock, qSBlockSize, totalRowNum,
+                                           qHeads_gmlse);
                         uint32_t taskStateEventId = TaskStateEventId(taskStateSlot);
                         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(taskStateEventId);
                     }
                 }
             }
-        } else if (needRowLoop) {
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID5);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID5);
-            AscendC::DataCopy(gUpdate, goUbTensor32,
-                              AscendC::DataCopyParams(1, curRowNum * embedRound / FLOAT_BLOCK_SIZE, 0, 0));
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID6);
     }
@@ -802,11 +790,6 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
 
             // The rows of each cycle consist of multiple heads with several tokens.
             // There are several integral heads, one prologue head, one epilogue head.
-            uint32_t proTokenIdx = 0;     // the token idx of the start token of the prologue part
-            uint32_t proTokenIdxPre = 0;  // the token idx of the start token of the pre prologue part
-            uint32_t proTokenNum = 0;     // the token num of the prologue part
-            uint32_t epiTokenNum = 0;     // the token num of the epilogue part
-            uint32_t integralHeadNum = 0; // the number of integral heads within a cycle
             uint32_t qSRemian = qSThisSubBlock;
             for (uint32_t rowLoopIdx = 0; rowLoopIdx < rowLoop; rowLoopIdx++) {
                 uint32_t rowOffsetLoop = rowLoopIdx * rowNumTile;
@@ -837,11 +820,6 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
                 auto gUpdateCurLoop = gUpdate[offsetUpdate];
                 auto layoutUpdateCurLoop = layoutUpdate.GetTileLayout(MatrixCoord(rowActualCurLoop, embed));
 
-                proTokenIdx = rowOffsetLoop % qSThisSubBlock;
-                proTokenNum = AscendC::Std::min(rowActualCurLoop, (qSThisSubBlock - proTokenIdx)) % qSThisSubBlock;
-                integralHeadNum = (rowActualCurLoop - proTokenNum) / qSThisSubBlock;
-                epiTokenNum = rowActualCurLoop - proTokenNum - integralHeadNum * qSThisSubBlock;
-
                 if (rowLoopIdx == 0) {
                     Arch::CrossCoreWaitFlag(pvReady);
                 }
@@ -849,9 +827,8 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
                                layoutInputCurLoop, layoutUpdateCurLoop, layoutOutLseThisSubBlock, qNThisSubBlock,
                                qSThisSubBlock, inRowActualThisSubBlock, isFirstStackTile, isLastStackTile,
                                curStackTileMod, taskStateSlot, needRowLoop, (rowLoopIdx == rowLoop - 1U), rowOffsetLoop,
-                               proTokenIdx, proTokenNum, epiTokenNum, integralHeadNum, blockParams, rowOffsetCurLoop,
-                               invalidSuffixStartRow, invalidPrefixEndRow, qSeqlen, qSBlockIdx, rowNum,
-                               inRowOffsetThisSubBlock, curQNBlockTile, oHeadStride);
+                               blockParams, rowOffsetCurLoop, invalidSuffixStartRow, invalidPrefixEndRow, qSeqlen,
+                               qSBlockIdx, rowNum, inRowOffsetThisSubBlock, curQNBlockTile, oHeadStride);
             }
         }
     }
