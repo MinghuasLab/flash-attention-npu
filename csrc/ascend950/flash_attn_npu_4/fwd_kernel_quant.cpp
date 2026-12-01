@@ -287,13 +287,20 @@ class FAIKernel950 {
         int32_t fdFirstKvTileStart = -1;
         int32_t fdLastKvTileEnd = -1;
         if (flashDecodeFlag_ != 0U) {
-            fdBaseTaskStart = faiTilingData->fdDecodeSchedules[coreIdx].baseTaskStart;
-            fdBaseTaskEnd = faiTilingData->fdDecodeSchedules[coreIdx].baseTaskEnd;
-            fdFirstKvTileStart = faiTilingData->fdDecodeSchedules[coreIdx].firstKvTileStart;
-            fdLastKvTileEnd = faiTilingData->fdDecodeSchedules[coreIdx].lastKvTileEnd;
-            taskBegin = static_cast<uint32_t>(fdBaseTaskStart);
-            taskEnd = static_cast<uint32_t>(fdBaseTaskEnd);
+            // Every launched core runs this kernel, but only the first
+            // fdActiveCoreNum carry a split schedule. The remaining cores keep
+            // an empty task range and only join the barrier before combine.
+            taskBegin = 0U;
+            taskEnd = 0U;
             taskStep = 1U;
+            if (coreIdx < faiTilingData->fdActiveCoreNum) {
+                fdBaseTaskStart = faiTilingData->fdDecodeSchedules[coreIdx].baseTaskStart;
+                fdBaseTaskEnd = faiTilingData->fdDecodeSchedules[coreIdx].baseTaskEnd;
+                fdFirstKvTileStart = faiTilingData->fdDecodeSchedules[coreIdx].firstKvTileStart;
+                fdLastKvTileEnd = faiTilingData->fdDecodeSchedules[coreIdx].lastKvTileEnd;
+                taskBegin = static_cast<uint32_t>(fdBaseTaskStart);
+                taskEnd = static_cast<uint32_t>(fdBaseTaskEnd);
+            }
         }
         uint32_t pipelineTileBase = 0U;
         uint32_t taskSeq = 0U;
@@ -634,14 +641,17 @@ class FAIKernel950 {
             pipelineL0BStageBase += static_cast<uint64_t>(kvSLoopCount) * (qkL0BTotalStages_ + pvL0BTotalStages_);
         }
         ReleaseSyncFlags<4, 4, 4>();
-        if constexpr (qFormat == Format::TND && kvcacheType == CacheMode::pagedCache &&
-                      maskCategory != SLIDING_WINDOW_MASK) {
+        // Same contract as the FP16/BF16 kernel: combine is layout- and
+        // KV-storage-agnostic, TND keeps packed cu-Q addressing while
+        // BSND/BNSD use fixed per-batch strides. SWA stays off the FD path.
+        constexpr bool packedQ = qFormat == Format::TND;
+        if constexpr (maskCategory != SLIDING_WINDOW_MASK) {
             if (flashDecodeFlag_ != 0U) {
                 // Every producer joins before combine reuses the main kernel's UB.
                 AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::SyncAll<false>();
 #ifdef __DAV_VEC__
-                FlashDecodeCombine950<ElementO, LseMode, 1> combine(resource);
+                FlashDecodeCombine950<ElementO, LseMode, 1, !packedQ> combine(resource);
                 combine(params);
 #endif
             }

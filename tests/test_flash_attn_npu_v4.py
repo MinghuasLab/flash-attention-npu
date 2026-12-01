@@ -475,6 +475,23 @@ test_cases = [
     (torch.float16, 1, 16, 2, 64, 4096, 512, 1, 128, True, "TND", True, -1, -1, 2, 0.0, False),
     (torch.bfloat16, 1, 32, 8, 1, 2048, 512, 1, 128, True, "TND", True, -1, -1, 1, 0.0, False),
     (torch.float16, 2, 6, 6, 32, 1024, 512, 1, 128, False, "TND", True, -1, -1, 1, 0.0, False),
+    # ================ FlashDecode beyond paged+TND ================
+    # Dense KV: the split is a pure KV-axis split, so BSND/TND storage and the
+    # Q mask no longer gate it.
+    (torch.float16, 2, 8, 2, 16, 4096, 128, 0, 128, True, "BSND", False, -1, -1, 2, 0.0, False),
+    (torch.bfloat16, 2, 8, 2, 16, 4096, 128, 0, 128, False, "BSND", False, -1, -1, 4, 0.0, False),
+    (torch.float16, 1, 8, 1, 1, 8192, 128, 0, 128, True, "BSND", False, -1, -1, 4, 0.0, False),
+    (torch.bfloat16, 3, 16, 4, 8, 2048, 64, 0, 128, True, "BSND", False, -1, -1, 2, 0.0, False),
+    (torch.float16, 2, 8, 2, 16, 4096, 128, 0, 128, True, "TND", True, -1, -1, 2, 0.0, False),
+    (torch.bfloat16, 2, 8, 2, 16, 4096, 128, 0, 128, False, "TND", True, -1, -1, 4, 0.0, False),
+    # Paged KV with a non-TND (BSND) Q layout, explicit and automatic splits.
+    (torch.float16, 4, 16, 4, 16, 2048, 128, 1, 128, True, "BSND", False, -1, -1, 2, 0.0, False),
+    (torch.bfloat16, 4, 16, 4, 16, 2048, 128, 1, 128, False, "BSND", False, -1, -1, 4, 0.0, False),
+    (torch.float16, 2, 8, 2, 1, 4096, 128, 1, 128, True, "BSND", False, -1, -1, 4, 0.0, False),
+    (torch.bfloat16, 2, 8, 2, 16, 4096, 128, 1, 128, False, "TND", False, -1, -1, 4, 0.0, False),
+    # D=512 partial buffer plan under FlashDecode.
+    (torch.float16, 2, 8, 2, 16, 2048, 512, 0, 128, True, "BSND", False, -1, -1, 2, 0.0, False),
+    (torch.bfloat16, 1, 8, 2, 16, 4096, 512, 1, 128, True, "TND", True, -1, -1, 2, 0.0, False),
 ]
 
 
@@ -506,11 +523,12 @@ def test_fa_kvcache_ops(
     disable_scheduler_metadata=False,
 ):
 
-    # num_splits>1 (active KV split) is currently only wired for paged KV + varlen-q (TND).
+    # num_splits>1 (FlashDecode) is supported for any KV storage (paged/dense)
+    # and any Q layout; the host tiler decides whether the shape is eligible.
     name = torch_npu.npu.get_device_name() if torch_npu.npu.device_count() > 0 else ""
     is_950 = "Ascend950" in name
-    if num_splits > 1 and not (cache_mode == 1 and layout == "TND"):
-        pytest.skip("num_splits>1 requires paged KV cache and TND (varlen-q) layout")
+    if num_splits > 1 and q_seqlen > 16:
+        pytest.skip("FlashDecode requires a single 16-row Q tile per base task")
     if not (1 <= head_size <= 256) and head_size != 512:
         pytest.skip("head_size must be in [1, 256] or exactly 512")
 

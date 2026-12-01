@@ -493,6 +493,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
 
     uint32_t maxQSeqlen = 0;
     uint32_t maxKvSeqlen = 0;
+    uint32_t minQSeqlen = 0xFFFFFFFFU;
     uint32_t totalTaskNum = 0;
     uint32_t firstBatchTaskNum = 0;
     const uint32_t groupSize = metadataArgs->numHeadsK == 0 ? 1 : metadataArgs->numHeads / metadataArgs->numHeadsK;
@@ -525,6 +526,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
                                       ? static_cast<uint32_t>(seqlensK[batchIndex + 1] - seqlensK[batchIndex])
                                       : static_cast<uint32_t>(seqlensK[batchIndex]);
         maxQSeqlen = maxQSeqlen > qSeqlen ? maxQSeqlen : qSeqlen;
+        minQSeqlen = minQSeqlen < qSeqlen ? minQSeqlen : qSeqlen;
         maxKvSeqlen = maxKvSeqlen > kvSeqlen ? maxKvSeqlen : kvSeqlen;
         const auto taskShape = fa950_task::MakeShape(qSeqlen, groupSize, metadataArgs->numHeadsK,
                                                     tilingData->qBaseTile, budget);
@@ -550,16 +552,10 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
 
     const uint32_t groupSizeForFlashDecode =
         metadataArgs->numHeadsK == 0 ? 1 : metadataArgs->numHeads / metadataArgs->numHeadsK;
-    const bool pagedFdCandidate =
-        metadataArgs->isVarlen != 0 && metadataArgs->numSplits != 1 && metadataArgs->maskType != 2;
-    // KV lengths can arrive as prefixes regardless of storage. The forward
-    // host checks for dense BSND before using this schedule.
-    const bool denseFdCandidate = metadataArgs->isVarlen == 0 && metadataArgs->numSplits == 0 &&
-                                  metadataArgs->maskType == 0 && maxQSeqlen > 0 &&
-                                  fa950_plan::IsD512(metadataArgs->embeddingSize, metadataArgs->embeddingSizeV);
-    const bool isFlashDecodeCandidate = (pagedFdCandidate || denseFdCandidate) && maxQSeqlen <= 16 &&
-                                        maxQSeqlen * groupSizeForFlashDecode <= 128 && maxKvSeqlen >= 1024;
-    if (isFlashDecodeCandidate) {
+    const bool fdShapeSupported = metadataArgs->numSplits != 1 && metadataArgs->maskType != 2U &&
+                                  minQSeqlen > 0U && maxQSeqlen <= 16 &&
+                                  maxQSeqlen * groupSizeForFlashDecode <= 128 && maxKvSeqlen >= 1024;
+    if (fdShapeSupported) {
         // FlashDecode only accepts Q lengths that fit in one tile.
         FillFlashDecodeTiling(tilingData, metadataArgs, cuSeqlensQ, seqlensQ, seqlensK);
     }

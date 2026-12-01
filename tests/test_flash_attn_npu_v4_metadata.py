@@ -1759,3 +1759,59 @@ def test_950_flashdecode_with_empty_batches_matches_active_sequence():
     )
     torch.testing.assert_close(actual_o, expected_o, rtol=1e-2, atol=1e-3)
     torch.testing.assert_close(actual_lse, expected_lse, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif("Ascend950" not in _device_name, reason="Ascend950-only metadata FlashDecode")
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("num_splits", [0, 2, 4])
+@pytest.mark.parametrize(
+    "q_len, kv_len, heads, kv_heads, head_size",
+    [
+        (16, 4096, 8, 2, 128),
+        (1, 8192, 8, 1, 128),
+        (8, 2048, 16, 4, 64),
+        (16, 2048, 8, 2, 512),
+    ],
+)
+def test_950_flashdecode_metadata_is_storage_agnostic(
+    q_len, kv_len, heads, kv_heads, head_size, num_splits, causal
+):
+    """The FD plan only depends on used lengths, heads and num_splits.
+
+    Paged vs dense KV and BSND/TND Q storage are forward-side choices, so the
+    standalone metadata must select FlashDecode for both.
+    """
+    metadata = get_scheduler_metadata(
+        max_seqlen_q=q_len,
+        max_seqlen_k=kv_len,
+        nheads=heads,
+        nheads_kv=kv_heads,
+        headdim=head_size,
+        num_splits=num_splits,
+        causal=causal,
+        seqused_k=_int32_npu([kv_len] * 2),
+    )
+    _assert_950_flashdecode_metadata(metadata)
+
+
+@pytest.mark.skipif("Ascend950" not in _device_name, reason="Ascend950-only metadata FlashDecode")
+def test_950_flashdecode_metadata_rejects_ineligible_shapes():
+    common = dict(nheads=8, nheads_kv=2, headdim=128, seqused_k=_int32_npu([4096]))
+
+    def fd_flag(**kwargs):
+        args = dict(max_seqlen_q=16, max_seqlen_k=4096, num_splits=0, **common)
+        args.update(kwargs)
+        return get_scheduler_metadata(**args).cpu().view(torch.int32)[591].item()
+
+    assert fd_flag() == 1
+    # An explicit num_splits == 1 is a hard veto.
+    assert fd_flag(num_splits=1) == 0
+    # So is a sliding window (the combine pass cannot rebuild the mask).
+    assert fd_flag(window_size_left=64, window_size_right=-1) == 0
+    # More than one 16-row Q tile per base task does not fit the partial plan.
+    assert fd_flag(max_seqlen_q=64) == 0
+    # Grouped Q rows must stay within the 128-row partial capacity.
+    assert fd_flag(nheads=32, nheads_kv=2) == 0
+    # Too few KV tiles are not worth splitting (used lengths decide, not the
+    # declared max_seqlen_k).
+    assert fd_flag(max_seqlen_k=512, seqused_k=_int32_npu([512])) == 0
