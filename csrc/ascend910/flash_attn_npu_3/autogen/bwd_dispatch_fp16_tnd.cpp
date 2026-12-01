@@ -1,9 +1,6 @@
 // Copyright (c) 2026, Minghua Shen.
-// v3 backward FAGGeneral dispatch, TND variant. One explicit instantiation per
-// translation unit so the kernel templates compile in parallel across
-// cores; head_dim is a runtime axis (switch/tiling inside the impl), not a
-// template parameter, so it is not a generation axis.
+// v3 backward FAGGeneral dispatch for TND with softcap=false.
 
 #include "../bwd_dispatch_common.hpp"
 
-template void bwd_dispatch_run<half, TND>(const BwdLaunchArgs &);  // TND
+template void bwd_dispatch_run<half, TND, false>(const BwdLaunchArgs &);
