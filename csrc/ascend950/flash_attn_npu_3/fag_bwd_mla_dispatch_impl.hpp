@@ -16,9 +16,9 @@ void LaunchMlaLayout(const LaunchArgs& a)
     WithBool(a.isCausal, [&](auto masked) {
         WithBool(a.isSoftcap, [&](auto softcap) {
             FlashAttentionV3BwdMla950<DType, L, decltype(masked)::value, decltype(softcap)::value>
-                <<<a.launchBlockDim, nullptr, a.aclStream>>>(a.dout, a.q, a.k, a.v, a.out, a.mask, a.softmaxLse, a.cuSeqQ,
-                                                            a.cuSeqKv, a.seqUsedQ, a.seqUsedKv, a.dq, a.dk, a.dv,
-                                                            a.workspace, a.tiling);
+                <<<a.launchBlockDim, nullptr, a.aclStream>>>(a.dout, a.q, a.k, a.v, a.out, a.mask, a.softmaxLse,
+                                                             a.cuSeqQ, a.cuSeqKv, a.seqUsedQ, a.seqUsedKv, a.dq, a.dk,
+                                                             a.dv, a.workspace, a.tiling);
         });
     });
 }

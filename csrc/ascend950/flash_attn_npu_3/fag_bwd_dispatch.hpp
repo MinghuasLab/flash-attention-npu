@@ -23,6 +23,22 @@ void LaunchPlanned(const LaunchArgs& args, bool causalPlan);
 template <typename DType>
 void LaunchMla(const LaunchArgs& args);
 
+template <typename DType>
+void LaunchForLayout(const LaunchArgs& args, bool isMla, bool deterministic, bool singleVec)
+{
+    if (isMla) {
+        return LaunchMla<DType>(args);
+    }
+    switch (static_cast<Layout>(args.layoutCode)) {
+    case Layout::TND:
+        return LaunchGeneric<DType, Layout::TND>(args, deterministic, singleVec);
+    case Layout::BNSD:
+        return LaunchGeneric<DType, Layout::BNSD>(args, deterministic, singleVec);
+    case Layout::BSND:
+        return LaunchGeneric<DType, Layout::BSND>(args, deterministic, singleVec);
+    }
+}
+
 namespace detail {
 template <typename Launch>
 inline void WithBool(bool flag, Launch launch)

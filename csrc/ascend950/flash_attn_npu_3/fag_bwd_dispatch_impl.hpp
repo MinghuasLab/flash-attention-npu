@@ -13,8 +13,8 @@ void LaunchGenericKernel(const LaunchArgs& a)
 {
     FlashAttentionV3Bwd950<DType, L, Masked, Deterministic, Softcap, SingleVec, Planned>
         <<<a.launchBlockDim, nullptr, a.aclStream>>>(a.dout, a.q, a.k, a.v, a.out, a.mask, a.softmaxLse, a.cuSeqQ,
-                                                    a.cuSeqKv, a.seqUsedQ, a.seqUsedKv, a.dq, a.dk, a.dv, a.workspace,
-                                                    a.tiling);
+                                                     a.cuSeqKv, a.seqUsedQ, a.seqUsedKv, a.dq, a.dk, a.dv, a.workspace,
+                                                     a.tiling);
 }
 
 } // namespace detail

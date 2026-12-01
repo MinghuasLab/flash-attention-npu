@@ -5,9 +5,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
 
-# Split FA3 Ascend 950 kernel template instantiations across compiler jobs.
-# Forward and generic backward use one source per dtype and layout. Planned
-# backward launches use TND, and MLA backward uses one source per dtype.
+# Split Ascend 950 kernel template instantiations across compiler jobs.
+# FA3 and FA4 share the generic and MLA backward sources. FA3 also compiles
+# the planned backward launches in the TND sources.
 
 # dtype key -> C++ type token
 DTYPE_MAP = {
@@ -23,9 +23,7 @@ LAYOUTS = [
     ("bnsd", "BNSD", "Format::BNSD"),
 ]
 
-PRELUDE = (
-    "// Copyright (c) 2026, Minghua Shen.\n"
-)
+PRELUDE = "// Copyright (c) 2026, Minghua Shen.\n"
 
 
 @dataclass
@@ -67,7 +65,9 @@ def bwd_kernel(dtype_key: str, layout: tuple) -> Kernel:
     )
     if display == "TND":
         content += (
+            "#ifndef FLASH_ATTN_FA4_950\n"
             f"template void fag_bwd::LaunchPlanned<{ctype}>(const fag_bwd::LaunchArgs&, bool);\n"
+            "#endif\n"
         )
     return Kernel(dtype_key, layout_key, f"bwd_dispatch_{dtype_key}_{layout_key}.cpp", content)
 

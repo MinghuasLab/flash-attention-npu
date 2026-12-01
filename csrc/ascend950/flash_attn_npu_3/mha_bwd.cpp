@@ -217,18 +217,7 @@ void LaunchFagBackward(const fag_bwd::LaunchArgs& a, uint32_t columnPlanKind, bo
         TORCH_CHECK(!deterministic, "Ascend950 v3 bwd: d512Partial requires non-deterministic path");
         return launch_fag_d512_partial(a);
     }
-    if (isMla) {
-        return fag_bwd::LaunchMla<DType>(a);
-    }
-    using fag_bwd::Layout;
-    switch (static_cast<Layout>(a.layoutCode)) {
-    case Layout::TND:
-        return fag_bwd::LaunchGeneric<DType, Layout::TND>(a, deterministic, singleVec);
-    case Layout::BNSD:
-        return fag_bwd::LaunchGeneric<DType, Layout::BNSD>(a, deterministic, singleVec);
-    case Layout::BSND:
-        return fag_bwd::LaunchGeneric<DType, Layout::BSND>(a, deterministic, singleVec);
-    }
+    fag_bwd::LaunchForLayout<DType>(a, isMla, deterministic, singleVec);
 }
 } // namespace
 
