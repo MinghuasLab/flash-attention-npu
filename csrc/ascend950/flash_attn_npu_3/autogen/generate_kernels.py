@@ -5,13 +5,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
 
-# Splits the v3 (950) forward FAInfer dispatch into eight per-(dtype, layout)
-# translation units so the FAInfer / FAInferDn kernel templates compile in
-# parallel. head_dim is a runtime tiling axis (not a template parameter), so it
-# is not a generation axis. Each generated .cpp holds exactly ONE explicit
-# instantiation of launch_fwd_impl<DType, kLayout>; the generic dispatch body
-# (which selects the per-(dtype, layout) case set with if constexpr) lives in
-# the shared fwd_dispatch_impl.hpp header (one directory up).
+# Split FA3 Ascend 950 kernel template instantiations across compiler jobs.
+# Forward and generic backward use one source per dtype and layout. Planned
+# backward launches use TND, and MLA backward uses one source per dtype.
 
 # dtype key -> C++ type token
 DTYPE_MAP = {
@@ -60,8 +56,39 @@ def fwd_kernel(dtype_key: str, layout: tuple) -> Kernel:
     )
 
 
+def bwd_kernel(dtype_key: str, layout: tuple) -> Kernel:
+    ctype = DTYPE_MAP[dtype_key]
+    layout_key, display, _ = layout
+    content = (
+        PRELUDE + f"// v3 (950) backward dispatch, {dtype_key} x {display} variant.\n\n"
+        '#include "../fag_bwd_dispatch_impl.hpp"\n\n'
+        f"template void fag_bwd::LaunchGeneric<{ctype}, fag_bwd::Layout::{display}>(\n"
+        "    const fag_bwd::LaunchArgs&, bool, bool);\n"
+    )
+    if display == "TND":
+        content += (
+            f"template void fag_bwd::LaunchPlanned<{ctype}>(const fag_bwd::LaunchArgs&, bool);\n"
+        )
+    return Kernel(dtype_key, layout_key, f"bwd_dispatch_{dtype_key}_{layout_key}.cpp", content)
+
+
+def bwd_mla_kernel(dtype_key: str) -> Kernel:
+    ctype = DTYPE_MAP[dtype_key]
+    content = (
+        PRELUDE + f"// v3 (950) MLA backward dispatch, {dtype_key} variant.\n\n"
+        '#include "../fag_bwd_mla_dispatch_impl.hpp"\n\n'
+        f"template void fag_bwd::LaunchMla<{ctype}>(const fag_bwd::LaunchArgs&);\n"
+    )
+    return Kernel(dtype_key, "mla", f"bwd_dispatch_{dtype_key}_mla.cpp", content)
+
+
 def get_all_kernels() -> List[Kernel]:
-    return [fwd_kernel(dtype, layout) for dtype in DTYPE_MAP for layout in LAYOUTS]
+    bwd_dtypes = ("fp16", "bf16")
+    return (
+        [fwd_kernel(dtype, layout) for dtype in DTYPE_MAP for layout in LAYOUTS]
+        + [bwd_kernel(dtype, layout) for dtype in bwd_dtypes for layout in LAYOUTS]
+        + [bwd_mla_kernel(dtype) for dtype in bwd_dtypes]
+    )
 
 
 def main(output_dir: Optional[str]) -> None:
@@ -75,8 +102,7 @@ def main(output_dir: Optional[str]) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         prog="generate_kernels",
-        description="Generate the v3 (950) forward dispatch template instantiations "
-        "(per dtype x layout; head_dim is a runtime axis and is not generated).",
+        description="Generate v3 (950) forward and backward dispatch template instantiations.",
     )
     parser.add_argument(
         "-o",
