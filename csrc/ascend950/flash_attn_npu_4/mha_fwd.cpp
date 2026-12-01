@@ -301,8 +301,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
     if (empty_query) {
         auto empty_lse = at::empty(return_lse ? std::vector<int64_t>{num_heads, 0} : std::vector<int64_t>{0},
                                    q.options().dtype(at::kFloat));
-        auto empty_accum = at::empty({0}, q.options().dtype(at::kFloat));
-        return {out, empty_lse, empty_accum, empty_accum};
+        return {out, empty_lse};
     }
 
     // Host tiling needs sequence lengths on CPU. Precomputed metadata keeps
@@ -574,7 +573,5 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
     };
     at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_infer", launch_fa_infer);
 
-    at::Tensor empty_accum = at::empty({0}, at::device(at::kPrivateUse1).dtype(at::kFloat));
-    at::Tensor empty_softmax_lse_accum = at::empty({0}, at::device(at::kPrivateUse1).dtype(at::kFloat));
-    return {out, softmaxlse, empty_accum, empty_softmax_lse_accum};
+    return {out, softmaxlse};
 }

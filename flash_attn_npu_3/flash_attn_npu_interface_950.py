@@ -195,7 +195,7 @@ def _flash_attn_forward_impl(
     sm_margin: int,
     return_softmax_lse: bool,
     layout: int,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> Tuple[torch.Tensor, torch.Tensor]:
     if cu_seqlens_q is not None:
         _validate_varlen_query(q, cu_seqlens_q, max_seqlen_q=max_seqlen_q)
     q, k, v = _prepare_forward_qkv(
@@ -215,7 +215,7 @@ def _flash_attn_forward_impl(
     rotary_cos, rotary_sin = (_maybe_contiguous(x) for x in (rotary_cos, rotary_sin))
     seqlens_rotary = _maybe_contiguous(seqlens_rotary)
 
-    out_t, softmax_lse, out_accum, softmax_lse_accum = flash_attn_npu_3_950.fwd(
+    out_t, softmax_lse = flash_attn_npu_3_950.fwd(
         q,
         k,
         v,
@@ -254,12 +254,7 @@ def _flash_attn_forward_impl(
         layout,
     )
 
-    if out_accum is None:
-        out_accum = torch.tensor([], device=out_t.device)
-    if softmax_lse_accum is None:
-        softmax_lse_accum = torch.tensor([], device=out_t.device)
-
-    return out_t, softmax_lse, out_accum, softmax_lse_accum
+    return out_t, softmax_lse
 
 
 _flash_attn_forward = _torch_custom_op_wrapper(
@@ -357,9 +352,7 @@ def _flash_attn_forward_fake(
             else torch.empty((0,), dtype=torch.float32, device=q.device)
         )
 
-    out_accum = torch.tensor([], device=q.device)
-    softmax_lse_accum = torch.tensor([], device=q.device)
-    return out, softmax_lse, out_accum, softmax_lse_accum
+    return out, softmax_lse
 
 
 @_torch_custom_op_wrapper(
@@ -982,7 +975,7 @@ class FlashAttnFunc(torch.autograd.Function):
                 num_splits=num_splits,
             )
 
-        out, softmax_lse, _, _ = _training_forward(
+        out, softmax_lse = _training_forward(
             q,
             k,
             v,
@@ -1115,7 +1108,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 cu_seqlens_q if seqused_q is None else None,
             )
 
-        out, softmax_lse, _, _ = _training_forward(
+        out, softmax_lse = _training_forward(
             q,
             k,
             v,
@@ -1521,7 +1514,7 @@ def flash_attn_with_kvcache(
         )
     ):
         forward = _flash_attn_forward_impl
-    out, softmax_lse, *rest = forward(
+    out, softmax_lse = forward(
         q,
         k_cache,
         v_cache,
@@ -1559,7 +1552,7 @@ def flash_attn_with_kvcache(
         return_softmax_lse=return_softmax_lse,
         layout=layout,
     )
-    return (out, softmax_lse, *rest) if return_softmax_lse else out
+    return (out, softmax_lse) if return_softmax_lse else out
 
 
 @_torch_custom_op_wrapper(

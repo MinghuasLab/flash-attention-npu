@@ -299,7 +299,7 @@ def _flash_attn_forward(
     pack_gqa: Optional[bool] = None,
     sm_margin: int = 0,
     layout: int = _LAYOUT_BSND,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> Tuple[torch.Tensor, torch.Tensor]:
     is_varlen_q = cu_seqlens_q is not None
     if is_varlen_q:
         _validate_varlen_query(q, cu_seqlens_q, max_seqlen_q=max_seqlen_q)
@@ -326,7 +326,7 @@ def _flash_attn_forward(
     ]
     rotary_cos, rotary_sin = [maybe_contiguous(x) for x in (rotary_cos, rotary_sin)]
     seqlens_rotary = maybe_contiguous(seqlens_rotary)
-    out, softmax_lse, out_accum, softmax_lse_accum = flash_attn_npu_3.fwd(
+    out, softmax_lse = flash_attn_npu_3.fwd(
         q,
         k,
         v,
@@ -364,13 +364,7 @@ def _flash_attn_forward(
         layout,
     )
 
-    if out_accum is None:
-        out_accum = torch.tensor([], device=out.device)
-
-    if softmax_lse_accum is None:
-        softmax_lse_accum = torch.tensor([], device=out.device)
-
-    return out, softmax_lse, out_accum, softmax_lse_accum
+    return out, softmax_lse
 
 
 @_torch_register_fake_wrapper("flash_attn_npu_3::_flash_attn_forward")
@@ -410,11 +404,14 @@ def _flash_attn_forward_fake(
     pack_gqa: Optional[bool] = None,
     sm_margin: int = 0,
     layout: int = _LAYOUT_BSND,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Symbolic fake implementation of flash attention forward.
     Returns tensors with the correct shapes and dtypes without actual computation.
     """
+
+    if num_splits < 0:
+        raise ValueError("num_splits must be non-negative")
 
     # Determine if we're in varlen mode
     is_varlen_q = cu_seqlens_q is not None
@@ -482,37 +479,7 @@ def _flash_attn_forward_fake(
             (batch_size, num_heads, seqlen_q), dtype=torch.float32, device=q.device
         )
 
-    # TODO(guilhermeleobas): Implement "get_num_splits"
-    # There's an heuristic to compute num_splits when "num_splits <= 0"
-    # assert that num_splits is > 0 for now
-    if num_splits <= 0:
-        raise ValueError(
-            f"tracing (torch.compile/torch.export) with num_splits <= 0 not supported. Got {num_splits=}"
-        )
-
-    if num_splits > 1:
-        if is_varlen_q:
-            out_accum = torch.empty(
-                (num_splits, num_heads, total_q, head_size_v), dtype=torch.float32, device=q.device
-            )
-            softmax_lse_accum = torch.empty(
-                (num_splits, num_heads, total_q), dtype=torch.float32, device=q.device
-            )
-        else:
-            out_accum = torch.empty(
-                (num_splits, batch_size, num_heads, seqlen_q, head_size_v),
-                dtype=torch.float32,
-                device=q.device,
-            )
-            softmax_lse_accum = torch.empty(
-                (num_splits, batch_size, num_heads, seqlen_q), dtype=torch.float32, device=q.device
-            )
-    else:
-        # Tensors are not set when num_splits < 1
-        out_accum = torch.tensor([], device=out.device)
-        softmax_lse_accum = torch.tensor([], device=out.device)
-
-    return out, softmax_lse, out_accum, softmax_lse_accum
+    return out, softmax_lse
 
 
 @_torch_custom_op_wrapper(
@@ -767,7 +734,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
             num_heads_k = (qkv.shape[2] - num_heads_q) // 2
             assert num_heads_k * 2 + num_heads_q == qkv.shape[2]
             q, k, v = qkv.split([num_heads_q, num_heads_k, num_heads_k], dim=-2)
-        out, softmax_lse, *rest = _flash_attn_forward(
+        out, softmax_lse = _flash_attn_forward(
             q,
             k,
             v,
@@ -910,7 +877,7 @@ class FlashAttnFunc(torch.autograd.Function):
             sm_margin=sm_margin,
         )
         # out, q, k, v, out_padded, softmax_lse = _flash_attn_forward(
-        out, softmax_lse, *rest = _flash_attn_forward(
+        out, softmax_lse = _flash_attn_forward(
             q,
             k,
             v,
@@ -1090,7 +1057,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             sm_margin=sm_margin,
         )
         # out, q, k, v, out_padded, softmax_lse = _flash_attn_varlen_forward(
-        out, softmax_lse, *rest = _flash_attn_forward(
+        out, softmax_lse = _flash_attn_forward(
             q,
             k,
             v,
@@ -1641,7 +1608,7 @@ def flash_attn_with_kvcache(
                         f"({bsnd_seqlen_k}) is too small to cover the actual KV length "
                         f"({max_seqlen_k_bound})"
                     )
-    out, softmax_lse, *rest = _flash_attn_forward(
+    out, softmax_lse = _flash_attn_forward(
         q,
         k_cache,
         v_cache,
@@ -1678,7 +1645,7 @@ def flash_attn_with_kvcache(
         sm_margin=sm_margin,
         layout=layout,
     )
-    return (out, softmax_lse, *rest) if return_softmax_lse else out
+    return (out, softmax_lse) if return_softmax_lse else out
 
 
 # Real metadata contract (sizeof(FAInferTilingData)):
