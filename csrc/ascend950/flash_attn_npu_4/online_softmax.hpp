@@ -1594,7 +1594,7 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
         Duplicate(max1Vreg, MIN_VALUE);
         Duplicate(max2Vreg, MIN_VALUE);
         Duplicate(max3Vreg, MIN_VALUE);
-        for (int32_t i = 0; i < int32_t(m / 4); i++) {
+        for (uint16_t i = 0; i < m / 4; i++) {
             LoadAlign(src0Vreg, srcUb0 + i * S2BaseSize * 4);
             LoadAlign(src1Vreg, srcUb1 + i * S2BaseSize * 4);
             LoadAlign(src2Vreg, srcUb2 + i * S2BaseSize * 4);
@@ -1607,7 +1607,7 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
         Max(max0Vreg, max0Vreg, max2Vreg, pregTailN);
         Max(max1Vreg, max1Vreg, max3Vreg, pregTailN);
         Max(max0Vreg, max0Vreg, max1Vreg, pregTailN);
-        for (int32_t i = 0; i < int32_t(m % 4); i++) {
+        for (uint16_t i = 0; i < m % 4; i++) {
             LoadAlign(src4Vreg, srcUb4 + i * S2BaseSize);
             Max(max0Vreg, max0Vreg, src4Vreg, pregTailN);
         }
@@ -1640,7 +1640,7 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
         Duplicate<float, AscendC::MicroAPI::MaskMergeMode::ZEROING, float>(sum2Vreg, 0, pregFull);
         Duplicate<float, AscendC::MicroAPI::MaskMergeMode::ZEROING, float>(sum3Vreg, 0, pregFull);
 
-        for (int32_t i = 0; i < mFirstTile; i++) {
+        for (uint16_t i = 0; i < mFirstTile; i++) {
             LoadAlign(src0Fp32Vreg, srcUb + i * S2BaseSize);
             LoadAlign(src1Fp32Vreg, srcUb + mRound * S2BaseSize / 4 + i * S2BaseSize);
             LoadAlign(src2Fp32Vreg, srcUb + mRound * S2BaseSize / 2 + i * S2BaseSize);
@@ -1720,7 +1720,7 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
             }
         }
         if constexpr (mTileNum < MAligendTileNum::Four) {
-            for (int32_t i = mFirstTile; i < int32_t(mRound / 4); i++) {
+            for (uint16_t i = mFirstTile; i < mRound / 4; i++) {
                 LoadAlign(src0Fp32Vreg, srcUb + i * S2BaseSize);
                 LoadAlign(src1Fp32Vreg, srcUb + mRound * S2BaseSize / 4 + i * S2BaseSize);
                 LoadAlign(src2Fp32Vreg, srcUb + mRound * S2BaseSize / 2 + i * S2BaseSize);
