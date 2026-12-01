@@ -29,6 +29,7 @@
 #include "catlass/gemm_coord.hpp"
 #include "catlass/gemm/tile/tile_copy.hpp"
 #include "catlass/gemm/tile/tile_mmad.hpp"
+#include "fwd_resource_plan.h"
 #include "fused_copy.hpp"
 
 ////////////////////////////////////////////////////////////////////
@@ -157,7 +158,8 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
     static constexpr uint32_t C0_ELEMS = 32 / sizeof(ElementA);
 
     template <class Resource>
-    __aicore__ inline BlockMmadTla(Resource& resource, uint32_t l1BufAddrStart, BlockMmadPVTileHelper& pvL1TileHelper)
+    __aicore__ inline BlockMmadTla(Resource& resource, BlockMmadPVTileHelper& pvL1TileHelper,
+                                   const fa950_plan::L1Plan& l1Plan)
     {
         l1ATileM = pvL1TileHelper.pvL1TileM;
         l1BTileN = pvL1TileHelper.pvL1TileN;
@@ -166,13 +168,10 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         l1ABufNum = pvL1TileHelper.pL1BufNum;
         l1BBufNum = pvL1TileHelper.vL1BufNum;
         for (uint32_t i = 0; i < l1ABufNum; i++) {
-            l1ATensor[i] = resource.l1Buf.template GetBufferByByte<ElementA>(l1BufAddrStart + l1ATileM * l1ATileK *
-                                                                                                  sizeof(ElementA) * i);
+            l1ATensor[i] = resource.l1Buf.template GetBufferByByte<ElementA>(l1Plan.off[2][i]);
         }
         for (uint32_t i = 0; i < l1BBufNum; i++) {
-            l1BTensor[i] = resource.l1Buf.template GetBufferByByte<ElementB>(
-                l1BufAddrStart + l1ATileM * l1ATileK * sizeof(ElementA) * l1ABufNum +
-                l1BTileK * l1BTileN * sizeof(ElementB) * i);
+            l1BTensor[i] = resource.l1Buf.template GetBufferByByte<ElementB>(l1Plan.off[3][i]);
         }
         for (uint32_t i = 0; i < L0_STAGES; i++) {
             l0ATensor[i] = resource.l0ABuf.template GetBufferByByte<ElementA>(L0A_PINGPONG_BUF_SIZE * i);

@@ -189,11 +189,12 @@ class FAIKernel950 {
         AscendC::LocalTensor<ElementP> l1PTensor[MAX_CROSS_CORE_BUF_STAGES];
         AscendC::LocalTensor<ElementS> ubSTensor[UB_S_BUF_STAGES];
         AscendC::LocalTensor<ElementOTmp> ubOTmpTensor[UB_OTMP_BUF_STAGES];
-        auto pvL1AddrStart_ = qkL1TileM_ * qkL1TileKLeft_ * qL1BufNum_ * sizeof(ElementQ) +
-                              qkL1TileKRight_ * qkL1TileN_ * kL1BufNum_ * sizeof(ElementK);
+        const auto l1Plan = fa950_plan::MakeL1Plan(
+            qkL1TileM_ * qkL1TileKLeft_ * sizeof(ElementQ), qL1BufNum_, qkL1TileKRight_ * qkL1TileN_ * sizeof(ElementK),
+            kL1BufNum_, pvL1TileM_ * pvL1TileKLeft_ * sizeof(ElementP), pL1BufNum_,
+            pvL1TileN_ * pvL1TileKRight_ * sizeof(ElementV), vL1BufNum_, ArchTag::L1_SIZE);
         for (uint32_t i = 0; i < pL1BufNum_; i++) {
-            l1PTensor[i] = resource.l1Buf.template GetBufferByByte<ElementP>(
-                pvL1AddrStart_ + pvL1TileM_ * pvL1TileKLeft_ * sizeof(ElementP) * i);
+            l1PTensor[i] = resource.l1Buf.template GetBufferByByte<ElementP>(l1Plan.off[2][i]);
         }
         CalcUBufTileInfo();
         for (uint32_t i = 0; i < UB_S_BUF_STAGES; ++i) {
@@ -212,8 +213,8 @@ class FAIKernel950 {
         InitSyncFlags<4, 4, 4>();
 #ifdef __DAV_CUBE__
         coreIdx = AscendC::GetBlockIdx();
-        BlockMmadQK blockMmadQK(resource, qkL1TileHelper);
-        BlockMmadPV blockMmadPV(resource, pvL1AddrStart_, pvL1TileHelper);
+        BlockMmadQK blockMmadQK(resource, qkL1TileHelper, l1Plan);
+        BlockMmadPV blockMmadPV(resource, pvL1TileHelper, l1Plan);
 #endif
 
 #ifdef __DAV_VEC__

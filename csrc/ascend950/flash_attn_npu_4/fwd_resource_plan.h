@@ -157,6 +157,41 @@ FA950_PLAN_INLINE constexpr uint32_t QueryTileForTasks(uint32_t d, uint32_t dv, 
     return dv > 128U && fullQ128Tasks < uint64_t(cores) * 4U ? 64U : QueryTile(d, dv, maxQ);
 }
 
+// L1 以 256 KB 为粒度分成两个 bank：同一 bank 上并发读(MTE1 -> L0) + 写(MTE2 -> L1) 会产生 bank 冲突，
+// 因此 double buffer 的 ping/pong 默认交替分居两个 bank。
+constexpr uint32_t L1_BANK_BYTES = 256U * 1024U;
+constexpr uint32_t L1_MAX_COPIES = 4U; // q/k/v 最多 2 份 copy，p 最多 3 份
+
+// off[t][i]：第 t 个 L1 buffer（依次为 q/k/p/v）第 i 份 copy 的字节偏移。
+struct L1Plan {
+    uint32_t off[4][L1_MAX_COPIES];
+    uint32_t end;
+};
+
+// 偶序号 copy 排进 bank0、奇序号 copy 排进 bank1；容量放不下时才退化为连续排布。
+FA950_PLAN_INLINE L1Plan MakeL1Plan(uint32_t qSlot, uint32_t qN, uint32_t kSlot, uint32_t kN, uint32_t pSlot,
+                                    uint32_t pN, uint32_t vSlot, uint32_t vN, uint32_t l1Bytes)
+{
+    const uint32_t slot[4] = {qSlot, kSlot, pSlot, vSlot};
+    const uint32_t num[4] = {qN, kN, pN, vN};
+    L1Plan plan{};
+    for (uint32_t bank = L1_BANK_BYTES;; bank = 0U) {
+        uint32_t cur[2] = {0U, bank};
+        for (uint32_t t = 0; t < 4U; ++t) {
+            for (uint32_t i = 0; i < num[t] && i < L1_MAX_COPIES; ++i) {
+                const uint32_t lane = (bank != 0U && (i & 1U) != 0U) ? 1U : 0U;
+                plan.off[t][i] = cur[lane];
+                cur[lane] += slot[t];
+            }
+        }
+        plan.end = cur[0] > cur[1] ? cur[0] : cur[1];
+        // bank0 不超 256 KB 且总占用不超 L1 才算成功；否则以 bank=0 的连续排布重排一次。
+        if (bank == 0U || (cur[0] <= bank && plan.end <= l1Bytes)) {
+            return plan;
+        }
+    }
+}
+
 static_assert(MakeUbPlanD512().s == 0U && MakeUbPlanD512().p == 65536U && MakeUbPlanD512().lo == 82176U &&
                   MakeUbPlanD512().go == 114944U && MakeUbPlanD512().lm == 246016U && MakeUbPlanD512().dm == 246528U &&
                   MakeUbPlanD512().gl == 247552U && MakeUbPlanD512().lse == 247808U &&

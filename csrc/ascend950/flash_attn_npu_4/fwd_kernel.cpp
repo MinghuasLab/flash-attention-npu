@@ -245,16 +245,19 @@ class FAIKernel950 {
         AscendC::LocalTensor<ElementP> l1PTensor[MAX_CROSS_CORE_BUF_STAGES];
         AscendC::LocalTensor<ElementS> ubSTensor[UB_S_BUF_STAGES];
         AscendC::LocalTensor<ElementOTmp> ubOTmpTensor[UB_S_OTMP_BUF_STAGES];
-        const uint32_t qBytes = qkL1TileM_ * qkL1TileKLeft_ * sizeof(ElementQ);
-        const uint32_t kBytes = qkL1TileKRight_ * qkL1TileN_ * kL1BufNum_ * sizeof(ElementK);
-        const uint32_t pBytes = pvL1TileM_ * pvL1TileKLeft_ * pL1BufNum_ * sizeof(ElementP);
-        const uint32_t vBytes = pvL1TileN_ * pvL1TileKRight_ * vL1BufNum_ * sizeof(ElementV);
+        const uint32_t qSlotBytes = qkL1TileM_ * qkL1TileKLeft_ * sizeof(ElementQ);
+        const uint32_t kSlotBytes = qkL1TileKRight_ * qkL1TileN_ * sizeof(ElementK);
+        const uint32_t pSlotBytes = pvL1TileM_ * pvL1TileKLeft_ * sizeof(ElementP);
+        const uint32_t vSlotBytes = pvL1TileN_ * pvL1TileKRight_ * sizeof(ElementV);
+        const uint32_t kBytes = kSlotBytes * kL1BufNum_;
+        const uint32_t pBytes = pSlotBytes * pL1BufNum_;
+        const uint32_t vBytes = vSlotBytes * vL1BufNum_;
         // Use the same effective count for Cube and Vector, including legacy one-slot metadata.
-        qL1BufNum_ = qL1BufNum_ == 2U && 2U * qBytes + kBytes + pBytes + vBytes <= ArchTag::L1_SIZE ? 2U : 1U;
-        const uint32_t pvL1AddrStart_ = qL1BufNum_ * qBytes + kBytes;
+        qL1BufNum_ = qL1BufNum_ == 2U && 2U * qSlotBytes + kBytes + pBytes + vBytes <= ArchTag::L1_SIZE ? 2U : 1U;
+        const auto l1Plan = fa950_plan::MakeL1Plan(qSlotBytes, qL1BufNum_, kSlotBytes, kL1BufNum_, pSlotBytes,
+                                                   pL1BufNum_, vSlotBytes, vL1BufNum_, ArchTag::L1_SIZE);
         for (uint32_t i = 0; i < pL1BufNum_; i++) {
-            l1PTensor[i] = resource.l1Buf.template GetBufferByByte<ElementP>(
-                pvL1AddrStart_ + pvL1TileM_ * pvL1TileKLeft_ * sizeof(ElementP) * i);
+            l1PTensor[i] = resource.l1Buf.template GetBufferByByte<ElementP>(l1Plan.off[2][i]);
         }
         const auto ubPlan = fa950_plan::KernelUbPlan(embedV_, qBaseTile_);
         otmpStages_ = ubPlan.otmpStages;
@@ -283,8 +286,8 @@ class FAIKernel950 {
         InitSyncFlags<4, 4, 4>();
 #ifdef __DAV_CUBE__
         coreIdx = AscendC::GetBlockIdx();
-        BlockMmadQK blockMmadQK(resource, qkL1TileHelper);
-        BlockMmadPV blockMmadPV(resource, pvL1AddrStart_, pvL1TileHelper);
+        BlockMmadQK blockMmadQK(resource, qkL1TileHelper, l1Plan);
+        BlockMmadPV blockMmadPV(resource, pvL1TileHelper, l1Plan);
         blockMmadQK.SetPageStride(params.storage.keyPageStride);
         blockMmadPV.SetPageStride(params.storage.valuePageStride);
 #endif
