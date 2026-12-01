@@ -1890,14 +1890,9 @@ class FlashAttentionScoreGrad950 {
         }
     }
 
-    // BN2S2 back-end.  dq/dk/dv all accumulate atomically into the full fp32
-    // workspaces: under the schedule every dk/dv column is owned by a single
-    // core (fixed program order), while dq is ordered by the per-round mode-0
-    // fix barrier in RunTasksBn2s2.
-    // BN2S2 dv: accumulate the task's partial into the core-private buffer of
-    // the task's fold parity.  The first contribution of a column overwrites
-    // (stale data from the previous column), the rest atomic-add.  At the
-    // column end the buffer is published to the paired AIVs for conversion.
+    // BN2S2 dV: shared columns add to the FP32 workspace. Each private
+    // column uses a core-local accumulator and is published to the paired
+    // AIVs for conversion when its last task completes.
     CATLASS_DEVICE
     void ProcessC5StageBn2s2(FAGBlockInfo const& block, bool returnL1, BlockMmaddQKV& mm345, bool colEnd)
     {
@@ -1933,9 +1928,13 @@ class FlashAttentionScoreGrad950 {
         // dY is already in L1 DY[slot] from C2; release it here.
         if (detPrivDkv_) {
             auto dv = MakeGmTensor(dvPrivGm_, bufIdx * dvPrivSlotElems_, block.s2Extend, vHeadDim_, vHeadDimAlign_);
+            // A TND private column owns one dV tile. Keep its ordered
+            // accumulation in L0C and publish the completed tile once.
+            const bool keepDvInL0c =
+                INPUT_LAYOUT == FAGTiling950::Layout::TND && detBufNum_ == 1 && vHeadDim_ <= BlockMmaddQKV::BASE;
             mm345.ComputeDv(l1PTensor[slot], dv, Catlass::GemmCoord(block.s1Extend, vHeadDim_, block.s2Extend), slot,
-                            /*initDv=*/true, /*flushDv=*/true,
-                            /*enAtomicDv=*/!firstOfBuf);
+                            /*initDv=*/!keepDvInL0c || firstOfBuf, /*flushDv=*/!keepDvInL0c || colEnd,
+                            /*enAtomicDv=*/!keepDvInL0c && !firstOfBuf);
         } else {
             auto dv = MakeGmTensor(dvWorkspaceGm_, block.vOffset, block.s2Extend, vHeadDim_, kvHeadNum_ * vHeadDim_);
             mm345.ComputeDv(l1PTensor[slot], dv, Catlass::GemmCoord(block.s1Extend, vHeadDim_, block.s2Extend), slot,
