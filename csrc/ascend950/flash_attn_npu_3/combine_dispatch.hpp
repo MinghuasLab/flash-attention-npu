@@ -5,6 +5,8 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
+#include <type_traits>
 
 #include "acl/acl.h"
 
@@ -43,6 +45,22 @@ struct CombineLaunchArgs {
     int64_t lseOutBatch{0};
     int64_t lseOutHead{0};
 };
+
+// Cross-frontend ABI guard: the host TU builds this struct and the ASC TU
+// combine_kernel.cpp reads it; both toolchains compile this header, so the
+// pinned offsets turn any layout divergence into a compile error instead of
+// a silent cross-frontend mismatch.
+static_assert(std::is_trivially_copyable<CombineLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(std::is_standard_layout<CombineLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(offsetof(CombineLaunchArgs, aclStream) == 0, "cross-frontend launch ABI");
+static_assert(offsetof(CombineLaunchArgs, fftsAddr) == 8, "cross-frontend launch ABI");
+static_assert(offsetof(CombineLaunchArgs, launchBlockDim) == 16, "cross-frontend launch ABI");
+static_assert(offsetof(CombineLaunchArgs, isDense) == 20, "cross-frontend launch ABI");
+static_assert(offsetof(CombineLaunchArgs, tileRows) == 48, "cross-frontend launch ABI");
+static_assert(offsetof(CombineLaunchArgs, outPartial) == 56, "cross-frontend launch ABI");
+static_assert(offsetof(CombineLaunchArgs, oSplit) == 88, "cross-frontend launch ABI");
+static_assert(offsetof(CombineLaunchArgs, lseOutHead) == 184, "cross-frontend launch ABI");
+static_assert(sizeof(CombineLaunchArgs) == 192, "cross-frontend launch ABI");
 
 void launch_combine_fp16(const CombineLaunchArgs& args);
 void launch_combine_bf16(const CombineLaunchArgs& args);
