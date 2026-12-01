@@ -30,8 +30,8 @@ actual_py_tag="$(python3 -c 'import sys; print(f"cp{sys.version_info.major}{sys.
 
 cann_home="/usr/local/Ascend/cann-$MATRIX_CANN_INSTALL_VERSION"
 [ -d "$cann_home" ] || die "CANN installation not found: $cann_home"
-cann_set_env="$(find -L "$cann_home" -maxdepth 3 -type f -name set_env.sh -print -quit)"
-[ -n "$cann_set_env" ] || die "CANN environment script not found under $cann_home"
+cann_set_env="$cann_home/set_env.sh"
+[ -f "$cann_set_env" ] || die "CANN environment script not found: $cann_set_env"
 export PYTHONPATH="${PYTHONPATH:-}"
 export CMAKE_PREFIX_PATH="${CMAKE_PREFIX_PATH:-}"
 export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"

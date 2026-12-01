@@ -138,13 +138,19 @@ jobs:
           docker run --rm "${docker_cpu_args[@]}" --user 0:0 --entrypoint bash -v "$PWD:/workspace" "$MATRIX_IMAGE" \
             -c 'chmod -R a+rwX /workspace 2>/dev/null || true'
           git config --global --add safe.directory "$PWD"
-          git config --global --unset-all http.https://github.com.proxy 2>/dev/null || true
-          proxy_file="${PROXY_CONFIG_FILE:-/home/FA_NPU_CI_DATA/proxy.conf}"
+          # The resolved proxy config stays in place after checkout: a per-job
+          # set/unset cycle races between concurrent matrix jobs on one host.
+          proxy_file="${PROXY_CONFIG_FILE:-${GOLDEN_CACHE_HOST_DIR:-/home/FA_NPU_CI_DATA}/proxy.conf}"
           if [ -f "$proxy_file" ]; then
-            git_proxy="$(sed -n 's/^\(GIT_PROXY\|HTTPS_PROXY\|https_proxy\)=//p' "$proxy_file" | tail -n1)"
-            if [ -n "$git_proxy" ]; then
-              git config --global http.https://github.com.proxy "$git_proxy"
-            fi
+            git_proxy="$(sed -n 's/^\(GIT_PROXY\|HTTPS_PROXY\|HTTP_PROXY\|https_proxy\|http_proxy\)=//p' \
+              "$proxy_file" | tail -n1)"
+          else
+            git_proxy=""
+          fi
+          if [ -n "$git_proxy" ]; then
+            git config --global http.https://github.com.proxy "$git_proxy"
+          else
+            git config --global --unset-all http.https://github.com.proxy 2>/dev/null || true
           fi
 
       - uses: actions/checkout@v4
@@ -156,10 +162,6 @@ jobs:
 
       - name: Initialize required CATLASS submodule
         run: bash ci/init_submodules.sh "$PWD"
-
-      - name: Clear temporary checkout proxy
-        if: always()
-        run: git config --global --unset-all http.https://github.com.proxy 2>/dev/null || true
 
       - name: Build and validate wheel
         env:
@@ -232,6 +234,9 @@ jobs:
   verify_wheels:
     name: Verify wheel artifacts
     needs: [prepare_release, build_wheels]
+    # Report-only: publish_wheels uploads whatever built; this job reports what
+    # is missing.
+    if: always() && needs.prepare_release.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Verify complete wheel set
@@ -242,26 +247,43 @@ jobs:
           set -euo pipefail
           gh api --paginate "/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
             --jq '.artifacts[].name' > artifact-names.txt
-          python3 - <<'PY'
+          python3 - <<'PY' | tee "$GITHUB_STEP_SUMMARY"
           import json
           import os
           from pathlib import Path
+          raw_matrix = os.environ["MATRIX_JSON"].strip()
+          if not raw_matrix:
+              raise SystemExit("prepare_release produced no matrix; cannot verify wheel set")
           expected = sorted(
               f"wheel-{row['name']}"
-              for row in json.loads(os.environ["MATRIX_JSON"])["include"]
+              for row in json.loads(raw_matrix)["include"]
           )
           actual = sorted(
               name for name in Path("artifact-names.txt").read_text().splitlines()
               if name.startswith("wheel-")
           )
+          missing = [name for name in expected if name not in actual]
+          print(f"## Wheel artifacts: {len(actual)}/{len(expected)}\n")
+          if missing:
+              print(f"**Missing ({len(missing)}):** ", end="")
+              print(", ".join(name.removeprefix("wheel-") for name in missing[:20]))
+              if len(missing) > 20:
+                  print(f"  ... and {len(missing) - 20} more")
           if actual != expected:
-              raise SystemExit(f"expected {len(expected)} wheel artifacts, found {len(actual)}")
+              raise SystemExit(
+                  f"expected {len(expected)} wheel artifacts, found {len(actual)}; "
+                  f"missing {len(missing)}"
+              )
           PY
 
   publish_wheels:
     name: Publish wheel (${{ matrix.name }})
-    if: needs.prepare_release.outputs.publish_release == 'true'
-    needs: [prepare_release, verify_wheels]
+    # Best-effort: upload each wheel that built; rows without an artifact skip.
+    if: >-
+      always() &&
+      needs.prepare_release.result == 'success' &&
+      needs.prepare_release.outputs.publish_release == 'true'
+    needs: [prepare_release, build_wheels]
     strategy:
       fail-fast: false
       max-parallel: 4
@@ -273,16 +295,24 @@ jobs:
           ref: ${{ github.event_name == 'push' && github.ref || inputs.ref }}
           persist-credentials: false
 
+      # pattern tolerates a missing artifact where name would fail the job.
       - uses: actions/download-artifact@v4
         with:
-          name: wheel-${{ matrix.name }}
+          pattern: wheel-${{ matrix.name }}
+          merge-multiple: true
           path: dist/wheel
 
       - name: Upload wheel to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare_release.outputs.tag }}
+          MATRIX_NAME: ${{ matrix.name }}
         run: |
           set -euo pipefail
           wheel="$(find dist/wheel -maxdepth 1 -type f -name '*.whl' -print -quit)"
+          if [ -z "$wheel" ]; then
+            echo "wheel artifact missing for $MATRIX_NAME (build failed); skipped upload" \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           bash ci/upload_release_asset.sh "$TAG" "$wheel"
