@@ -6,6 +6,8 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
+#include <type_traits>
 #include "acl/acl.h"
 
 struct BwdLaunchArgs {
@@ -37,21 +39,41 @@ struct BwdLaunchArgs {
     uint8_t* tilingDevice;
 };
 
+// Cross-frontend ABI guard: the host TU builds this struct and the autogen
+// ASC TUs consume it; both toolchains compile this header, so the pinned
+// offsets turn any layout divergence into a compile error instead of a
+// silent cross-frontend mismatch.
+static_assert(std::is_trivially_copyable<BwdLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(std::is_standard_layout<BwdLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, blockDim) == 0, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, aclStream) == 8, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, fftsAddr) == 16, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, is_bf16) == 24, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, is_softcap) == 25, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, has_attn_mask) == 26, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, deterministic) == 27, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, original_qk_gt_v) == 28, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, qk_headdim_kernel) == 32, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, v_headdim_kernel) == 36, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, dOutDevice) == 40, "cross-frontend launch ABI");
+static_assert(offsetof(BwdLaunchArgs, tilingDevice) == 160, "cross-frontend launch ABI");
+// Per-(dtype, layout) implementation, defined in
+// autogen/bwd_dispatch_<dtype>_<layout>(_<softcap>).cpp via
+// bwd_dispatch_common.hpp. Each TU instantiates its own (dtype, layout,
+// softcap) triple. kInputLayout is BSND (0), TND (1), or BNSD (2) from
+// fag_kernel_common.hpp.
 template <typename DType, uint32_t kInputLayout, bool HasSoftcap>
 void bwd_dispatch_run(const BwdLaunchArgs& a);
 
+// Dtype-agnostic entry (is_bf16 x softcap x layout selection happens
+// device-side), defined in bwd_dispatch_common.hpp. Host TUs call this so they
+// never name the ASC dtype types (unavailable to the host frontend for
+// torch >= 2.14 builds).
+void launch_bwd_dispatch(uint32_t layout, const BwdLaunchArgs& a);
+
+// Runtime entry: kInputLayout is fixed at the call site.
 template <uint32_t kInputLayout>
 inline void launch_bwd(const BwdLaunchArgs& a)
 {
-    if (a.is_bf16) {
-        if (a.is_softcap) {
-            bwd_dispatch_run<bfloat16_t, kInputLayout, true>(a);
-        } else {
-            bwd_dispatch_run<bfloat16_t, kInputLayout, false>(a);
-        }
-    } else if (a.is_softcap) {
-        bwd_dispatch_run<half, kInputLayout, true>(a);
-    } else {
-        bwd_dispatch_run<half, kInputLayout, false>(a);
-    }
+    launch_bwd_dispatch(kInputLayout, a);
 }

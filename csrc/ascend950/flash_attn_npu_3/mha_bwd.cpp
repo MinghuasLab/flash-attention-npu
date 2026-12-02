@@ -16,6 +16,11 @@
 #include "fag_tiling.cpp"
 #include "fag_mla_tiling.hpp"
 #include "fag_bwd_dispatch.hpp"
+// D>256 partial-resident bwd and the fag_bwd:: launchers (planned / general /
+// MLA, explicit instantiations in the autogen ASC TUs) are pure-pointer
+// boundaries: mha_bwd.cpp is compiled as part of the host TU flash_api.cpp
+// (torch >= 2.14 headers need C++20, which the bisheng ASC frontend cannot
+// parse) and only marshals tensor data into the launch-args struct.
 #include "fag_bwd_d512_partial_host.hpp"
 #include "tiling/platform/platform_ascendc.h"
 #include "torch_npu/csrc/core/npu/CachingHostAllocator.h"
@@ -27,7 +32,10 @@
 #include "torch_npu/csrc/framework/OpCommand.h"
 #include <cstdlib>
 
-extern __global__ __aicpu__ uint32_t ComputeFAGTilingProbe(void* args);
+// The AICPU tiling-probe kernel is launched from aicpu_launch.cpp (ASC TU);
+// this file is compiled as part of the host TU flash_api.cpp and must not use
+// ASC launch syntax or the aicpu kernel declarations.
+#include "aicpu_launch.hpp"
 
 namespace {
 struct FagAicpuRegistration {
@@ -135,12 +143,12 @@ at::Tensor LaunchFagTilingProbe(fag_aicpu::Args args, const at::Tensor& q, const
                 ++reuse->host_args_launches;
             }
         } else {
-            ComputeFAGTilingProbe<<<1, nullptr, directHandle>>>(&args, sizeof(args));
+            fa_aicpu::fa_tiling_probe_launch(&args, sizeof(args), directHandle);
         }
     } else {
         const auto handle = stream.stream(false);
         auto task = [handle, args]() mutable -> int {
-            ComputeFAGTilingProbe<<<1, nullptr, handle>>>(&args, sizeof(args));
+            fa_aicpu::fa_tiling_probe_launch(&args, sizeof(args), handle);
             return 0;
         };
         at_npu::native::OpCommand::RunOpApiV2("ascendc_fag_tiling_probe", task);
@@ -207,19 +215,6 @@ int32_t FagProbePrefixStatus(const at::Tensor& q, const at::Tensor& k, int64_t m
     return status;
 }
 
-template <typename DType>
-void LaunchFagBackward(const fag_bwd::LaunchArgs& a, uint32_t columnPlanKind, bool d512Partial, bool isMla,
-                       bool deterministic, bool singleVec)
-{
-    if (columnPlanKind != 0U && !a.headOwned) {
-        return fag_bwd::LaunchPlanned<DType>(a, columnPlanKind == 4U);
-    }
-    if (d512Partial) {
-        TORCH_CHECK(!deterministic, "Ascend950 v3 bwd: d512Partial requires non-deterministic path");
-        return launch_fag_d512_partial(a);
-    }
-    fag_bwd::LaunchForLayout<DType>(a, isMla, deterministic, singleVec);
-}
 } // namespace
 
 static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor out,
@@ -922,11 +917,18 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
     if (deterministic && host_tiling) {
         FAGTiling950::ConfigureDetColumns(launch_args, *host_tiling, launch_single_vec, q);
     }
-    if (q.dtype() == at::kHalf) {
-        LaunchFagBackward<half>(launch_args, column_plan_kind, d512_partial, is_mla, deterministic, launch_single_vec);
+    // All backward families (planned / general / MLA) dispatch through the
+    // dtype-agnostic ASC entry in fag_bwd_dispatch_entry.cpp (the autogen
+    // ASC TUs provide the per-dtype instantiations it references); the d512
+    // kernel keeps its own boundary. Host TUs never name the ASC dtype
+    // types (unavailable to the host frontend for torch >= 2.14 builds).
+    const bool is_bf16 = q.dtype() == at::kBFloat16;
+    if (d512_partial) {
+        TORCH_CHECK(!deterministic, "Ascend950 v3 bwd: d512Partial requires non-deterministic path");
+        launch_fag_d512_partial(launch_args);
     } else {
-        LaunchFagBackward<bfloat16_t>(launch_args, column_plan_kind, d512_partial, is_mla, deterministic,
-                                      launch_single_vec);
+        fag_bwd::launch_fag_backward_950(launch_args, column_plan_kind, is_mla, deterministic, launch_single_vec,
+                                         is_bf16);
     }
 
     if (!includeSoftmaxD) {

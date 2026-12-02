@@ -4,6 +4,8 @@
 #define FWD_DISPATCH_HPP
 
 #include <cstdint>
+#include <cstddef>
+#include <type_traits>
 #include "acl/acl.h"
 #include "kernel_common.hpp" // Format / CacheMode / PageShape / MaskCategory / CacheLayout
 
@@ -41,12 +43,24 @@ struct FwdLaunchArgs {
     bool kv_bnbd = false;
 };
 
+// Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs
+// consume it; both toolchains compile this header (-std=c++17 on the ASC
+// side, C++17/C++20 on the host side), so these pinned offsets turn any
+// header-region layout divergence into a compile error instead of a silent
+// cross-frontend mismatch.
+static_assert(std::is_trivially_copyable<FwdLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(std::is_standard_layout<FwdLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(offsetof(FwdLaunchArgs, stream) == 24, "cross-frontend launch ABI");
+
 // Per-(dtype, layout) implementation, defined in fwd_dispatch_impl.hpp and
 // explicitly instantiated per (dtype, Format) in
 // autogen/fwd_dispatch_<dtype>_<layout>.cpp.
 template <typename DType, Format kLayout>
 void launch_fwd_impl(const FwdLaunchArgs& a);
 
+// Explicit instantiations live in the ASC autogen TUs; host TUs must not
+// name the ASC dtype types, so hide the declarations from the host build.
+#if defined(__CCE__)
 extern template void launch_fwd_impl<float8_e4m3_t, Format::TND>(const FwdLaunchArgs& a);
 extern template void launch_fwd_impl<float8_e4m3_t, Format::BSND>(const FwdLaunchArgs& a);
 extern template void launch_fwd_impl<float8_e4m3_t, Format::BNSD>(const FwdLaunchArgs& a);
@@ -56,37 +70,19 @@ extern template void launch_fwd_impl<bfloat16_t, Format::BNSD>(const FwdLaunchAr
 extern template void launch_fwd_impl<half, Format::TND>(const FwdLaunchArgs& a);
 extern template void launch_fwd_impl<half, Format::BSND>(const FwdLaunchArgs& a);
 extern template void launch_fwd_impl<half, Format::BNSD>(const FwdLaunchArgs& a);
+#endif
+
+// Dtype/quant-agnostic entry, defined in fwd_dispatch_impl.hpp. Host TUs call
+// this so they never name the ASC dtype types (unavailable to the host frontend
+// that compiles flash_api.cpp / mha_fwd.cpp for torch >= 2.14).
+void launch_fwd_dispatch(const FwdLaunchArgs& a);
 
 // Runtime entry: kLayout is picked from a.layout at runtime, then the matching
 // dtype's launcher is selected. launch_fwd_impl is explicitly instantiated
 // per (dtype, Format) in the autogen TUs.
 inline void launch_fwd(const FwdLaunchArgs& a)
 {
-    if (a.quant_mode == 1) {
-        if (a.layout == Format::TND) {
-            launch_fwd_impl<float8_e4m3_t, Format::TND>(a);
-        } else if (a.layout == Format::BNSD) {
-            launch_fwd_impl<float8_e4m3_t, Format::BNSD>(a);
-        } else {
-            launch_fwd_impl<float8_e4m3_t, Format::BSND>(a);
-        }
-    } else if (a.is_bf16) {
-        if (a.layout == Format::TND) {
-            launch_fwd_impl<bfloat16_t, Format::TND>(a);
-        } else if (a.layout == Format::BNSD) {
-            launch_fwd_impl<bfloat16_t, Format::BNSD>(a);
-        } else {
-            launch_fwd_impl<bfloat16_t, Format::BSND>(a);
-        }
-    } else {
-        if (a.layout == Format::TND) {
-            launch_fwd_impl<half, Format::TND>(a);
-        } else if (a.layout == Format::BNSD) {
-            launch_fwd_impl<half, Format::BNSD>(a);
-        } else {
-            launch_fwd_impl<half, Format::BSND>(a);
-        }
-    }
+    launch_fwd_dispatch(a);
 }
 
 #endif // FWD_DISPATCH_HPP
