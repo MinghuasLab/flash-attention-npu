@@ -5,21 +5,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
 
-# Generates the v3 NPU dispatch translation units (one explicit instantiation
-# per .cpp so the kernel templates compile in parallel). head_dim is NOT a
-# template axis:
-# the forward (FAInfer) does not bin by head_dim at all (it is a runtime tiling
-# value), and the backward (FAGGeneral) selects head_dim at runtime via a
-# switch() inside the impl (bwd_dispatch_common.hpp). So head_dim is deliberately
-# dropped here.
-#
-# The real compile-time axes are dtype and input layout. The forward supports
-# the three input layouts (TND / BSND / BNSD), as does the backward.
-# Each generated .cpp holds exactly ONE
-# explicit instantiation of the per-family dispatch template, so the heavy
-# kernel templates land in separate, parallel-compiled translation units. The
-# impl bodies live in the shared fwd_dispatch_impl.hpp / bwd_dispatch_common.hpp
-# headers (one directory up); this script only emits the instantiation stubs.
+# Split v3 forward by dtype/layout and backward by dtype/layout/softcap.
+# The backward head-dim selection stays inside each softcap specialization.
 
 # dtype key -> C++ type token
 DTYPE_MAP = {
@@ -43,9 +30,7 @@ BWD_LAYOUTS = [
     ("bnsd", "BNSD", "BNSD"),
 ]
 
-PRELUDE = (
-    "// Copyright (c) 2026, Minghua Shen.\n"
-)
+PRELUDE = "// Copyright (c) 2026, Minghua Shen.\n"
 
 
 def _header(family_desc: str, layout_display: str) -> str:
@@ -75,20 +60,23 @@ def fwd_kernel(dtype_key: str, layout: tuple) -> "Kernel":
     )
 
 
-def bwd_kernel(dtype_key: str, layout: tuple) -> "Kernel":
+def bwd_kernel(dtype_key: str, layout: tuple, softcap: bool) -> "Kernel":
     ctype = DTYPE_MAP[dtype_key]
-    layout_key, display, enum = layout
+    layout_key, display, layout_token = layout
+    softcap_token = "true" if softcap else "false"
+    suffix = "_softcap" if softcap else ""
     body = (
-        _header("backward FAGGeneral dispatch", display)
+        PRELUDE
+        + f"// v3 backward FAGGeneral dispatch for {display} with softcap={softcap_token}.\n\n"
         + '#include "../bwd_dispatch_common.hpp"\n\n'
-        + f"template void bwd_dispatch_run<{ctype}, {enum}>(const BwdLaunchArgs &);"
-        f"  // {display}\n"
+        + f"template void bwd_dispatch_run<{ctype}, {layout_token}, {softcap_token}>"
+        "(const BwdLaunchArgs &);\n"
     )
     return Kernel(
         family="bwd",
         dtype=dtype_key,
         layout=layout_key,
-        filename=f"bwd_dispatch_{dtype_key}_{layout_key}.cpp",
+        filename=f"bwd_dispatch_{dtype_key}_{layout_key}{suffix}.cpp",
         content=body,
     )
 
@@ -108,12 +96,15 @@ def get_all_kernels() -> List[Kernel]:
         for layout in FWD_LAYOUTS:
             kernels.append(fwd_kernel(dtype, layout))
         for layout in BWD_LAYOUTS:
-            kernels.append(bwd_kernel(dtype, layout))
+            for softcap in (False, True):
+                kernels.append(bwd_kernel(dtype, layout, softcap))
     return kernels
 
 
 def write_kernel(kernel: Kernel, output_dir: Path) -> None:
-    (output_dir / kernel.filename).write_text(kernel.content)
+    path = output_dir / kernel.filename
+    if not path.exists() or path.read_text() != kernel.content:
+        path.write_text(kernel.content)
 
 
 def main(output_dir: Optional[str]) -> None:
@@ -127,8 +118,7 @@ def main(output_dir: Optional[str]) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         prog="generate_kernels",
-        description="Generate the v3 flash_attn_npu dispatch template instantiations "
-        "(per dtype x layout; head_dim is a runtime axis and is not generated).",
+        description="Generate the Ascend 910 FA3 forward and backward dispatch files.",
     )
     parser.add_argument(
         "-o",

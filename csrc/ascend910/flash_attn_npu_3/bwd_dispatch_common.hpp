@@ -1,16 +1,5 @@
 // Copyright (c) 2026, Minghua Shen.
 
-//
-// Shared declarations/macros for the v3-910 backward FAGGeneral dispatch,
-// included by the generated autogen/bwd_dispatch_<dtype>_<layout>.cpp stubs so
-// each (dtype, layout) TU's 20 kernel instantiations compile in parallel.
-//
-// ADAPTATION vs opt_compiler: main wraps the FAGGeneral launch in an
-// at_npu::native::OpCommand::RunOpApiV2("ascendc_fag_general", ...) context
-// (note: op name is "ascendc_fag_general", not "ascendc_fag"). That wrapper is
-// preserved here. BwdLaunchArgs::has_attn_mask already matches main's semantics
-// (causal OR local), selecting the kernel's IS_ATTEN_MASK template param.
-
 #pragma once
 
 #include "bwd_dispatch.hpp"
@@ -93,18 +82,12 @@
         }                                                                                                              \
     } while (0)
 
-// Bind the BwdLaunchArgs fields to the names the launch macros expect, then run
-// the dtype-specific mask x deterministic x headdim selection inside main's
-// OpCommand ("ascendc_fag_general") context. This template is explicitly
-// instantiated (per dtype + layout) in exactly one autogen TU each, so each
-// (dtype, layout) combo's FAGGeneral variants land in their own .o.
-template <typename DType, uint32_t kInputLayout>
+template <typename DType, uint32_t kInputLayout, bool HasSoftcap>
 void bwd_dispatch_run(const BwdLaunchArgs& a)
 {
     const uint32_t blockDim = a.blockDim;
     const aclrtStream aclStream = a.aclStream;
     const uint64_t fftsAddr = a.fftsAddr;
-    const bool is_softcap = a.is_softcap;
     const bool has_attn_mask = a.has_attn_mask;
     const bool deterministic = a.deterministic;
     const uint32_t qk_headdim_kernel = a.qk_headdim_kernel;
@@ -127,12 +110,10 @@ void bwd_dispatch_run(const BwdLaunchArgs& a)
     uint8_t* tilingDevice = a.tilingDevice;
 
     auto launch_fag_general_kernel = [=]() -> int {
-        BWD_BOOL_SWITCH(is_softcap, HasSoftcap, {
-            BWD_BOOL_SWITCH(has_attn_mask, IsAttenMask, {
-                BWD_BOOL_SWITCH(deterministic, IsDtm, {
-                    BWD_BOOL_SWITCH(a.original_qk_gt_v, UseActualOut,
-                                    { BWD_LAUNCH_HD(DType, IsAttenMask, IsDtm, HasSoftcap, UseActualOut); });
-                });
+        BWD_BOOL_SWITCH(has_attn_mask, IsAttenMask, {
+            BWD_BOOL_SWITCH(deterministic, IsDtm, {
+                BWD_BOOL_SWITCH(a.original_qk_gt_v, UseActualOut,
+                                { BWD_LAUNCH_HD(DType, IsAttenMask, IsDtm, HasSoftcap, UseActualOut); });
             });
         });
         return 0;

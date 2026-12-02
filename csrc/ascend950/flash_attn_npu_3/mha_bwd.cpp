@@ -14,10 +14,8 @@
 #include "device_triu_mask.h"
 #include "fag_dkv_cast_host.hpp"
 #include "fag_tiling.cpp"
-#include "fag_kernel.cpp"
-#include "fag_bwd_d512_partial.hpp"
+#include "fag_bwd_dispatch.hpp"
 #include "fag_bwd_d512_partial_host.hpp"
-#include "fa_bwd_mla_kernel.cpp"
 #include "tiling/platform/platform_ascendc.h"
 #include "torch_npu/csrc/core/npu/CachingHostAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
@@ -206,6 +204,20 @@ int32_t FagProbePrefixStatus(const at::Tensor& q, const at::Tensor& k, int64_t m
     int32_t status;
     std::memcpy(&status, result.const_data_ptr(), sizeof(status));
     return status;
+}
+
+template <typename DType>
+void LaunchFagBackward(const fag_bwd::LaunchArgs& a, uint32_t columnPlanKind, bool d512Partial, bool isMla,
+                       bool deterministic, bool singleVec)
+{
+    if (columnPlanKind != 0U) {
+        return fag_bwd::LaunchPlanned<DType>(a, columnPlanKind == 4U);
+    }
+    if (d512Partial) {
+        TORCH_CHECK(!deterministic, "Ascend950 v3 bwd: d512Partial requires non-deterministic path");
+        return launch_fag_d512_partial(a);
+    }
+    fag_bwd::LaunchForLayout<DType>(a, isMla, deterministic, singleVec);
 }
 } // namespace
 
@@ -872,148 +884,16 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
     const uint32_t column_plan_kind = use_aicpu ? aicpu_state & fag_aicpu::PLAN_KIND_MASK : host_tiling->columnPlanKind;
     const bool d512_partial = use_aicpu ? (aicpu_state & fag_aicpu::PLAN_D512) != 0 : host_tiling->d512Partial != 0;
 
-#define LAUNCH_BWD950(DTYPE, INPUT_LAYOUT, IS_ATTEN_MASK, IS_DETERMINISTIC, IS_SOFTCAP, SINGLE_VEC)                    \
-    FlashAttentionV3Bwd950<DTYPE, FAGTiling950::Layout::INPUT_LAYOUT, IS_ATTEN_MASK, IS_DETERMINISTIC, IS_SOFTCAP,     \
-                           SINGLE_VEC><<<launch_cores, nullptr, stream>>>(                                             \
-        ptr(dout), ptr(q), ptr(k), ptr(v), ptr(out), mask, ptr(softmax_lse), cu_q, cu_k, seq_used_q, seq_used_k,       \
-        ptr(dq), ptr(dk), ptr(dv), ptr(workspace), ptr(tiling_device))
-
-#define DISPATCH_BWD950_FLAGS_SV(DTYPE, INPUT_LAYOUT, SINGLE_VEC)                                                      \
-    do {                                                                                                               \
-        if (has_attn_mask) {                                                                                           \
-            if (deterministic) {                                                                                       \
-                if (has_softcap) {                                                                                     \
-                    LAUNCH_BWD950(DTYPE, INPUT_LAYOUT, true, true, true, SINGLE_VEC);                                  \
-                } else {                                                                                               \
-                    LAUNCH_BWD950(DTYPE, INPUT_LAYOUT, true, true, false, SINGLE_VEC);                                 \
-                }                                                                                                      \
-            } else {                                                                                                   \
-                if (has_softcap) {                                                                                     \
-                    LAUNCH_BWD950(DTYPE, INPUT_LAYOUT, true, false, true, SINGLE_VEC);                                 \
-                } else {                                                                                               \
-                    LAUNCH_BWD950(DTYPE, INPUT_LAYOUT, true, false, false, SINGLE_VEC);                                \
-                }                                                                                                      \
-            }                                                                                                          \
-        } else {                                                                                                       \
-            if (deterministic) {                                                                                       \
-                if (has_softcap) {                                                                                     \
-                    LAUNCH_BWD950(DTYPE, INPUT_LAYOUT, false, true, true, SINGLE_VEC);                                 \
-                } else {                                                                                               \
-                    LAUNCH_BWD950(DTYPE, INPUT_LAYOUT, false, true, false, SINGLE_VEC);                                \
-                }                                                                                                      \
-            } else {                                                                                                   \
-                if (has_softcap) {                                                                                     \
-                    LAUNCH_BWD950(DTYPE, INPUT_LAYOUT, false, false, true, SINGLE_VEC);                                \
-                } else {                                                                                               \
-                    LAUNCH_BWD950(DTYPE, INPUT_LAYOUT, false, false, false, SINGLE_VEC);                               \
-                }                                                                                                      \
-            }                                                                                                          \
-        }                                                                                                              \
-    } while (0)
-
-#define DISPATCH_BWD950_FLAGS(DTYPE, INPUT_LAYOUT)                                                                     \
-    do {                                                                                                               \
-        if (launch_single_vec) {                                                                                       \
-            DISPATCH_BWD950_FLAGS_SV(DTYPE, INPUT_LAYOUT, true);                                                       \
-        } else {                                                                                                       \
-            DISPATCH_BWD950_FLAGS_SV(DTYPE, INPUT_LAYOUT, false);                                                      \
-        }                                                                                                              \
-    } while (0)
-
-#define LAUNCH_BWD950_MLA(DTYPE, INPUT_LAYOUT, IS_ATTEN_MASK, IS_SOFTCAP)                                              \
-    FlashAttentionV3BwdMla950<DTYPE, FAGTiling950::Layout::INPUT_LAYOUT, IS_ATTEN_MASK, IS_SOFTCAP>                    \
-        <<<launch_cores, nullptr, stream>>>(ptr(dout), ptr(q), ptr(k), ptr(v), ptr(out), mask, ptr(softmax_lse), cu_q, \
-                                            cu_k, seq_used_q, seq_used_k, ptr(dq), ptr(dk), ptr(dv), ptr(workspace),   \
-                                            ptr(tiling_device))
-
-#define DISPATCH_BWD950_MLA_FLAGS(DTYPE, INPUT_LAYOUT)                                                                 \
-    do {                                                                                                               \
-        if (has_attn_mask) {                                                                                           \
-            if (has_softcap) {                                                                                         \
-                LAUNCH_BWD950_MLA(DTYPE, INPUT_LAYOUT, true, true);                                                    \
-            } else {                                                                                                   \
-                LAUNCH_BWD950_MLA(DTYPE, INPUT_LAYOUT, true, false);                                                   \
-            }                                                                                                          \
-        } else {                                                                                                       \
-            if (has_softcap) {                                                                                         \
-                LAUNCH_BWD950_MLA(DTYPE, INPUT_LAYOUT, false, true);                                                   \
-            } else {                                                                                                   \
-                LAUNCH_BWD950_MLA(DTYPE, INPUT_LAYOUT, false, false);                                                  \
-            }                                                                                                          \
-        }                                                                                                              \
-    } while (0)
-
-    if (column_plan_kind != 0U) {
-#define DISPATCH_FAG_PLANNED(TYPE, CAUSAL)                                                                             \
-    FlashAttentionV3Bwd950<TYPE, FAGTiling950::Layout::TND, CAUSAL, false, false, false, true>                         \
-        <<<launch_cores, nullptr, stream>>>(ptr(dout), ptr(q), ptr(k), ptr(v), ptr(out), mask, ptr(softmax_lse), cu_q, \
-                                            cu_k, seq_used_q, seq_used_k, ptr(dq), ptr(dk), ptr(dv), ptr(workspace),   \
-                                            ptr(tiling_device))
-        const bool causalPlan = column_plan_kind == 4U;
-        if (q.dtype() == at::kHalf) {
-            if (causalPlan) {
-                DISPATCH_FAG_PLANNED(half, true);
-            } else {
-                DISPATCH_FAG_PLANNED(half, false);
-            }
-        } else if (causalPlan) {
-            DISPATCH_FAG_PLANNED(bfloat16_t, true);
-        } else {
-            DISPATCH_FAG_PLANNED(bfloat16_t, false);
-        }
-#undef DISPATCH_FAG_PLANNED
+    const auto launch_args = fag_d512::MakeD512PartialArgs(
+        stream, launch_cores, dout, q, k, v, out, mask, softmax_lse, cu_q, cu_k, seq_used_q, seq_used_k, dq, dk, dv,
+        workspace, tiling_device, q.dtype() == at::kBFloat16, static_cast<uint32_t>(fag_info.layout), has_attn_mask,
+        has_softcap);
+    if (q.dtype() == at::kHalf) {
+        LaunchFagBackward<half>(launch_args, column_plan_kind, d512_partial, is_mla, deterministic, launch_single_vec);
     } else {
-        if (d512_partial) {
-            TORCH_CHECK(!deterministic, "Ascend950 v3 bwd: d512Partial requires non-deterministic path");
-            launch_fag_d512_partial(fag_d512::MakeD512PartialArgs(
-                stream, launch_cores, dout, q, k, v, out, mask, softmax_lse, cu_q, cu_k, seq_used_q, seq_used_k, dq, dk,
-                dv, workspace, tiling_device, q.dtype() == at::kBFloat16,
-                is_varlen ? static_cast<uint32_t>(FAGTiling950::Layout::TND)
-                          : (is_bnsd ? static_cast<uint32_t>(FAGTiling950::Layout::BNSD)
-                                     : static_cast<uint32_t>(FAGTiling950::Layout::BSND)),
-                has_attn_mask, has_softcap));
-        } else if (is_mla) {
-            if (q.dtype() == at::kBFloat16) {
-                if (is_varlen) {
-                    DISPATCH_BWD950_MLA_FLAGS(bfloat16_t, TND);
-                } else if (is_bnsd) {
-                    DISPATCH_BWD950_MLA_FLAGS(bfloat16_t, BNSD);
-                } else {
-                    DISPATCH_BWD950_MLA_FLAGS(bfloat16_t, BSND);
-                }
-            } else {
-                if (is_varlen) {
-                    DISPATCH_BWD950_MLA_FLAGS(half, TND);
-                } else if (is_bnsd) {
-                    DISPATCH_BWD950_MLA_FLAGS(half, BNSD);
-                } else {
-                    DISPATCH_BWD950_MLA_FLAGS(half, BSND);
-                }
-            }
-        } else if (q.dtype() == at::kBFloat16) {
-            if (is_varlen) {
-                DISPATCH_BWD950_FLAGS(bfloat16_t, TND);
-            } else if (is_bnsd) {
-                DISPATCH_BWD950_FLAGS(bfloat16_t, BNSD);
-            } else {
-                DISPATCH_BWD950_FLAGS(bfloat16_t, BSND);
-            }
-        } else {
-            if (is_varlen) {
-                DISPATCH_BWD950_FLAGS(half, TND);
-            } else if (is_bnsd) {
-                DISPATCH_BWD950_FLAGS(half, BNSD);
-            } else {
-                DISPATCH_BWD950_FLAGS(half, BSND);
-            }
-        }
+        LaunchFagBackward<bfloat16_t>(launch_args, column_plan_kind, d512_partial, is_mla, deterministic,
+                                      launch_single_vec);
     }
-
-#undef DISPATCH_BWD950_FLAGS
-#undef DISPATCH_BWD950_FLAGS_SV
-#undef LAUNCH_BWD950
-#undef DISPATCH_BWD950_MLA_FLAGS
-#undef LAUNCH_BWD950_MLA
 
     if (!includeSoftmaxD) {
         return {dq, dk, dv};
