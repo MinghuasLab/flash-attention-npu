@@ -23,7 +23,6 @@
 
 namespace {
 constexpr uint32_t Q_TILE_CEIL = fa950_task::MAX_Q_ROWS;
-constexpr uint32_t N_SPLIT_HELPER = 2;
 constexpr uint32_t BASE_KV_SIZE = 128;
 constexpr uint32_t MAX_FD_COMBINE_TASKS = 32;
 constexpr uint32_t MAX_FD_BASE_TASKS = 32;
@@ -60,16 +59,13 @@ inline uint64_t AlignUp(uint64_t value, uint64_t alignment)
 
 inline uint32_t GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize, uint32_t qBaseTile)
 {
-    uint32_t qnBlockTile = qSeqlen == 0 ? Q_TILE_CEIL : (Q_TILE_CEIL / qSeqlen) / N_SPLIT_HELPER * N_SPLIT_HELPER;
+    uint32_t qnBlockTile = qSeqlen == 0 ? Q_TILE_CEIL : Q_TILE_CEIL / qSeqlen;
     if (qBaseTile < Q_TILE_CEIL && qSeqlen != 0) {
         uint32_t maxQnBlockTile = Q_TILE_CEIL / 2 / qSeqlen;
         maxQnBlockTile = maxQnBlockTile == 0 ? 1 : maxQnBlockTile;
         qnBlockTile = qnBlockTile < maxQnBlockTile ? qnBlockTile : maxQnBlockTile;
     }
     qnBlockTile = qnBlockTile < groupSize ? qnBlockTile : groupSize;
-    if (qnBlockTile > N_SPLIT_HELPER) {
-        qnBlockTile = qnBlockTile / N_SPLIT_HELPER * N_SPLIT_HELPER;
-    }
     return qnBlockTile == 0 ? 1 : qnBlockTile;
 }
 

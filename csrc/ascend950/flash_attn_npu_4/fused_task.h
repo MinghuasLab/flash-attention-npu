@@ -150,14 +150,12 @@ FA950_TASK_INLINE uint32_t Align16(uint32_t a)
 
 FA950_TASK_INLINE uint32_t LegacyHeadTile(uint32_t rows, uint32_t group, uint32_t qTile)
 {
-    uint32_t tile = rows == 0U ? 128U : (128U / rows) / 2U * 2U;
+    uint32_t tile = rows == 0U ? 128U : 128U / rows;
     if (qTile < 128U && rows != 0U) {
         uint32_t cap = 64U / rows;
         tile = Min(tile, cap > 0U ? cap : 1U);
     }
     tile = Min(tile, group);
-    if (tile > 2U)
-        tile = tile / 2U * 2U;
     return tile > 0U ? tile : 1U;
 }
 
