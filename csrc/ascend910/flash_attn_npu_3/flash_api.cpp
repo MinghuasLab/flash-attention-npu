@@ -756,7 +756,7 @@ std::vector<at::Tensor> mha_fwd(
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tiling = {
         reinterpret_cast<uint64_t>(tilingDevice),
-        has_softcap ? softmax_scale / softcap : softmax_scale,
+        has_softcap ? 2.0f * softmax_scale / softcap : softmax_scale,
         softcap,
         paged_KV ? static_cast<uint64_t>(k.stride(0)) : 0U,
         paged_KV ? static_cast<uint64_t>(v.stride(0)) : 0U,

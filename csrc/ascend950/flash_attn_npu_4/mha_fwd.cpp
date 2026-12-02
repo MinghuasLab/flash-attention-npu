@@ -432,7 +432,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
     launchRuntime.maxNumBlocksPerBatch = max_num_blocks_per_seq;
     launchRuntime.maskType = is_local ? 2U : (is_causal ? 1U : 0U);
     const float scale = softmax_scale_.value_or(1.0f / std::sqrt(static_cast<float>(head_size_q)));
-    launchRuntime.scaleValue = softcap > 0.0f ? scale / softcap : scale;
+    launchRuntime.scaleValue = softcap > 0.0f ? 2.0f * scale / softcap : scale;
     launchRuntime.softcapValue = softcap;
     launchRuntime.windowSizeLeft = window_size_left;
     launchRuntime.windowSizeRight = window_size_right;
