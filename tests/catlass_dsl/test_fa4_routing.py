@@ -133,7 +133,7 @@ def test_native_float_backward_argument_count_is_unchanged(monkeypatch, entry):
     monkeypatch.setattr(
         legacy,
         "_flash_attn_forward",
-        Mock(return_value=(out, torch.zeros((2, 4, 7)), torch.empty(0), torch.empty(0))),
+        Mock(return_value=(out, torch.zeros((2, 4, 7)))),
     )
     monkeypatch.setattr(
         legacy,
@@ -150,7 +150,7 @@ def test_fixed_length_forward_skips_scheduler_metadata(monkeypatch):
     q = torch.zeros((2, 7, 4, 128), dtype=torch.float16)
     k = torch.zeros((2, 9, 2, 128), dtype=q.dtype)
     out = torch.zeros_like(q)
-    forward = Mock(return_value=(out, torch.zeros((2, 4, 7)), torch.empty(0), torch.empty(0)))
+    forward = Mock(return_value=(out, torch.zeros((2, 4, 7))))
     metadata = Mock(side_effect=AssertionError("metadata must stay opt-in"))
     monkeypatch.setattr(legacy, "_flash_attn_forward", forward)
     monkeypatch.setattr(legacy, "get_scheduler_metadata", metadata)
@@ -176,12 +176,12 @@ def test_tensorwise_descales_reach_native_forward(monkeypatch, entry, missing):
         values = [None] * 3
     out = torch.zeros_like(q, dtype=torch.bfloat16)
     lse = torch.zeros((2, 4, 7))
-    backend = Mock(return_value=(out, lse, torch.empty(0), torch.empty(0)))
+    backend = Mock(return_value=(out, lse))
     monkeypatch.setattr(legacy, "_flash_attn_forward", backend)
     monkeypatch.setattr(dsl_utils, "attention", Mock(side_effect=AssertionError("Flex")))
     result = entry(q, k, k, scales=fa4.TensorwiseScales(*values), return_lse=True)
     assert result[0] is out
-    assert len(result) == (2 if entry is flash_attn_func else 4)
+    assert len(result) == 2
     call = backend.call_args
     signature = inspect.signature(legacy._flash_attn_forward_fake)
     forwarded = signature.bind(*call.args, **call.kwargs).arguments
@@ -429,14 +429,8 @@ def test_public_return_contract(cpu_runtime, entry, return_lse, training, num_sp
     assert isinstance(out, torch.Tensor) and out.shape == inputs[0].shape
     assert out.requires_grad == training
     if return_lse:
-        assert len(actual) == (2 if entry is flash_attn_func else 4)
+        assert len(actual) == 2
         assert actual[1].shape == (2, 4, 17)
-        for empty in actual[2:]:
-            assert empty.shape == (0,) and empty.dtype == torch.float32
-            assert empty.device == out.device and empty.requires_grad == training
-        if training and len(actual) == 4:
-            grads = torch.autograd.grad(sum(t.sum() for t in actual[2:]), inputs)
-            assert all(not g.count_nonzero() for g in grads)
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
@@ -451,10 +445,8 @@ def test_window_compatibility(cpu_runtime, entry, window):
 
 
 @pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize("loss", ["all", "lse", "accum"])
+@pytest.mark.parametrize("loss", ["all", "lse"])
 def test_public_fullgraph_abi(cpu_runtime, packed, loss):
-    if loss == "accum" and not packed:
-        pytest.skip("The fixed-length API has no accumulation outputs")
     mask = builtin.causal()
 
     def fn(q, k, v, cq, ck):
@@ -470,10 +462,10 @@ def test_public_fullgraph_abi(cpu_runtime, packed, loss):
         _, inputs, cq, ck, _ = make_inputs("cpu", torch.float16, qp=packed, kp=packed, sq=length)
         result = compiled(*inputs, cq, ck)
         expected = fn(*inputs, cq, ck)
-        assert len(result) == (4 if packed else 2)
+        assert len(result) == 2
         for a, b in zip(result, expected):
             torch.testing.assert_close(a, b)
-        indices = range(len(result)) if loss == "all" else (1,) if loss == "lse" else (2, 3)
+        indices = (0, 1) if loss == "all" else (1,)
         outputs = tuple(result[i] for i in indices)
         references = tuple(expected[i] for i in indices)
         tangents = tuple(torch.randn_like(t) for t in outputs)
@@ -481,6 +473,4 @@ def test_public_fullgraph_abi(cpu_runtime, packed, loss):
         wanted_grads = torch.autograd.grad(references, inputs, tangents)
         for a, b in zip(actual_grads, wanted_grads):
             torch.testing.assert_close(a, b)
-        if loss == "accum":
-            assert all(not g.count_nonzero() for g in actual_grads)
     torch._dynamo.reset()

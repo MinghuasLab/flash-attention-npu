@@ -128,7 +128,7 @@ def _check_kvcache_graph(is_causal, metadata_copy, head_size):
 
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        output_npu, lse_npu, *_ = _run_flash_attn(
+        output_npu, lse_npu = _run_flash_attn(
             query,
             key_cache,
             value_cache,

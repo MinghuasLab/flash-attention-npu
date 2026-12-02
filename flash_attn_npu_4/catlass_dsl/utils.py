@@ -154,31 +154,6 @@ def has_flex(
     )
 
 
-class _VarlenOutputs(torch.autograd.Function):
-    """Preserve the legacy four-output ABI without a slice-backward branch."""
-
-    @staticmethod
-    def forward(ctx, out, lse):
-        ctx.set_materialize_grads(False)
-        ctx.save_for_backward(out)
-        return (
-            out,
-            lse,
-            out.new_empty(0, dtype=torch.float32),
-            out.new_empty(0, dtype=torch.float32),
-        )
-
-    @staticmethod
-    def backward(ctx, dout, dlse, dout_accum, dlse_accum):
-        if dout is None and (dout_accum is not None or dlse_accum is not None):
-            (out,) = ctx.saved_tensors
-            # Keep accumulation-only losses connected with a zero gradient.
-            # Broadcast a scalar so NPU Inductor never needs to fill a buffer
-            # using a dynamic numel; the attention backward materializes it.
-            dout = out.new_zeros(()).expand_as(out)
-        return dout, dlse
-
-
 def attention(
     q,
     k,
@@ -221,10 +196,4 @@ def attention(
         return_lse=return_lse,
         **options,
     )
-    if not return_lse:
-        return out
-    if not varlen:
-        return out, lse
-    # Differentiable empty views create a full-size slice-backward/add branch.
-    # torch_npu 2.9 Inductor freezes its numel at the first dynamic input shape.
-    return _VarlenOutputs.apply(out, lse)
+    return (out, lse) if return_lse else out

@@ -361,7 +361,7 @@ def _flash_attn_forward(
     k_descale: Optional[torch.Tensor] = None,
     v_descale: Optional[torch.Tensor] = None,
     build_scheduler_metadata: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> Tuple[torch.Tensor, torch.Tensor]:
     if qv is not None:
         raise NotImplementedError("Ascend950 FA4 forward does not support qv")
     q, k, v = _prepare_forward_qkv(q, k, v, page_table, append_kv=False)
@@ -372,7 +372,7 @@ def _flash_attn_forward(
         _full_contiguous(x) for x in (q_descale, k_descale, v_descale)
     )
 
-    out_t, softmax_lse, out_accum, softmax_lse_accum = flash_attn_npu_4_950.fwd(
+    out_t, softmax_lse = flash_attn_npu_4_950.fwd(
         q,
         k,
         v,
@@ -404,12 +404,7 @@ def _flash_attn_forward(
         build_scheduler_metadata=build_scheduler_metadata,
     )
 
-    if out_accum is None:
-        out_accum = torch.tensor([], device=out_t.device)
-    if softmax_lse_accum is None:
-        softmax_lse_accum = torch.tensor([], device=out_t.device)
-
-    return out_t, softmax_lse, out_accum, softmax_lse_accum
+    return out_t, softmax_lse
 
 
 @_torch_custom_op_wrapper(
@@ -687,7 +682,7 @@ class FlashAttnFunc(torch.autograd.Function):
             device=q.device,
         )
 
-        out, softmax_lse, out_accum, softmax_lse_accum = _flash_attn_forward(
+        out, softmax_lse = _flash_attn_forward(
             q,
             k,
             v,
@@ -878,7 +873,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 kv_seqlens = cu_seqlens_k[1:] - cu_seqlens_k[:-1]
             fwd_max_seqlen_k = int(kv_seqlens.max().item())
 
-        out, softmax_lse, out_accum, softmax_lse_accum = _flash_attn_forward(
+        out, softmax_lse = _flash_attn_forward(
             q,
             k,
             v,
@@ -941,9 +936,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         ctx.aux_tensors = aux_tensors
         ctx.aux_scalars = aux_scalars
 
-        if return_lse:
-            return out, softmax_lse, out_accum, softmax_lse_accum
-        return out
+        return (out, softmax_lse) if return_lse else out
 
     @staticmethod
     def backward(ctx, dout, *args):
@@ -1298,8 +1291,8 @@ def _flash_attn_forward_fake(
     k_descale: Optional[torch.Tensor] = None,
     v_descale: Optional[torch.Tensor] = None,
     build_scheduler_metadata: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Metadata-only fake for V4 A3 forward. Returns 4-tuple."""
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Metadata-only fake for V4 A3 forward returning (out, softmax_lse)."""
     is_varlen_q = cu_seqlens_q is not None
     head_size_v = v.shape[-1]
     out_dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
@@ -1345,10 +1338,7 @@ def _flash_attn_forward_fake(
         else:
             softmax_lse = torch.empty((0,), dtype=torch.float32, device=q.device)
 
-    # Real mha_fwd currently always returns empty accum tensors.
-    out_accum = torch.empty((0,), dtype=torch.float32, device=q.device)
-    softmax_lse_accum = torch.empty((0,), dtype=torch.float32, device=q.device)
-    return out, softmax_lse, out_accum, softmax_lse_accum
+    return out, softmax_lse
 
 
 def flash_attn_varlen_func(

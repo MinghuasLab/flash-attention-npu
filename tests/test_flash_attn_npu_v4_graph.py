@@ -159,7 +159,7 @@ def _check_varlen_graph(is_causal, head_size, page_size):
 
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        output_npu, lse_npu, *_ = _run_flash_attn(
+        output_npu, lse_npu = _run_flash_attn(
             query,
             key_cache,
             value_cache,

@@ -65,7 +65,7 @@ pq = torch.randn(320, 4, 128, device=q.device, dtype=q.dtype, requires_grad=True
 pk = torch.randn(320, 2, 128, device=q.device, dtype=q.dtype, requires_grad=True)
 pv = torch.randn_like(pk, requires_grad=True)
 
-pout, plse, out_accum, lse_accum = flash_attn_varlen_func(
+pout, plse = flash_attn_varlen_func(
     pq, pk, pv,
     cu_seqlens_q=cu,
     cu_seqlens_k=cu,
@@ -75,7 +75,6 @@ pout, plse, out_accum, lse_accum = flash_attn_varlen_func(
     return_lse=True,
 )
 pout.float().square().mean().backward()
-assert out_accum.numel() == lse_accum.numel() == 0
 ```
 
 ## Block-sparse attention

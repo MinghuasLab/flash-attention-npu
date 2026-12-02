@@ -186,7 +186,6 @@ std::vector<at::Tensor> mha_fwd(
     at::Tensor rotary_cos, rotary_sin, cache_batch_idx;
 
     at::Tensor cu_seqlens_q, cu_seqlens_k;
-    at::Tensor out_accum, softmax_lse_accum;
     const float softmax_scale = softmax_scale_.value_or(1.0f / std::sqrt(static_cast<float>(q.size(-1))));
 
     const bool paged_KV = page_table_.has_value();
@@ -441,7 +440,7 @@ std::vector<at::Tensor> mha_fwd(
     // scheduler independent of empty-tensor data pointers.
     if (is_varlen_q && sizes[0] == 0) {
         TORCH_CHECK(!appendKV, "TND total_q=0 does not support append-KV cache updates");
-        return {out, softmaxlse, out_accum, softmax_lse_accum};
+        return {out, softmaxlse};
     }
 
     const bool gemvShapeEarly = IsMlaDecodeGemvShape(has_q_v, num_heads, num_heads_k, head_size_og, head_size_v,
@@ -782,7 +781,7 @@ std::vector<at::Tensor> mha_fwd(
         return 0;
     };
     at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_infer", launch_fa_infer);
-    return {out, softmaxlse, out_accum, softmax_lse_accum};
+    return {out, softmaxlse};
 }
 
 at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int64_t max_seqlen_k, int64_t num_heads_q,

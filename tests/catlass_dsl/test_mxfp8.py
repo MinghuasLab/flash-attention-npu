@@ -424,15 +424,10 @@ def test_mxfp8_fullgraph_dynamic_scale_rebinding(cpu_mxfp8_runtime, public, pack
         cq = torch.tensor([0, length], dtype=torch.int32)
         ck = torch.tensor([0, length + 3], dtype=torch.int32)
         result = compiled(*data, cq, ck)
-        out, lse = result[:2]
+        out, lse = result
         assert out.shape == data[0].shape and out.dtype == torch.bfloat16
         assert torch.all(out == code)
         assert lse.shape == ((4, length) if packed else (1, 4, length))
-        if public and packed:
-            assert len(result) == 4
-            assert all(t.numel() == 0 and t.dtype == torch.float32 for t in result[2:])
-        else:
-            assert len(result) == 2
 
 
 def test_mxfp8_custom_op_schema_and_fake(cpu_mxfp8_runtime):
