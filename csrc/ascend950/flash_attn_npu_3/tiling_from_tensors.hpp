@@ -173,7 +173,7 @@ fill_inference_context(optiling::FAInferContext& ctx, SeqlenScratch& scratch, co
     ctx.kvSeqlenList = scratch.kv.data();
 
     if (softcapValue > 0.0f) {
-        ctx.scaleValue = softmax_scale / softcapValue;
+        ctx.scaleValue = 2.0f * softmax_scale / softcapValue;
     } else {
         ctx.scaleValue = softmax_scale;
     }

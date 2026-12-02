@@ -97,7 +97,7 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
         constexpr uint32_t LP_UB_TENSOR_OFFSET = 4 * UB_UINT8_BLOCK_SIZE;
 
         constexpr uint32_t TV_UB_TENSOR_OFFSET = 10 * UB_UINT8_BLOCK_SIZE;
-        constexpr uint32_t SOFTCAP_UB_TENSOR_OFFSET = 10 * UB_UINT8_BLOCK_SIZE + 8 * UB_UINT8_VECTOR_SIZE;
+        constexpr uint32_t SOFTCAP_UB_TENSOR_OFFSET = 6 * UB_UINT8_BLOCK_SIZE;
         constexpr uint32_t LM_UB_TENSOR_OFFSET = 10 * UB_UINT8_BLOCK_SIZE + 8 * UB_UINT8_VECTOR_SIZE;
         constexpr uint32_t HM_UB_TENSOR_OFFSET = 10 * UB_UINT8_BLOCK_SIZE + 9 * UB_UINT8_VECTOR_SIZE;
         constexpr uint32_t LL_UB_TENSOR_OFFSET =
@@ -375,30 +375,21 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
         AscendC::PipeBarrier<PIPE_V>();
     }
 
-    __aicore__ inline void ApplySoftcap(uint32_t sUbOffset, uint32_t rowNumCurLoop, uint32_t columnNumRound)
+    __aicore__ inline __aicore__ inline void ApplySoftcap(uint32_t sUbOffset, uint32_t rowNumCurLoop,
+                                                          uint32_t columnNumRound)
     {
         uint32_t repeatTimes = CeilDiv(rowNumCurLoop * columnNumRound, FLOAT_VECTOR_SIZE);
         AscendC::UnaryRepeatParams repeatParams(1, 1, 8, 8);
+        AscendC::BinaryRepeatParams binaryParams(1, 1, 1, 8, 8, 8);
         auto sTile = lsUbTensor[sUbOffset];
-
-        // Clip the input to avoid overflow
-        AscendC::Maxs<float, false>(sTile, sTile, -8.8f, (uint64_t)0, repeatTimes, repeatParams);
-        AscendC::PipeBarrier<PIPE_V>();
-
-        // (2 * softcap) / (1 + exp(-2x)) - softcap
-        AscendC::Muls<float, false>(sTile, sTile, -2.0f, (uint64_t)0, repeatTimes, repeatParams);
-        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
+        AscendC::Mins<float, false>(sTile, sTile, 17.6f, (uint64_t)0, repeatTimes, repeatParams);
         AscendC::Exp<float, false>(sTile, sTile, (uint64_t)0, repeatTimes, repeatParams);
-        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Adds<float, false>(softcapUbTensor, sTile, -1.0f, (uint64_t)0, repeatTimes, repeatParams);
         AscendC::Adds<float, false>(sTile, sTile, 1.0f, (uint64_t)0, repeatTimes, repeatParams);
-
-        AscendC::Duplicate<float, false>(softcapUbTensor, 2 * softcapValue, (uint64_t)0, 1, 1, 8);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Div<float, false>(sTile, softcapUbTensor, sTile, (uint64_t)0, repeatTimes,
-                                   AscendC::BinaryRepeatParams(1, 1, 1, 8, 0, 8));
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Adds<float, false>(sTile, sTile, -softcapValue, (uint64_t)0, repeatTimes, repeatParams);
-        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Div<float, false>(sTile, softcapUbTensor, sTile, (uint64_t)0, repeatTimes, binaryParams);
+        AscendC::Muls<float, false>(sTile, sTile, softcapValue, (uint64_t)0, repeatTimes, repeatParams);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
     }
 
     __aicore__ inline void CalcLocalRowMax(uint32_t sUbOffset, uint32_t rowNumCurLoopRound, uint32_t columnNum,
