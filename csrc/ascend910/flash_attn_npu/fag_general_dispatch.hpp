@@ -21,6 +21,8 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
+#include <type_traits>
 #include "acl/acl.h"
 
 struct FagGeneralLaunchArgs {
@@ -32,38 +34,59 @@ struct FagGeneralLaunchArgs {
     bool deterministic;
     bool is_softcap;
     bool has_dropout = false;
-    uint8_t *dropMaskDevice = nullptr;
+    uint8_t* dropMaskDevice = nullptr;
     uint32_t qk_headdim_kernel; // 64 / 128 / 192 / 256 / 512
-    uint8_t *dOutDevice;
-    uint8_t *qDevice;
-    uint8_t *kDevice;
-    uint8_t *vDevice;
-    uint8_t *outDevice;
-    uint8_t *attenMaskDevice;     // may be nullptr when is_causal is false
-    uint8_t *softMaxLseDevice;
-    uint8_t *cuSeqQlenDevice;
-    uint8_t *cuSeqKvlenDevice;
-    uint8_t *dqDevice;
-    uint8_t *dkDevice;
-    uint8_t *dvDevice;
-    uint8_t *alibiSlopesDevice;
-    uint8_t *workspaceDevice;
-    uint8_t *tilingDevice;
+    uint8_t* dOutDevice;
+    uint8_t* qDevice;
+    uint8_t* kDevice;
+    uint8_t* vDevice;
+    uint8_t* outDevice;
+    uint8_t* attenMaskDevice; // may be nullptr when is_causal is false
+    uint8_t* softMaxLseDevice;
+    uint8_t* cuSeqQlenDevice;
+    uint8_t* cuSeqKvlenDevice;
+    uint8_t* dqDevice;
+    uint8_t* dkDevice;
+    uint8_t* dvDevice;
+    uint8_t* alibiSlopesDevice;
+    uint8_t* workspaceDevice;
+    uint8_t* tilingDevice;
 };
+
+// Cross-frontend ABI guard: the host TU builds this struct and the autogen
+// ASC TUs consume it; both toolchains compile this header, so the pinned
+// offsets turn any layout divergence into a compile error instead of a
+// silent cross-frontend mismatch.
+static_assert(std::is_trivially_copyable<FagGeneralLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(std::is_standard_layout<FagGeneralLaunchArgs>::value, "cross-frontend launch ABI");
+static_assert(offsetof(FagGeneralLaunchArgs, blockDim) == 0, "cross-frontend launch ABI");
+static_assert(offsetof(FagGeneralLaunchArgs, aclStream) == 8, "cross-frontend launch ABI");
+static_assert(offsetof(FagGeneralLaunchArgs, fftsAddr) == 16, "cross-frontend launch ABI");
+static_assert(offsetof(FagGeneralLaunchArgs, is_causal) == 24, "cross-frontend launch ABI");
+static_assert(offsetof(FagGeneralLaunchArgs, has_alibi) == 25, "cross-frontend launch ABI");
+static_assert(offsetof(FagGeneralLaunchArgs, deterministic) == 26, "cross-frontend launch ABI");
+static_assert(offsetof(FagGeneralLaunchArgs, is_softcap) == 27, "cross-frontend launch ABI");
+static_assert(offsetof(FagGeneralLaunchArgs, has_dropout) == 28, "cross-frontend launch ABI");
+static_assert(offsetof(FagGeneralLaunchArgs, dropMaskDevice) == 32, "cross-frontend launch ABI");
+static_assert(offsetof(FagGeneralLaunchArgs, qk_headdim_kernel) == 40, "cross-frontend launch ABI");
+static_assert(offsetof(FagGeneralLaunchArgs, dOutDevice) == 48, "cross-frontend launch ABI");
+static_assert(offsetof(FagGeneralLaunchArgs, tilingDevice) == 160, "cross-frontend launch ABI");
+static_assert(sizeof(FagGeneralLaunchArgs) == 168, "cross-frontend launch ABI");
 
 // Per-(dtype, layout) implementation, defined in
 // autogen/fag_general_dispatch_<dtype>_<layout>.cpp. Each TU instantiates only
 // its dtype's FAGGeneral variants for the requested layout (causal x
 // deterministic x headdim => 16 per layout). Defined via fag_general_dispatch_impl.hpp.
 template <uint32_t kInputLayout>
-void launch_fag_general_dispatch_bf16(const FagGeneralLaunchArgs &a);
+void launch_fag_general_dispatch_bf16(const FagGeneralLaunchArgs& a);
 template <uint32_t kInputLayout>
-void launch_fag_general_dispatch_fp16(const FagGeneralLaunchArgs &a);
+void launch_fag_general_dispatch_fp16(const FagGeneralLaunchArgs& a);
 
 // Runtime entry: pick dtype, dispatch to the matching dtype TU. kInputLayout
 // (TND / BSND) is fixed at the call site.
 template <uint32_t kInputLayout>
-inline void launch_fag_general_dispatch(bool is_bf16, const FagGeneralLaunchArgs &a) {
+inline void launch_fag_general_dispatch(bool is_bf16, const FagGeneralLaunchArgs& a)
+{
     if (is_bf16) {
         launch_fag_general_dispatch_bf16<kInputLayout>(a);
     } else {

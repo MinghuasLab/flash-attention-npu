@@ -11,7 +11,11 @@
 #include "fag_tiling_abi.h"
 
 #include "catlass/catlass.hpp"
+// kernel_operator.h is for the ASC frontend only; host TUs get the GM_ADDR /
+// __aicore__ vocabulary from this extension's host_compat.hpp instead.
+#if defined(__CCE__)
 #include "kernel_operator.h"
+#endif
 
 struct FAGBlockInfo {
     uint64_t blockId = 0;
