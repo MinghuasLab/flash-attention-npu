@@ -390,6 +390,10 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
 
     std::vector<FdBaseTaskHost> bases;
     const uint32_t groupSize = faInfo_.numHeads / faInfo_.kvHeads;
+    // FP8 with a wide V keeps the reduced head tile the quant kernel decodes
+    // with its own GetQNBlockTile grid; every other shape uses the Q tile.
+    const bool quantized = faInfo_.dataType == DataType::FP8;
+    const uint32_t fdRowCap = quantized && faInfo_.embeddingSizeV > 128 ? Q_TILE_CEIL / 2U : tiling.qBaseTile;
     for (int32_t batchIdx = 0; batchIdx < faInfo_.batch; ++batchIdx) {
         uint32_t qLen = static_cast<uint32_t>(faInfo_.qSeqlenList[batchIdx]);
         uint32_t kvLen = static_cast<uint32_t>(faInfo_.kvSeqlenList[batchIdx]);
@@ -399,21 +403,16 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
                 kvLen = static_cast<uint32_t>(faInfo_.kvSeqlenList[batchIdx + 1] - faInfo_.kvSeqlenList[batchIdx]);
             }
         }
-        const uint32_t qTile = GetQSBlockTile(kvLen);
-        const uint32_t qTileNum = (qLen + qTile - 1U) / qTile;
         const uint32_t kvTileNum = (kvLen + tiling.kvBaseTile - 1U) / tiling.kvBaseTile;
-        const uint32_t qNBlockTile = GetQNBlockTile(qLen, groupSize);
-        const uint32_t qNBlockNumPerGroup = (groupSize + qNBlockTile - 1U) / qNBlockTile;
-        const uint32_t qNTaskNum = qNBlockNumPerGroup * faInfo_.kvHeads;
-        for (uint32_t qTileIdx = 0; qTileIdx < qTileNum; ++qTileIdx) {
-            const uint32_t qRows = std::min(qTile, qLen - qTileIdx * qTile);
-            for (uint32_t qNTask = 0; qNTask < qNTaskNum; ++qNTask) {
-                const uint32_t qNBlockIdxInGroup = qNTask % qNBlockNumPerGroup;
-                const uint32_t qNBlockSize = std::min(qNBlockTile, groupSize - qNBlockIdxInGroup * qNBlockTile);
-                const uint32_t kvHeadIdx = qNTask / qNBlockNumPerGroup;
-                bases.push_back({kvTileNum, qRows * qNBlockSize, static_cast<uint32_t>(batchIdx), qTileIdx * qTile,
-                                 qRows, kvHeadIdx * groupSize + qNBlockIdxInGroup * qNBlockTile});
-            }
+        // Same enumeration the kernel decodes and the combine kernel reads back
+        // from fdCombineTaskInfo, so the odd decode head tile is safe to use.
+        const auto taskShape = fa950_task::FdShape(qLen, groupSize, faInfo_.kvHeads, fdRowCap, quantized);
+        for (uint32_t taskIdx = 0; taskIdx < taskShape.totalTasks; ++taskIdx) {
+            const auto task = fa950_task::Decode(taskShape, taskIdx, groupSize, faInfo_.kvHeads);
+            const uint32_t qStart = task.qTileIndex * tiling.qBaseTile;
+            const uint32_t qRows = std::min(tiling.qBaseTile, qLen - qStart);
+            bases.push_back(
+                {kvTileNum, qRows * task.heads, static_cast<uint32_t>(batchIdx), qStart, qRows, task.firstHead});
         }
     }
 

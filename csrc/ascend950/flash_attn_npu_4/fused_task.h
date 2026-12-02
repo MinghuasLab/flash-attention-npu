@@ -35,7 +35,7 @@ FA950_TASK_INLINE uint32_t CeilDiv(uint32_t n, uint32_t d)
     return (n + d - 1U) / d;
 }
 
-FA950_TASK_INLINE uint32_t HeadTile(uint32_t rows, uint32_t groupSize, uint32_t qTile)
+FA950_TASK_INLINE uint32_t HeadTile(uint32_t rows, uint32_t groupSize, uint32_t qTile, bool allowOddHeadTile)
 {
     uint32_t tile = rows == 0U ? MAX_Q_ROWS : (MAX_Q_ROWS / rows) / 2U * 2U;
     if (qTile < MAX_Q_ROWS && rows != 0U) {
@@ -44,7 +44,23 @@ FA950_TASK_INLINE uint32_t HeadTile(uint32_t rows, uint32_t groupSize, uint32_t 
     }
     tile = tile < groupSize ? tile : groupSize;
     if (tile > 2U) {
-        tile = tile / 2U * 2U;
+        const uint32_t even = tile / 2U * 2U;
+        // A decode task is dominated by one full K/V sweep, so splitting an odd
+        // group into (even, 1) streams the whole K/V twice for almost no extra
+        // work. Keep the odd tile only for the single-row decode shape (rows==1,
+        // where the odd row is pure padding inside one 16-row fractal) and only
+        // when it does not add a head task. Every multi-row shape keeps the even
+        // split bit-exactly: its M loop and the D=192 / paged-KV / split-KV paths
+        // are built around an even head count.
+        if (rows == 1U && allowOddHeadTile) {
+            // Fewer head tasks stay fewer: keep the odd tile, otherwise the
+            // (even, 1) split would stream the whole K/V one extra time.
+            if (CeilDiv(groupSize, tile) >= CeilDiv(groupSize, even)) {
+                tile = even;
+            }
+        } else {
+            tile = even;
+        }
     }
     return tile == 0U ? 1U : tile;
 }
@@ -78,18 +94,18 @@ inline uint32_t MultiTileBudget(uint32_t budget, uint32_t groupSize, bool multip
 }
 
 FA950_TASK_INLINE Shape MakeShape(uint32_t qLength, uint32_t groupSize, uint32_t kvHeads, uint32_t qTile,
-                                  uint32_t headGroupBudget)
+                                  uint32_t headGroupBudget, bool allowOddHeadTile = true)
 {
     const uint32_t tailRows = qLength % qTile;
     const bool separateTail = tailRows != 0U && (headGroupBudget > 1U || (headGroupBudget == 1U && qLength > qTile));
     Shape shape{};
     shape.fullBlocks = separateTail ? qLength / qTile : CeilDiv(qLength, qTile);
-    shape.headsPerFullTask = HeadTile(qLength, groupSize, qTile);
+    shape.headsPerFullTask = HeadTile(qLength, groupSize, qTile, allowOddHeadTile);
     shape.fullHeadTasks = kvHeads * CeilDiv(groupSize, shape.headsPerFullTask);
     shape.fullTasks = shape.fullBlocks * shape.fullHeadTasks;
     shape.totalTasks = shape.fullTasks;
     if (separateTail) {
-        shape.headsPerTailTask = HeadTile(tailRows, groupSize, qTile);
+        shape.headsPerTailTask = HeadTile(tailRows, groupSize, qTile, allowOddHeadTile);
         // Q and P in L1 need an independently aligned slice per KV head.
         // Groups which do not fit together keep the original within-head schedule.
         uint32_t groups = 1U;
@@ -107,6 +123,17 @@ FA950_TASK_INLINE Shape MakeShape(uint32_t qLength, uint32_t groupSize, uint32_t
         }
     }
     return shape;
+}
+
+// Flash-decode base tasks. One full Q tile per task and no tail split: the
+// split-KV schedule and the combine kernel index these tasks by number, so
+// Host, AICPU and the kernel must enumerate them through this one function.
+// `rowCap` is the head-tile row budget (a reduced tile for FP8 large-D), and
+// `quantized` keeps the even head tile because the FP8 kernel derives its own
+// task grid with GetQNBlockTile.
+FA950_TASK_INLINE Shape FdShape(uint32_t qLength, uint32_t groupSize, uint32_t kvHeads, uint32_t rowCap, bool quantized)
+{
+    return MakeShape(qLength, groupSize, kvHeads, rowCap, 0U, !quantized);
 }
 
 // Old cached metadata stores a boolean fusedCrossGroup in this word. Its
@@ -210,10 +237,10 @@ FA950_TASK_INLINE Shape MakeShape(uint32_t q, uint32_t heads, uint32_t kvHeads, 
 
 FA950_TASK_INLINE Shape DecodeShape(uint32_t q, uint32_t group, uint32_t kvHeads, uint32_t qTile,
                                     uint32_t encodedBudget, uint32_t batch, uint32_t cores, bool fixedLayout,
-                                    bool tinyKv)
+                                    bool tinyKv, bool allowOddHeadTile = true)
 {
     if (encodedBudget > 1U) {
-        return MakeShape(q, group, kvHeads, qTile, encodedBudget - 2U);
+        return MakeShape(q, group, kvHeads, qTile, encodedBudget - 2U, allowOddHeadTile);
     }
     const auto s = legacy::MakeShape(q, group * kvHeads, kvHeads, qTile, batch, cores, fixedLayout, false,
                                      encodedBudget != 0U, tinyKv);

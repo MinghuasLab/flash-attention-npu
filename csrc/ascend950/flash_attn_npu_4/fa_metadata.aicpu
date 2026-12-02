@@ -218,6 +218,9 @@ __attribute__((noinline)) void FillFlashDecodeTiling(FAInferStaticTilingData* ti
     uint32_t baseTaskCount = 0;
     const uint32_t groupSize = metadataArgs->numHeadsK == 0 ? 1 : metadataArgs->numHeads / metadataArgs->numHeadsK;
     const uint32_t qBaseTile = tilingData->qBaseTile;
+    const bool quantized = metadataArgs->quantMode == 1U;
+    // FP8 with a wide V keeps the reduced head tile of the quant task grid.
+    const uint32_t fdRowCap = quantized && metadataArgs->embeddingSizeV > 128U ? 64U : qBaseTile;
 
     for (uint32_t batchIndex = 0; batchIndex < metadataArgs->batch; ++batchIndex) {
         uint32_t qSeqlen = metadataArgs->isVarlen
@@ -228,29 +231,19 @@ __attribute__((noinline)) void FillFlashDecodeTiling(FAInferStaticTilingData* ti
         uint32_t kvSeqlen = metadataArgs->isVarlenKv
                                 ? static_cast<uint32_t>(seqlensK[batchIndex + 1] - seqlensK[batchIndex])
                                 : static_cast<uint32_t>(seqlensK[batchIndex]);
-        const uint32_t qTileCount = CeilDiv(qSeqlen, qBaseTile);
         const uint32_t kvTileCount = CeilDiv(kvSeqlen, tilingData->kvBaseTile);
-        const uint32_t qnBlockTile = GetQNBlockTile(qSeqlen, groupSize,
-            tilingData->quantMode == 1U && tilingData->embeddingSizeV > 128U ? 64U : tilingData->qBaseTile);
-        const uint32_t qnBlocksPerGroup = CeilDiv(groupSize, qnBlockTile);
-        const uint32_t qnTaskCount = qnBlocksPerGroup * metadataArgs->numHeadsK;
-
-        for (uint32_t qTileIndex = 0; qTileIndex < qTileCount; ++qTileIndex) {
-            const uint32_t qRows = qTileIndex + 1 == qTileCount ? qSeqlen - qTileIndex * qBaseTile : qBaseTile;
-            for (uint32_t qnTask = 0; qnTask < qnTaskCount; ++qnTask) {
-                const uint32_t qnBlockIndex = qnTask % qnBlocksPerGroup;
-                const uint32_t qnBlockSize = qnBlockTile < groupSize - qnBlockIndex * qnBlockTile
-                                                 ? qnBlockTile
-                                                 : groupSize - qnBlockIndex * qnBlockTile;
-                if (baseTaskCount >= MAX_FD_BASE_TASKS) {
-                    DisableFlashDecode(tilingData);
-                    return;
-                }
-                bases[baseTaskCount++] = {
-                    kvTileCount, qRows * qnBlockSize,
-                    batchIndex,  qTileIndex * qBaseTile,
-                    qRows,       (qnTask / qnBlocksPerGroup) * groupSize + qnBlockIndex * qnBlockTile};
-            }
+        // Shared with Host and the kernel so the base-task order (and the odd
+        // decode head tile) stays identical across all three.
+        const auto taskShape = fa950_task::FdShape(qSeqlen, groupSize, metadataArgs->numHeadsK, fdRowCap, quantized);
+        if (baseTaskCount + taskShape.totalTasks > MAX_FD_BASE_TASKS) {
+            DisableFlashDecode(tilingData);
+            return;
+        }
+        for (uint32_t taskIndex = 0; taskIndex < taskShape.totalTasks; ++taskIndex) {
+            const auto task = fa950_task::Decode(taskShape, taskIndex, groupSize, metadataArgs->numHeadsK);
+            const uint32_t qStart = task.qTileIndex * qBaseTile;
+            const uint32_t qRows = qStart + qBaseTile < qSeqlen ? qBaseTile : qSeqlen - qStart;
+            bases[baseTaskCount++] = {kvTileCount, qRows * task.heads, batchIndex, qStart, qRows, task.firstHead};
         }
     }
 

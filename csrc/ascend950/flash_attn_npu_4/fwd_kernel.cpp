@@ -377,9 +377,16 @@ class FAIKernel950 {
         uint32_t curTotalTaskNum = firstBatchTaskNum_;
         uint32_t uniformTasks = static_cast<uint32_t>(faiTilingData->uniformBatchTaskCount);
         uint32_t headGroupBudget = faiTilingData->headGroupBudget;
-        auto taskShape = fa950_task::DecodeShape(static_cast<uint32_t>(qSeqlen), groupSize, kvHeads_, qBaseTile_,
-                                                 headGroupBudget, faiTilingData->batch, coreNum, qFormat != Format::TND,
+        // Flash decode enumerates its base tasks with FdShape, the same call the
+        // Host and AICPU use to build the split schedule and the combine list.
+        auto buildTaskShape = [&](uint32_t qLen) __aicore__ -> fa950_task::Shape {
+            return flashDecodeFlag_ != 0U
+                       ? fa950_task::FdShape(qLen, groupSize, kvHeads_, qBaseTile_, false)
+                       : fa950_task::DecodeShape(qLen, groupSize, kvHeads_, qBaseTile_, headGroupBudget,
+                                                 faiTilingData->batch, coreNum, qFormat != Format::TND,
                                                  faiTilingData->maxKvSeqlen <= kvBaseTile_);
+        };
+        auto taskShape = buildTaskShape(static_cast<uint32_t>(qSeqlen));
         uint32_t taskBegin = coreIdx;
         uint32_t taskEnd = totalTaskNum_;
         uint32_t taskStep = coreNum;
@@ -392,8 +399,6 @@ class FAIKernel950 {
             // tasks. Empty batches can leave only a few active heads even
             // when the normal forward schedule merges different KV groups.
             uniformTasks = 0U;
-            headGroupBudget = 2U;
-            taskShape = fa950_task::MakeShape(static_cast<uint32_t>(qSeqlen), groupSize, kvHeads_, qBaseTile_, 0U);
             curTotalTaskNum = taskShape.totalTasks;
             taskBegin = 0U;
             taskEnd = 0U;
@@ -430,10 +435,7 @@ class FAIKernel950 {
                     const int64_t nextQ = GetQSeqLen(curBatch, faiTilingData->maxQSeqlen, gActualQseqlen, gSeqUsedQ);
                     if (nextQ != qSeqlen) {
                         qSeqlen = nextQ;
-                        taskShape =
-                            fa950_task::DecodeShape(static_cast<uint32_t>(qSeqlen), groupSize, kvHeads_, qBaseTile_,
-                                                    headGroupBudget, faiTilingData->batch, coreNum,
-                                                    qFormat != Format::TND, faiTilingData->maxKvSeqlen <= kvBaseTile_);
+                        taskShape = buildTaskShape(static_cast<uint32_t>(qSeqlen));
                     }
                     curTotalTaskNum = preTotalTaskNum + taskShape.totalTasks;
                 }
