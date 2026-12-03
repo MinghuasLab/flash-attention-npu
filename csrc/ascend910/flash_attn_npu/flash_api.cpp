@@ -1316,6 +1316,10 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
 
     AlibiSlopes alibi = set_params_alibi(alibi_slopes_, seqlens_q.numel() - 1, qsizes[1]);
     bool has_alibi = alibi.ptr != nullptr;
+    const bool has_softcap = softcap > 0.0f;
+    const bool has_dropout = p_dropout > 0.0f;
+    const bool requires_general_dropout =
+        has_dropout && (has_softcap || has_alibi || max_seqlen_q <= 0 || max_seqlen_k <= 0);
 
     // varlen optimized kernel only supports headdim equal to 128
     // Valid packed prefixes start at zero, end at tensor total, and each
@@ -1330,7 +1334,8 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     const bool unequalCausalPrefixes =
         local_is_causal && (qsizes[0] != ksizes[0] ||
                             (!uniformEqualPrefixes && !seqlens_q.is_same(seqlens_k) && !seqlens_q.equal(seqlens_k)));
-    if (is_local || p_dropout > 0.0f || headdim != 128 || unequalCausalPrefixes) {
+    // The optimized TND kernel does not enforce deterministic gradient accumulation.
+    if (deterministic || is_local || requires_general_dropout || headdim != 128 || unequalCausalPrefixes) {
         float scale = softmax_scale > 0.f ? softmax_scale : (1.0f / sqrt(static_cast<float>(headdim)));
         return launch_fag_general(dout, q, k, v, out, softmax_lse, dq, dk, dv, seqlens_q, seqlens_k, max_seqlen_q,
                                   max_seqlen_k, scale, softcap, local_is_causal, local_window_size_left,
@@ -1347,17 +1352,18 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     fagInfo.queryShape_1 = nheads;
     fagInfo.keyShape_1 = nheads_k;
     fagInfo.queryShape_2 = headdim;
-    bool has_softcap = (softcap > 0.0f);
+    const float opt_scale =
+        has_dropout && !(softmax_scale > 0.0f) ? 1.0f / std::sqrt(static_cast<float>(headdim)) : softmax_scale;
     if (has_softcap) {
-        fagInfo.scaleValue = softmax_scale / softcap;
+        fagInfo.scaleValue = opt_scale / softcap;
     } else {
-        fagInfo.scaleValue = softmax_scale;
+        fagInfo.scaleValue = opt_scale;
     }
     fagInfo.softcapValue = softcap;
     fagInfo.alibiSlopesBatchStride = alibi.batchStride;
     const auto bwdStream = c10_npu::getCurrentNPUStream();
     auto tilingKey = std::make_tuple(q.get_device(), bwdStream.id(), fagInfo.seqQShapeSize, sum_of_list, ksizes[0],
-                                     nheads, nheads_k, headdim, softmax_scale, softcap, alibi.batchStride, blockDim);
+                                     nheads, nheads_k, headdim, opt_scale, softcap, alibi.batchStride, blockDim);
     struct BwdTilingEntry {
         decltype(tilingKey) key;
         at::Tensor tensor;
@@ -1391,8 +1397,9 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
         at::empty({static_cast<long>(workspaceSize)}, at::device(at::kPrivateUse1).dtype(at::kByte));
 
     // alloc custom attn_mask
+    const bool opt_is_causal = has_dropout ? local_is_causal : is_causal;
     at::Tensor mask_gpu_tensor;
-    if (is_causal) {
+    if (opt_is_causal) {
         mask_gpu_tensor = MakeDeviceTriuMask();
     }
     at::Tensor seqlenq_gpu_tensor = seqlens_q.to(at::Device(at::kPrivateUse1));
@@ -1416,7 +1423,7 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     auto outDevice = static_cast<uint8_t*>(const_cast<void*>(out.storage().data()));
     auto dOutDevice = static_cast<uint8_t*>(const_cast<void*>(dout.storage().data()));
     uint8_t* attenMaskDevice = nullptr;
-    if (is_causal) {
+    if (opt_is_causal) {
         attenMaskDevice = static_cast<uint8_t*>(const_cast<void*>(mask_gpu_tensor.storage().data()));
     }
     auto cuSeqQlenDevice = static_cast<uint8_t*>(const_cast<void*>(seqlenq_gpu_tensor.storage().data()));
@@ -1429,6 +1436,13 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     auto dkDevice = static_cast<uint8_t*>(const_cast<void*>(dk.storage().data()));
     auto dvDevice = static_cast<uint8_t*>(const_cast<void*>(dv.storage().data()));
 
+    const int64_t dropMaskRowBytes = has_dropout ? (static_cast<int64_t>(max_seqlen_k) + 7) / 8 : 0;
+    at::Tensor drop_mask_npu_tensor;
+    if (has_dropout) {
+        drop_mask_npu_tensor =
+            ReplayFagDropoutMask(rng_state, bwdBatch, nheads, max_seqlen_q, dropMaskRowBytes, p_dropout);
+    }
+
     // Varlen backward kernel launches live in varlen_bwd_dispatch_{bf16,fp16}.cpp
     // (the ENABLE_ASCENDC_DUMP path and the OpCommand wrapper are handled inside
     // the dispatch).
@@ -1437,9 +1451,14 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     vb_args.aclStream = aclStream;
     vb_args.fftsAddr = fftsAddr;
     vb_args.is_bf16 = is_bf16;
-    vb_args.is_causal = is_causal;
+    vb_args.is_causal = opt_is_causal;
     vb_args.is_softcap = has_softcap;
     vb_args.has_alibi = has_alibi;
+    vb_args.has_dropout = has_dropout;
+    vb_args.dropMaskDevice = has_dropout ? static_cast<uint8_t*>(drop_mask_npu_tensor.data_ptr()) : nullptr;
+    vb_args.dropMaskMaxQ = has_dropout ? max_seqlen_q : 0;
+    vb_args.dropMaskRowBytes = dropMaskRowBytes;
+    vb_args.dropoutScale = has_dropout ? 1.0f / (1.0f - p_dropout) : 1.0f;
     vb_args.alibiSlopesDevice = alibi.ptr;
     vb_args.qDevice = qDevice;
     vb_args.kDevice = kDevice;

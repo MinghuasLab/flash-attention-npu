@@ -98,9 +98,17 @@ static constexpr uint16_t SYNC_V6_TO_C5_FLAG = 14;  // dv buffer free
 
 template <typename DataType, class BlockMmadSdP_, class BlockMmaddQKV_, class EpilogueScaledMaskSoftmax_,
           class EpilogueSubMul_, FAGTiling950::Layout INPUT_LAYOUT, bool IS_ATTEN_MASK, bool IS_DTM, bool IS_SOFTCAP,
-          bool SINGLE_VEC = false, bool PlannedKernel = false>
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+          bool SINGLE_VEC = false, bool PlannedKernel = false, unsigned SwizzleRows = 0>
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+          bool SINGLE_VEC = false, bool PlannedKernel = false, unsigned HeadDim = 0, unsigned ColumnGroup = 0,
+          unsigned SharedTiles = 0, bool WideDenseSwizzle = false, bool ShortFoldGqa = false>
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
 class FlashAttentionScoreGrad950 {
   public:
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    static constexpr bool PREFETCH_COLUMN_ROWS = ColumnGroup == 4 && INPUT_LAYOUT == FAGTiling950::Layout::TND;
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     using BlockMmadSdP = BlockMmadSdP_;
     using BlockMmaddQKV = BlockMmaddQKV_;
     using EpilogueScaledMaskSoftmax = EpilogueScaledMaskSoftmax_;
@@ -143,6 +151,10 @@ class FlashAttentionScoreGrad950 {
         hasSeqUsedQ_ = params.seqUsedQ != nullptr;
         hasSeqUsedKv_ = params.seqUsedKv != nullptr;
 
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if constexpr (HeadDim != 0)
+            ownedDqGm_.SetGlobalBuffer((__gm__ DataType*)params.dq);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         dqWorkspaceGm_.SetGlobalBuffer((__gm__ float*)(params.workspace + tiling_->dqOffset));
         dkWorkspaceGm_.SetGlobalBuffer((__gm__ float*)(params.workspace + tiling_->dkOffset));
         dvWorkspaceGm_.SetGlobalBuffer((__gm__ float*)(params.workspace + tiling_->dvOffset));
@@ -180,10 +192,43 @@ class FlashAttentionScoreGrad950 {
         qHeadNum_ = tiling_->qHeadNum;
         kvHeadNum_ = tiling_->kvHeadNum;
         groupNum_ = static_cast<uint32_t>(tiling_->groupSize);
-        qkHeadDim_ = PlannedKernel ? 128U : tiling_->qkHeadDim;
-        vHeadDim_ = PlannedKernel ? 128U : tiling_->vHeadDim;
-        qBlockSize_ = PlannedKernel ? 128U : tiling_->qTile;
-        kvBlockSize_ = PlannedKernel ? 128U : tiling_->kvTile;
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+        if constexpr (SwizzleRows == 32) {
+            qSeqlen_ = kvSeqlen_ = 4096;
+            groupNum_ = 1;
+        }
+        qkHeadDim_ = (PlannedKernel || SwizzleRows == 32) ? 128U : tiling_->qkHeadDim;
+        vHeadDim_ = (PlannedKernel || SwizzleRows == 32) ? 128U : tiling_->vHeadDim;
+        qBlockSize_ = (PlannedKernel || SwizzleRows == 32) ? 128U : tiling_->qTile;
+        kvBlockSize_ = (PlannedKernel || SwizzleRows == 32) ? 128U : tiling_->kvTile;
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+        if constexpr (SharedTiles) {
+            static_assert(SharedTiles == 4 || SharedTiles == 8);
+            qSeqlen_ = kvSeqlen_ = SharedTiles * 128;
+            groupNum_ = 4;
+        }
+        if constexpr (ColumnGroup)
+            groupNum_ = ColumnGroup;
+        qkHeadDim_ = HeadDim ? HeadDim : (SharedTiles || ColumnGroup || PlannedKernel) ? 128U : tiling_->qkHeadDim;
+        vHeadDim_ = HeadDim ? HeadDim : (SharedTiles || ColumnGroup || PlannedKernel) ? 128U : tiling_->vHeadDim;
+        qBlockSize_ = (SharedTiles || HeadDim || ColumnGroup || PlannedKernel) ? 128U : tiling_->qTile;
+        kvBlockSize_ = (SharedTiles || HeadDim || ColumnGroup || PlannedKernel) ? 128U : tiling_->kvTile;
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if constexpr (WideDenseSwizzle) {
+            qSeqlen_ = kvSeqlen_ = 4096;
+            qBlockSize_ = kvBlockSize_ = 128;
+            qkHeadDim_ = vHeadDim_ = 256;
+            groupNum_ = 1;
+        }
+#endif
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if constexpr (ShortFoldGqa) {
+            qSeqlen_ = kvSeqlen_ = 256;
+            qBlockSize_ = kvBlockSize_ = qkHeadDim_ = vHeadDim_ = 128;
+            groupNum_ = 2;
+        }
+#endif
         coreNum_ = tiling_->usedCoreNum;
         continuousBlockNum_ = tiling_->continuousBlockNum;
         if constexpr (IS_DTM) {
@@ -216,13 +261,47 @@ class FlashAttentionScoreGrad950 {
                 detShape_.qTile = static_cast<int64_t>(qBlockSize_);
                 detShape_.kvTile = static_cast<int64_t>(kvBlockSize_);
                 detShape_.coreNum = static_cast<int64_t>(coreNum_);
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
                 detKind_ = tiling_->detKind;
+                if constexpr (INPUT_LAYOUT == FAGTiling950::Layout::BSND && !IS_ATTEN_MASK && !IS_SOFTCAP) {
+                    denseDqOverwrite_ = detKind_ == fag_det::KIND_DENSE_SWIZZLE && groupNum_ == 1 && !hasSeqUsedQ_ &&
+                                        !hasSeqUsedKv_ && tiling_->detPrivDkv && !tiling_->dqPostAbsorb &&
+                                        tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::NO_MASK) &&
+                                        qSeqlen_ == 4096 && kvSeqlen_ == 4096 && qkHeadDim_ == 128 &&
+                                        vHeadDim_ == 128 && qBlockSize_ == 128 && kvBlockSize_ == 128 &&
+                                        coreNum_ <= 32U &&
+                                        static_cast<uint64_t>(batchNum_) * kvHeadNum_ >= 4ULL * coreNum_;
+                }
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+                detKind_ = SharedTiles == 4   ? fag_det::KIND_SMALL_TABLE
+                           : SharedTiles == 8 ? fag_det::KIND_DENSE_SEGMENTS
+                           : ColumnGroup      ? fag_det::KIND_BALANCED_COLUMN
+                           : HeadDim          ? (IS_ATTEN_MASK ? fag_det::KIND_HEAD_CAUSAL : fag_det::KIND_HEAD_DENSE)
+                                              : tiling_->detKind;
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
                 detColumnRounds_ = tiling_->detColumnRounds == 0 ? 1 : tiling_->detColumnRounds;
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
                 detBufNum_ = tiling_->detBufNum == 0 ? 1 : tiling_->detBufNum;
                 detPrivDkv_ = tiling_->detPrivDkv != 0;
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+                detBufNum_ = ColumnGroup || HeadDim || tiling_->detBufNum == 0 ? 1 : tiling_->detBufNum;
+                detPrivDkv_ = !SharedTiles && (ColumnGroup || HeadDim || tiling_->detPrivDkv != 0);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
                 dkPrivSlotElems_ = static_cast<uint64_t>(kvBlockSize_) * qkHeadDimAlign_;
                 dvPrivSlotElems_ = static_cast<uint64_t>(kvBlockSize_) * vHeadDimAlign_;
                 totalRounds_ = static_cast<uint32_t>(tiling_->detMaxRound);
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+                if constexpr (HeadDim != 0) {
+                    const uint32_t heads = batchNum_ * kvHeadNum_, remainder = heads % coreNum_;
+                    if (tiling_->tailDqOffset && !earlyDkvCast_ && tiling_->detCastChunkRows && remainder &&
+                        4 * remainder <= coreNum_) {
+                        tailDqGm_.SetGlobalBuffer((__gm__ float*)(params.workspace + tiling_->tailDqOffset));
+                        tailHead_ = heads - remainder;
+                        tailStart_ = (heads / coreNum_) * (IS_ATTEN_MASK ? 10U : 16U);
+                        totalRounds_ = tailStart_ + 4;
+                    }
+                }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
                 totalBlockNum_ = static_cast<uint64_t>(totalRounds_) * waveSize_;
 
                 // Use the host's UB-budgeted chunk size. The cast tail must
@@ -296,6 +375,15 @@ class FlashAttentionScoreGrad950 {
             deltaUbTensor[i] = resource.ubBuf.template GetBufferByByte<float>(halfBaseOffset + deltaSlotOffset);
         }
 
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if constexpr (INPUT_LAYOUT == FAGTiling950::Layout::TND && IS_ATTEN_MASK && !SINGLE_VEC && !HeadDim &&
+                      !ColumnGroup && !SharedTiles && !IS_SOFTCAP) {
+            partialDelta_ =
+                tiling_->detHeadDkToUb && detKind_ == fag_det::KIND_BALANCED_COLUMN && tiling_->detDenseFirst == 5 &&
+                groupNum_ == 1 && detColumnRounds_ == 6 && qSeqlen_ > 256 && qSeqlen_ < 384 && !tiling_->dkCastInUb &&
+                FagUbLayout::PipelineBytes(128, false, false) + 2 * 32 * 128 * sizeof(DataType) <= tiling_->ubSize;
+        }
+#endif
         if (tiling_->dkCastInUb != 0) {
             const uint32_t dkUbOffset = TASK_PINGPONG * pingPongHalfBytes;
             inlineDkUb_ = resource.ubBuf.template GetBufferByByte<float>(dkUbOffset);
@@ -310,12 +398,13 @@ class FlashAttentionScoreGrad950 {
     CATLASS_DEVICE
     void operator()(FAGKernelParams const& params)
     {
-        if constexpr (SINGLE_VEC && !IS_DTM && IS_ATTEN_MASK && !IS_SOFTCAP &&
-                      INPUT_LAYOUT == FAGTiling950::Layout::TND && std::is_same_v<DataType, bfloat16_t>) {
+        constexpr bool fixedTiny = IS_DTM && INPUT_LAYOUT == FAGTiling950::Layout::BSND;
+        if constexpr ((fixedTiny || (SINGLE_VEC && !IS_DTM && INPUT_LAYOUT == FAGTiling950::Layout::TND)) &&
+                      IS_ATTEN_MASK && !IS_SOFTCAP && std::is_same_v<DataType, bfloat16_t>) {
             const auto* tiling = reinterpret_cast<const __gm__ FAGTiling950::FAGTilingData*>(params.tiling);
             if (tiling->tinyVector != 0) {
 #ifdef __DAV_VEC__
-                FagTiny::Run<DataType>(params, tiling);
+                FagTiny::Run<DataType, fixedTiny>(params, tiling);
 #endif
                 return;
             }
@@ -334,20 +423,69 @@ class FlashAttentionScoreGrad950 {
         epilogueScaledMaskSoftmax_.Init(resource, params.tiling);
         epilogueSubMul_.Init(resource, params.workspace, params.tiling);
         epiloguePre_.Init(resource, params.workspace, params.tiling);
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         epilogueSoftmaxGradFront_.Init(resource, params.dout, params.out, params.workspace, params.tiling);
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+        epilogueSoftmaxGradFront_.template Init<(SharedTiles != 0)>(resource, params.dout, params.out, params.workspace,
+                                                                    params.tiling);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         epilogueDetAdd_.Init(resource, params.dq, params.cuSeqQlen, params.cuSeqKvlen, params.workspace, params.tiling);
         epiloguePost_.Init(resource, params.dq, params.dk, params.dv, params.workspace, params.tiling);
         const uint32_t vectorCoreNum = coreNum_ * subBlockNum;
         // A/B: splitting AIVs across Pre || SoftmaxGradFront slowed mid-seq
         // (~1.20x → ~1.27x); keep them sequential on the full vector grid.
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+        if constexpr (SwizzleRows != 32) {
+            epiloguePre_(vectorBlockIdx, vectorCoreNum, vWaitMte3Ping, denseDqOverwrite_);
+        }
+#else
         epiloguePre_(vectorBlockIdx, vectorCoreNum, vWaitMte3Ping);
+#endif
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         epilogueSoftmaxGradFront_(vectorBlockIdx, vectorCoreNum, mte3WaitMte2Ping, mte3WaitMte2Pong, vWaitMte2Ping,
                                   vWaitMte2Pong, vWaitMte3Ping, vWaitMte3Pong);
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+        if (!UseOwnedDelta()) {
+            epilogueSoftmaxGradFront_(vectorBlockIdx, vectorCoreNum, mte3WaitMte2Ping, mte3WaitMte2Pong, vWaitMte2Ping,
+                                      vWaitMte2Pong, vWaitMte3Ping, vWaitMte3Pong);
+        }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
 #endif
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         AscendC::SyncAll<false>();
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+        if constexpr (SharedTiles != 0) {
+            static_assert(IS_DTM && !SINGLE_VEC && !IS_ATTEN_MASK);
+            // Only AIVs consume the shared delta. C1/C2 may publish their
+            // first tiles while AIVs prepare it. C5 and C34 still wait for
+            // V1 and V2, and the following full-grid barrier protects post.
+            AscendC::SyncAll<true>();
+        } else {
+            AscendC::SyncAll<false>();
+        }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         RunTasks<PlannedKernel>(coreIdx, subBlockIdx);
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if constexpr (HeadDim != 0) {
+            if (tailStart_ != ~0U) {
+                AscendC::PipeBarrier<PIPE_ALL>();
+            }
+        }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         AscendC::SyncAll<false>();
 #ifdef __DAV_VEC__
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if constexpr (HeadDim != 0) {
+            if (!earlyDkvCast_ && castChunkRows_) {
+                const uint32_t head = tailHead_ + coreIdx / 4;
+                if (tailStart_ != ~0U && head < batchNum_ * kvHeadNum_) {
+                    // The grid barrier above completes all four column writers.
+                    ReduceTailDq(head, coreIdx % 4, subBlockIdx);
+                }
+                return;
+            }
+        }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         epiloguePost_(vectorBlockIdx, vectorCoreNum, mte3WaitMte2Ping, mte3WaitMte2Pong, vWaitMte2Ping, vWaitMte2Pong,
                       vWaitMte3Ping, vWaitMte3Pong);
 #endif
@@ -356,6 +494,14 @@ class FlashAttentionScoreGrad950 {
   private:
     using TilingData = FAGTiling950::FAGTilingData;
 
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    CATLASS_DEVICE bool UseHeadDkSlot() const
+    {
+        return (HeadDim == 128 || tiling_->detHeadDkToUb) && !earlyDkvCast_ && tiling_->wideDvDirect &&
+               !tiling_->dkCastInUb;
+    }
+    bool headDkPending_[TASK_PINGPONG]{};
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     CATLASS_DEVICE
     void InitEvents()
     {
@@ -585,14 +731,23 @@ class FlashAttentionScoreGrad950 {
 
     // Fill one task from the opst BN2S2 schedule coordinate.  BSND uses the
     // uniform global shape; TND reads the per-batch cumulative lengths.
-    CATLASS_DEVICE
-    void FillBlockInfoBn2s2(uint64_t blockId, const fag_det::Coord& c, FAGBlockInfo& block)
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    template <bool Column = false>
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+    CATLASS_DEVICE void FillBlockInfoBn2s2(uint64_t blockId, const fag_det::Coord& c, FAGBlockInfo& block)
     {
         uint32_t s1Len = qSeqlen_;
         uint32_t s2Len = kvSeqlen_;
         uint64_t qBatchStart = 0;
         uint64_t kvBatchStart = 0;
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         if constexpr (INPUT_LAYOUT == FAGTiling950::Layout::TND) {
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+        if constexpr (Column) {
+            qBatchStart = kvBatchStart = laneTokenStart_;
+            s1Len = s2Len = laneLength_;
+        } else if constexpr (INPUT_LAYOUT == FAGTiling950::Layout::TND) {
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
             qBatchStart = c.batch == 0 ? 0 : static_cast<uint64_t>(cuSeqQPtr_[c.batch - 1]);
             kvBatchStart = c.batch == 0 ? 0 : static_cast<uint64_t>(cuSeqKvPtr_[c.batch - 1]);
             s1Len = static_cast<uint32_t>(static_cast<uint64_t>(cuSeqQPtr_[c.batch]) - qBatchStart);
@@ -627,15 +782,23 @@ class FlashAttentionScoreGrad950 {
         block.vOffset = (totalS2Start * kvHeadNum_ + c.n2) * vHeadDim_;
         block.doutOffset = (totalS1Start * qHeadNum_ + qHeadIdx) * vHeadDim_;
         block.firstHalfRealS1 = SINGLE_VEC ? block.s1Extend : CeilDiv(block.s1Extend, 2U);
-        // BN2S2 treats every task as its own residency/accumulate group: the
-        // shared C1/C2 stages reload K^T/V^T each task and dk/dv flush per
-        // task (the private/shared workspaces handle cross-task accumulation).
+        // Default to independent C1/C2 loads and dK/dV accumulation.
         block.loadKv = true;
         block.initDkv = true;
         block.flushDkv = true;
 
         // Private dk/dv accumulator layout: which fold buffer this task
         // belongs to and the real column each buffer accumulates.
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if constexpr (Column) {
+            block.detBufNum = 1;
+            block.detFoldValid[0] = 1;
+            block.detFoldN2[0] = block.n2Idx;
+            block.detFoldS2Start[0] = totalS2Start;
+            block.detFoldS2Extend[0] = block.s2Extend;
+            return;
+        }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         block.detParity = c.parity;
         block.detBufNum = detBufNum_;
         for (uint32_t p = 0; p < 2; ++p) {
@@ -664,6 +827,11 @@ class FlashAttentionScoreGrad950 {
 
     CATLASS_DEVICE uint64_t InputOffset(const FagTensorStrides& strides, const FAGBlockInfo& block, bool isQ) const
     {
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        // Contiguous Q/dY and K/V share offsets when both head dimensions are 128.
+        if constexpr (SharedTiles)
+            return isQ ? block.qOffset : block.kOffset;
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         uint64_t token = isQ ? block.s1Start : block.s2Start;
         uint64_t batchOffset = block.batchIdx * strides.batch;
         if constexpr (INPUT_LAYOUT == FAGTiling950::Layout::TND) {
@@ -675,13 +843,279 @@ class FlashAttentionScoreGrad950 {
     }
 
     CATLASS_DEVICE
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    bool DecodeGroupColumn(uint64_t blockId, uint64_t core, uint64_t round, FAGBlockInfo& block)
+    {
+        fag_det::Coord c{};
+        constexpr bool causalPlan = IS_ATTEN_MASK;
+        if (round == laneEndRound_) {
+            if (laneCursor_ == tiling_->tndCausalP1[core + 1])
+                return false;
+            const uint32_t id = laneCursor_++;
+            uint32_t tiles = (qSeqlen_ + qBlockSize_ - 1) / qBlockSize_;
+            if (causalPlan) {
+                const uint32_t shift = 32 * (id % 2);
+                const uint32_t desc = static_cast<uint64_t>(tiling_->tndCausalP2[id / 2]) >> shift;
+                laneColumn_ = desc & 0xffffU;
+                laneStart_ = (desc >> 16) * groupNum_;
+                laneFirstRows_ = static_cast<uint64_t>(tiling_->tndPrefix[id / 2]) >> shift;
+            } else {
+                const uint64_t packed = tiling_->tndCausalP2[id / 4];
+                laneColumn_ = static_cast<uint16_t>(packed >> (16 * (id % 4)));
+                if (tiling_->detDenseFirst) {
+                    const uint64_t masks = tiling_->tndPrefix[id / 4];
+                    laneFirstRows_ = static_cast<uint16_t>(masks >> (16 * (id % 4)));
+                }
+            }
+            if constexpr (INPUT_LAYOUT == FAGTiling950::Layout::TND) {
+                const uint32_t b = laneColumn_ >> 12;
+                laneTokenStart_ = b ? cuSeqQPtr_[b - 1] : 0;
+                laneLength_ = cuSeqQPtr_[b] - laneTokenStart_;
+                tiles = (laneLength_ + qBlockSize_ - 1) / qBlockSize_;
+            } else {
+                laneTokenStart_ = static_cast<uint64_t>(laneColumn_ >> 12) * qSeqlen_;
+                laneLength_ = qSeqlen_;
+            }
+            laneTiles_ = tiles;
+            laneGroup_ = 0;
+            const uint32_t col = laneColumn_ & 255U;
+            const uint32_t phase = tiling_->detDenseFirst == 3 ? 2 * col : col;
+            laneRow_ = causalPlan ? col : (round / groupNum_ + phase) % tiles;
+            if (causalPlan)
+                laneEndRound_ = laneStart_ + (tiles - (laneColumn_ & 255U)) * groupNum_;
+            else
+                laneEndRound_ += tiles * groupNum_;
+        }
+        if (round >= laneEndRound_ || (causalPlan && round < laneStart_))
+            return false;
+        c = {};
+        c.batch = laneColumn_ >> 12;
+        c.n2 = (laneColumn_ >> 8) & 15;
+        c.g = laneGroup_;
+        c.s2 = laneColumn_ & 255;
+        c.s1 = laneRow_;
+        FillBlockInfoBn2s2<true>(blockId, c, block);
+        block.flushDkv = round + 1 == laneEndRound_;
+        if (causalPlan || tiling_->detDenseFirst)
+            block.atomicDq = ((laneFirstRows_ >> c.s1) & 1U) == 0;
+        if (++laneGroup_ == groupNum_) {
+            laneGroup_ = 0;
+            if (++laneRow_ == laneTiles_)
+                laneRow_ = 0;
+        }
+        return true;
+    }
+
+    // Every logical segment is a run of consecutive 128x128 tiles. With four
+    // groups and eight rows/columns the ordinal directly encodes the task.
+    CATLASS_DEVICE bool DecodeEightRowSegment(uint64_t blockId, FAGBlockInfo& block)
+    {
+        if (segmentOrdinal_ >= segmentEnd_)
+            return false;
+        const uint32_t ordinal = static_cast<uint32_t>(segmentOrdinal_++);
+        const uint32_t col = (ordinal >> 5) & 7U;
+        const uint32_t position = ordinal - (rotateColumnRows_ ? col / 2 : 0U);
+        const uint32_t row = position & 7U;
+        const uint32_t group = (position >> 3) & 3U;
+        const uint32_t head = ordinal >> 8;
+        const uint32_t batch = head / kvHeadNum_;
+        const uint32_t kvHead = head - batch * kvHeadNum_;
+        block.blockId = blockId;
+        block.batchIdx = batch;
+        block.n2Idx = kvHead;
+        block.groupIdx = group;
+        block.s1BlockIdx = row;
+        block.s2BlockIdx = col;
+        block.s1Start = row * 128U;
+        block.s2Start = col * 128U;
+        block.curBatchS1 = block.curBatchS2 = 1024U;
+        block.s1Extend = block.s2Extend = 128U;
+        block.firstHalfRealS1 = 64U;
+        block.totalS1Start = static_cast<uint64_t>(batch) * 1024U + block.s1Start;
+        block.totalS2Start = static_cast<uint64_t>(batch) * 1024U + block.s2Start;
+        block.qOffset = block.doutOffset = (block.totalS1Start * qHeadNum_ + kvHead * 4U + group) * 128U;
+        block.kOffset = block.vOffset = (block.totalS2Start * kvHeadNum_ + kvHead) * 128U;
+        block.initDkv = block.loadKv = block.flushDkv = true;
+        block.detBufNum = 1;
+        const uint32_t qid = (head * 4U + group) * 8U + row;
+        const uint32_t word = qid / 16;
+        if (word != firstDqWordIndex_) {
+            firstDqWordIndex_ = word;
+            firstDqWord_ = static_cast<uint64_t>(tiling_->tndPrefix[word]);
+        }
+        block.atomicDq = ((firstDqWord_ >> (4 * (qid & 15U))) & 15U) != col;
+        block.atomicSharedKv = segmentOrdinal_ == segmentEnd_ && (ordinal & 31U) != 31U;
+        return true;
+    }
+
+    // The host only selects this kernel for full 512x512, G=1, two-vector heads.
+    CATLASS_DEVICE bool DecodeHeadTile(uint32_t step, uint32_t core, FAGBlockInfo& block)
+    {
+        const bool tail = step >= tailStart_;
+        const uint32_t head = tail ? tailHead_ + core / 4 : ownedHead_;
+        if (head >= batchNum_ * kvHeadNum_)
+            return false;
+        const uint32_t col = tail ? core % 4 : ownedCol_;
+        const uint32_t row = tail ? (col + step - tailStart_) % 4 : ownedRow_;
+        if (IS_ATTEN_MASK && row < col)
+            return false;
+
+        const uint32_t batch = head / kvHeadNum_, h = head % kvHeadNum_;
+        block.blockId = static_cast<uint64_t>(step) * coreNum_ + core;
+        block.batchIdx = batch;
+        block.n2Idx = h;
+        block.groupIdx = 0;
+        block.s1BlockIdx = row;
+        block.s2BlockIdx = col;
+        block.s1Start = row * 128;
+        block.s2Start = col * 128;
+        block.curBatchS1 = block.curBatchS2 = 512;
+        block.s1Extend = block.s2Extend = 128;
+        block.firstHalfRealS1 = 64;
+        block.totalS1Start = static_cast<uint64_t>(batch) * 512 + block.s1Start;
+        block.totalS2Start = static_cast<uint64_t>(batch) * 512 + block.s2Start;
+        block.qOffset = block.doutOffset = (block.totalS1Start * kvHeadNum_ + h) * HeadDim;
+        block.kOffset = block.vOffset = (block.totalS2Start * kvHeadNum_ + h) * HeadDim;
+        block.loadKv = block.initDkv = block.flushDkv = true;
+        block.detParity = 0;
+        block.detBufNum = 1;
+        block.detFoldValid[0] = 1;
+        block.detFoldN2[0] = h;
+        block.detFoldS2Start[0] = block.totalS2Start;
+        block.detFoldS2Extend[0] = 128;
+        if (!tail && ++ownedRow_ == 4) {
+            if (++ownedCol_ == 4) {
+                ownedCol_ = 0;
+                ownedHead_ += coreNum_;
+            }
+            ownedRow_ = IS_ATTEN_MASK ? ownedCol_ : 0;
+        }
+        return true;
+    }
+
+    CATLASS_DEVICE
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     bool DecodeBlock(uint64_t blockId, FAGBlockInfo& block)
     {
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+        if constexpr (SwizzleRows == 32) {
+            fag_det::Coord c{};
+            if (!fag_det::DecodeWideSwizzle32(batchNum_ * kvHeadNum_, kvHeadNum_, coreNum_, coreIdxBn2s2_,
+                                              blockId / coreNum_, c))
+                return false;
+            FillBlockInfoBn2s2(blockId, c, block);
+            return true;
+        }
+#endif
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if constexpr (WideDenseSwizzle) {
+            fag_det::Coord c{};
+            if (!fag_det::DecodeWideSwizzle32(batchNum_ * kvHeadNum_, kvHeadNum_, coreNum_, coreIdxBn2s2_,
+                                              blockId / coreNum_, c))
+                return false;
+            FillBlockInfoBn2s2(blockId, c, block);
+            return true;
+        }
+        if constexpr (ShortFoldGqa) {
+            fag_det::Coord c{};
+            if (!fag_det::DecodeShortFoldGqa(batchNum_ * kvHeadNum_, kvHeadNum_, coreNum_, coreIdxBn2s2_,
+                                             blockId / coreNum_, c))
+                return false;
+            FillBlockInfoBn2s2(blockId, c, block);
+            return true;
+        }
+        if constexpr (ColumnGroup == 4) {
+            return DecodeGroupColumn(blockId, coreIdxBn2s2_, blockId / coreNum_, block);
+        }
+
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         if constexpr (IS_DTM) {
             if (detBn2s2_) {
                 // Schedule-address space: blockId = round * coreNum + core.
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+                if (detKind_ == fag_det::KIND_SMALL_TABLE) {
+                    const uint32_t w = blockId / 2;
+                    constexpr uint32_t bankLen = FAGTiling950::TND_SWIZZLE_PREFIX_NUM;
+                    const uint64_t word = w < bankLen       ? tiling_->tndPrefix[w]
+                                          : w < 2 * bankLen ? tiling_->tndCausalP1[w - bankLen]
+                                                            : tiling_->tndCausalP2[w - 2 * bankLen];
+                    const uint32_t e = word >> (32 * (blockId & 1U));
+                    block.fenceTag = e >> 27;
+                    if (!(e & (1U << 24)))
+                        return false;
+                    fag_det::Coord c{};
+                    c.s1 = e & 15U;
+                    c.s2 = (e >> 4) & 15U;
+                    c.g = (e >> 8) & 15U;
+                    c.n2 = (e >> 12) & 15U;
+                    c.batch = (e >> 16) & 255U;
+                    if constexpr (SharedTiles == 4) {
+                        block.blockId = blockId;
+                        block.batchIdx = c.batch;
+                        block.n2Idx = c.n2;
+                        block.groupIdx = c.g;
+                        block.s1BlockIdx = c.s1;
+                        block.s2BlockIdx = c.s2;
+                        block.s1Start = c.s1 * 128;
+                        block.s2Start = c.s2 * 128;
+                        block.curBatchS1 = block.curBatchS2 = 512;
+                        block.s1Extend = block.s2Extend = 128;
+                        block.firstHalfRealS1 = 64;
+                        block.totalS1Start = c.batch * 512 + block.s1Start;
+                        block.totalS2Start = c.batch * 512 + block.s2Start;
+                        block.qOffset = block.doutOffset = (block.totalS1Start * qHeadNum_ + c.n2 * 4 + c.g) * 128;
+                        block.kOffset = block.vOffset = (block.totalS2Start * kvHeadNum_ + c.n2) * 128;
+                        block.initDkv = block.loadKv = block.flushDkv = true;
+                        block.detBufNum = 1;
+                    } else {
+                        FillBlockInfoBn2s2(blockId, c, block);
+                    }
+                    block.atomicDq = !(e & (1U << 25));
+                    block.atomicSharedKv = !(e & (1U << 26));
+                    return true;
+                }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
                 const uint64_t core = blockId % static_cast<uint64_t>(coreNum_);
                 const uint64_t round = blockId / static_cast<uint64_t>(coreNum_);
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+                if (detKind_ == fag_det::KIND_DENSE_SEGMENTS) {
+                    const uint32_t m = (qSeqlen_ + qBlockSize_ - 1) / qBlockSize_;
+                    const uint64_t end = segmentEnd_;
+                    const uint64_t u = segmentUnit_;
+                    if (tileSegments_ ? segmentOrdinal_ >= end : u >= end)
+                        return false;
+                    fag_det::Coord c{};
+                    c.g = u % groupNum_;
+                    const uint64_t column = u / groupNum_;
+                    const uint64_t head = column / m;
+                    c.batch = head / kvHeadNum_;
+                    c.n2 = head % kvHeadNum_;
+                    c.s2 = column % m;
+                    c.g = (c.g + tiling_->detGroupShift * c.s2) % groupNum_;
+                    c.s1 = tileSegments_ ? segmentTick_ : (segmentTick_ + c.s2) % m;
+                    if (rotateColumnRows_) {
+                        const uint32_t position = static_cast<uint32_t>(segmentOrdinal_) - c.s2 / 2;
+                        c.s1 = position & 7U;
+                        c.g = (position >> 3) & 3U;
+                    }
+                    FillBlockInfoBn2s2(blockId, c, block);
+                    const uint32_t id = (head * groupNum_ + c.g) * m + c.s1;
+                    const uint64_t word = tiling_->tndPrefix[id / 16];
+                    block.atomicDq = ((word >> (4 * (id % 16))) & 15U) != c.s2;
+                    // If a column straddles two lanes, the leading fragment
+                    // of the later lane flushes first. The earlier lane ends
+                    // with the other fragment and adds under its round fence.
+                    block.atomicSharedKv = tileSegments_ ? segmentOrdinal_ + 1 == end &&
+                                                               ((u + 1) % groupNum_ != 0 || segmentTick_ + 1 != m)
+                                                         : u + 1 == end && (u + 1) % groupNum_ != 0;
+                    ++segmentOrdinal_;
+                    if (++segmentTick_ == m) {
+                        segmentTick_ = 0;
+                        ++segmentUnit_;
+                    }
+                    return true;
+                }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
                 fag_det::Coord c;
                 bool ok = false;
                 if (detKind_ == static_cast<uint32_t>(fag_det::KIND_TND_DENSE)) {
@@ -694,18 +1128,161 @@ class FlashAttentionScoreGrad950 {
                          fag_det::CalTNDDenseGqaIndex(detShape_, cuSeqQPtr_, cuSeqKvPtr_, tiling_->tndPrefix,
                                                       static_cast<int64_t>(core) + 1, static_cast<int64_t>(round) + 1,
                                                       static_cast<int64_t>(tiling_->detMaxRound), c);
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+                } else if (detKind_ == fag_det::KIND_BALANCED_COLUMN) {
+                    const bool causalPlan = tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::CAUSAL);
+                    if (round == laneEndRound_) {
+                        if (laneCursor_ == tiling_->tndCausalP1[core + 1])
+                            return false;
+                        const uint32_t id = laneCursor_++;
+                        uint32_t tiles = (qSeqlen_ + qBlockSize_ - 1) / qBlockSize_;
+                        if (tiling_->detDenseFirst == 6) {
+                            const uint32_t slot = id - tiling_->tndCausalP1[core];
+                            const uint32_t slice = tiling_->tndCausalP2[core];
+                            const uint32_t begin = slice & 255U, end = (slice >> 8) & 255U;
+                            const bool sharedHead = slot >= begin && slot < end;
+                            const uint32_t head = sharedHead ? slice >> 16 : core;
+                            const uint32_t col = slot < end ? slot : slot - (end - begin);
+                            laneColumn_ = ((head / kvHeadNum_) << 12) | ((head % kvHeadNum_) << 8) | col;
+                            laneStart_ = round;
+                            laneFirstRows_ = col ? 0U : ~0U;
+                        } else if (tiling_->detDenseFirst == 5) {
+                            const uint32_t begin = tiling_->tndCausalP1[core];
+                            const uint32_t end = tiling_->tndCausalP1[core + 1];
+                            const uint32_t reverse = end - 1 - (id - begin);
+                            const uint32_t head = reverse / tiles;
+                            const uint32_t lo = begin > head * tiles ? begin : head * tiles;
+                            const uint32_t hi = end < (head + 1) * tiles ? end : (head + 1) * tiles;
+                            const uint32_t col = lo % tiles + hi - 1 - reverse;
+                            laneColumn_ = ((head / kvHeadNum_) << 12) | ((head % kvHeadNum_) << 8) | col;
+                            laneStart_ = round;
+                            laneFirstRows_ = col ? 0U : ~0U;
+                        } else if (causalPlan && tiling_->detDenseFirst == 2) {
+                            const uint32_t local = id - tiling_->tndCausalP1[core];
+                            const auto* entry = &tiling_->columnPlan[core][4 * local];
+                            laneColumn_ = entry[0];
+                            laneStart_ = entry[1];
+                            laneFirstRows_ = static_cast<uint32_t>(entry[2]) | (static_cast<uint32_t>(entry[3]) << 16);
+                        } else if (causalPlan) {
+                            const uint32_t shift = 32 * (id % 2);
+                            const uint32_t desc = static_cast<uint64_t>(tiling_->tndCausalP2[id / 2]) >> shift;
+                            laneColumn_ = desc & 0xffffU;
+                            laneStart_ = (desc >> 16) * groupNum_;
+                            laneFirstRows_ = static_cast<uint64_t>(tiling_->tndPrefix[id / 2]) >> shift;
+                        } else {
+                            const uint64_t packed = tiling_->tndCausalP2[id / 4];
+                            laneColumn_ = static_cast<uint16_t>(packed >> (16 * (id % 4)));
+                            if (tiling_->detDenseFirst) {
+                                const uint64_t masks = tiling_->tndPrefix[id / 4];
+                                laneFirstRows_ = static_cast<uint16_t>(masks >> (16 * (id % 4)));
+                            }
+                        }
+                        if constexpr (INPUT_LAYOUT == FAGTiling950::Layout::TND) {
+                            const uint32_t b = laneColumn_ >> 12;
+                            laneTokenStart_ = b ? cuSeqQPtr_[b - 1] : 0;
+                            laneLength_ = cuSeqQPtr_[b] - laneTokenStart_;
+                            tiles = (laneLength_ + qBlockSize_ - 1) / qBlockSize_;
+                        } else {
+                            laneTokenStart_ = static_cast<uint64_t>(laneColumn_ >> 12) * qSeqlen_;
+                            laneLength_ = qSeqlen_;
+                        }
+                        laneTiles_ = tiles;
+                        if (tiling_->detDqPlanes == 2)
+                            laneCut_ = tiling_->dqPlaneSplit[tiles];
+                        laneGroup_ = 0;
+                        const uint32_t col = laneColumn_ & 255U;
+                        const uint32_t phase = tiling_->detDenseFirst == 3 ? 2 * col : col;
+                        laneRow_ = causalPlan ? col : (round / groupNum_ + phase) % tiles;
+                        if (causalPlan)
+                            laneEndRound_ = laneStart_ + (tiles - (laneColumn_ & 255U)) * groupNum_;
+                        else
+                            laneEndRound_ += tiles * groupNum_;
+                    }
+                    if (round >= laneEndRound_ || (causalPlan && round < laneStart_))
+                        return false;
+                    c = {};
+                    c.batch = laneColumn_ >> 12;
+                    c.n2 = (laneColumn_ >> 8) & 15;
+                    c.g = laneGroup_;
+                    c.s2 = laneColumn_ & 255;
+                    c.s1 = laneRow_;
+                    FillBlockInfoBn2s2<true>(blockId, c, block);
+                    block.flushDkv = round + 1 == laneEndRound_;
+                    if (causalPlan || tiling_->detDenseFirst)
+                        block.atomicDq = ((laneFirstRows_ >> c.s1) & 1U) == 0;
+                    if (tiling_->detDqPlanes == 2) {
+                        block.atomicDq = c.s2 != 0 && c.s2 != laneCut_;
+                        block.secondDqPlane = c.s2 >= laneCut_;
+                    }
+                    if (++laneGroup_ == groupNum_) {
+                        laneGroup_ = 0;
+                        if (++laneRow_ == laneTiles_)
+                            laneRow_ = 0;
+                    }
+                    return true;
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+                } else if (detKind_ == fag_det::KIND_RAGGED_COLUMN) {
+                    const bool causal = tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::CAUSAL);
+                    uint32_t wave = 0;
+                    while (round >= tiling_->tndCausalP1[wave + 1])
+                        ++wave;
+                    const int64_t column = wave * coreNum_ + core;
+                    if (column >= tiling_->tndPrefix[detShape_.batch])
+                        return false;
+                    uint32_t b = 0;
+                    while (column >= tiling_->tndPrefix[b + 1])
+                        ++b;
+                    const int64_t heads = causal ? kvHeadNum_ / 2 : kvHeadNum_;
+                    const int64_t tiles = (tiling_->tndPrefix[b + 1] - tiling_->tndPrefix[b]) / heads;
+                    const int64_t local = column - tiling_->tndPrefix[b];
+                    const int64_t j = local % tiles;
+                    const int64_t t = (round - tiling_->tndCausalP1[wave]) / groupNum_;
+                    if (t >= tiles + causal)
+                        return false;
+                    c = {};
+                    c.batch = b;
+                    c.g = round % groupNum_;
+                    c.n2 = local / tiles;
+                    c.s2 = j;
+                    c.s1 = (j + t) % tiles;
+                    if (causal) {
+                        const bool second = t >= tiles - j;
+                        c.n2 = 2 * c.n2 + second;
+                        c.s2 = second ? tiles - 1 - j : j;
+                        c.s1 = second ? 2 * tiles - 1 - j - t : j + t;
+                    }
+                    c.foldCount = 1;
+                    c.foldValid[0] = 1;
+                    c.foldBatch[0] = c.batch;
+                    c.foldN2[0] = c.n2;
+                    c.foldG[0] = c.g;
+                    c.foldS2[0] = c.s2;
+                    ok = true;
+                } else if (detKind_ == fag_det::KIND_PADDED_COLUMN) {
+                    ok = fag_det::CalTNDGqaColumnIndex(detShape_, qSeqlen_, detColumnRounds_, core, round, c);
+                } else if (detKind_ == static_cast<uint32_t>(fag_det::KIND_TND_GQA_COLUMN)) {
+                    const int64_t length = INPUT_LAYOUT == FAGTiling950::Layout::TND ? cuSeqQPtr_[0] : qSeqlen_;
+                    ok = fag_det::CalTNDGqaColumnIndex(detShape_, length, detColumnRounds_, core, round, c);
                 } else if (detKind_ == static_cast<uint32_t>(fag_det::KIND_TND_CAUSAL)) {
                     ok = cuSeqQPtr_ != nullptr && cuSeqKvPtr_ != nullptr &&
-                         fag_det::CalTNDCausalIndex(detShape_, cuSeqQPtr_, cuSeqKvPtr_, tiling_->tndPrefix,
-                                                    tiling_->tndCausalP1, tiling_->tndCausalP2,
-                                                    static_cast<int64_t>(tiling_->detMaxRound),
-                                                    static_cast<int64_t>(core) + 1, static_cast<int64_t>(round) + 1, c);
+                         fag_det::CalTNDGroupedCausalIndex(
+                             detShape_, cuSeqQPtr_, cuSeqKvPtr_, tiling_->tndPrefix, tiling_->tndCausalP1,
+                             tiling_->tndCausalP2, static_cast<int64_t>(tiling_->detMaxRound),
+                             static_cast<int64_t>(core) + 1, static_cast<int64_t>(round) + 1, c);
                 } else {
                     ok = fag_det::Decode(static_cast<fag_det::Kind>(detKind_), detShape_,
                                          static_cast<int64_t>(round) + 1, static_cast<int64_t>(core) + 1, c);
                 }
                 if (!ok) {
                     return false;
+                }
+                if constexpr (INPUT_LAYOUT == FAGTiling950::Layout::TND) {
+                    if (detKind_ == fag_det::KIND_PADDED_COLUMN || detKind_ == fag_det::KIND_GQA_CAUSAL) {
+                        const int64_t length = cuSeqQPtr_[c.batch] - (c.batch == 0 ? 0 : cuSeqQPtr_[c.batch - 1]);
+                        if (c.s1 * qBlockSize_ >= length || c.s2 * kvBlockSize_ >= length) {
+                            return false;
+                        }
+                    }
                 }
                 FillBlockInfoBn2s2(blockId, c, block);
                 // Keep the round/core schedule, but skip tiles outside the
@@ -817,6 +1394,46 @@ class FlashAttentionScoreGrad950 {
     CATLASS_DEVICE
     bool IsColumnEndBn2s2(uint32_t coreIdx, const FAGBlockInfo& cur)
     {
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+        if constexpr (SwizzleRows == 32)
+            return (cur.issueRound & 31U) == 31U;
+        if (fag_det::OwnsHead(detKind_)) {
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+        if constexpr (WideDenseSwizzle)
+            return (cur.issueRound & 31U) == 31U;
+        if constexpr (ShortFoldGqa) {
+            return (cur.issueRound & 1U) && ((cur.issueRound & 2U) || coreIdx % 3U == 1U);
+        }
+        if (detKind_ == fag_det::KIND_BALANCED_COLUMN)
+            return cur.flushDkv;
+        if constexpr (HeadDim != 0) {
+            if (cur.issueRound >= tailStart_)
+                return IS_ATTEN_MASK ? cur.s1BlockIdx == 3 : cur.issueRound == tailStart_ + 3;
+        }
+        if (HeadDim || fag_det::OwnsHead(detKind_)) {
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+            return cur.s1Start + cur.s1Extend == cur.curBatchS1;
+        }
+        if (detKind_ == fag_det::KIND_RAGGED_COLUMN &&
+            tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::CAUSAL)) {
+            const bool last =
+                (cur.n2Idx & 1) ? cur.s1BlockIdx == cur.s2BlockIdx : cur.s1Start + cur.s1Extend == cur.curBatchS1;
+            return last && cur.groupIdx + 1 == groupNum_;
+        }
+        if (detKind_ == fag_det::KIND_PADDED_COLUMN || detKind_ == fag_det::KIND_RAGGED_COLUMN) {
+            const bool lastQuery = cur.s2BlockIdx == 0 ? cur.s1Start + cur.s1Extend == cur.curBatchS1
+                                                       : cur.s1BlockIdx + 1 == cur.s2BlockIdx;
+            return lastQuery && cur.groupIdx + 1 == groupNum_;
+        }
+        if (detKind_ == fag_det::KIND_GQA_CAUSAL) {
+            const bool secondHead = (cur.batchIdx * kvHeadNum_ + cur.n2Idx) % 2 != 0;
+            const bool lastQuery =
+                secondHead ? cur.s1BlockIdx == cur.s2BlockIdx : cur.s1Start + cur.s1Extend == cur.curBatchS1;
+            return lastQuery && cur.groupIdx + 1 == groupNum_;
+        }
+        if (detKind_ == static_cast<uint32_t>(fag_det::KIND_TND_GQA_COLUMN)) {
+            return (cur.issueRound + 1U) % detColumnRounds_ == 0U;
+        }
         if (detBufNum_ > 1) {
             // Causal fold: the lane's two real columns interleave inside one
             // virtual column, so end the accumulation by round arithmetic.
@@ -854,61 +1471,287 @@ class FlashAttentionScoreGrad950 {
     void RunTasksBn2s2(uint32_t coreIdx, uint32_t subBlockIdx)
     {
 #ifdef __DAV_CUBE__
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        constexpr bool dpFirst = (ColumnGroup == 4 && (INPUT_LAYOUT == FAGTiling950::Layout::TND ||
+                                                       INPUT_LAYOUT == FAGTiling950::Layout::BSND)) ||
+                                 (ColumnGroup == 1 && INPUT_LAYOUT == FAGTiling950::Layout::BSND && IS_ATTEN_MASK);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         BlockMmadSdP mm12(resource, Mm12L1Offset());
         BlockMmaddQKV mm345(resource, Mm12L1Offset());
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+        const bool headOwned = fag_det::OwnsHead(detKind_);
+        const bool interleave = tiling_->wideDvDirect != 0 && detPrivDkv_;
+        const bool groupedFence = detKind_ == fag_det::KIND_GQA_CAUSAL || detKind_ == fag_det::KIND_RAGGED_COLUMN;
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+        const bool sharedTail = INPUT_LAYOUT == FAGTiling950::Layout::BSND && !IS_ATTEN_MASK && !HeadDim &&
+                                !ColumnGroup && tiling_->detDenseFirst == 6;
+        // The short packed plan visits all columns of the same head in reverse order.
+        // Its three Q and dY tiles fit in the four existing L1 row slots.
+        const bool packedPartialHead = INPUT_LAYOUT == FAGTiling950::Layout::TND && IS_ATTEN_MASK && groupNum_ == 1 &&
+                                       qSeqlen_ > 256 && qSeqlen_ < 384 && qSeqlen_ == kvSeqlen_ &&
+                                       tiling_->totalQ == static_cast<uint64_t>(batchNum_) * qSeqlen_ &&
+                                       tiling_->totalKv == static_cast<uint64_t>(batchNum_) * kvSeqlen_ &&
+                                       detKind_ == fag_det::KIND_BALANCED_COLUMN && tiling_->detDenseFirst == 5;
+        const bool reverseHeads = (packedPartialHead || (INPUT_LAYOUT == FAGTiling950::Layout::TND && !IS_ATTEN_MASK) ||
+                                   INPUT_LAYOUT == FAGTiling950::Layout::BSND) &&
+                                  !HeadDim && !ColumnGroup && tiling_->detDenseFirst == 5;
+        const bool headOwned = !ColumnGroup && (sharedTail || reverseHeads || HeadDim || tiling_->detDqPlanes == 2 ||
+                                                fag_det::OwnsHead(detKind_));
+        const bool interleave = !SharedTiles && (ColumnGroup || (tiling_->wideDvDirect != 0 && detPrivDkv_));
+        mm12.reserveSecondC = KeepFirstDkSlice();
+        const bool groupedFence = ColumnGroup || detKind_ == fag_det::KIND_BALANCED_COLUMN ||
+                                  detKind_ == fag_det::KIND_GQA_CAUSAL || detKind_ == fag_det::KIND_RAGGED_COLUMN;
+        const uint32_t fenceStride = groupedFence ? groupNum_ * (tiling_->detDenseFirst == 3 ? 2 : 1) : 1;
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         SetCubeEvents();
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+        const bool reuseKv = detPrivDkv_ && ((qkHeadDim_ <= BlockMmaddQKV::BASE && vHeadDim_ <= BlockMmaddQKV::BASE) ||
+                                             WideColumnResident());
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+        // Table and segment plans mark the first write per contiguous KV run.
+        // Hold partial dK/dV until the last task in that run publishes it.
+        const bool sharedPlan = detKind_ == fag_det::KIND_SMALL_TABLE || detKind_ == fag_det::KIND_DENSE_SEGMENTS;
+        const bool sharedDense =
+            !ColumnGroup && !detPrivDkv_ &&
+            (sharedPlan || (INPUT_LAYOUT == FAGTiling950::Layout::BSND && detKind_ == fag_det::KIND_GQA_DENSE));
+        const bool reuseKv =
+            ColumnGroup ||
+            ((detPrivDkv_ || sharedDense) && qkHeadDim_ <= BlockMmaddQKV::BASE && vHeadDim_ <= BlockMmaddQKV::BASE) ||
+            (detPrivDkv_ && WideColumnResident());
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
 #endif
 #ifdef __DAV_VEC__
         SetVecEvents();
 #endif
         coreIdxBn2s2_ = coreIdx;
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if (detKind_ == fag_det::KIND_BALANCED_COLUMN)
+            laneCursor_ = tiling_->tndCausalP1[coreIdx];
+        if constexpr (HeadDim != 0)
+            ownedHead_ = coreIdx;
+        if (!ColumnGroup && detKind_ == fag_det::KIND_DENSE_SEGMENTS) {
+            const uint64_t m = (qSeqlen_ + qBlockSize_ - 1) / qBlockSize_;
+            const uint64_t units = static_cast<uint64_t>(batchNum_) * kvHeadNum_ * m * groupNum_;
+            segmentUnit_ = coreIdx * units / coreNum_;
+            segmentEnd_ = (coreIdx + 1) * units / coreNum_;
+            tileSegments_ = tiling_->detTileSegments != 0;
+            rotateColumnRows_ = tiling_->detTileSegments == 2;
+            if (tileSegments_) {
+                segmentOrdinal_ = coreIdx * units * m / coreNum_;
+                segmentEnd_ = (coreIdx + 1) * units * m / coreNum_;
+                segmentTick_ = segmentOrdinal_ % m;
+                segmentUnit_ = segmentOrdinal_ / m;
+            }
+        }
+#ifdef __DAV_CUBE__
+        const bool segments = SharedTiles ? SharedTiles == 8 : (sharedTail || tiling_->detSegmentEpochs != 0);
+#endif
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         uint64_t taskId = 0;
         bool hasPending = false;
         bool ktResident = false;
         bool vtResident = false;
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        uint32_t previousTag = 0;
+#ifdef __DAV_CUBE__
+        // Three row tiles fit in the existing four L1 row slots. The reverse
+        // column walk retains all queries for a head, including its short last row.
+        const bool cacheQueryRows =
+            HeadDim == 128 ||
+            (!HeadDim && !ColumnGroup && (INPUT_LAYOUT == FAGTiling950::Layout::BSND || packedPartialHead) &&
+             IS_ATTEN_MASK && groupNum_ == 1 && tiling_->detDenseFirst == 5 &&
+             detKind_ == fag_det::KIND_BALANCED_COLUMN && qkHeadDim_ == 128 && vHeadDim_ == 128 && qBlockSize_ == 128 &&
+             kvBlockSize_ == 128 && qSeqlen_ > 256 && qSeqlen_ < 384 && qSeqlen_ == kvSeqlen_);
+        uint32_t cacheHead = ~0U;
+        uint32_t cachedRows = 0, cachePhase = 0;
+        bool fencePreviousHead = false;
+        if (cacheQueryRows) {
+            static_assert(Catlass::Gemm::Ascend950FagL1Layout::L1_EVENT_COUNT == 7);
+            static_assert(Catlass::Gemm::Ascend950FagL1Layout::SLOT_Q1 ==
+                          Catlass::Gemm::Ascend950FagL1Layout::SLOT_Q0 + 1);
+            static_assert(Catlass::Gemm::Ascend950FagL1Layout::SLOT_DY1 ==
+                          Catlass::Gemm::Ascend950FagL1Layout::SLOT_DY0 + 1);
+            mm12.useOwnedRows = mm345.useOwnedRows = true;
+        }
+#endif
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         FAGBlockInfo pending{};
         for (uint32_t step = 0; step < totalRounds_; ++step) {
             FAGBlockInfo block{};
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
             const bool valid = DecodeBlock(static_cast<uint64_t>(step) * coreNum_ + coreIdx, block);
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+            const uint64_t id = static_cast<uint64_t>(step) * coreNum_ + coreIdx;
+            const bool valid = HeadDim            ? DecodeHeadTile(step, coreIdx, block)
+                               : SharedTiles == 8 ? DecodeEightRowSegment(id, block)
+                                                  : DecodeBlock(id, block);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
             if (valid) {
                 block.taskId = taskId;
                 block.issueRound = step;
                 block.issueLane = 0;
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+#ifdef __DAV_VEC__
+                if constexpr (PREFETCH_COLUMN_ROWS)
+                    PrefetchRowScalars(block, subBlockIdx);
+#endif
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
             }
 #ifdef __DAV_CUBE__
             // Front-end MM of the new task overlaps the back-end below.
             if (valid) {
-                // Per-task residency: release the previous K^T/V^T before C1
-                // reloads them (event pairing identical to the main loop).
-                if (ktResident) {
-                    mm12.ReleaseResidentKT();
-                    ktResident = false;
+                const bool sameColumn = hasPending && pending.batchIdx == block.batchIdx &&
+                                        pending.n2Idx == block.n2Idx && pending.s2BlockIdx == block.s2BlockIdx;
+                block.loadKv = !reuseKv || !sameColumn;
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+                if (cacheQueryRows) {
+                    const uint32_t head = block.batchIdx * qHeadNum_ + block.n2Idx;
+                    if (head != cacheHead) {
+                        if (cacheHead != ~0U) {
+                            // All issued readers complete before storage is reassigned.
+                            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(7);
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(7);
+                        }
+                        cachedRows = 0;
+                        cacheHead = head;
+                        fencePreviousHead = hasPending;
+                        cachePhase = hasPending ? (pending.queryCacheSlot + 1U - block.s1BlockIdx) & 3U : 0;
+                    }
+                    block.queryCacheSlot = (block.s1BlockIdx + cachePhase) & 3U;
+                    mm12.ownedRowOffset = block.queryCacheSlot * (128U * 128U);
+                    mm12.ownedRowHit = (cachedRows & (1U << block.s1BlockIdx)) != 0;
+                    cachedRows |= 1U << block.s1BlockIdx;
                 }
-                if (vtResident) {
-                    mm12.ReleaseResidentVT();
-                    vtResident = false;
+                // Keep a contiguous run of this core's shared KV tile in L0C.
+                // The final task flushes under its ordinary round fence.
+                if (sharedDense && reuseKv && sameColumn) {
+                    pending.flushDkv = false;
+                    block.initDkv = false;
                 }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+                if (block.loadKv) {
+                    if (ktResident) {
+                        mm12.ReleaseResidentKT();
+                    }
+                    if (vtResident) {
+                        mm12.ReleaseResidentVT();
+                    }
+                    ktResident = true;
+                    vtResident = true;
+                }
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
                 ProcessC1Stage(block, mm12);
-                ProcessC2Stage(block, mm12);
-                ktResident = true;
-                vtResident = true;
+                if (!interleave || !hasPending) {
+                    ProcessC2Stage(block, mm12);
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+                if constexpr (dpFirst) {
+                    // Both result slots share a lifetime. Acquire them before
+                    // issuing the first FIX write of this pair.
+                    if (cvDepth2_ && block.taskId >= TASK_PINGPONG) {
+                        WaitC12UbFree(static_cast<uint32_t>(block.taskId % TASK_PINGPONG));
+                    }
+                    ProcessC2Stage(block, mm12, true, true);
+                    ProcessC1Stage(block, mm12, true, true);
+                } else {
+                    ProcessC1Stage(block, mm12);
+                    if (!interleave || !hasPending) {
+                        ProcessC2Stage(block, mm12);
+                    }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+                }
             }
 #endif
-            if (hasPending) {
-                const bool colEnd = IsColumnEndBn2s2(coreIdx, pending);
 #ifdef __DAV_CUBE__
-                if (!detPrivDkv_ && step > 0) {
+            // The grouped fold visits disjoint dQ heads consecutively. The
+            // private KV column stays on this core for the entire group.
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+            const bool waitRound = step > 0 && !headOwned && (!groupedFence || (step - 1) % groupNum_ == 0);
+            const uint32_t fenceIndex = groupedFence ? (step - 1) / groupNum_ : step - 1;
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+            const bool table = !ColumnGroup && detKind_ == fag_det::KIND_SMALL_TABLE;
+            const bool waitRound = ShortFoldGqa          ? (step & 3U) == 3U
+                                   : (table || segments) ? previousTag != 0
+                                                         : step > 0 && !headOwned && ((step - 1) % fenceStride == 0);
+            const uint32_t fenceIndex = ShortFoldGqa          ? step / 4U
+                                        : (table || segments) ? previousTag - 1
+                                                              : (step - 1) / fenceStride;
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+#endif
+            if (hasPending) {
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+                const bool colEnd = detPrivDkv_ && IsColumnEndBn2s2(coreIdx, pending);
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+                const bool colEnd = ColumnGroup ? pending.flushDkv : detPrivDkv_ && IsColumnEndBn2s2(coreIdx, pending);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+#ifdef __DAV_CUBE__
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+                if (!detPrivDkv_ && waitRound) {
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+                uint32_t waitStage = detPrivDkv_ ? 1U : 0U;
+                if (table && (pending.fenceTag & 8U)) {
+                    waitStage = pending.fenceTag & 16U ? 2U : 1U;
+                }
+                if (waitStage == 0 && waitRound) {
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
                     // Shared-workspace dv (GQA / TND flat): the C5 atomic
                     // adds are round-ordered too, so the wait precedes C5.
-                    AscendC::CrossCoreWaitFlag<DETER_FIX_SYNC_MODE, PIPE_FIX>(SYNC_DQ_ROUND_FLAG[(step + 1) & 1]);
+                    AscendC::CrossCoreWaitFlag<DETER_FIX_SYNC_MODE, PIPE_FIX>(SYNC_DQ_ROUND_FLAG[fenceIndex & 1]);
                 }
+                if (interleave) {
+                    mm345.SetL0ABStage(mm12.L0ABStage());
+                }
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+                if (cacheQueryRows)
+                    mm345.ownedRowOffset = pending.queryCacheSlot * (128U * 128U);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
                 ProcessC5StageBn2s2(pending, true, mm345, colEnd);
-                if (detPrivDkv_ && step > 0) {
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+                if (detPrivDkv_ && waitRound) {
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+                if (reverseHeads && step == detColumnRounds_ + 1) {
+                    AscendC::CrossCoreWaitFlag<DETER_FIX_SYNC_MODE, PIPE_FIX>(SYNC_DQ_ROUND_FLAG[0]);
+                }
+                if (waitStage == 1 && waitRound) {
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
                     // Private dv needs no round ordering; only the dq
                     // atomics in C34 do, so the wait is as late as possible.
-                    AscendC::CrossCoreWaitFlag<DETER_FIX_SYNC_MODE, PIPE_FIX>(SYNC_DQ_ROUND_FLAG[(step + 1) & 1]);
+                    AscendC::CrossCoreWaitFlag<DETER_FIX_SYNC_MODE, PIPE_FIX>(SYNC_DQ_ROUND_FLAG[fenceIndex & 1]);
                 }
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+                if constexpr (ColumnGroup == 4)
+                    mm345.SetDqAccumulator(mm12.TakeDqAccumulator());
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
                 ProcessC34StageBn2s2(pending, true, mm345, colEnd);
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+                if (cacheQueryRows) {
+                    if (fencePreviousHead) {
+                        // The first row of the new head uses a different slot
+                        // from this final pending reader. Subsequent rows may reuse it.
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(7);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(7);
+                        fencePreviousHead = false;
+                    }
+                }
+                if (waitStage == 2 && waitRound) {
+                    // Retire this generation before issuing any later task or the next global SET.
+                    AscendC::CrossCoreWaitFlag<DETER_FIX_SYNC_MODE, PIPE_FIX>(SYNC_DQ_ROUND_FLAG[fenceIndex & 1]);
+                }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+                if (interleave) {
+                    mm12.SetL0ABStage(mm345.L0ABStage());
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+                    if (valid) {
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+                    if (valid && !dpFirst) {
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+                        ProcessC2Stage(block, mm12);
+                    }
+                }
+                // Each head-owned column visits each dQ tile once. Order columns
+                // before revisiting a dQ address. Wide dK also writes GM per tile.
+                if (headOwned && (colEnd || qkHeadDim_ > BlockMmaddQKV::BASE)) {
+                    AscendC::PipeBarrier<PIPE_FIX>();
+                }
 #endif
 #ifdef __DAV_VEC__
                 ProcessV1Stage(pending, subBlockIdx);
@@ -920,8 +1763,8 @@ class FlashAttentionScoreGrad950 {
 #ifdef __DAV_CUBE__
                 // One wait per core per round keeps the flag generations
                 // aligned even on empty rounds.
-                if (step > 0) {
-                    AscendC::CrossCoreWaitFlag<DETER_FIX_SYNC_MODE, PIPE_FIX>(SYNC_DQ_ROUND_FLAG[(step + 1) & 1]);
+                if (waitRound) {
+                    AscendC::CrossCoreWaitFlag<DETER_FIX_SYNC_MODE, PIPE_FIX>(SYNC_DQ_ROUND_FLAG[fenceIndex & 1]);
                 }
 #endif
             }
@@ -931,15 +1774,71 @@ class FlashAttentionScoreGrad950 {
                 ++taskId;
             }
 #ifdef __DAV_CUBE__
-            AscendC::CrossCoreSetFlag<DETER_FIX_SYNC_MODE, PIPE_FIX>(SYNC_DQ_ROUND_FLAG[step & 1]);
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+            if (!headOwned && (!groupedFence || step % groupNum_ == 0)) {
+                const uint32_t index = groupedFence ? step / groupNum_ : step;
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+            if (reverseHeads && step == detColumnRounds_) {
+                AscendC::CrossCoreSetFlag<DETER_FIX_SYNC_MODE, PIPE_FIX>(SYNC_DQ_ROUND_FLAG[0]);
+            }
+            if (segments) {
+                if (sharedTail) {
+                    const uint32_t column = step / detColumnRounds_;
+                    previousTag = column < detColumnRounds_ && step % detColumnRounds_ == 0
+                                      ? static_cast<uint32_t>(tiling_->tndPrefix[column])
+                                      : 0;
+                } else {
+                    previousTag = tiling_->tndCausalP1[step];
+                    if ((static_cast<uint32_t>(tiling_->tndCausalP2[step]) >> coreIdx) & 1U)
+                        AscendC::PipeBarrier<PIPE_FIX>();
+                }
+            }
+            if (table) {
+                if (block.fenceTag & 4U)
+                    AscendC::PipeBarrier<PIPE_FIX>();
+                previousTag = block.fenceTag & 3U;
+            }
+            if (ShortFoldGqa          ? (step & 3U) == 2U
+                : (table || segments) ? previousTag != 0
+                                      : (!headOwned && (step % fenceStride == 0))) {
+                const uint32_t index = ShortFoldGqa          ? step / 4U
+                                       : (table || segments) ? previousTag - 1
+                                                             : step / fenceStride;
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+                AscendC::CrossCoreSetFlag<DETER_FIX_SYNC_MODE, PIPE_FIX>(SYNC_DQ_ROUND_FLAG[index & 1]);
+            }
 #endif
         }
         if (hasPending) {
 #ifdef __DAV_CUBE__
             // Drain: the last task's ordered atomics belong to the round
             // after totalRounds_-1, so they wait that round's generation.
-            AscendC::CrossCoreWaitFlag<DETER_FIX_SYNC_MODE, PIPE_FIX>(SYNC_DQ_ROUND_FLAG[(totalRounds_ + 1) & 1]);
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+            if (!headOwned && (!groupedFence || (totalRounds_ - 1) % groupNum_ == 0)) {
+                const uint32_t index = groupedFence ? (totalRounds_ - 1) / groupNum_ : totalRounds_ - 1;
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+            const bool table = !ColumnGroup && detKind_ == fag_det::KIND_SMALL_TABLE;
+            if (ShortFoldGqa          ? (totalRounds_ & 3U) == 3U
+                : (table || segments) ? previousTag != 0
+                                      : (!headOwned && ((totalRounds_ - 1) % fenceStride == 0))) {
+                const uint32_t index = ShortFoldGqa          ? totalRounds_ / 4U
+                                       : (table || segments) ? previousTag - 1
+                                                             : (totalRounds_ - 1) / fenceStride;
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+                AscendC::CrossCoreWaitFlag<DETER_FIX_SYNC_MODE, PIPE_FIX>(SYNC_DQ_ROUND_FLAG[index & 1]);
+            }
+            if (interleave) {
+                mm345.SetL0ABStage(mm12.L0ABStage());
+            }
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+            if (cacheQueryRows)
+                mm345.ownedRowOffset = pending.queryCacheSlot * (128U * 128U);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
             ProcessC5StageBn2s2(pending, false, mm345, true);
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+            if constexpr (ColumnGroup == 4)
+                mm345.SetDqAccumulator(mm12.TakeDqAccumulator());
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
             ProcessC34StageBn2s2(pending, false, mm345, true);
 #endif
 #ifdef __DAV_VEC__
@@ -958,6 +1857,14 @@ class FlashAttentionScoreGrad950 {
         if (vtResident) {
             mm12.ReleaseResidentVT();
         }
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if (UseHeadDkSlot()) {
+            for (uint32_t slot = 0; slot < TASK_PINGPONG; ++slot) {
+                if (headDkPending_[slot])
+                    WaitC12UbFree(slot);
+            }
+        }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         WaitCubeEvents();
 #endif
 #ifdef __DAV_VEC__
@@ -1712,14 +2619,22 @@ class FlashAttentionScoreGrad950 {
     }
 
     CATLASS_DEVICE
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
     void ProcessC1Stage(FAGBlockInfo const& block, BlockMmadSdP& mm12, bool loadQ = true)
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+    void ProcessC1Stage(FAGBlockInfo const& block, BlockMmadSdP& mm12, bool loadQ = true, bool dpIssued = false)
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     {
         const uint32_t ubSlot = static_cast<uint32_t>(block.taskId % TASK_PINGPONG);
         const uint32_t qdyPing = QdyPing(block);
         const uint16_t flagId = SYNC_C1_TO_V1_FLAG[ubSlot];
         // V2 also reads the C1 result for softcap. Both result buffers stay
         // live until the paired vector sub-blocks finish V2 for the prior task.
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         if (cvDepth2_ && block.taskId >= TASK_PINGPONG) {
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+        if (!dpIssued && cvDepth2_ && block.taskId >= TASK_PINGPONG) {
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
             WaitC12UbFree(ubSlot);
         }
         auto q = MakeGmTensor(qGm_, InputOffset(inputStrides_.q, block, true), block.s1Extend, qkHeadDim_,
@@ -1733,7 +2648,11 @@ class FlashAttentionScoreGrad950 {
         auto s = tla::MakeTensor(ubMm1ResTensor[ubSlot], sLayout, Catlass::Arch::PositionUB{});
         // Prefetch V^T on the group’s first task so MTE2 overlaps S cube.
         mm12.ComputeS(q, k, s, Catlass::GemmCoord(block.s1Extend, block.s2Extend, qkHeadDim_), block.loadKv, qdyPing,
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
                       block.loadKv, v, block.s2Extend, vHeadDim_, loadQ);
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+                      block.loadKv && !dpIssued, v, block.s2Extend, vHeadDim_, loadQ);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(flagId);
         if constexpr (!SINGLE_VEC) {
             AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(flagId + V0_V1_FLAG_ID_OFFSET);
@@ -1741,11 +2660,23 @@ class FlashAttentionScoreGrad950 {
     }
 
     CATLASS_DEVICE
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
     void ProcessC2Stage(FAGBlockInfo const& block, BlockMmadSdP& mm12, bool loadDY = true)
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+    void ProcessC2Stage(FAGBlockInfo const& block, BlockMmadSdP& mm12, bool loadDY = true, bool dpFirst = false)
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     {
         const uint32_t ubSlot = static_cast<uint32_t>(block.taskId % TASK_PINGPONG);
         const uint32_t qdyPing = QdyPing(block);
         const uint16_t flagId = SYNC_C2_TO_V2_FLAG[ubSlot];
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if (UseHeadDkSlot()) {
+            if (headDkPending_[ubSlot]) {
+                WaitC12UbFree(ubSlot);
+                headDkPending_[ubSlot] = false;
+            }
+        }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         auto dy = MakeGmTensor(doutGm_, InputOffset(inputStrides_.dout, block, true), block.s1Extend, vHeadDim_,
                                inputStrides_.dout.sequence);
         auto v = MakeGmTensor(vGm_, InputOffset(inputStrides_.v, block, false), block.s2Extend, vHeadDim_,
@@ -1755,7 +2686,11 @@ class FlashAttentionScoreGrad950 {
         auto dp = tla::MakeTensor(ubMm2ResTensor[ubSlot], dpLayout, Catlass::Arch::PositionUB{});
         // VT already prefetched in C1 when loadKv; only wait on first use.
         mm12.ComputeDP(dy, v, dp, Catlass::GemmCoord(block.s1Extend, block.s2Extend, vHeadDim_),
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
                        /*loadV=*/false, /*waitV=*/block.loadKv, qdyPing, loadDY);
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+                       /*loadV=*/dpFirst && block.loadKv, /*waitV=*/block.loadKv, qdyPing, loadDY);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(flagId);
         if constexpr (!SINGLE_VEC) {
             AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(flagId + V0_V1_FLAG_ID_OFFSET);
@@ -1890,6 +2825,48 @@ class FlashAttentionScoreGrad950 {
         }
     }
 
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    CATLASS_DEVICE bool KeepFirstDkSlice() const
+    {
+        if constexpr (WideDenseSwizzle)
+            return true;
+        const bool longDenseWide = INPUT_LAYOUT == FAGTiling950::Layout::BSND && !IS_ATTEN_MASK && detPrivDkv_ &&
+                                   detBufNum_ == 1 && groupNum_ == 1 && qkHeadDim_ == 256 && vHeadDim_ == 256 &&
+                                   qSeqlen_ >= 4096 && qSeqlen_ == kvSeqlen_ &&
+                                   (detKind_ == fag_det::KIND_DENSE_INDEX || detKind_ == fag_det::KIND_DENSE_SWIZZLE);
+        // Each real column of this folded triangle is accumulated in one
+        // contiguous run on one core. Hold its first 128 dK features in L0C.
+        const bool foldedWide = (INPUT_LAYOUT == FAGTiling950::Layout::BSND ||
+                                 (INPUT_LAYOUT == FAGTiling950::Layout::TND &&
+                                  tiling_->totalQ == static_cast<uint64_t>(batchNum_) * qSeqlen_ &&
+                                  tiling_->totalKv == static_cast<uint64_t>(batchNum_) * kvSeqlen_)) &&
+                                IS_ATTEN_MASK && detKind_ == fag_det::KIND_GQA_CAUSAL && groupNum_ == 1 &&
+                                detBufNum_ == 1 && detPrivDkv_ && qSeqlen_ == 4096 && kvSeqlen_ == 4096 &&
+                                qkHeadDim_ == 256 && vHeadDim_ == 256 && qBlockSize_ == 128 && kvBlockSize_ == 128;
+        return WideColumnResident() && (qSeqlen_ <= 512 || longDenseWide || foldedWide ||
+                                        (INPUT_LAYOUT == FAGTiling950::Layout::TND && !IS_ATTEN_MASK &&
+                                         detKind_ == fag_det::KIND_BALANCED_COLUMN && detBufNum_ == 1));
+    }
+
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+    CATLASS_DEVICE bool WideColumnResident() const
+    {
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+        if constexpr (SwizzleRows == 32)
+            return false;
+        const bool denseColumn = INPUT_LAYOUT == FAGTiling950::Layout::BSND && qSeqlen_ >= 4096 && detPrivDkv_ &&
+                                 detBufNum_ == 1 &&
+                                 (detKind_ == fag_det::KIND_DENSE_INDEX || detKind_ == fag_det::KIND_DENSE_SWIZZLE);
+        return (fag_det::OwnsHead(detKind_) || denseColumn) && qkHeadDim_ == 256 && vHeadDim_ == 256;
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+        if constexpr (WideDenseSwizzle)
+            return true;
+        if constexpr (HeadDim != 0)
+            return HeadDim == 256;
+        return tiling_->wideDvResident != 0;
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+    }
+
     // BN2S2 dV: shared columns add to the FP32 workspace. Each private
     // column uses a core-local accumulator and is published to the paired
     // AIVs for conversion when its last task completes.
@@ -1903,7 +2880,7 @@ class FlashAttentionScoreGrad950 {
         const uint64_t bufIdx = static_cast<uint64_t>(coreIdxBn2s2_) * detBufNum_ + parity;
         if (detPrivDkv_) {
             if (!dvAnyOpen_) {
-                if (dvColumnStarted_) {
+                if (dvColumnStarted_ && !tiling_->wideDvDirect) {
                     // Reuse gate: the previous column's cast must have drained the
                     // private buffers before the first overwrite.
                     AscendC::CrossCoreWaitFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(SYNC_V6_TO_C5_FLAG);
@@ -1918,32 +2895,50 @@ class FlashAttentionScoreGrad950 {
         dvBufOpen_[parity] = true;
 
         const uint32_t slot = static_cast<uint32_t>(block.taskId % TASK_PINGPONG);
-        // Prefetch RowMajor K for the following C34 (D<=128).  Per-task group:
-        // the previous C34 released the resident slot on its flush.
-        if (qkHeadDim_ <= 128U) {
+        // Prefetch row-major K for C34. A single private column keeps K in
+        // L1 and dK in L0C until the last contribution to that column.
+        const bool residentDk = detPrivDkv_ && detBufNum_ == 1U && qkHeadDim_ <= BlockMmaddQKV::BASE;
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+        if (qkHeadDim_ <= BlockMmaddQKV::BASE && (!residentDk || firstOfBuf)) {
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+        if (qkHeadDim_ <= BlockMmaddQKV::BASE && (!residentDk || firstOfBuf) && block.initDkv) {
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
             auto k = MakeGmTensor(kGm_, InputOffset(inputStrides_.k, block, false), block.s2Extend, qkHeadDim_,
                                   inputStrides_.k.sequence);
             mm345.LoadResidentK(k, block.s2Extend, qkHeadDim_);
         }
         // dY is already in L1 DY[slot] from C2; release it here.
-        if (detPrivDkv_) {
-            auto dv = MakeGmTensor(dvPrivGm_, bufIdx * dvPrivSlotElems_, block.s2Extend, vHeadDim_, vHeadDimAlign_);
-            // A TND private column owns one dV tile. Keep its ordered
-            // accumulation in L0C and publish the completed tile once.
-            const bool keepDvInL0c =
-                INPUT_LAYOUT == FAGTiling950::Layout::TND && detBufNum_ == 1 && vHeadDim_ <= BlockMmaddQKV::BASE;
+        if (tiling_->wideDvDirect != 0) {
+            auto dv = MakeGmTensor(dvGm_, block.vOffset, block.s2Extend, vHeadDim_, kvHeadNum_ * vHeadDim_);
             mm345.ComputeDv(l1PTensor[slot], dv, Catlass::GemmCoord(block.s1Extend, vHeadDim_, block.s2Extend), slot,
-                            /*initDv=*/!keepDvInL0c || firstOfBuf, /*flushDv=*/!keepDvInL0c || colEnd,
-                            /*enAtomicDv=*/!keepDvInL0c && !firstOfBuf);
+                            firstOfBuf, colEnd, false, 1.0f, WideColumnResident());
+        } else if (detPrivDkv_) {
+            auto dv = MakeGmTensor(dvPrivGm_, bufIdx * dvPrivSlotElems_, block.s2Extend, vHeadDim_, vHeadDimAlign_);
+            const bool wide = WideColumnResident();
+            const bool residentDv = detBufNum_ == 1U && (vHeadDim_ <= BlockMmaddQKV::BASE || wide);
+            mm345.ComputeDv(l1PTensor[slot], dv, Catlass::GemmCoord(block.s1Extend, vHeadDim_, block.s2Extend), slot,
+                            /*initDv=*/!residentDv || firstOfBuf, /*flushDv=*/!residentDv || colEnd,
+                            /*enAtomicDv=*/!residentDv && !firstOfBuf, 1.0f, /*keepDv=*/wide);
+            if (!residentDv) {
+                // Order the initial overwrite and later atomic additions to
+                // this buffer before the next C5 update or the AIV read.
+                AscendC::PipeBarrier<PIPE_FIX>();
+            }
         } else {
             auto dv = MakeGmTensor(dvWorkspaceGm_, block.vOffset, block.s2Extend, vHeadDim_, kvHeadNum_ * vHeadDim_);
             mm345.ComputeDv(l1PTensor[slot], dv, Catlass::GemmCoord(block.s1Extend, vHeadDim_, block.s2Extend), slot,
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
                             /*initDv=*/true, /*flushDv=*/true, /*enAtomicDv=*/true);
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+                            /*initDv=*/block.initDkv, /*flushDv=*/block.flushDkv, /*enAtomicDv=*/block.atomicSharedKv);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         }
 
         if (detPrivDkv_ && colEnd) {
-            AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(SYNC_C5_TO_V6_FLAG);
-            AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(SYNC_C5_TO_V6_FLAG + V0_V1_FLAG_ID_OFFSET);
+            if (!tiling_->wideDvDirect) {
+                AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(SYNC_C5_TO_V6_FLAG);
+                AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(SYNC_C5_TO_V6_FLAG + V0_V1_FLAG_ID_OFFSET);
+            }
             dvAnyOpen_ = false;
             dvBufOpen_[0] = false;
             dvBufOpen_[1] = false;
@@ -1966,9 +2961,17 @@ class FlashAttentionScoreGrad950 {
 
         const uint32_t parity = block.detParity & 1U;
         const uint64_t bufIdx = static_cast<uint64_t>(coreIdxBn2s2_) * detBufNum_ + parity;
+        const bool directDk = earlyDkvCast_;
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        const bool waitPrivateDk = !directDk && !UseHeadDkSlot();
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         if (detPrivDkv_) {
             if (!dkAnyOpen_) {
-                if (dkColumnStarted_) {
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+                if (dkColumnStarted_ && !directDk) {
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+                if (dkColumnStarted_ && waitPrivateDk) {
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
                     AscendC::CrossCoreWaitFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(SYNC_V5_TO_C34_FLAG);
                     AscendC::CrossCoreWaitFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(SYNC_V5_TO_C34_FLAG +
                                                                                V0_V1_FLAG_ID_OFFSET);
@@ -1983,26 +2986,124 @@ class FlashAttentionScoreGrad950 {
         const uint32_t slot = static_cast<uint32_t>(block.taskId % TASK_PINGPONG);
         auto k = MakeGmTensor(kGm_, InputOffset(inputStrides_.k, block, false), block.s2Extend, qkHeadDim_,
                               inputStrides_.k.sequence);
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         auto dq = MakeGmTensor(dqWorkspaceGm_, block.qOffset, block.s1Extend, qkHeadDim_, qHeadNum_ * qkHeadDim_);
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+        const uint64_t planeOffset = block.secondDqPlane ? tiling_->totalQ * qHeadNum_ * qkHeadDim_ : 0;
+        uint64_t dqOffset = block.qOffset + planeOffset;
+        uint32_t dqStride = qHeadNum_ * qkHeadDim_;
+        if constexpr (HeadDim != 0) {
+            if (!earlyDkvCast_ && castChunkRows_) {
+                dqStride = HeadDim;
+                dqOffset =
+                    ((static_cast<uint64_t>(block.batchIdx) * qHeadNum_ + block.n2Idx) * qSeqlen_ + block.s1Start) *
+                    HeadDim;
+            }
+        }
+        const bool privateTail = HeadDim && block.issueRound >= tailStart_;
+        if (privateTail) {
+            const uint32_t tailHead = block.batchIdx * kvHeadNum_ + block.n2Idx - tailHead_;
+            dqOffset =
+                ((static_cast<uint64_t>(tailHead) * 4 + block.s2BlockIdx) * qSeqlen_ + block.s1Start) * qkHeadDim_;
+        }
+        auto dq =
+            MakeGmTensor(privateTail ? tailDqGm_ : dqWorkspaceGm_, dqOffset, block.s1Extend, qkHeadDim_, dqStride);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         // Q is read from L1 Q[slot] (loaded by C1), K from the resident slot
         // (prefetched by C5) for D<=128; D>128 streams K through DY scratch.
-        if (detPrivDkv_) {
-            auto dk = MakeGmTensor(dkPrivGm_, bufIdx * dkPrivSlotElems_, block.s2Extend, qkHeadDim_, qkHeadDimAlign_);
-            mm345.ComputeDqDk(l1dSTensor[slot], k, dq, dk,
-                              Catlass::GemmCoord(block.s1Extend, qkHeadDim_, block.s2Extend), slot,
-                              /*waitResidentK=*/true, /*enAtomicDq=*/true,
-                              /*initDk=*/true, /*flushDk=*/true, /*enAtomicDk=*/!firstOfBuf);
-        } else {
-            auto dk = MakeGmTensor(dkWorkspaceGm_, block.kOffset, block.s2Extend, qkHeadDim_, kvHeadNum_ * qkHeadDim_);
-            mm345.ComputeDqDk(l1dSTensor[slot], k, dq, dk,
-                              Catlass::GemmCoord(block.s1Extend, qkHeadDim_, block.s2Extend), slot,
-                              /*waitResidentK=*/true, /*enAtomicDq=*/true,
-                              /*initDk=*/true, /*flushDk=*/true, /*enAtomicDk=*/true);
+        bool atomicDq = !fag_det::OwnsHead(detKind_) || block.s2BlockIdx != 0;
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+        if (SwizzleRows == 32 || denseDqOverwrite_) {
+            atomicDq = !fag_det::FirstDenseSwizzleDq32(coreIdxBn2s2_, coreNum_, block.s1BlockIdx, block.s2BlockIdx);
         }
+#endif
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if (detKind_ == fag_det::KIND_BALANCED_COLUMN)
+            atomicDq = block.atomicDq;
+        if constexpr (HeadDim != 0) {
+            if (privateTail)
+                atomicDq = false;
+        }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if constexpr (ShortFoldGqa) {
+            const bool second = ((block.batchIdx * kvHeadNum_ + block.n2Idx) & 1U) != 0;
+            atomicDq = block.s1BlockIdx == 1U && block.s2BlockIdx == static_cast<uint32_t>(second);
+        } else
+#endif
+            if (detKind_ == fag_det::KIND_GQA_CAUSAL || detKind_ == fag_det::KIND_PADDED_COLUMN ||
+                (INPUT_LAYOUT != FAGTiling950::Layout::TND && detKind_ == fag_det::KIND_TND_GQA_COLUMN)) {
+            atomicDq = !fag_det::FirstGroupedDq(detKind_, detShape_, block.batchIdx * kvHeadNum_ + block.n2Idx,
+                                                block.s1BlockIdx, block.s2BlockIdx);
+        }
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if (UseHeadDkSlot()) {
+            auto layout =
+                tla::MakeLayout(tla::MakeShape(block.s2Extend, qkHeadDim_), tla::MakeStride(qkHeadDim_, tla::Int<1>{}));
+            auto tile = tla::MakeTensor(ubMm2ResTensor[slot], layout, Catlass::Arch::PositionUB{});
+            mm345.ComputeDqDkToUb(l1dSTensor[slot], dq, tile,
+                                  Catlass::GemmCoord(block.s1Extend, qkHeadDim_, block.s2Extend), slot, firstOfBuf,
+                                  atomicDq, firstOfBuf, colEnd);
+            if (colEnd)
+                headDkPending_[slot] = true;
+        } else if constexpr (ColumnGroup) {
+            auto layout =
+                tla::MakeLayout(tla::MakeShape(block.s2Extend, qkHeadDim_), tla::MakeStride(qkHeadDim_, tla::Int<1>{}));
+            auto tile = tla::MakeTensor(inlineDkUb_, layout, Catlass::Arch::PositionUB{});
+            mm345.ComputeDqDkToUb(l1dSTensor[slot], dq, tile,
+                                  Catlass::GemmCoord(block.s1Extend, qkHeadDim_, block.s2Extend), slot, firstOfBuf,
+                                  atomicDq, firstOfBuf, colEnd);
+        } else
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+            if (directDk) {
+                auto dk = MakeGmTensor(dkGm_, block.kOffset, block.s2Extend, qkHeadDim_, kvHeadNum_ * qkHeadDim_);
+                mm345.ComputeDqDk(l1dSTensor[slot], k, dq, dk,
+                                  Catlass::GemmCoord(block.s1Extend, qkHeadDim_, block.s2Extend), slot, firstOfBuf,
+                                  atomicDq, firstOfBuf, colEnd, false, scaleValue_);
+            } else if (detPrivDkv_) {
+                auto dk =
+                    MakeGmTensor(dkPrivGm_, bufIdx * dkPrivSlotElems_, block.s2Extend, qkHeadDim_, qkHeadDimAlign_);
+                const bool residentDk = detBufNum_ == 1U && qkHeadDim_ <= BlockMmaddQKV::BASE;
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+                const bool halfDk = KeepFirstDkSlice();
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+                mm345.ComputeDqDk(l1dSTensor[slot], k, dq, dk,
+                                  Catlass::GemmCoord(block.s1Extend, qkHeadDim_, block.s2Extend), slot,
+                                  /*waitResidentK=*/!residentDk || firstOfBuf,
+                                  /*enAtomicDq=*/atomicDq,
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+                                  /*initDk=*/!residentDk || firstOfBuf, /*flushDk=*/!residentDk || colEnd,
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+                              /*initDk=*/(!residentDk && !halfDk) || firstOfBuf,
+                              /*flushDk=*/(!residentDk && !halfDk) || colEnd,
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+                                  /*enAtomicDk=*/!residentDk && !firstOfBuf, 1.0f,
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+                                  /*reuseKT=*/WideColumnResident() && !colEnd, /*keepDv=*/WideColumnResident());
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+                              /*reuseKT=*/WideColumnResident() && !colEnd, /*keepDv=*/WideColumnResident(), false,
+                              halfDk);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+            } else {
+                auto dk =
+                    MakeGmTensor(dkWorkspaceGm_, block.kOffset, block.s2Extend, qkHeadDim_, kvHeadNum_ * qkHeadDim_);
+                mm345.ComputeDqDk(l1dSTensor[slot], k, dq, dk,
+                                  Catlass::GemmCoord(block.s1Extend, qkHeadDim_, block.s2Extend), slot,
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+                                  /*waitResidentK=*/true, /*enAtomicDq=*/true,
+                                  /*initDk=*/true, /*flushDk=*/true, /*enAtomicDk=*/true);
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+                              /*waitResidentK=*/block.initDkv, /*enAtomicDq=*/block.atomicDq,
+                              /*initDk=*/block.initDkv, /*flushDk=*/block.flushDkv,
+                              /*enAtomicDk=*/block.atomicSharedKv);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+            }
 
         if (detPrivDkv_ && colEnd) {
-            AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(SYNC_C34_TO_V5_FLAG);
-            AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(SYNC_C34_TO_V5_FLAG + V0_V1_FLAG_ID_OFFSET);
+            if (!directDk) {
+                AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(SYNC_C34_TO_V5_FLAG);
+                AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(SYNC_C34_TO_V5_FLAG + V0_V1_FLAG_ID_OFFSET);
+            }
             dkAnyOpen_ = false;
             dkBufOpen_[0] = false;
             dkBufOpen_[1] = false;
@@ -2068,6 +3169,43 @@ class FlashAttentionScoreGrad950 {
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(pVWaitMte3Pong);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(dSVWaitMte3Ping);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(dSVWaitMte3Pong);
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    }
+
+    CATLASS_DEVICE void ReduceTailDq(uint32_t head, uint32_t rowTile, uint32_t subBlock)
+    {
+        constexpr uint32_t rows = 16, elems = rows * HeadDim;
+        auto partial = resource.ubBuf.template GetBufferByByte<float>(0);
+        auto output = resource.ubBuf.template GetBufferByByte<DataType>(4 * elems * sizeof(float));
+        const uint32_t columns = IS_ATTEN_MASK ? rowTile + 1 : 4;
+        const uint64_t headStart = static_cast<uint64_t>(head - tailHead_) * 4 * 512 * HeadDim;
+        // SetVecEvents armed this token. The final column cast returned it.
+        for (uint32_t i = 0; i < 64; i += rows) {
+            const uint32_t row = rowTile * 128 + subBlock * 64 + i;
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(castMte3ToMte2_);
+            for (uint32_t col = 0; col < columns; ++col)
+                AscendC::DataCopy(partial[col * elems], tailDqGm_[headStart + (col * 512 + row) * HeadDim], elems);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(castMte2ToV_);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(castMte2ToV_);
+            for (uint32_t col = 1; col < columns; ++col) {
+                AscendC::Add(partial, partial, partial[col * elems], elems);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            AscendC::Muls(partial, partial, scaleValue_, elems);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(output, partial, AscendC::RoundMode::CAST_RINT, elems);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(castVToMte3_);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(castVToMte3_);
+            const uint64_t offset =
+                ((static_cast<uint64_t>(head / kvHeadNum_) * 512 + row) * kvHeadNum_ + head % kvHeadNum_) * HeadDim;
+            AscendC::DataCopyExtParams write{rows, HeadDim * sizeof(DataType), 0,
+                                             static_cast<int64_t>((kvHeadNum_ - 1) * HeadDim * sizeof(DataType)), 0};
+            AscendC::DataCopyPad(ownedDqGm_[offset], output, write);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(castMte3ToMte2_);
+        }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(castMte3ToMte2_);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     }
 
     // One chunk of a private dk/dv column: copy `rows` rows of `headDim`
@@ -2117,6 +3255,31 @@ class FlashAttentionScoreGrad950 {
         }
     }
 
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    __simd_vf__ inline static void CastColumnDk(__ubuf__ float* src, __ubuf__ DataType* dst, uint32_t elems,
+                                                float scale)
+    {
+        using namespace AscendC::MicroAPI;
+        constexpr static CastTrait even = {RegLayout::ZERO, SatMode::SAT, MaskMergeMode::ZEROING,
+                                           AscendC::RoundMode::CAST_RINT};
+        constexpr static CastTrait odd = {RegLayout::ONE, SatMode::SAT, MaskMergeMode::ZEROING,
+                                          AscendC::RoundMode::CAST_RINT};
+        MaskReg mf = CreateMask<float, MaskPattern::ALL>();
+        MaskReg mo = CreateMask<DataType, MaskPattern::ALL>();
+        for (uint32_t i = 0; i < elems / 128; ++i) {
+            RegTensor<float> a, b;
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(a, b, src + i * 128);
+            Muls(a, a, scale, mf);
+            Muls(b, b, scale, mf);
+            RegTensor<DataType> lower, upper, packed;
+            Cast<DataType, float, even>(lower, a, mo);
+            Cast<DataType, float, odd>(upper, b, mo);
+            Or(reinterpret_cast<RegTensor<uint16_t>&>(packed), reinterpret_cast<RegTensor<uint16_t>&>(lower),
+               reinterpret_cast<RegTensor<uint16_t>&>(upper), mo);
+            StoreAlign<DataType, StoreDist::DIST_NORM_B16>(dst + i * 128, packed, mo);
+        }
+    }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     CATLASS_DEVICE
     void ProcessInlineDk(FAGBlockInfo const& block, uint32_t subBlockIdx)
     {
@@ -2130,6 +3293,33 @@ class FlashAttentionScoreGrad950 {
         const uint32_t half = (block.s2Extend + 1U) / 2U;
         const uint32_t rows = subBlockIdx == 0 ? half : block.s2Extend - half;
         const uint64_t headStride = kvHeadNum_ * cols;
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if constexpr ((ColumnGroup == 4 &&
+                       (INPUT_LAYOUT == FAGTiling950::Layout::TND || INPUT_LAYOUT == FAGTiling950::Layout::BSND)) ||
+                      (ColumnGroup == 1 && INPUT_LAYOUT == FAGTiling950::Layout::BSND && IS_ATTEN_MASK)) {
+            // V2 published this slot's dS to L1. Its NZ buffer is large
+            // enough for the entire narrowed dK half-tile in row-major order.
+            const uint32_t slot = block.taskId & 1U;
+            const event_t free = slot ? dSVWaitMte3Pong : dSVWaitMte3Ping;
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(free);
+            if (rows) {
+                CastColumnDk(reinterpret_cast<__ubuf__ float*>(inlineDkUb_.GetPhyAddr()),
+                             reinterpret_cast<__ubuf__ DataType*>(ubDSTensor[slot].GetPhyAddr()), rows * cols,
+                             scaleValue_);
+            }
+            AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_V>(SYNC_V5_TO_C34_FLAG);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(castVToMte3_);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(castVToMte3_);
+            if (rows) {
+                const uint64_t row = block.totalS2Start + subBlockIdx * half;
+                AscendC::DataCopyExtParams copy{static_cast<uint16_t>(rows), cols * sizeof(DataType), 0,
+                                                static_cast<int64_t>((headStride - cols) * sizeof(DataType)), 0};
+                AscendC::DataCopyPad(dkGm_[row * headStride + block.n2Idx * cols], ubDSTensor[slot], copy);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(free);
+            return;
+        }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         for (uint32_t offset = 0; offset < rows; offset += chunkRows) {
             if (offset != 0) {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(inlineDkMte3ToV_);
@@ -2177,10 +3367,49 @@ class FlashAttentionScoreGrad950 {
     // on both AIVs: track the fold buffers seen for this column and, at the
     // column end, wait for the cube-side publish, convert each used private
     // buffer and release it for the next column.
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    CATLASS_DEVICE void StoreHeadDk(FAGBlockInfo const& block, uint32_t subBlockIdx)
+    {
+        const uint32_t slot = block.taskId % TASK_PINGPONG;
+        const event_t free = slot ? dSVWaitMte3Pong : dSVWaitMte3Ping;
+        // The dS DMA completed before C34 consumed it. Reuse its UB panel for
+        // the narrowed dK, then return the FP32 slot immediately after the VF.
+        // The same column publishes the FP32 dQ workspace. CastRegionRows
+        // reads it on MTE2, so gate both that pipe and this dK vector load.
+        AscendC::CrossCoreWaitFlag<CROSS_CORE_SYNC_MODE, PIPE_MTE2>(SYNC_C34_TO_V5_FLAG);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(castMte2ToV_);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(castMte2ToV_);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(free);
+        const uint32_t half = (block.s2Extend + 1U) / 2U;
+        const uint32_t rows = subBlockIdx ? block.s2Extend - half : half;
+        if (rows) {
+            CastColumnDk(reinterpret_cast<__ubuf__ float*>(ubMm2ResTensor[slot].GetPhyAddr()),
+                         reinterpret_cast<__ubuf__ DataType*>(ubDSTensor[slot].GetPhyAddr()), rows * 128U, scaleValue_);
+        }
+        AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_V>(SYNC_V2_TO_FIX_UB_FREE[slot]);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(castVToMte3_);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(castVToMte3_);
+        if (rows) {
+            const uint64_t stride = static_cast<uint64_t>(kvHeadNum_) * 128;
+            const uint64_t offset = (block.totalS2Start + half * subBlockIdx) * stride + block.n2Idx * 128U;
+            AscendC::DataCopyExtParams copy{static_cast<uint16_t>(rows), 128U * sizeof(DataType), 0,
+                                            static_cast<int64_t>((stride - 128) * sizeof(DataType)), 0};
+            AscendC::DataCopyPad(dkGm_[offset], ubDSTensor[slot], copy);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(free);
+    }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     CATLASS_DEVICE
     void ProcessDkvCastStage(FAGBlockInfo const& block, uint32_t subBlockIdx, bool colEnd)
     {
-        if (!detPrivDkv_) {
+        if (!detPrivDkv_ || earlyDkvCast_) {
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+            return;
+        }
+        if constexpr (ColumnGroup) {
+            if (colEnd)
+                ProcessInlineDk(block, subBlockIdx);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
             return;
         }
         const uint32_t parity = block.detParity & 1U;
@@ -2190,21 +3419,62 @@ class FlashAttentionScoreGrad950 {
             return;
         }
 
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         AscendC::CrossCoreWaitFlag<CROSS_CORE_SYNC_MODE, PIPE_MTE2>(SYNC_C34_TO_V5_FLAG);
         for (uint32_t p = 0; p < detBufNum_; ++p) {
             if (!dkHasData_[p]) {
                 continue;
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+        if (UseHeadDkSlot()) {
+            StoreHeadDk(block, subBlockIdx);
+        } else {
+            AscendC::CrossCoreWaitFlag<CROSS_CORE_SYNC_MODE, PIPE_MTE2>(SYNC_C34_TO_V5_FLAG);
+            for (uint32_t p = 0; p < detBufNum_; ++p) {
+                if (!dkHasData_[p]) {
+                    continue;
+                }
+                dkHasData_[p] = false;
+                if (block.detFoldValid[p] == 0U) {
+                    continue;
+                }
+                CastRegionRows(block.detFoldS2Start[p], block.detFoldN2[p], block.detFoldS2Extend[p], subBlockIdx,
+                               dkPrivGm_, (static_cast<uint64_t>(coreIdxBn2s2_) * detBufNum_ + p) * dkPrivSlotElems_,
+                               qkHeadDimAlign_, qkHeadDim_, dkGm_, true);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
             }
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
             dkHasData_[p] = false;
             if (block.detFoldValid[p] == 0U) {
                 continue;
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+            AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_MTE3>(SYNC_V5_TO_C34_FLAG);
+        }
+        if constexpr (HeadDim != 0) {
+            // Once causal column c is published, no later column can update row c.
+            // Dense heads publish the complete dQ only after their last column.
+            if (block.issueRound < tailStart_ && castChunkRows_ && (IS_ATTEN_MASK || block.s2BlockIdx == 3)) {
+                const uint32_t row = IS_ATTEN_MASK ? block.s2Start : 0;
+                const uint32_t rows = IS_ATTEN_MASK ? 128U : 512U;
+                const uint64_t first = static_cast<uint64_t>(block.batchIdx) * 512 + row;
+                const uint64_t offset =
+                    ((static_cast<uint64_t>(block.batchIdx) * qHeadNum_ + block.n2Idx) * 512 + row) * HeadDim;
+                CastRegionRows(first, block.n2Idx, rows, subBlockIdx, dqWorkspaceGm_, offset, HeadDim, HeadDim,
+                               ownedDqGm_, true);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
             }
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
             CastRegionRows(block.detFoldS2Start[p], block.detFoldN2[p], block.detFoldS2Extend[p], subBlockIdx,
                            dkPrivGm_, (static_cast<uint64_t>(coreIdxBn2s2_) * detBufNum_ + p) * dkPrivSlotElems_,
                            qkHeadDimAlign_, qkHeadDim_, dkGm_, true);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         }
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_MTE3>(SYNC_V5_TO_C34_FLAG);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
 
+        if (tiling_->wideDvDirect) {
+            return;
+        }
         AscendC::CrossCoreWaitFlag<CROSS_CORE_SYNC_MODE, PIPE_MTE2>(SYNC_C5_TO_V6_FLAG);
         for (uint32_t p = 0; p < detBufNum_; ++p) {
             if (!dvHasData_[p]) {
@@ -2221,9 +3491,83 @@ class FlashAttentionScoreGrad950 {
         AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_MTE3>(SYNC_V6_TO_C5_FLAG);
     }
 
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    // Dense packed D128 stages each 64-row half tile in two loads so both
+    // out and dout fit in the UB space remaining after pipeline allocation.
+    static constexpr bool shortDeltaLoad = INPUT_LAYOUT == FAGTiling950::Layout::TND && !IS_ATTEN_MASK;
+    static constexpr uint32_t ownedDeltaLoadRows = HeadDim == 128 ? (shortDeltaLoad ? 32 : 64) : 16;
+
+    CATLASS_DEVICE bool UseOwnedDelta() const
+    {
+        if constexpr (HeadDim == 128) {
+            const uint32_t begin = FagUbLayout::PipelineBytes(qBlockSize_, SINGLE_VEC, false);
+            return !tiling_->dkCastInUb &&
+                   begin + 2 * ownedDeltaLoadRows * HeadDim * sizeof(DataType) <= tiling_->ubSize;
+        }
+        return partialDelta_ || (HeadDim != 0 && !earlyDkvCast_ && castChunkRows_ >= 16 && !tiling_->dkCastInUb);
+    }
+
+    CATLASS_DEVICE void PrepareOwnedDelta(FAGBlockInfo const& block, uint32_t subBlockIdx)
+    {
+        const uint32_t head = block.batchIdx * kvHeadNum_ + block.n2Idx;
+        if (ownedDeltaHead_ != head) {
+            ownedDeltaHead_ = head;
+            ownedDeltaRows_ = 0;
+        }
+        const uint32_t bit = 1U << block.s1BlockIdx;
+        if (ownedDeltaRows_ & bit)
+            return;
+        // Unpacked scalar slots provide 512 floats per AIV. Four 64-float
+        // rows fit in slot zero without overlapping other pipeline buffers.
+        auto delta = deltaUbTensor[0][block.s1BlockIdx * 64];
+        auto scratch = castInUb_;
+        if constexpr (HeadDim == 128 || HeadDim == 0) {
+            // The reuse event orders this scratch space after the previous gradient cast.
+            const uint32_t begin = FagUbLayout::PipelineBytes(qBlockSize_, SINGLE_VEC, false);
+            scratch = resource.ubBuf.template GetBufferByByte<float>(begin);
+        }
+        // TND strides use a token offset into the entire packed tensor.
+        constexpr bool packed = INPUT_LAYOUT == FAGTiling950::Layout::TND;
+        const uint64_t token = packed ? block.totalS1Start : block.s1Start;
+        const uint32_t firstRows = block.firstHalfRealS1;
+        const uint32_t rows = subBlockIdx ? block.s1Extend - firstRows : firstRows;
+        epilogueSoftmaxGradFront_.template FillOwnedRows<HeadDim ? HeadDim : 128, HeadDim ? ownedDeltaLoadRows : 32>(
+            packed ? 0 : block.batchIdx, block.n2Idx, token + subBlockIdx * firstRows, rows, scratch, delta,
+            castMte3ToMte2_, castMte2ToV_, deltaMte2WaitVPing, castVToMte3_);
+        ownedDeltaRows_ |= bit;
+    }
+    CATLASS_DEVICE
+    void PrefetchRowScalars(FAGBlockInfo const& block, uint32_t subBlockIdx)
+    {
+        const uint32_t rows = subBlockIdx ? block.s1Extend - block.firstHalfRealS1 : block.firstHalfRealS1;
+        if (rows == 0)
+            return;
+        const uint32_t slot = block.taskId % TASK_PINGPONG;
+        const uint64_t head = static_cast<uint64_t>(block.n2Idx) * groupNum_ + block.groupIdx;
+        const uint64_t row = subBlockIdx * block.firstHalfRealS1;
+        const uint64_t offset = INPUT_LAYOUT == FAGTiling950::Layout::TND
+                                    ? head * tiling_->totalQ + block.totalS1Start + row
+                                    : (block.batchIdx * qHeadNum_ + head) * qSeqlen_ + block.s1Start + row;
+        AscendC::DataCopyExtParams copy{1, static_cast<uint32_t>(rows * sizeof(float)), 0, 0, 0};
+        AscendC::DataCopyPadExtParams<float> pad{false, 0, 0, 0};
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(slot ? lseMte2WaitVPong : lseMte2WaitVPing);
+        AscendC::DataCopyPad(lseUbTensor[slot], softmaxLseGm_[offset], copy, pad);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(slot ? deltaMte2WaitVPong : deltaMte2WaitVPing);
+        epilogueSubMul_.PrefetchPacked(deltaUbTensor[slot], offset, rows);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(slot ? vWaitMte2Pong : vWaitMte2Ping);
+    }
+
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     CATLASS_DEVICE
     void ProcessV1Stage(FAGBlockInfo const& block, uint32_t subBlockIdx)
     {
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if constexpr (HeadDim != 0 || (INPUT_LAYOUT == FAGTiling950::Layout::TND && IS_ATTEN_MASK && !ColumnGroup &&
+                                       !SharedTiles && !SINGLE_VEC && !IS_SOFTCAP)) {
+            if (UseOwnedDelta())
+                PrepareOwnedDelta(block, subBlockIdx);
+        }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         const uint32_t flagSlot = static_cast<uint32_t>(block.taskId % TASK_PINGPONG);
         AscendC::CrossCoreWaitFlag<CROSS_CORE_SYNC_MODE, PIPE_V>(SYNC_C1_TO_V1_FLAG[flagSlot]);
 
@@ -2270,11 +3614,24 @@ class FlashAttentionScoreGrad950 {
         event_t vToMte3Event = flagSlot ? mte3WaitVPong : mte3WaitVPing;
         event_t mte3ToVEvent = flagSlot ? pVWaitMte3Pong : pVWaitMte3Ping;
         if (subBlockRealS1 != 0U) {
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(vToMte2Event);
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+            if constexpr (PREFETCH_COLUMN_ROWS) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
+            } else {
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(vToMte2Event);
+            }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
             epilogueScaledMaskSoftmax_(block, attenMaskGmTensor, softmaxLseGmTensor, attenMaskUbTensor[flagSlot],
                                        lseUbTensor[flagSlot], ubMm1ResTensor[flagSlot], ubPTensor[flagSlot],
                                        l1PTensor[flagSlot], mte2ToVEvent, vToMte2Event, vToMte3Event, mte3ToVEvent,
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
                                        softcapInputScale_, softcapValue_, subBlockRealS1, subBlockIdx);
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+                                       softcapInputScale_, softcapValue_, subBlockRealS1, subBlockIdx,
+                                       PREFETCH_COLUMN_ROWS);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(vToMte2Event);
         }
 
@@ -2304,10 +3661,29 @@ class FlashAttentionScoreGrad950 {
 
         const uint32_t subBlockRealS1 = subBlockIdx ? block.s1Extend - block.firstHalfRealS1 : block.firstHalfRealS1;
         if (subBlockRealS1 != 0U) {
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(vToMte2Event);
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+            if constexpr (!(PREFETCH_COLUMN_ROWS))
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(vToMte2Event);
+            auto delta = deltaUbTensor[bufferId];
+            bool ready = PREFETCH_COLUMN_ROWS;
+            if constexpr (HeadDim != 0 || (INPUT_LAYOUT == FAGTiling950::Layout::TND && IS_ATTEN_MASK && !ColumnGroup &&
+                                           !SharedTiles && !SINGLE_VEC && !IS_SOFTCAP)) {
+                if (UseOwnedDelta()) {
+                    delta = deltaUbTensor[0][block.s1BlockIdx * 64];
+                    ready = true;
+                }
+            }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
             epilogueSubMul_(block, ubMm2ResTensor[bufferId], ubPTensor[bufferId], ubMm1ResTensor[bufferId],
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
                             ubDSTensor[bufferId], deltaUbTensor[bufferId], l1dSTensor[bufferId], mte2ToVEvent,
                             vToMte3Event, mte3ToVEvent, subBlockIdx);
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+                            ubDSTensor[bufferId], delta, l1dSTensor[bufferId], mte2ToVEvent, vToMte3Event, mte3ToVEvent,
+                            subBlockIdx, ready);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(vToMte2Event);
         }
 
@@ -2350,10 +3726,17 @@ class FlashAttentionScoreGrad950 {
     AscendC::GlobalTensor<int32_t> cuSeqKvGm_;
     AscendC::GlobalTensor<int32_t> seqUsedQGm_;
     AscendC::GlobalTensor<int32_t> seqUsedKvGm_;
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+    bool denseDqOverwrite_ = false;
+#endif
     bool hasSeqUsedQ_ = false;
     bool hasSeqUsedKv_ = false;
     __gm__ int32_t* cuSeqQPtr_ = nullptr;
     __gm__ int32_t* cuSeqKvPtr_ = nullptr;
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    AscendC::GlobalTensor<DataType> ownedDqGm_;
+    AscendC::GlobalTensor<float> tailDqGm_;
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     AscendC::GlobalTensor<float> dqWorkspaceGm_;
     AscendC::GlobalTensor<float> dkWorkspaceGm_;
     AscendC::GlobalTensor<float> dvWorkspaceGm_;
@@ -2384,6 +3767,11 @@ class FlashAttentionScoreGrad950 {
     bool detPrivDkv_ = false;
     bool earlyDkvCast_ = false;
     bool dkUbPending_ = false;
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    bool partialDelta_ = false;
+    uint32_t ownedDeltaHead_ = ~0U;
+    uint32_t ownedDeltaRows_ = 0;
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     event_t inlineDkMte3ToV_{static_cast<event_t>(0)};
     AscendC::LocalTensor<float> inlineDkUb_;
     AscendC::LocalTensor<DataType> inlineDkOutUb_;
@@ -2395,6 +3783,20 @@ class FlashAttentionScoreGrad950 {
     bool shortQUniformS1_ = false;
     uint64_t dkPrivSlotElems_ = 0;
     uint64_t dvPrivSlotElems_ = 0;
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    uint64_t laneTokenStart_ = 0;
+    uint32_t laneLength_ = 0, laneRow_ = 0, laneGroup_ = 0;
+    uint32_t laneCut_ = 0;
+    uint32_t laneCursor_ = 0, laneEndRound_ = 0, laneColumn_ = 0, laneTiles_ = 0, laneStart_ = 0, laneFirstRows_ = 0;
+    uint32_t ownedHead_ = 0, ownedRow_ = 0, ownedCol_ = 0;
+    uint64_t segmentUnit_ = 0, segmentEnd_ = 0;
+    uint32_t segmentTick_ = 0;
+    uint32_t tailStart_ = ~0U, tailHead_ = 0;
+    uint64_t segmentOrdinal_ = 0;
+    bool tileSegments_ = false, rotateColumnRows_ = false;
+    uint32_t firstDqWordIndex_ = ~0U;
+    uint64_t firstDqWord_ = 0;
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     uint32_t coreIdxBn2s2_ = 0;
     uint32_t castChunkRows_ = 0;
     // Cube-side per-column private buffer state (open buffers + reuse gate).
@@ -2482,7 +3884,12 @@ class FlashAttentionScoreGrad950 {
 };
 
 template <typename DataType, FAGTiling950::Layout INPUT_LAYOUT, bool IS_CAUSAL, bool IS_DETERMINISTIC, bool IS_SOFTCAP,
-          bool SINGLE_VEC = false, bool PlannedKernel = false>
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+          bool SINGLE_VEC = false, bool PlannedKernel = false, unsigned SwizzleRows = 0>
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+          bool SINGLE_VEC, bool PlannedKernel, bool ColumnSchedule, unsigned HeadDim = 0, unsigned ColumnGroup = 0,
+          unsigned SharedTiles = 0, bool WideDenseSwizzle = false, bool ShortFoldGqa = false>
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
 // SyncAll<false> requires batch-mode scheduling to avoid multi-stream deadlocks.
 __schedmode__(1) CATLASS_GLOBAL
     void FlashAttentionV3Bwd950(GM_ADDR dout, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR out, GM_ADDR mask,
@@ -2522,7 +3929,13 @@ __schedmode__(1) CATLASS_GLOBAL
                                                                    FAGTiling950::FAGTilingData>;
     using FAGKernel950 =
         FlashAttentionScoreGrad950<DataType, BlockMmadSdP, BlockMmaddQKV, EpilogueScaledMaskSoftmax, EpilogueSubMul,
-                                   INPUT_LAYOUT, IS_CAUSAL, IS_DETERMINISTIC, IS_SOFTCAP, SINGLE_VEC, PlannedKernel>;
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+                                   INPUT_LAYOUT, IS_CAUSAL, IS_DETERMINISTIC, IS_SOFTCAP, SINGLE_VEC, PlannedKernel,
+                                   SwizzleRows>;
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+                                   INPUT_LAYOUT, IS_CAUSAL, IS_DETERMINISTIC, IS_SOFTCAP, SINGLE_VEC, PlannedKernel,
+                                   HeadDim, ColumnGroup, SharedTiles, WideDenseSwizzle, ShortFoldGqa>;
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     FAGKernelParams params{dout,         q,        k,         v,  out, mask, softmax_lse, cu_seqlens_q,
                            cu_seqlens_k, seqUsedQ, seqUsedKv, dq, dk,  dv,   workspace,   tiling};
     FAGKernel950 fag;

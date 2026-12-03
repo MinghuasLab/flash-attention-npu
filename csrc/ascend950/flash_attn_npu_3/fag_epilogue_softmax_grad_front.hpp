@@ -21,6 +21,9 @@ namespace Catlass::Epilogue::Block {
 template <typename DataType, class ArchTag, class TilingData>
 class FagSoftmaxGradFront {
   public:
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    template <bool OverlapFirstTiles = false>
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     CATLASS_DEVICE void Init(Catlass::Arch::Resource<ArchTag>& resource, GM_ADDR dout, GM_ADDR out, GM_ADDR workspace,
                              GM_ADDR tiling)
     {
@@ -30,15 +33,72 @@ class FagSoftmaxGradFront {
         deltaGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(workspace + tiling_->deltaOffset));
 
         const uint32_t tileRows = GetTileRows(tiling_->vHeadDim);
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         const uint32_t maxAlignedD = GetMaxAlignedD(tiling_->vHeadDim);
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+        const uint32_t maxAlignedD = OverlapFirstTiles ? 128U : GetMaxAlignedD(tiling_->vHeadDim);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         const uint32_t doutBytes = tileRows * maxAlignedD * sizeof(DataType);
         const uint32_t slotBytes = 2U * doutBytes + tileRows * sizeof(float);
         for (uint32_t slot = 0; slot < 2U; ++slot) {
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
             const uint32_t slotOffset = slot * slotBytes;
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+            uint32_t slotOffset = slot * slotBytes;
+            if constexpr (OverlapFirstTiles) {
+                // During delta preparation the cube writes only S and dP.
+                // Reserve those two FP32 outputs in BOTH pipeline halves.
+                const auto slots = FagUbLayout::MakePipelineSlots(128, false, tiling_->dkCastInUb != 0);
+                slotOffset = slot * slots.halfBytes + slots.attenMask;
+            }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
             doutUb_[slot] = resource.ubBuf.template GetBufferByByte<DataType>(slotOffset);
             outUb_[slot] = resource.ubBuf.template GetBufferByByte<DataType>(slotOffset + doutBytes);
             deltaUb_[slot] = resource.ubBuf.template GetBufferByByte<float>(slotOffset + 2U * doutBytes);
         }
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    }
+
+    // Each AIV owns one half of a query tile. The caller reserves a FP32
+    // staging slice and a separate persistent 64-row delta tile in its UB.
+    template <uint32_t Dim, uint32_t rows>
+    CATLASS_DEVICE void FillOwnedRows(uint32_t batch, uint32_t head, uint64_t token, uint32_t count,
+                                      AscendC::LocalTensor<float> scratch, AscendC::LocalTensor<float> delta,
+                                      event_t reuse, event_t loaded, event_t readDone, event_t written)
+    {
+        static_assert(Dim == 128 || Dim == 256);
+        static_assert(rows > 0 && 64 % rows == 0);
+        auto dy = scratch.template ReinterpretCast<DataType>();
+        auto y = dy[rows * Dim];
+        const auto& ds = tiling_->inputStrides.dout;
+        const auto& os = tiling_->inputStrides.out;
+        const uint64_t dyBase = batch * ds.batch + head * ds.head + token * ds.sequence;
+        const uint64_t yBase = batch * os.batch + head * os.head + token * os.sequence;
+        AscendC::DataCopyExtParams dyCopy{rows, Dim * sizeof(DataType), int64_t((ds.sequence - Dim) * sizeof(DataType)),
+                                          0, 0};
+        AscendC::DataCopyExtParams yCopy{rows, Dim * sizeof(DataType), int64_t((os.sequence - Dim) * sizeof(DataType)),
+                                         0, 0};
+        AscendC::DataCopyPadExtParams<DataType> pad{false, 0, 0, 0};
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(reuse);
+        for (uint32_t offset = 0; offset < count; offset += rows) {
+            const uint32_t valid = count - offset < rows ? count - offset : rows;
+            dyCopy.blockCount = yCopy.blockCount = valid;
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(readDone);
+            AscendC::DataCopyPad(dy, doutGm_[dyBase + offset * ds.sequence], dyCopy, pad);
+            AscendC::DataCopyPad(y, outGm_[yBase + offset * os.sequence], yCopy, pad);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(loaded);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(loaded);
+            SoftmaxGradFrontVF<Dim == 256>(reinterpret_cast<__ubuf__ DataType*>(dy.GetPhyAddr()),
+                                           reinterpret_cast<__ubuf__ DataType*>(y.GetPhyAddr()),
+                                           reinterpret_cast<__ubuf__ float*>(delta[offset].GetPhyAddr()), valid, Dim,
+                                           Dim);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(readDone);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(written);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(written);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(reuse);
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     }
 
     CATLASS_DEVICE void operator()(uint32_t vectorCoreId, uint32_t vectorCoreNum, event_t mte3ToMte2Ping,

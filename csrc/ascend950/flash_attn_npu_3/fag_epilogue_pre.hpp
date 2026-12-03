@@ -14,6 +14,7 @@
 
 #include "catlass/arch/resource.hpp"
 #include "fag_common.h"
+#include "fag_det_schedule.hpp"
 
 namespace Catlass::Epilogue::Block {
 
@@ -30,9 +31,29 @@ class FagPre {
         workspace_ = workspace;
     }
 
-    CATLASS_DEVICE void operator()(uint32_t vectorCoreId, uint32_t vectorCoreNum, event_t vToMte3Event)
+    CATLASS_DEVICE void operator()(uint32_t vectorCoreId, uint32_t vectorCoreNum, event_t vToMte3Event,
+                                   bool skipDqClear = false)
     {
-        if (tiling_->wideHeadOwn != 0) {
+        // A head-owned deterministic lane overwrites every dQ row in column zero.
+        // Its private KV slots also initialize on first use.
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+        const bool grouped = tiling_->detKind == fag_det::KIND_GQA_CAUSAL ||
+                             tiling_->detKind == fag_det::KIND_PADDED_COLUMN ||
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+        const bool causalPlan = tiling_->detKind == fag_det::KIND_BALANCED_COLUMN &&
+                                tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::CAUSAL);
+        const bool grouped = tiling_->detDqPlanes == 2 || tiling_->detDenseFirst || causalPlan ||
+                             tiling_->detKind == fag_det::KIND_GQA_CAUSAL ||
+                             tiling_->detKind == fag_det::KIND_PADDED_COLUMN ||
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+                             (tiling_->layout != static_cast<uint32_t>(FAGTiling950::Layout::TND) &&
+                              tiling_->detKind == fag_det::KIND_TND_GQA_COLUMN);
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+        if (tiling_->wideHeadOwn != 0 || fag_det::OwnsHead(tiling_->detKind) || grouped) {
+#else  /* FAG_COLUMN_SCHEDULE_KERNEL */
+        if (tiling_->detKind == fag_det::KIND_SMALL_TABLE || tiling_->detKind == fag_det::KIND_DENSE_SEGMENTS ||
+            tiling_->wideHeadOwn != 0 || fag_det::OwnsHead(tiling_->detKind) || grouped) {
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
             return;
         }
         constexpr uint32_t tileElements = 20U * 1024U;
@@ -50,7 +71,7 @@ class FagPre {
                                      : static_cast<uint64_t>(tiling_->totalQ) * tiling_->qHeadNum * tiling_->qkHeadDim;
         const uint64_t dkCount = static_cast<uint64_t>(tiling_->totalKv) * tiling_->kvHeadNum * tiling_->qkHeadDim;
         const uint64_t dvCount = static_cast<uint64_t>(tiling_->totalKv) * tiling_->kvHeadNum * tiling_->vHeadDim;
-        if (!PlannedKernel || tiling_->columnPlanKind != 3U) {
+        if (!skipDqClear && (!PlannedKernel || tiling_->columnPlanKind != 3U)) {
             ClearRegion(dqWorkspace_, dqCount, vectorCoreId, vectorCoreNum);
         }
         // Skip dk/dv workspace clear when those regions are unused or overwritten:

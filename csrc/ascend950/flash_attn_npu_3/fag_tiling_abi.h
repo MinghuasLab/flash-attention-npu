@@ -177,6 +177,14 @@ struct FAGTilingData {
     uint32_t columnPlanKind = 0;
     uint16_t columnPlanCount[LEGACY_VARLEN_CORES] = {};
     uint16_t columnPlan[LEGACY_VARLEN_CORES][MAX_PLANNED_COLUMNS] = {};
+    uint32_t detDenseFirst = 0;
+    uint32_t detDqPlanes = 1;
+    uint8_t dqPlaneSplit[17] = {};
+    uint32_t detSegmentEpochs = 0;
+    uint32_t detGroupShift = 0;
+    uint32_t detTileSegments = 0;
+    uint64_t tailDqOffset = 0;
+    uint32_t detHeadDkToUb = 0;
 };
 
 static_assert(std::is_standard_layout_v<FAGTilingData>, "FAGTilingData must have a stable host/device layout");

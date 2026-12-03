@@ -102,6 +102,9 @@ class FAGKernel {
         GM_ADDR workspace;
         GM_ADDR tiling_data;
         GM_ADDR ptrDump;
+        int64_t dropMaskMaxQ;
+        int64_t dropMaskRowBytes;
+        float dropoutScale;
 
         // Methods
         CATLASS_DEVICE
@@ -112,12 +115,14 @@ class FAGKernel {
                GM_ADDR pse_shift_, GM_ADDR drop_mask_, GM_ADDR padding_mask_, GM_ADDR atten_mask_, GM_ADDR row_lse_,
                GM_ADDR row_in_, GM_ADDR out_, GM_ADDR prefix_, GM_ADDR cu_seq_qlen_, GM_ADDR cu_seq_kvlen_,
                GM_ADDR q_start_idx_, GM_ADDR kv_start_idx_, GM_ADDR dq_, GM_ADDR dk_, GM_ADDR dv_,
-               GM_ADDR alibi_slopes_, GM_ADDR workspace_, GM_ADDR tiling_data_, GM_ADDR ptrDump_)
+               GM_ADDR alibi_slopes_, GM_ADDR workspace_, GM_ADDR tiling_data_, GM_ADDR ptrDump_, int64_t dropMaskMaxQ_,
+               int64_t dropMaskRowBytes_, float dropoutScale_)
             : q(q_), k(k_), v(v_), dout(dout_), q_right(q_right_), k_right(k_right_), pse_shift(pse_shift_),
               drop_mask(drop_mask_), padding_mask(padding_mask_), atten_mask(atten_mask_), row_lse(row_lse_),
               row_in(row_in_), out(out_), prefix(prefix_), cu_seq_qlen(cu_seq_qlen_), cu_seq_kvlen(cu_seq_kvlen_),
               q_start_idx(q_start_idx_), kv_start_idx(kv_start_idx_), dq(dq_), dk(dk_), dv(dv_),
-              alibi_slopes(alibi_slopes_), workspace(workspace_), tiling_data(tiling_data_), ptrDump(ptrDump_)
+              alibi_slopes(alibi_slopes_), workspace(workspace_), tiling_data(tiling_data_), ptrDump(ptrDump_),
+              dropMaskMaxQ(dropMaskMaxQ_), dropMaskRowBytes(dropMaskRowBytes_), dropoutScale(dropoutScale_)
         {}
     };
 
@@ -268,7 +273,8 @@ class FAGKernel {
         AscendC::TPipe pipeVec;
         EpilogueFAGOp epilogueFagOp(resource, &pipeVec, params.row_lse, params.atten_mask, actucal_seq_q_addr,
                                     actucal_seq_k_addr, params.alibi_slopes, params.workspace, batch,
-                                    params.tiling_data);
+                                    params.tiling_data, params.drop_mask, params.dropMaskMaxQ, params.dropMaskRowBytes,
+                                    params.dropoutScale);
 
         VectorAddr<maskType, inputLayout> vector_addr;
         vector_addr.init(batch, nheads, g, headdim, GetBlockIdx() / 2, seq_q_len, seq_k_len, actucal_seq_q_addr,
@@ -338,13 +344,14 @@ class FAGKernel {
 };
 
 template <typename InputDtype = half, MaskType maskType = MaskType::NO_MASK, InputLayout inputLayout = InputLayout::TND,
-          bool HAS_SOFTCAP = false, bool HAS_ALIBI = false>
+          bool HAS_SOFTCAP = false, bool HAS_ALIBI = false, bool HAS_DROPOUT = false>
 __global__ __aicore__ void FAGVarlenOpt(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR dout,
                                         GM_ADDR q_right, GM_ADDR k_right, GM_ADDR pse_shift, GM_ADDR drop_mask,
                                         GM_ADDR padding_mask, GM_ADDR atten_mask, GM_ADDR row_lse, GM_ADDR row_in,
                                         GM_ADDR out, GM_ADDR prefix, GM_ADDR cu_seq_qlen, GM_ADDR cu_seq_kvlen,
                                         GM_ADDR q_start_idx, GM_ADDR kv_start_idx, GM_ADDR dq, GM_ADDR dk, GM_ADDR dv,
-                                        GM_ADDR alibi_slopes, GM_ADDR workspace, GM_ADDR tiling_data, GM_ADDR ptrDump)
+                                        GM_ADDR alibi_slopes, GM_ADDR workspace, GM_ADDR tiling_data, GM_ADDR ptrDump,
+                                        int64_t dropMaskMaxQ, int64_t dropMaskRowBytes, float dropoutScale)
 {
     // Set FFTS address
     AscendC::SetSyncBaseAddr(fftsAddr);
@@ -422,9 +429,9 @@ __global__ __aicore__ void FAGVarlenOpt(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k,
     // VEC_Op：计算S = Mask(Q*K^T)，并完成重计算 P = Softmax(S)，再计算dS = P * Sub(dP, Sfmg)
     using EpilogueAtlasA2FAGOp =
         Catlass::Epilogue::EpilogueAtlasA2FAGOp<static_cast<uint32_t>(maskType), HAS_SOFTCAP, HAS_ALIBI>;
-    using EpilogueFAGOp =
-        Catlass::Epilogue::Block::BlockEpilogue<EpilogueAtlasA2FAGOp, ElementVecDtype,
-                                                std::integral_constant<InputLayout, inputLayout>, FAGv2TilingData>;
+    using EpilogueFAGOp = Catlass::Epilogue::Block::BlockEpilogue<EpilogueAtlasA2FAGOp, ElementVecDtype,
+                                                                  std::integral_constant<InputLayout, inputLayout>,
+                                                                  FAGv2TilingData, std::bool_constant<HAS_DROPOUT>>;
 
     // VEC_Post：dQ*scale和dK*scale，并搬运输出dQ/dK/dV
     using EpilogueAtlasA2FAGPost = Catlass::Epilogue::EpilogueAtlasA2FAGPost;
@@ -434,10 +441,34 @@ __global__ __aicore__ void FAGVarlenOpt(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k,
     // Kernel level
     using FAGKernel = FAGKernel<BlockMmadFAGCube1, BlockMmadFAGCube2, BlockMmadFAGCube3, EpilogueFAGPre,
                                 EpilogueFAGSfmg, EpilogueFAGOp, EpilogueFAGPost, maskType, inputLayout>;
-    typename FAGKernel::Params params{
-        q,          k,       v,      dout,         q_right,   k_right,     pse_shift,    drop_mask,   padding_mask,
-        atten_mask, row_lse, row_in, out,          prefix,    cu_seq_qlen, cu_seq_kvlen, q_start_idx, kv_start_idx,
-        dq,         dk,      dv,     alibi_slopes, workspace, tiling_data, ptrDump};
+    typename FAGKernel::Params params{q,
+                                      k,
+                                      v,
+                                      dout,
+                                      q_right,
+                                      k_right,
+                                      pse_shift,
+                                      drop_mask,
+                                      padding_mask,
+                                      atten_mask,
+                                      row_lse,
+                                      row_in,
+                                      out,
+                                      prefix,
+                                      cu_seq_qlen,
+                                      cu_seq_kvlen,
+                                      q_start_idx,
+                                      kv_start_idx,
+                                      dq,
+                                      dk,
+                                      dv,
+                                      alibi_slopes,
+                                      workspace,
+                                      tiling_data,
+                                      ptrDump,
+                                      dropMaskMaxQ,
+                                      dropMaskRowBytes,
+                                      dropoutScale};
 
     // call kernel
     FAGKernel fag;

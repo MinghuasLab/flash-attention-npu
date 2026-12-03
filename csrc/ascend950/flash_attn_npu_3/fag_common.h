@@ -48,6 +48,12 @@ struct FAGBlockInfo {
     bool initDkv = true;
     // shortQ: first S2 tile may overwrite zeroed dq workspace (no atomic).
     bool atomicDq = true;
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    bool atomicSharedKv = true;
+    bool secondDqPlane = false;
+    uint8_t fenceTag = 0;
+    uint8_t queryCacheSlot = 0;
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
 
     // BN2S2 only: fold accumulator index of this task and, for every fold
     // buffer of the current column, the real (batch, n2, s2) column that the
