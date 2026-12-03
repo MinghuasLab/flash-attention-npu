@@ -463,7 +463,6 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                 }
             }
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventId);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventId);
             for (uint32_t mL0Itr = 0; mL0Itr < mL0LoopNum; mL0Itr++) {
                 uint32_t l0TileMAct = (mL0Itr == mL0LoopNum - 1) ? (rowNum - mL0Itr * L0_TILE_M) : L0_TILE_M;
                 // uint32_t mLoopCounter = GetCurLoopCounter(kvSTileIdx, mL0LoopNum, mL0Itr);
@@ -488,6 +487,10 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventId);
                     copyL1ToL0B(l0BTensorTla, l1ATensorTlaTile);
                     AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0BEventId);
+                    // first consumption of this tile's K: only now wait for the ND2NZ to land
+                    if ((mL0Itr == 0) && (kL0Itr == 0)) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventId);
+                    }
                     auto l0ALayoutTla = tla::MakeLayout<ElementA, LayoutTagL0A>(l0TileNAct, l0TileKAct);
                     auto l0ATensorTla = tla::MakeTensor(l0ATensor[l0ABufId], l0ALayoutTla, Arch::PositionL0A{});
                     auto l1BTensorTlaTile = GetTile(l1BTensorTla, tla::MakeCoord(0, kL0Itr * L0_TILE_K),

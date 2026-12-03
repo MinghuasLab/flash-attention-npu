@@ -423,7 +423,6 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         }
 
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventId);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventId);
         // fwd crossCoreSync from online sm to pv
         if (Segmented) {
             if (firstSegment) {
@@ -473,19 +472,8 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                     uint32_t l0BEventId = l0BBufId + 2;
                     // when L0B buffers wouldn't be reused across the k loop
                     // redundant L0B load caused by m loop can be avoided
-                    auto l1BTensorTlaTile = GetTile(l1BTensorTla, tla::MakeCoord(kvL0Offset, nL0Itr * L0_TILE_N),
-                                                    tla::MakeShape(l0TileKPhysical, l0TileNAct));
-                    auto l0BLayoutTla = tla::MakeLayout<ElementB, LayoutTagL0B>(l0TileKPhysical, l0TileNAct);
-                    auto l0BTensorTla = tla::MakeTensor(l0BTensor[l0BBufId], l0BLayoutTla, Arch::PositionL0B{});
-
-                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventId);
-                    copyL1ToL0B(l0BTensorTla, l1BTensorTlaTile);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0BEventId);
-
-                    if ((mL0Itr == mL0LoopNum - 1) && (nL0Itr == nL0LoopNum - 1) && (kL0Itr == kL0LoopNum - 1)) {
-                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventId);
-                    }
-
+                    // P (L1->L0A) does not depend on the in-flight V DMA and is the critical path
+                    // of the MMAD, so fill L0A first, then consume the V / L0B readiness flags.
                     auto l1ATensorTlaTile = GetTile(l1ATensorTla, tla::MakeCoord(mL0Itr * L0_TILE_M, kvL0Offset),
                                                     tla::MakeShape(l0TileMAct, l0TileKPhysical));
                     auto l0ALayoutTla = tla::MakeLayout<ElementA, LayoutTagL0A>(l0TileMAct, l0TileKPhysical);
@@ -511,6 +499,23 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                         if (!Segmented || lastSegment) {
                             SetCrossCoreSync<4, PIPE_MTE1>(softmaxReadyFlag);
                         }
+                    }
+
+                    auto l1BTensorTlaTile = GetTile(l1BTensorTla, tla::MakeCoord(kvL0Offset, nL0Itr * L0_TILE_N),
+                                                    tla::MakeShape(l0TileKPhysical, l0TileNAct));
+                    auto l0BLayoutTla = tla::MakeLayout<ElementB, LayoutTagL0B>(l0TileKPhysical, l0TileNAct);
+                    auto l0BTensorTla = tla::MakeTensor(l0BTensor[l0BBufId], l0BLayoutTla, Arch::PositionL0B{});
+
+                    // V only has to be resident before the first L0B read of this tile.
+                    if ((mL0Itr == 0) && (nL0Itr == 0) && (kL0Itr == 0)) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventId);
+                    }
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventId);
+                    copyL1ToL0B(l0BTensorTla, l1BTensorTlaTile);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0BEventId);
+
+                    if ((mL0Itr == mL0LoopNum - 1) && (nL0Itr == nL0LoopNum - 1) && (kL0Itr == kL0LoopNum - 1)) {
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventId);
                     }
 
                     bool initMmad = (kL0Itr == 0);
