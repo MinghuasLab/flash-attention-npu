@@ -13,6 +13,8 @@
 #ifndef CATLASS_EPILOGUE_BLOCK_BLOCK_EPILOGUE_FAG_POST_HPP
 #define CATLASS_EPILOGUE_BLOCK_BLOCK_EPILOGUE_FAG_POST_HPP
 
+#include <type_traits>
+
 #include "catlass/catlass.hpp"
 #include "catlass/arch/resource.hpp"
 #include "catlass/epilogue/tile/tile_copy.hpp"
@@ -35,8 +37,8 @@ using AscendC::TQue;
 
 namespace Catlass::Epilogue::Block {
 
-template <class ElementVecDtype, class TilingData>
-class BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, TilingData> {
+template <class ElementVecDtype, class TilingData, bool DoubleBuffer>
+class BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, TilingData, std::bool_constant<DoubleBuffer>> {
   public:
     using DispatchPolicy = EpilogueAtlasA2FAGPost;
     using ArchTag = typename DispatchPolicy::ArchTag;
@@ -62,6 +64,10 @@ class BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, TilingData> {
     uint64_t kvPostBlockTotal;
     int64_t kvPostBaseNum;
     int64_t kvPostTailNum;
+    int64_t vPostBlockFactor;
+    uint64_t vPostBlockTotal;
+    int64_t vPostBaseNum;
+    int64_t vPostTailNum;
     float scaleValue;
 
     CATLASS_DEVICE
@@ -116,6 +122,18 @@ class BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, TilingData> {
         kvPostTailNum = kvPostTailNumTmp == 0 ? kvPostBaseNum : kvPostTailNumTmp;
         kvPostBlockFactor = (kvPostBlockOuterTotal + coreNum - 1) / coreNum;
 
+        // dv workspace and output follow vHeadDim. Equal head dims keep vSize == kvSize.
+        int64_t vSize = kvSize;
+        if constexpr (!std::is_same_v<TilingData, FAGv2TilingData>) {
+            vSize = tilingData->vSize;
+        }
+        vPostBaseNum = qPostBaseNum;
+        vPostBlockTotal = vSize;
+        int64_t vPostTailNumTmp = vPostBlockTotal % vPostBaseNum;
+        int64_t vPostBlockOuterTotal = (vPostBlockTotal + vPostBaseNum - 1) / vPostBaseNum;
+        vPostTailNum = vPostTailNumTmp == 0 ? vPostBaseNum : vPostTailNumTmp;
+        vPostBlockFactor = (vPostBlockOuterTotal + coreNum - 1) / coreNum;
+
         pipe->InitBuffer(inBuffer, ubBaseSize * 2);
         pipe->InitBuffer(outBuffer, ubBaseSize);
     }
@@ -123,8 +141,83 @@ class BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, TilingData> {
     CATLASS_DEVICE
     ~BlockEpilogue() {}
 
+    template <bool Scale>
+    CATLASS_DEVICE void CopyPostTiles(GlobalTensor<float> src, GlobalTensor<ElementVecDtype> dst, uint64_t total,
+                                      uint64_t base, uint64_t factor)
+    {
+        const uint64_t begin = cBlockIdx * factor * base;
+        const uint64_t coreEnd = begin + factor * base;
+        const uint64_t end = coreEnd < total ? coreEnd : total;
+        if (begin >= end) {
+            return;
+        }
+
+        auto* postPipe = GetTPipePtr();
+        const event_t inputSlots[2] = {
+            static_cast<event_t>(postPipe->AllocEventID<AscendC::HardEvent::V_MTE2>()),
+            static_cast<event_t>(postPipe->AllocEventID<AscendC::HardEvent::V_MTE2>()),
+        };
+        const event_t outputSlots[2] = {
+            static_cast<event_t>(postPipe->AllocEventID<AscendC::HardEvent::MTE3_V>()),
+            static_cast<event_t>(postPipe->AllocEventID<AscendC::HardEvent::MTE3_V>()),
+        };
+        const event_t inputReady = static_cast<event_t>(postPipe->FetchEventID(AscendC::HardEvent::MTE2_V));
+        const event_t outputReady = static_cast<event_t>(postPipe->FetchEventID(AscendC::HardEvent::V_MTE3));
+        uint64_t tile = 0;
+        for (uint64_t offset = begin; offset < end; offset += base, ++tile) {
+            const auto slot = tile % 2;
+            const uint64_t count = end - offset < base ? end - offset : base;
+            auto vecIn = inBuffer.Get<float>()[slot * base];
+            auto vecOut = outBuffer.Get<ElementVecDtype>()[slot * base];
+
+            // MTE2 and Vector wait only for the previous user of their own slot.
+            if (tile >= 2) {
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputSlots[slot]);
+            }
+            DataCopy(vecIn, src[offset], (count + 7) / 8 * 8);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(inputReady);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(inputReady);
+            if constexpr (Scale) {
+                Muls(vecIn, vecIn, scaleValue, count);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            if (tile >= 2) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputSlots[slot]);
+            }
+            Cast(vecOut, vecIn, AscendC::RoundMode::CAST_RINT, count);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputSlots[slot]);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(outputReady);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(outputReady);
+            DataCopy(dst[offset], vecOut, (count + 15) / 16 * 16);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputSlots[slot]);
+        }
+
+        // Drain events before dK/dV reuse the UB or the Post pipe is destroyed.
+        for (uint32_t slot = 0; slot < 2; ++slot) {
+            if (slot < tile) {
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputSlots[slot]);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputSlots[slot]);
+            }
+            postPipe->ReleaseEventID<AscendC::HardEvent::V_MTE2>(inputSlots[slot]);
+            postPipe->ReleaseEventID<AscendC::HardEvent::MTE3_V>(outputSlots[slot]);
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
+
     CATLASS_DEVICE
     void operator()()
+    {
+        if constexpr (DoubleBuffer) {
+            CopyPostTiles<true>(dqWorkSpaceGm, dqGm, qPostBlockTotal, qPostBaseNum, qPostBlockFactor);
+            CopyPostTiles<true>(dkWorkSpaceGm, dkGm, kvPostBlockTotal, kvPostBaseNum, kvPostBlockFactor);
+            CopyPostTiles<false>(dvWorkSpaceGm, dvGm, vPostBlockTotal, vPostBaseNum, vPostBlockFactor);
+        } else {
+            CopyPostTilesSingleBuffer();
+        }
+    }
+
+    CATLASS_DEVICE
+    void CopyPostTilesSingleBuffer()
     {
         uint64_t qBegin = cBlockIdx * qPostBlockFactor * qPostBaseNum;
         uint64_t qEnd = (cBlockIdx + 1) * qPostBlockFactor * qPostBaseNum;
@@ -185,10 +278,16 @@ class BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, TilingData> {
         }
         AscendC::PipeBarrier<PIPE_ALL>();
 
-        for (uint64_t i = kvBegin; i < kvEnd; i = i + kvPostBaseNum) {
+        uint64_t vBegin = cBlockIdx * vPostBlockFactor * vPostBaseNum;
+        uint64_t vEnd = (cBlockIdx + 1) * vPostBlockFactor * vPostBaseNum;
+        if (((cBlockIdx + 1) * vPostBlockFactor * vPostBaseNum) > vPostBlockTotal) {
+            vEnd = vPostBlockTotal;
+        }
+
+        for (uint64_t i = vBegin; i < vEnd; i = i + vPostBaseNum) {
             AscendC::LocalTensor<float> vecIn = inBuffer.Get<float>();
             AscendC::LocalTensor<ElementVecDtype> vecOut = outBuffer.Get<ElementVecDtype>();
-            uint64_t dataSize = i + kvPostBaseNum < kvPostBlockTotal ? kvPostBaseNum : kvPostTailNum;
+            uint64_t dataSize = i + vPostBaseNum < vPostBlockTotal ? vPostBaseNum : vPostTailNum;
             DataCopy(vecIn, dvWorkSpaceGm[i], (dataSize + 7) / 8 * 8); // dataSize(fp32) align 32B
             event_t vWaitMte2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE2_V));
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(vWaitMte2);
@@ -200,7 +299,7 @@ class BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, TilingData> {
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(Mte3WaitV);
 
             DataCopy(dvGm[i], vecOut, (dataSize + 15) / 16 * 16); // dataSize(fp16) align 32B
-            if (i + kvPostBaseNum < kvEnd) {
+            if (i + vPostBaseNum < vEnd) {
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(Mte2WaitMte3);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(Mte2WaitMte3);
             }

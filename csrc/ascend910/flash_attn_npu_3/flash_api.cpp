@@ -1106,6 +1106,17 @@ std::vector<at::Tensor> mha_bwd(
     platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
     FAGTilingData fagTilingData;
     FAGTiling::GetFAGTilingParam(fagInfo, blockDim, aivNum, ubSize, fagTilingData);
+    fagTilingData.l1CustomMm12 = is_mla_headdim && !deterministic && !has_softcap && has_attn_mask &&
+                                 fagTilingData.qSeqlen >= 512 && fagTilingData.kvSeqlen >= 512 &&
+                                 fagTilingData.s1CvInner == 512 && fagTilingData.s2CvInner == 512;
+
+    // MM12 and P/dS NZ formatting is independent of L1Custom dispatch.
+    fagTilingData.mm1IsNZOut =
+        fagTilingData.l1CustomMm12 ||
+        (is_mla_headdim && fagTilingData.vHeadDim == 128 && !deterministic && !has_softcap &&
+         fagTilingData.keepProb == 1.0f && !is_varlen_q && !is_bnsd && fagTilingData.qSeqlen < 1024 &&
+         fagTilingData.kvSeqlen < 1024 && fagTilingData.kvSeqlen % 128 != 0);
+
     if (is_mla_headdim) {
         blockDim = static_cast<uint32_t>(fagTilingData.aicNum);
     }

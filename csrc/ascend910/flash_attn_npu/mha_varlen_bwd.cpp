@@ -428,8 +428,8 @@ __global__ __aicore__ void FAGVarlenOpt(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k,
 
     // VEC_Post：dQ*scale和dK*scale，并搬运输出dQ/dK/dV
     using EpilogueAtlasA2FAGPost = Catlass::Epilogue::EpilogueAtlasA2FAGPost;
-    using EpilogueFAGPost =
-        Catlass::Epilogue::Block::BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, FAGv2TilingData>;
+    using EpilogueFAGPost = Catlass::Epilogue::Block::BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype,
+                                                                    FAGv2TilingData, std::false_type>;
 
     // Kernel level
     using FAGKernel = FAGKernel<BlockMmadFAGCube1, BlockMmadFAGCube2, BlockMmadFAGCube3, EpilogueFAGPre,

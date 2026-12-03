@@ -13,6 +13,8 @@
 #ifndef CATLASS_EPILOGUE_BLOCK_BLOCK_EPILOGUE_FAG_PRE_HPP
 #define CATLASS_EPILOGUE_BLOCK_BLOCK_EPILOGUE_FAG_PRE_HPP
 
+#include <type_traits>
+
 #include "catlass/catlass.hpp"
 #include "catlass/arch/resource.hpp"
 #include "catlass/epilogue/tile/tile_copy.hpp"
@@ -24,19 +26,13 @@
 
 namespace Catlass::Epilogue::Block {
 
-template <
-    class ElementVecDtype,
-    class TilingData>
-class BlockEpilogue<
-    EpilogueAtlasA2FAGPre,
-    ElementVecDtype,
-    TilingData>
-{
-public:
+template <class ElementVecDtype, class TilingData>
+class BlockEpilogue<EpilogueAtlasA2FAGPre, ElementVecDtype, TilingData> {
+  public:
     using DispatchPolicy = EpilogueAtlasA2FAGPre;
     using ArchTag = typename DispatchPolicy::ArchTag;
 
-    AscendC::TPipe *pipe;
+    AscendC::TPipe* pipe;
     AscendC::GlobalTensor<float> dqWorkSpaceGm, dkWorkSpaceGm, dvWorkSpaceGm;
 
     uint32_t cBlockIdx;
@@ -47,25 +43,32 @@ public:
     uint32_t kvPreBlockTotal;
     uint32_t kvPreBlockTail;
 
+    uint32_t vPreBlockFactor;
+    uint32_t vPreBlockTotal;
+    uint32_t vPreBlockTail;
+
     int64_t initdqSize;
     int64_t dqOffset;
     int64_t initdkSize;
     int64_t dkvOffset;
+    int64_t initdvSize;
+    int64_t dvOffset;
 
     CATLASS_DEVICE
-    BlockEpilogue(Arch::Resource<ArchTag> &resource, AscendC::TPipe *pipe_in, __gm__ uint8_t *dq,
-    __gm__ uint8_t *dk, __gm__ uint8_t *dv, __gm__ uint8_t *drop_mask, __gm__ uint8_t *workspace, __gm__ uint8_t * tiling_in)
+    BlockEpilogue(Arch::Resource<ArchTag>& resource, AscendC::TPipe* pipe_in, __gm__ uint8_t* dq, __gm__ uint8_t* dk,
+                  __gm__ uint8_t* dv, __gm__ uint8_t* drop_mask, __gm__ uint8_t* workspace, __gm__ uint8_t* tiling_in)
     {
         cBlockIdx = AscendC::GetBlockIdx();
         pipe = pipe_in;
         (void)drop_mask;
 
-        __gm__ TilingData *tilingData = reinterpret_cast<__gm__ TilingData *>(tiling_in);
+        __gm__ TilingData* tilingData = reinterpret_cast<__gm__ TilingData*>(tiling_in);
         int64_t dqWorkSpaceOffset = tilingData->dqWorkSpaceOffset;
         int64_t dkWorkSpaceOffset = tilingData->dkWorkSpaceOffset;
         int64_t dvWorkSpaceOffset = tilingData->dvWorkSpaceOffset;
         int64_t qSize = tilingData->qSize;
         int64_t kvSize = tilingData->kvSize;
+
         uint32_t coreNum = tilingData->coreNum;
 
         // compute tiling params
@@ -79,20 +82,30 @@ public:
         int64_t kvPreTailNumTmp = kvSize % kvPreBlockFactor;
         kvPreBlockTail = kvPreTailNumTmp == 0 ? kvPreBlockFactor : kvPreTailNumTmp;
 
-        dqWorkSpaceGm.SetGlobalBuffer((__gm__ float *)workspace + dqWorkSpaceOffset / sizeof(float));
-        dkWorkSpaceGm.SetGlobalBuffer((__gm__ float *)workspace + dkWorkSpaceOffset / sizeof(float));
-        dvWorkSpaceGm.SetGlobalBuffer((__gm__ float *)workspace + dvWorkSpaceOffset / sizeof(float));
+        if constexpr (!std::is_same_v<TilingData, FAGv2TilingData>) {
+            const int64_t vSize = tilingData->vSize;
+            vPreBlockFactor = (vSize + coreNum - 1) / coreNum;
+            vPreBlockTotal = (vSize + vPreBlockFactor - 1) / vPreBlockFactor;
+            const int64_t tail = vSize % vPreBlockFactor;
+            vPreBlockTail = tail == 0 ? vPreBlockFactor : tail;
+        }
+
+        dqWorkSpaceGm.SetGlobalBuffer((__gm__ float*)workspace + dqWorkSpaceOffset / sizeof(float));
+        dkWorkSpaceGm.SetGlobalBuffer((__gm__ float*)workspace + dkWorkSpaceOffset / sizeof(float));
+        dvWorkSpaceGm.SetGlobalBuffer((__gm__ float*)workspace + dvWorkSpaceOffset / sizeof(float));
 
         initdqSize = cBlockIdx == qPreBlockTotal - 1 ? qPreBlockTail : qPreBlockFactor;
         dqOffset = ((int64_t)cBlockIdx) * qPreBlockFactor;
         initdkSize = cBlockIdx == kvPreBlockTotal - 1 ? kvPreBlockTail : kvPreBlockFactor;
         dkvOffset = ((int64_t)cBlockIdx) * kvPreBlockFactor;
+        if constexpr (!std::is_same_v<TilingData, FAGv2TilingData>) {
+            initdvSize = cBlockIdx == vPreBlockTotal - 1 ? vPreBlockTail : vPreBlockFactor;
+            dvOffset = ((int64_t)cBlockIdx) * vPreBlockFactor;
+        }
     }
 
     CATLASS_DEVICE
-    ~BlockEpilogue()
-    {
-    }
+    ~BlockEpilogue() {}
 
     CATLASS_DEVICE
     void operator()()
@@ -103,11 +116,18 @@ public:
 
         if (g_coreType == AscendC::AIV && cBlockIdx < kvPreBlockTotal) {
             AscendC::InitOutput<float>(dkWorkSpaceGm[dkvOffset], initdkSize, 0);
-            AscendC::InitOutput<float>(dvWorkSpaceGm[dkvOffset], initdkSize, 0);
+            if constexpr (std::is_same_v<TilingData, FAGv2TilingData>) {
+                AscendC::InitOutput<float>(dvWorkSpaceGm[dkvOffset], initdkSize, 0);
+            }
+        }
+        if constexpr (!std::is_same_v<TilingData, FAGv2TilingData>) {
+            if (g_coreType == AscendC::AIV && cBlockIdx < vPreBlockTotal) {
+                AscendC::InitOutput<float>(dvWorkSpaceGm[dvOffset], initdvSize, 0);
+            }
         }
     }
 };
 
-}
+} // namespace Catlass::Epilogue::Block
 
 #endif // CATLASS_EPILOGUE_BLOCK_BLOCK_EPILOGUE_FAG_PRE_HPP

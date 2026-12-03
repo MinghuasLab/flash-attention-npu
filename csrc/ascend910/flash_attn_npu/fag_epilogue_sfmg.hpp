@@ -13,6 +13,8 @@
 #ifndef CATLASS_EPILOGUE_BLOCK_BLOCK_EPILOGUE_FAG_SFMG_HPP
 #define CATLASS_EPILOGUE_BLOCK_BLOCK_EPILOGUE_FAG_SFMG_HPP
 
+#include <type_traits>
+
 #include "catlass/catlass.hpp"
 #include "catlass/arch/resource.hpp"
 #include "catlass/epilogue/tile/tile_copy.hpp"
@@ -57,7 +59,12 @@ class BlockEpilogue<EpilogueAtlasA2FAGSfmg<INPUT_LAYOUT_>, ElementVecDtype, Tili
         nheads_k = tilingData->kvHeadNum;
         g = tilingData->g;
         nheads = nheads_k * g;
-        headdim = tilingData->qkHeadDim;
+        if constexpr (std::is_same_v<TilingData, FAGv2TilingData>) {
+            headdim = tilingData->qkHeadDim;
+        } else {
+            // dO and O use the value head dimension in FAGGeneral.
+            headdim = tilingData->vHeadDim;
+        }
         uint32_t coreNum = tilingData->coreNum;
         dAlign = (headdim + 15) / 16 * 16;
         cu_seq_qlen_addr = cu_seq_qlen;
