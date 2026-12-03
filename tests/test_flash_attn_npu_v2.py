@@ -16,8 +16,10 @@ from tests.common.attention_ref import (
     cached_autograd_grads,
     ref_flash_attention_pair,
 )
-from flash_attn_npu.flash_attn_npu_interface import _flash_attn_backward, _flash_attn_varlen_backward
-from tests.common.attention_ref import cached_autograd_grads, ref_flash_attention_pair
+from flash_attn_npu.flash_attn_npu_interface import (
+    _flash_attn_backward,
+    _flash_attn_varlen_backward,
+)
 from tests.common.compare import assert_fa_close
 from tests.common.test_utils import (
     gather_paged_kv,
@@ -870,14 +872,39 @@ bwd_headdim_cases = [
 ]
 
 
-def _bwd_headdim_bsnd(dout, query, key, value, out, softmax_lse, *, is_causal, softcap,
-                      alibi_slopes=None, deterministic=False):
+def _bwd_headdim_bsnd(
+    dout,
+    query,
+    key,
+    value,
+    out,
+    softmax_lse,
+    *,
+    is_causal,
+    softcap,
+    alibi_slopes=None,
+    deterministic=False,
+):
     """Run the BSND backward through the public entry; dq/dk/dv are written in place."""
     dq, dk, dv = torch.empty_like(query), torch.empty_like(key), torch.empty_like(value)
     _flash_attn_backward(
-        dout, query, key, value, out, softmax_lse, dq, dk, dv,
-        0.0, 1.0 / (query.shape[-1] ** 0.5), is_causal, -1, -1, softcap,
-        alibi_slopes, deterministic,
+        dout,
+        query,
+        key,
+        value,
+        out,
+        softmax_lse,
+        dq,
+        dk,
+        dv,
+        0.0,
+        1.0 / (query.shape[-1] ** 0.5),
+        is_causal,
+        -1,
+        -1,
+        softcap,
+        alibi_slopes,
+        deterministic,
     )
     return dq, dk, dv
 
@@ -947,9 +974,15 @@ def test_bwd_headdim_bsnd(
     # The reference out comes from permute(0, 2, 1, 3) and keeps last-dim stride 1,
     # which the wrapper's maybe_contiguous does not fix; make it contiguous BSND explicitly.
     dq, dk, dv = _bwd_headdim_bsnd(
-        dout, query, key, value,
-        golden_out_ref.npu().contiguous(), golden_lse_ref.npu().contiguous(),
-        is_causal=is_causal, softcap=softcap, alibi_slopes=alibi_slopes,
+        dout,
+        query,
+        key,
+        value,
+        golden_out_ref.npu().contiguous(),
+        golden_lse_ref.npu().contiguous(),
+        is_causal=is_causal,
+        softcap=softcap,
+        alibi_slopes=alibi_slopes,
     )
     dq_ref, dk_ref, dv_ref, dq_pt, dk_pt, dv_pt = cached_autograd_grads(
         os.environ.get("GOLDEN_CACHE_NODEID", "v2"),
@@ -1089,6 +1122,65 @@ varlen_cases = [
     (torch.float16, 5, 5, 1, 777, 888, 128, False, -1, -1, 0.0, 0, 128, 0.2, False),
     (torch.float16, 5, 5, 1, 512, 512, 128, True, -1, -1, 30.0, 0, 128, 0.5, False),
     (torch.bfloat16, 3, 1, 1, 512, 1024, 128, True, 512, 0, 0.0, 0, 128, 0.3, False),
+    # A full left window and zero right window normalize to causal even with causal=False.
+    *[
+        pytest.param(
+            torch.float16,
+            1,
+            4,
+            2,
+            (129,),
+            (129,),
+            128,
+            False,
+            -1,
+            0,
+            0.0,
+            0,
+            128,
+            p,
+            False,
+            id=f"normalized-causal-dropout-{p}",
+        )
+        for p in (0.0, 0.25)
+    ],
+    # Exact prefixes exercise both AIV row halves and the 128-column mask boundary.
+    pytest.param(
+        torch.bfloat16,
+        5,
+        8,
+        2,
+        (1, 3, 127, 128, 129),
+        (1, 3, 127, 128, 129),
+        128,
+        True,
+        -1,
+        -1,
+        0.0,
+        0,
+        128,
+        0.1,
+        False,
+        id="dropout-opt-causal-gqa-tails",
+    ),
+    pytest.param(
+        torch.float16,
+        4,
+        8,
+        2,
+        (1, 3, 9, 129),
+        (127, 129, 257, 128),
+        128,
+        False,
+        -1,
+        -1,
+        0.0,
+        0,
+        128,
+        0.5,
+        False,
+        id="dropout-opt-cross-gqa-tails",
+    ),
     # ALiBi cases
     (torch.bfloat16, 3, 1, 1, 512, 1024, 128, True, -1, -1, 0.0, 0, 128, 0.0, True),
     (torch.float16, 3, 5, 1, 512, 512, 128, True, -1, -1, 0.0, 0, 128, 0.0, True),
@@ -1150,8 +1242,14 @@ def test_fa_varlen_ops(
     block_size,
     dropout_p,
     use_alibi,
+    *,
+    softmax_scale=None,
+    deterministic=False,
 ):
-    seqlens_q, seqlens_k = make_varlen_seqlens(batch_size, q_seqlen, kv_seqlen)
+    if isinstance(q_seqlen, tuple):
+        seqlens_q, seqlens_k = q_seqlen, kv_seqlen
+    else:
+        seqlens_q, seqlens_k = make_varlen_seqlens(batch_size, q_seqlen, kv_seqlen)
     cu_q = make_cu_seqlens(seqlens_q)
     cu_k = make_cu_seqlens(seqlens_k)
     max_seqlen_q = max(seqlens_q)
@@ -1198,14 +1296,13 @@ def test_fa_varlen_ops(
     actual_seq_len = cu_q.npu()
     actual_kv_len = cu_k.npu()
 
-    scale = 1.0 / (head_size**0.5)
+    scale = head_size**-0.5 if softmax_scale is None else softmax_scale
     if use_alibi:
         alibi_slopes_cpu = make_alibi_slopes(batch_size, num_heads)
         alibi_slopes = alibi_slopes_cpu.npu()
     else:
         alibi_slopes = None
         alibi_slopes_cpu = None
-    deterministic = False
     return_attn_probs = True
 
     output_npu, softmax_lse, S_dmask = flash_attn_varlen_func(
@@ -1317,7 +1414,7 @@ def test_fa_varlen_ops(
             (golden_out_ref, golden_out_pt),
             (query_ref, key_ref, value_ref),
             dout,
-            metadata={"version": 2, "kind": "varlen", "dropout_p": dropout_p},
+            metadata={"version": 2, "kind": "varlen", "dropout_p": dropout_p, "scale": scale},
             inputs={
                 "query": query_ref,
                 "key": key_ref,
@@ -1330,6 +1427,32 @@ def test_fa_varlen_ops(
         assert_fa_close(dq_ag, dq_ref, dq_pt, softcap=softcap, name="dQ")
         assert_fa_close(dk_ag, dk_ref, dk_pt, softcap=softcap, name="dK")
         assert_fa_close(dv_ag, dv_ref, dv_pt, softcap=softcap, name="dV")
+
+
+@pytest.mark.golden_api("flash_attn_varlen_func")
+@pytest.mark.parametrize("scale", [0.0, -0.125])
+@pytest.mark.parametrize("dropout", [0.0, 0.25])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_varlen_bwd_explicit_scale(scale, dropout, deterministic):
+    test_fa_varlen_ops(
+        torch.float16,
+        1,
+        4,
+        2,
+        (129,),
+        (129,),
+        128,
+        True,
+        -1,
+        -1,
+        0.0,
+        0,
+        128,
+        dropout,
+        False,
+        softmax_scale=scale,
+        deterministic=deterministic,
+    )
 
 
 # packed (TND) backward test parameters
@@ -1867,3 +1990,39 @@ def test_v2_bnsd_flash_attn_with_kvcache(
     assert tuple(out.shape) == (batch, q_seqlen, num_heads, head_size)
     assert_fa_close(out, out_ref, out_pt, name="v2_bnsd_kvcache_out")
     assert_fa_close(lse, lse_ref, lse_pt, name="v2_bnsd_kvcache_lse")
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_varlen_bwd_deterministic_gqa(dtype):
+    lengths = (129, 1025)
+    cu = make_cu_seqlens(lengths).npu()
+    q_shape = (sum(lengths), 8, 128)
+    kv_shape = (sum(lengths), 2, 128)
+    q, k, v, dout = make_attention_inputs(
+        q_shape,
+        kv_shape,
+        kv_shape,
+        q_shape,
+        dtype,
+        generator=torch.Generator().manual_seed(173),
+        device="npu",
+    )
+    out = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        cu,
+        cu,
+        max(lengths),
+        max(lengths),
+        dropout_p=0.0,
+        causal=True,
+        deterministic=True,
+    )
+    expected = torch.autograd.grad(out, (q, k, v), dout, retain_graph=True)
+    for _ in range(8):
+        actual = torch.autograd.grad(out, (q, k, v), dout, retain_graph=True)
+        for name, a, b in zip(("dQ", "dK", "dV"), actual, expected):
+            assert torch.equal(
+                a.contiguous().view(torch.int16), b.contiguous().view(torch.int16)
+            ), name

@@ -47,15 +47,18 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
         tiling_ = reinterpret_cast<const __gm__ TilingData*>(tiling);
     }
 
-    template <class TensorAttenMaskGm, class TensorAttenMaskUb, class TensorSoftmaxLseGm,
-              class TensorLseUb,
+    template <class TensorAttenMaskGm, class TensorAttenMaskUb, class TensorSoftmaxLseGm, class TensorLseUb,
               class TensorS, class TensorPUb, class TensorPL1>
     CATLASS_DEVICE void operator()(FAGBlockInfo const& block, TensorAttenMaskGm const& attenMaskGm,
                                    TensorSoftmaxLseGm const& softmaxLseGm, TensorAttenMaskUb& attenMaskUbTensor,
                                    TensorLseUb& lseUbTensor, TensorS const& ubMm1Tensor, TensorPUb& ubPTensor,
                                    TensorPL1& l1PTensor, event_t mte2ToVEvent, event_t vToMte2Event,
                                    event_t vToMte3Event, event_t mte3ToVEvent, float scaleValue, float softcapValue,
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
                                    uint64_t s1RealSize, uint32_t subBlockIdx)
+#else
+                                   uint64_t s1RealSize, uint32_t subBlockIdx, bool rowsPrefetched = false)
+#endif
     {
         // Intermediate row stride is always 128 elements. s2Extend is the
         // number of valid columns in this basic block.
@@ -103,18 +106,31 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
                                        static_cast<uint32_t>(s1RealSize) * S2_ROW_STRIDE);
                 }
             } else if (tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::BAND)) {
-                ProcessBandMask(block, attenMaskGm, attenMaskUbTensor, ubPTensor, mte2ToVEvent,
-                                vToMte2Event, mte3ToVEvent, s1RealSize, subBlockIdx);
+                ProcessBandMask(block, attenMaskGm, attenMaskUbTensor, ubPTensor, mte2ToVEvent, vToMte2Event,
+                                mte3ToVEvent, s1RealSize, subBlockIdx);
             }
         }
 
         // 2. Copy in lse ([B,N1,S1] or [N1,totalS1])
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         AscendC::DataCopyExtParams copyParams{1, static_cast<uint32_t>(s1RealSize * sizeof(float)), 0, 0, 0};
         AscendC::DataCopyPadExtParams<float> padParams{false, 0, 0, 0};
         const auto lseGmOffset = softmaxLseGm.layout()(softmaxLseGm.coord());
         AscendC::DataCopyPad(lseUbTensor, softmaxLseGm.data()[lseGmOffset], copyParams, padParams);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
+#else
+        if (!rowsPrefetched) {
+            AscendC::DataCopyExtParams copyParams{1, static_cast<uint32_t>(s1RealSize * sizeof(float)), 0, 0, 0};
+            AscendC::DataCopyPadExtParams<float> padParams{false, 0, 0, 0};
+            const auto lseGmOffset = softmaxLseGm.layout()(softmaxLseGm.coord());
+            AscendC::DataCopyPad(lseUbTensor, softmaxLseGm.data()[lseGmOffset], copyParams, padParams);
+        }
+        if (!rowsPrefetched || IS_ATTEN_MASK) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
+        }
+#endif
 
         if (tiling_->maskType != static_cast<uint32_t>(FAGTiling950::MaskType::BAND)) {
             // band mask will reuse PUb
@@ -298,10 +314,9 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
                                         TensorPUb preMaskUb, event_t mte2ToVEvent, event_t vToMte2Event,
                                         event_t mte3ToVEvent, uint32_t rows, uint32_t subBlockIdx)
     {
-        const int64_t causalDelta = static_cast<int64_t>(block.s1Start) +
-                                    static_cast<int64_t>(subBlockIdx) * block.firstHalfRealS1 +
-                                    static_cast<int64_t>(block.curBatchS2) -
-                                    static_cast<int64_t>(block.curBatchS1) - block.s2Start;
+        const int64_t causalDelta =
+            static_cast<int64_t>(block.s1Start) + static_cast<int64_t>(subBlockIdx) * block.firstHalfRealS1 +
+            static_cast<int64_t>(block.curBatchS2) - static_cast<int64_t>(block.curBatchS1) - block.s2Start;
         const int64_t nextDelta = causalDelta + tiling_->s2Token;
         const int64_t preDelta = causalDelta - tiling_->s1Token - 1;
         const bool applyNext = tiling_->s2Token != INT32_MAX && nextDelta < block.s2Extend;
@@ -331,8 +346,9 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
         const uint32_t row = Min(Max(delta, int64_t(0)), int64_t(columns));
         const uint32_t col = Min(Max(-delta, int64_t(0)), int64_t(rows));
         const auto offset = maskGm.layout()(tla::MakeCoord(row, col));
-        AscendC::DataCopyExtParams copyParams{static_cast<uint16_t>(rows), S2_ROW_STRIDE * sizeof(uint8_t),
-                                              static_cast<int64_t>((ATTENTION_MASK_SIZE - S2_ROW_STRIDE) * sizeof(uint8_t)), 0, 0};
+        AscendC::DataCopyExtParams copyParams{
+            static_cast<uint16_t>(rows), S2_ROW_STRIDE * sizeof(uint8_t),
+            static_cast<int64_t>((ATTENTION_MASK_SIZE - S2_ROW_STRIDE) * sizeof(uint8_t)), 0, 0};
         AscendC::DataCopyPadExtParams<uint8_t> padParams{false, 0, 0, 0};
         AscendC::DataCopyPad(maskUb, maskGm.data()[offset], copyParams, padParams);
     }

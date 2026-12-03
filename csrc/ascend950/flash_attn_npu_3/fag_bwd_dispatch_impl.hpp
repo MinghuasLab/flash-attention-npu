@@ -22,6 +22,10 @@ void LaunchGenericKernel(const LaunchArgs& a)
 template <typename DType, Layout L>
 void LaunchGeneric(const LaunchArgs& a, bool deterministic, bool singleVec)
 {
+    if constexpr (L == Layout::BSND || L == Layout::TND) {
+        if (a.useDetColumns)
+            return LaunchDetColumns<DType, L>(a, singleVec);
+    }
     detail::WithBool(deterministic, [&](auto det) {
         detail::WithBool(singleVec, [&](auto single) {
             detail::WithBool(a.isCausal, [&](auto masked) {

@@ -326,6 +326,8 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
         return FagTensorStrides{is_varlen ? 0 : tensor.stride(0), tensor.stride(is_varlen ? 0 : 1),
                                 tensor.stride(is_varlen ? 1 : 2)};
     };
+    FAGTiling950::ConfigureDetStores(fag_tiling_data, fag_info, has_softcap, q, k, v, out, dout, softmax_lse, dq, dk,
+                                     dv, is_varlen ? &*cu_seqlens_q_ : nullptr, is_varlen ? &*cu_seqlens_k_ : nullptr);
     fag_tiling_data.inputStrides = {tensor_strides(q),    tensor_strides(k),   tensor_strides(v),
                                     tensor_strides(dout), tensor_strides(out), 1};
     // The old in-loop VecDTM deterministic fallback was replaced by the cube
@@ -417,10 +419,13 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
     // kernel only uses the matching CV sync protocol when SINGLE_VEC=true.
     const bool launch_single_vec = (fag_tiling_data.shortQ != 0) || (fag_tiling_data.shortBiDir != 0);
 
-    const auto launch_args = fag_d512::MakeD512PartialArgs(
-        stream, launch_cores, dout, q, k, v, out, mask, softmax_lse, cu_q, cu_k, seq_used_q, seq_used_k, dq, dk, dv,
-        workspace, tiling_device, q.dtype() == at::kBFloat16, static_cast<uint32_t>(fag_info.layout), has_attn_mask,
-        has_softcap);
+    auto launch_args = fag_d512::MakeD512PartialArgs(stream, launch_cores, dout, q, k, v, out, mask, softmax_lse, cu_q,
+                                                     cu_k, seq_used_q, seq_used_k, dq, dk, dv, workspace, tiling_device,
+                                                     q.dtype() == at::kBFloat16, static_cast<uint32_t>(fag_info.layout),
+                                                     has_attn_mask, has_softcap);
+    if (deterministic) {
+        FAGTiling950::ConfigureDetColumns(launch_args, fag_tiling_data, launch_single_vec, q);
+    }
     if (fag_tiling_data.d512Partial != 0) {
         TORCH_CHECK(!deterministic, "Ascend950 v4 bwd: d512Partial requires non-deterministic path");
         launch_fag_d512_partial(launch_args);

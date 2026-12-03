@@ -138,6 +138,16 @@ struct BlockMmadTla<MmadAscend950FagSdP<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FL
         l0CListId = 0;
     }
 
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    bool reserveSecondC = false;
+    CATLASS_DEVICE uint32_t TakeDqAccumulator()
+    {
+        const uint32_t slot = l0CListId;
+        l0CListId = (slot + 1) % L0C_STAGES;
+        return slot;
+    }
+
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     CATLASS_DEVICE
     uint32_t L0ABStage() const
     {
@@ -151,6 +161,18 @@ struct BlockMmadTla<MmadAscend950FagSdP<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FL
         l0BListId = stage;
     }
 
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    bool useOwnedRows = false;
+    uint32_t ownedRowOffset = 0;
+    bool ownedRowHit = false;
+    CATLASS_DEVICE void PublishResidentRow(uint32_t event)
+    {
+        // Keep the ping/pong lifetime unchanged on a hit. The back-end
+        // still releases this task's Q and dY under their normal events.
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1EventList[event]);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1EventList[event]);
+    }
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     CATLASS_DEVICE
     uint32_t QSlotOf(uint32_t taskPing) const
     {
@@ -199,9 +221,21 @@ struct BlockMmadTla<MmadAscend950FagSdP<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FL
 
         const uint32_t qBuf = QBufOf(taskPing);
         const uint32_t qEvent = QSlotOf(taskPing);
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         uint32_t slotC = l0CListId;
+#else
+        uint32_t slotC = reserveSecondC ? 0 : l0CListId;
+        auto rowqBuf = l1Q[useOwnedRows ? 0U : qBuf][ownedRowOffset];
+        if (ownedRowHit) {
+            PublishResidentRow(qEvent);
+        } else
+#endif
         if (loadQ) {
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
             CopyGmToL1A(l1Q[qBuf], tensorA, sqActual, dActual, sqRound, dRound, qEvent);
+#else
+            CopyGmToL1A(rowqBuf, tensorA, sqActual, dActual, sqRound, dRound, qEvent);
+#endif
         }
         if (loadK) {
             CopyGmToL1BT(l1KT, tensorB, dActual, skvActual, dRound, skvRound, L1_EVENT_KT);
@@ -212,7 +246,11 @@ struct BlockMmadTla<MmadAscend950FagSdP<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FL
             CopyGmToL1BT(l1VT, tensorV, vDActual, vSkvActual, vDRound, vSkvRound, L1_EVENT_VT);
         }
         // Keep Q in L1 for C34; do not release A back to MTE2.
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         GemmABt(l1Q[qBuf], l1KT, l0CTensorList[slotC], sqRound, skvRound, dRound, sqActual, skvActual, dActual, slotC,
+#else
+        GemmABt(rowqBuf, l1KT, l0CTensorList[slotC], sqRound, skvRound, dRound, sqActual, skvActual, dActual, slotC,
+#endif
                 qEvent, L1_EVENT_KT,
                 /*waitB=*/loadK, /*releaseB=*/false, /*releaseA=*/false);
         FixpipeUb(tensorC, l0CTensorList[slotC], sqActual, skvActual, sqRound, slotC);
@@ -238,14 +276,30 @@ struct BlockMmadTla<MmadAscend950FagSdP<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FL
 
         const uint32_t dyBuf = DyBufOf(taskPing);
         const uint32_t dyEvent = DySlotOf(taskPing);
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         uint32_t slotC = l0CListId;
+#else
+        uint32_t slotC = reserveSecondC ? 0 : l0CListId;
+        auto rowdyBuf = l1Dy[useOwnedRows ? 0U : dyBuf][ownedRowOffset];
+        if (ownedRowHit) {
+            PublishResidentRow(dyEvent);
+        } else
+#endif
         if (loadDY) {
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
             CopyGmToL1A(l1Dy[dyBuf], tensorA, sqActual, dActual, sqRound, dRound, dyEvent);
+#else
+            CopyGmToL1A(rowdyBuf, tensorA, sqActual, dActual, sqRound, dRound, dyEvent);
+#endif
         }
         if (loadV) {
             CopyGmToL1BT(l1VT, tensorB, dActual, skvActual, dRound, skvRound, L1_EVENT_VT);
         }
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         GemmABt(l1Dy[dyBuf], l1VT, l0CTensorList[slotC], sqRound, skvRound, dRound, sqActual, skvActual, dActual, slotC,
+#else
+        GemmABt(rowdyBuf, l1VT, l0CTensorList[slotC], sqRound, skvRound, dRound, sqActual, skvActual, dActual, slotC,
+#endif
                 dyEvent, L1_EVENT_VT,
                 /*waitB=*/waitV, /*releaseB=*/false, /*releaseA=*/false);
         FixpipeUb(tensorC, l0CTensorList[slotC], sqActual, skvActual, sqRound, slotC);

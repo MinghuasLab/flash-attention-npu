@@ -707,8 +707,9 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
             fag_tiling_data.wideDvDirect != 0 ||
             (can_write_dkv_direct && fag_tiling_data.columnPlanKind == 2U && fag_tiling_data.earlyDkvCast == 0 &&
              fag_tiling_data.skipDkvClear != 0 && dv.is_contiguous());
-        if (fag_tiling_data.wideDvResident != 0 && fag_tiling_data.legacyVarlenSchedule != 2U && dv.is_contiguous() &&
-            dv.sizes() == v.sizes() && dv.dtype() == v.dtype()) {
+        if (is_varlen && !deterministic && fag_tiling_data.wideDvResident != 0 &&
+            fag_tiling_data.legacyVarlenSchedule != 2U && dv.is_contiguous() && dv.sizes() == v.sizes() &&
+            dv.dtype() == v.dtype()) {
             const std::initializer_list<const at::Tensor*> dvDependencies{
                 &q, &k, &v, &out, &dout, &softmax_lse, &dq, &dk, &*cu_seqlens_q_, &*cu_seqlens_k_};
             fag_tiling_data.wideDvDirect = std::none_of(dvDependencies.begin(), dvDependencies.end(),
@@ -745,6 +746,9 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
         if (is_local && fag_tiling_data.dqPostAbsorb != 0) {
             dq.zero_();
         }
+        FAGTiling950::ConfigureDetStores(fag_tiling_data, fag_info, has_softcap, q, k, v, out, dout, softmax_lse, dq,
+                                         dk, dv, is_varlen ? &*cu_seqlens_q_ : nullptr,
+                                         is_varlen ? &*cu_seqlens_k_ : nullptr);
         fag_tiling_data.inputStrides = make_input_strides();
         // Deterministic backward requires the BN2S2 schedule.
         if (deterministic) {
@@ -884,10 +888,13 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
     const uint32_t column_plan_kind = use_aicpu ? aicpu_state & fag_aicpu::PLAN_KIND_MASK : host_tiling->columnPlanKind;
     const bool d512_partial = use_aicpu ? (aicpu_state & fag_aicpu::PLAN_D512) != 0 : host_tiling->d512Partial != 0;
 
-    const auto launch_args = fag_d512::MakeD512PartialArgs(
-        stream, launch_cores, dout, q, k, v, out, mask, softmax_lse, cu_q, cu_k, seq_used_q, seq_used_k, dq, dk, dv,
-        workspace, tiling_device, q.dtype() == at::kBFloat16, static_cast<uint32_t>(fag_info.layout), has_attn_mask,
-        has_softcap);
+    auto launch_args = fag_d512::MakeD512PartialArgs(stream, launch_cores, dout, q, k, v, out, mask, softmax_lse, cu_q,
+                                                     cu_k, seq_used_q, seq_used_k, dq, dk, dv, workspace, tiling_device,
+                                                     q.dtype() == at::kBFloat16, static_cast<uint32_t>(fag_info.layout),
+                                                     has_attn_mask, has_softcap);
+    if (deterministic && host_tiling) {
+        FAGTiling950::ConfigureDetColumns(launch_args, *host_tiling, launch_single_vec, q);
+    }
     if (q.dtype() == at::kHalf) {
         LaunchFagBackward<half>(launch_args, column_plan_kind, d512_partial, is_mla, deterministic, launch_single_vec);
     } else {
