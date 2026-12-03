@@ -109,6 +109,7 @@ def _pds_pass_impl(
     safe_lse,
     empty,
     d2,
+    t2,
     aux_tensors,
     aux_scalars,
     mask_mod: tla.Constexpr,
@@ -161,7 +162,7 @@ def _pds_pass_impl(
                 pp = tla.exp(tla.sub(x, safe_lse))
                 pp = tla.where(empty, zero, pp)
                 dp2 = tla.tile_view(dp_ub, tla.make_shape(1, 64), coord).load()
-                ds2 = tla.mul(pp, tla.sub(dp2, d2))
+                ds2 = tla.mul(pp, tla.add(tla.sub(dp2, d2), t2))
                 ds2 = tla.where(tla.cmp(pp, zero, mode="gt"), ds2, zero)
                 if tla.const_expr(generic):
                     ds2 = score_grad(
@@ -214,6 +215,7 @@ def _pds_pass(
     safe_lse,
     empty,
     d2,
+    t2,
     aux_tensors,
     aux_scalars,
     mask_mod: tla.Constexpr,
@@ -243,6 +245,7 @@ def _pds_pass(
             safe_lse,
             empty,
             d2,
+            t2,
             aux_tensors,
             aux_scalars,
             mask_mod,
@@ -273,6 +276,7 @@ def _pds_pass(
                 safe_lse,
                 empty,
                 d2,
+                t2,
                 aux_tensors,
                 aux_scalars,
                 mask_mod,
@@ -302,6 +306,7 @@ def _pds_pass(
                 safe_lse,
                 empty,
                 d2,
+                t2,
                 aux_tensors,
                 aux_scalars,
                 mask_mod,
@@ -392,6 +397,7 @@ def flash_bwd_kernel(
     probs = tla.allocate(8256, dtype, tla.AddressSpace.ub, 256)
     derivs = tla.allocate(8256, dtype, tla.AddressSpace.ub, 256)
     delta = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 256)
+    tangent = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 256)
     logsum = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 256)
     dq_stage = tla.allocate(8192, tla.Float32, tla.AddressSpace.ub, 256)
     dq_cast = tla.allocate(8192, dtype, tla.AddressSpace.ub, 256)
@@ -633,78 +639,143 @@ def flash_bwd_kernel(
                 tail_free,
                 tail_ready,
             )
+        delta_slot = tick % 2
+        if count > 0 and tla.const_expr(generic and indexed):
+            # Match the dP Cube reduction. When V equals O, both dot products
+            # have identical operands and cancel exactly.
+            pipeline_load_rows(
+                out,
+                qbase,
+                q_stride,
+                valid_q,
+                lv,
+                False,
+                0,
+                v_free,
+                v_free,
+                v_ready,
+                v_ready,
+                ragged,
+                tail_scratch,
+                tail_zero,
+                tail_loaded,
+                tail_stored,
+                tail_free,
+                tail_ready,
+            )
+            with tla.cube():
+                dot = _mm(
+                    l1_matrix(lv, False),
+                    l1_matrix(ld, True),
+                    a1,
+                    b1,
+                    c1,
+                    ab1_free,
+                    ab1_ready,
+                    c1_free,
+                    c1_ready,
+                )
+                tla.set_flag(v_free)
+                if delta_slot == 0:
+                    _cv_wait(cv_free0, tla.arch.FIX)
+                else:
+                    _cv_wait(cv_free1, tla.arch.FIX)
+                dot_ub = tla.make_tensor(
+                    scores + delta_slot * 8192,
+                    tla.make_layout(tla.make_shape(128, 128), tla.make_stride(64, 1)),
+                )
+                tla.copy(
+                    dot_ub,
+                    dot,
+                    tla.params.CopyL0C2DstParams(l0c2ub_mode=tla.params.L0C2UBMode.SPLIT_N),
+                )
+                tla.set_flag(c1_free)
+                if delta_slot == 0:
+                    _cv_set(cv_ready0, tla.arch.FIX)
+                else:
+                    _cv_set(cv_ready1, tla.arch.FIX)
         if count > 0:
             with tla.vector():
                 vi = tla.arch.sub_block_idx()
-                cache_layout = tla.make_layout(tla.make_shape(64, 128), tla.make_stride(128, 1))
-                du = tla.make_tensor(probs, cache_layout)
-                ou = tla.make_tensor(derivs, cache_layout)
-                dgm = tla.make_tensor(
-                    dout.ptr + qbase + vi * 64 * q_stride,
-                    tla.make_layout(tla.make_shape(64, 128), tla.make_stride(q_stride, 1)),
-                )
-                ogm = tla.make_tensor(
-                    out.ptr + qbase + vi * 64 * q_stride,
-                    tla.make_layout(tla.make_shape(64, 128), tla.make_stride(q_stride, 1)),
-                )
+                if tla.const_expr(not (generic and indexed)):
+                    cache_layout = tla.make_layout(tla.make_shape(64, 128), tla.make_stride(128, 1))
+                    du = tla.make_tensor(probs, cache_layout)
+                    ou = tla.make_tensor(derivs, cache_layout)
+                    dgm = tla.make_tensor(
+                        dout.ptr + qbase + vi * 64 * q_stride,
+                        tla.make_layout(tla.make_shape(64, 128), tla.make_stride(q_stride, 1)),
+                    )
+                    ogm = tla.make_tensor(
+                        out.ptr + qbase + vi * 64 * q_stride,
+                        tla.make_layout(tla.make_shape(64, 128), tla.make_stride(q_stride, 1)),
+                    )
                 ls = tla.make_tensor(
                     logsum, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
                 )
                 dd = tla.make_tensor(delta, tla.make_layout(tla.make_shape(64), tla.make_stride(1)))
+                dt = tla.make_tensor(
+                    tangent, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+                )
                 lgm = tla.make_tensor(
                     lse.ptr + lbase + vi * 64 * l_stride,
                     tla.make_layout(tla.make_shape(64), tla.make_stride(l_stride)),
                 )
                 if valid_q < 128:
                     with tla.vec.func(mode="simd"):
-                        for row_zero in tla.range(64):
-                            tla.tile_view(
-                                du, tla.make_shape(1, 128), tla.make_coord(row_zero, 0)
-                            ).store(tla.full(0.0, dtype=dtype))
-                            tla.tile_view(
-                                ou, tla.make_shape(1, 128), tla.make_coord(row_zero, 0)
-                            ).store(tla.full(0.0, dtype=dtype))
+                        if tla.const_expr(not (generic and indexed)):
+                            for row_zero in tla.range(64):
+                                tla.tile_view(
+                                    du, tla.make_shape(1, 128), tla.make_coord(row_zero, 0)
+                                ).store(tla.full(0.0, dtype=dtype))
+                                tla.tile_view(
+                                    ou, tla.make_shape(1, 128), tla.make_coord(row_zero, 0)
+                                ).store(tla.full(0.0, dtype=dtype))
                         ls.store(tla.full(float("-inf"), dtype=tla.Float32))
                         if tla.const_expr(len(lse_gradient) > 0):
-                            dd.store(tla.full(0.0, dtype=tla.Float32))
+                            dt.store(tla.full(0.0, dtype=tla.Float32))
                     tla.set_flag(tail_zero)
                     tla.wait_flag(tail_zero)
                     rows_ub = min(64, max(0, valid_q - vi * 64))
                     if rows_ub > 0:
-                        dgm_valid = tla.make_tensor(
-                            dout.ptr + qbase + vi * 64 * q_stride,
-                            tla.make_layout(
-                                tla.make_shape(rows_ub, 128), tla.make_stride(q_stride, 1)
-                            ),
-                        )
-                        ogm_valid = tla.make_tensor(
-                            out.ptr + qbase + vi * 64 * q_stride,
-                            tla.make_layout(
-                                tla.make_shape(rows_ub, 128), tla.make_stride(q_stride, 1)
-                            ),
-                        )
+                        if tla.const_expr(not (generic and indexed)):
+                            dgm_valid = tla.make_tensor(
+                                dout.ptr + qbase + vi * 64 * q_stride,
+                                tla.make_layout(
+                                    tla.make_shape(rows_ub, 128), tla.make_stride(q_stride, 1)
+                                ),
+                            )
+                            ogm_valid = tla.make_tensor(
+                                out.ptr + qbase + vi * 64 * q_stride,
+                                tla.make_layout(
+                                    tla.make_shape(rows_ub, 128), tla.make_stride(q_stride, 1)
+                                ),
+                            )
                         lgm_valid = tla.make_tensor(
                             lse.ptr + lbase + vi * 64,
                             tla.make_layout(tla.make_shape(rows_ub), tla.make_stride(1)),
                         )
-                        tla.copy(
-                            tla.tile_view(du, tla.make_shape(rows_ub, 128), tla.make_coord(0, 0)),
-                            dgm_valid,
-                        )
-                        tla.copy(
-                            tla.tile_view(ou, tla.make_shape(rows_ub, 128), tla.make_coord(0, 0)),
-                            ogm_valid,
-                        )
+                        if tla.const_expr(not (generic and indexed)):
+                            tla.copy(
+                                tla.tile_view(
+                                    du, tla.make_shape(rows_ub, 128), tla.make_coord(0, 0)
+                                ),
+                                dgm_valid,
+                            )
+                            tla.copy(
+                                tla.tile_view(
+                                    ou, tla.make_shape(rows_ub, 128), tla.make_coord(0, 0)
+                                ),
+                                ogm_valid,
+                            )
                         tla.copy(
                             tla.tile_view(ls, tla.make_shape(rows_ub), tla.make_coord(0)), lgm_valid
                         )
                 else:
-                    tla.copy(du, dgm)
-                    tla.copy(ou, ogm)
+                    if tla.const_expr(not (generic and indexed)):
+                        tla.copy(du, dgm)
+                        tla.copy(ou, ogm)
                     tla.copy(ls, lgm)
                 if tla.const_expr(len(lse_gradient) > 0):
-                    # Reuse delta as the DMA destination; retain dLSE in a
-                    # vector register while the ordinary row reductions run.
                     tangent_rows = min(64, max(0, valid_q - vi * 64))
                     if tangent_rows > 0:
                         tangent_gm = tla.make_tensor(
@@ -714,56 +785,73 @@ def flash_bwd_kernel(
                             ),
                         )
                         tla.copy(
-                            tla.tile_view(dd, tla.make_shape(tangent_rows), tla.make_coord(0)),
+                            tla.tile_view(dt, tla.make_shape(tangent_rows), tla.make_coord(0)),
                             tangent_gm,
                         )
                 tla.set_flag(vec_loaded)
                 tla.wait_flag(vec_loaded)
-                with tla.vec.func(mode="simd"):
-                    f32mask = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.Float32)
-                    b16mask = tla.create_mask(pattern=tla.mask.ALL, dtype=dtype)
-                    one = tla.update_mask(1, dtype=tla.Float32)[0]
-                    if tla.const_expr(len(lse_gradient) > 0):
-                        row_tangents = dd.load()
-                    for row in tla.range(64):
-                        dr = tla.tile_view(
-                            du, tla.make_shape(1, 128), tla.make_coord(row, 0)
-                        ).load()
-                        ov = tla.tile_view(
-                            ou, tla.make_shape(1, 128), tla.make_coord(row, 0)
-                        ).load()
-                        d0 = dr.to(
-                            tla.Float32,
-                            tla.params.CastParams(reg_slot=tla.params.RegSlot.ZERO),
-                            mask=b16mask,
-                        )
-                        d1 = dr.to(
-                            tla.Float32,
-                            tla.params.CastParams(reg_slot=tla.params.RegSlot.ONE),
-                            mask=b16mask,
-                        )
-                        o0 = ov.to(
-                            tla.Float32,
-                            tla.params.CastParams(reg_slot=tla.params.RegSlot.ZERO),
-                            mask=b16mask,
-                        )
-                        o1 = ov.to(
-                            tla.Float32,
-                            tla.params.CastParams(reg_slot=tla.params.RegSlot.ONE),
-                            mask=b16mask,
-                        )
-                        r0 = tla.mul(d0, o0, mask=f32mask).reduce(tla.ReductionOp.ADD, mask=f32mask)
-                        r1 = tla.mul(d1, o1, mask=f32mask).reduce(tla.ReductionOp.ADD, mask=f32mask)
-                        value = tla.add(
-                            tla.full(r0, dtype=tla.Float32),
-                            tla.full(r1, dtype=tla.Float32),
-                        )
-                        tla.tile_view(dd, tla.make_shape(1), tla.make_coord(row)).store(
-                            value, tla.params.UnalignStoreParams(), mask=one
-                        )
-                    tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
-                    if tla.const_expr(len(lse_gradient) > 0):
-                        dd.store(tla.sub(dd.load(), row_tangents))
+                if tla.const_expr(generic and indexed):
+                    if delta_slot == 0:
+                        _v_wait(cv_ready0, tla.arch.VECTOR)
+                    else:
+                        _v_wait(cv_ready1, tla.arch.VECTOR)
+                    dot_tile = tla.make_tensor(
+                        scores + delta_slot * 8192,
+                        tla.make_layout(tla.make_shape(128, 64), tla.make_stride(64, 1)),
+                    )
+                    with tla.vec.func(mode="simt", thread_block_dim=64):
+                        row, _, _ = tla.arch.thread_idx()
+                        dd[row] = dot_tile[vi * 64 + row, row]
+                    tla.pipe_barrier(tla.pipes.ALL)
+                    if delta_slot == 0:
+                        _v_set(cv_free0, tla.arch.VECTOR)
+                    else:
+                        _v_set(cv_free1, tla.arch.VECTOR)
+                else:
+                    with tla.vec.func(mode="simd"):
+                        f32mask = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.Float32)
+                        b16mask = tla.create_mask(pattern=tla.mask.ALL, dtype=dtype)
+                        one = tla.update_mask(1, dtype=tla.Float32)[0]
+                        for row in tla.range(64):
+                            dr = tla.tile_view(
+                                du, tla.make_shape(1, 128), tla.make_coord(row, 0)
+                            ).load()
+                            ov = tla.tile_view(
+                                ou, tla.make_shape(1, 128), tla.make_coord(row, 0)
+                            ).load()
+                            d0 = dr.to(
+                                tla.Float32,
+                                tla.params.CastParams(reg_slot=tla.params.RegSlot.ZERO),
+                                mask=b16mask,
+                            )
+                            d1 = dr.to(
+                                tla.Float32,
+                                tla.params.CastParams(reg_slot=tla.params.RegSlot.ONE),
+                                mask=b16mask,
+                            )
+                            o0 = ov.to(
+                                tla.Float32,
+                                tla.params.CastParams(reg_slot=tla.params.RegSlot.ZERO),
+                                mask=b16mask,
+                            )
+                            o1 = ov.to(
+                                tla.Float32,
+                                tla.params.CastParams(reg_slot=tla.params.RegSlot.ONE),
+                                mask=b16mask,
+                            )
+                            r0 = tla.mul(d0, o0, mask=f32mask).reduce(
+                                tla.ReductionOp.ADD, mask=f32mask
+                            )
+                            r1 = tla.mul(d1, o1, mask=f32mask).reduce(
+                                tla.ReductionOp.ADD, mask=f32mask
+                            )
+                            value = tla.add(
+                                tla.full(r0, dtype=tla.Float32),
+                                tla.full(r1, dtype=tla.Float32),
+                            )
+                            tla.tile_view(dd, tla.make_shape(1), tla.make_coord(row)).store(
+                                value, tla.params.UnalignStoreParams(), mask=one
+                            )
                         tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
 
         steps = count
@@ -981,12 +1069,16 @@ def flash_bwd_kernel(
                     l_ub = tla.make_tensor(
                         logsum, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
                     )
+                    t_ub = tla.make_tensor(
+                        tangent, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+                    )
                     if tla.const_expr(generic and indexed):
                         prepare_pds_simt(
                             s_ub,
                             dp_ub,
                             l_ub,
                             d_ub,
+                            (t_ub,) if tla.const_expr(len(lse_gradient) > 0) else (),
                             scale,
                             batch_idx,
                             head,
@@ -1009,6 +1101,7 @@ def flash_bwd_kernel(
                         qidx = tla.arange(qstart + vi2 * 64, dtype=tla.Int32)
                         ls2 = l_ub.load()
                         d2 = d_ub.load()
+                        t2 = t_ub.load() if tla.const_expr(len(lse_gradient) > 0) else zero
                         empty = tla.cmp(ls2, neg_inf, mode="eq")
                         safe_lse = tla.where(empty, zero, ls2)
                         if full:
@@ -1027,6 +1120,7 @@ def flash_bwd_kernel(
                                 safe_lse,
                                 empty,
                                 d2,
+                                t2,
                                 aux_tensors,
                                 aux_scalars,
                                 mask_mod,
@@ -1054,6 +1148,7 @@ def flash_bwd_kernel(
                                 safe_lse,
                                 empty,
                                 d2,
+                                t2,
                                 aux_tensors,
                                 aux_scalars,
                                 mask_mod,
