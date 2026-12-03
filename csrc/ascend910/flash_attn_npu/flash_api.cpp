@@ -1,6 +1,8 @@
 // Copyright (c) 2026, Minghua Shen.
 
 #include <torch/extension.h>
+#include <torch/csrc/autograd/custom_function.h>
+#include <torch/library.h>
 #include "../attention_window.h"
 
 #include <algorithm>
@@ -126,10 +128,19 @@ static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor
     return meta;
 }
 
+// Stage the prepared TND tiling in a CPU byte tensor and upload it to the NPU.
+static at::Tensor UploadVarlenTiling(const FAInferTilingData& tiling)
+{
+    auto cpu = at::empty({static_cast<int64_t>(sizeof(tiling))}, at::device(at::kCPU).dtype(at::kByte));
+    std::memcpy(cpu.data_ptr(), &tiling, sizeof(tiling));
+    return cpu.to(at::Device(at::kPrivateUse1));
+}
+
 // Reuse identical, fully prepared tiling for nonpaged, dropout-free TND. Task
 // counts are prepared on Host before this lookup and are part of the key.
 // Separate device/stream keys keep uploads and launches ordered.
-static at::Tensor GetCachedVarlenTiling(const at::Tensor& tilingCpu)
+// A cache hit avoids allocating a CPU tensor and uploading the tiling.
+static at::Tensor GetCachedVarlenTiling(const FAInferTilingData& tiling)
 {
     static thread_local std::unordered_map<std::string, at::Tensor> cache;
     const auto stream = c10_npu::getCurrentNPUStream();
@@ -138,12 +149,12 @@ static at::Tensor GetCachedVarlenTiling(const at::Tensor& tilingCpu)
     // The caller zeros the entire existing FAInferTilingData, including padding.
     std::string key(reinterpret_cast<const char*>(&device), sizeof(device));
     key.append(reinterpret_cast<const char*>(&streamId), sizeof(streamId));
-    key.append(static_cast<const char*>(tilingCpu.data_ptr()), tilingCpu.nbytes());
+    key.append(reinterpret_cast<const char*>(&tiling), sizeof(tiling));
     auto it = cache.find(key);
     if (it != cache.end()) {
         return it->second;
     }
-    at::Tensor tilingDevice = tilingCpu.to(at::Device(at::kPrivateUse1));
+    at::Tensor tilingDevice = UploadVarlenTiling(tiling);
     // Bound retained device buffers and keys even for highly variable workloads.
     // Each entry is allocated and consumed on its keyed stream, so the caching
     // allocator can safely retire an evicted buffer after queued work.
@@ -1061,10 +1072,10 @@ std::vector<at::Tensor> mha_varlen_fwd(
             has_dropout ? static_cast<uint8_t*>(const_cast<void*>(drop_mask_npu_tensor.data_ptr())) : nullptr,
             paged_KV ? std::optional<uint32_t>(static_cast<uint32_t>(max_num_blocks_per_seq)) : std::nullopt);
     } else {
-        at::Tensor tiling_cpu_tensor =
-            at::empty({static_cast<int64_t>(sizeof(FAInferTilingData))}, at::device(c10::kCPU).dtype(at::kByte));
-        FAInferTilingData* tiling_cpu_ptr = reinterpret_cast<FAInferTilingData*>(tiling_cpu_tensor.data_ptr<uint8_t>());
-        std::memset(tiling_cpu_ptr, 0, sizeof(FAInferTilingData));
+        FAInferTilingData tiling;
+        // The bytewise cache key includes padding. Materialize a CPU tensor on upload only.
+        std::memset(&tiling, 0, sizeof(tiling));
+        auto* tiling_cpu_ptr = &tiling;
         tiling_cpu_ptr->set_batch(static_cast<uint32_t>(batch_size));
         tiling_cpu_ptr->set_numHeads(static_cast<uint32_t>(num_heads));
         tiling_cpu_ptr->set_kvHeads(static_cast<uint32_t>(num_heads_k));
@@ -1159,9 +1170,9 @@ std::vector<at::Tensor> mha_varlen_fwd(
             tiling_cpu_ptr->set_totalTaskNum(totalTaskNum);
         }
         if (fusedTask && !has_dropout && !return_softmax) {
-            tiling_gpu_tensor = GetCachedVarlenTiling(tiling_cpu_tensor);
+            tiling_gpu_tensor = GetCachedVarlenTiling(tiling);
         } else {
-            tiling_gpu_tensor = tiling_cpu_tensor.to(at::Device(at::kPrivateUse1));
+            tiling_gpu_tensor = UploadVarlenTiling(tiling);
         }
         tilingDevice = static_cast<uint8_t*>(const_cast<void*>(tiling_gpu_tensor.data_ptr()));
 
@@ -1228,26 +1239,39 @@ std::vector<at::Tensor> mha_varlen_fwd(
     return {out, softmaxlse, p, rng_state};
 }
 
-std::vector<at::Tensor>
-mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_size
-               const at::Tensor& q,            // total_q x num_heads x head_size, total_q := \sum_{i=0}^{b} s_i
-               const at::Tensor& k,            // total_k x num_heads_k x head_size, total_k := \sum_{i=0}^{b} s_i
-               const at::Tensor& v,            // total_k x num_heads_k x head_size, total_k := \sum_{i=0}^{b} s_i
-               const at::Tensor& out,          // total_q x num_heads x head_size
-               const at::Tensor& softmax_lse,  // h x total_q   softmax logsumexp
-               std::optional<at::Tensor>& dq_, // total_q x num_heads x head_size, total_q := \sum_{i=0}^{b} s_i
-               std::optional<at::Tensor>& dk_, // total_k x num_heads_k x head_size, total_k := \sum_{i=0}^{b} s_i
-               std::optional<at::Tensor>& dv_, // total_k x num_heads_k x head_size, total_k := \sum_{i=0}^{b} s_i
-               const at::Tensor& cu_seqlens_q, // b+1
-               const at::Tensor& cu_seqlens_k, // b+1
-               std::optional<at::Tensor>& alibi_slopes_, // num_heads or b x num_heads
-               const int max_seqlen_q,
-               const int max_seqlen_k, // max sequence length to choose the kernel
-               const float p_dropout,  // probability to drop
-               const float softmax_scale, const bool zero_tensors, const bool is_causal, int window_size_left,
-               int window_size_right, const float softcap, const bool deterministic, std::optional<at::Generator> gen_,
-               std::optional<at::Tensor>& rng_state)
+// Check that a supplied gradient buffer is contiguous and matches the input's device and dtype.
+static void ValidateGradBuffer(const std::optional<at::Tensor>& grad, const at::Tensor& input, const char* name)
 {
+    if (grad) {
+        TORCH_CHECK(grad->is_contiguous() && grad->device() == input.device() && grad->dtype() == input.dtype(), name,
+                    " must be contiguous and match its input's device and dtype");
+    }
+}
+
+// Select the Opt or General TND backward and allocate softmax_d only if requested.
+static std::vector<at::Tensor>
+MhaVarlenBwd(const at::Tensor& dout,         // total_q x num_heads x head_size
+             const at::Tensor& q,            // total_q x num_heads x head_size, total_q := \sum_{i=0}^{b} s_i
+             const at::Tensor& k,            // total_k x num_heads_k x head_size, total_k := \sum_{i=0}^{b} s_i
+             const at::Tensor& v,            // total_k x num_heads_k x head_size, total_k := \sum_{i=0}^{b} s_i
+             const at::Tensor& out,          // total_q x num_heads x head_size
+             const at::Tensor& softmax_lse,  // h x total_q   softmax logsumexp
+             std::optional<at::Tensor>& dq_, // total_q x num_heads x head_size, total_q := \sum_{i=0}^{b} s_i
+             std::optional<at::Tensor>& dk_, // total_k x num_heads_k x head_size, total_k := \sum_{i=0}^{b} s_i
+             std::optional<at::Tensor>& dv_, // total_k x num_heads_k x head_size, total_k := \sum_{i=0}^{b} s_i
+             const at::Tensor& cu_seqlens_q, // b+1
+             const at::Tensor& cu_seqlens_k, // b+1
+             std::optional<at::Tensor>& alibi_slopes_, // num_heads or b x num_heads
+             const int max_seqlen_q,
+             const int max_seqlen_k, // max sequence length to choose the kernel
+             const float p_dropout,  // probability to drop
+             const float softmax_scale, const bool zero_tensors, const bool is_causal, int window_size_left,
+             int window_size_right, const float softcap, const bool deterministic, std::optional<at::Generator> gen_,
+             std::optional<at::Tensor>& rng_state, bool returnSoftmaxD)
+{
+    ValidateGradBuffer(dq_, q, "dq");
+    ValidateGradBuffer(dk_, k, "dk");
+    ValidateGradBuffer(dv_, v, "dv");
     const c10::OptionalDeviceGuard device_guard(device_of(q));
     auto aclStream = c10_npu::getCurrentNPUStream().stream(false);
     uint32_t blockDim = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
@@ -1335,7 +1359,7 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
         return launch_fag_general(dout, q, k, v, out, softmax_lse, dq, dk, dv, seqlens_q, seqlens_k, max_seqlen_q,
                                   max_seqlen_k, scale, softcap, local_is_causal, local_window_size_left,
                                   local_window_size_right, deterministic, p_dropout, rng_state, alibi.ptr,
-                                  alibi.batchStride);
+                                  alibi.batchStride, returnSoftmaxD);
     }
 
     // tiling args set
@@ -1419,15 +1443,15 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     if (is_causal) {
         attenMaskDevice = static_cast<uint8_t*>(const_cast<void*>(mask_gpu_tensor.storage().data()));
     }
-    auto cuSeqQlenDevice = static_cast<uint8_t*>(const_cast<void*>(seqlenq_gpu_tensor.storage().data()));
-    auto cuSeqKvlenDevice = static_cast<uint8_t*>(const_cast<void*>(seqlenk_gpu_tensor.storage().data()));
-    auto softMaxLseDevice = static_cast<uint8_t*>(const_cast<void*>(softmax_lse_kernel.storage().data()));
+    auto cuSeqQlenDevice = static_cast<uint8_t*>(seqlenq_gpu_tensor.data_ptr());
+    auto cuSeqKvlenDevice = static_cast<uint8_t*>(seqlenk_gpu_tensor.data_ptr());
+    auto softMaxLseDevice = static_cast<uint8_t*>(softmax_lse_kernel.data_ptr());
 
     auto workspaceDevice = static_cast<uint8_t*>(const_cast<void*>(workspace_tensor.storage().data()));
     auto tilingDevice = static_cast<uint8_t*>(const_cast<void*>(tiling_gpu_tensor.storage().data()));
-    auto dqDevice = static_cast<uint8_t*>(const_cast<void*>(dq.storage().data()));
-    auto dkDevice = static_cast<uint8_t*>(const_cast<void*>(dk.storage().data()));
-    auto dvDevice = static_cast<uint8_t*>(const_cast<void*>(dv.storage().data()));
+    auto dqDevice = static_cast<uint8_t*>(dq.data_ptr());
+    auto dkDevice = static_cast<uint8_t*>(dk.data_ptr());
+    auto dvDevice = static_cast<uint8_t*>(dv.data_ptr());
 
     // Varlen backward kernel launches live in varlen_bwd_dispatch_{bf16,fp16}.cpp
     // (the ENABLE_ASCENDC_DUMP path and the OpCommand wrapper are handled inside
@@ -1461,9 +1485,28 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
         launch_varlen_bwd_impl<half>(vb_args);
     }
 
-    auto opts = q.options();
-    auto softmax_d = torch::empty({fagInfo.seqQShapeSize, nheads, max_seqlen_q}, opts.dtype(at::kFloat));
+    at::Tensor softmax_d;
+    if (returnSoftmaxD) {
+        softmax_d = at::empty({fagInfo.seqQShapeSize, nheads, max_seqlen_q}, q.options().dtype(at::kFloat));
+    }
     return {dq, dk, dv, softmax_d};
+}
+
+// Preserve the four-result PyBind contract for varlen backward, including softmax_d.
+std::vector<at::Tensor> mha_varlen_bwd(const at::Tensor& dout, const at::Tensor& q, const at::Tensor& k,
+                                       const at::Tensor& v, const at::Tensor& out, const at::Tensor& softmax_lse,
+                                       std::optional<at::Tensor>& dq, std::optional<at::Tensor>& dk,
+                                       std::optional<at::Tensor>& dv, const at::Tensor& cu_seqlens_q,
+                                       const at::Tensor& cu_seqlens_k, std::optional<at::Tensor>& alibi_slopes,
+                                       int max_seqlen_q, int max_seqlen_k, float p_dropout, float softmax_scale,
+                                       bool zero_tensors, bool is_causal, int window_size_left, int window_size_right,
+                                       float softcap, bool deterministic, std::optional<at::Generator> gen,
+                                       std::optional<at::Tensor>& rng_state)
+{
+    return MhaVarlenBwd(dout, q, k, v, out, softmax_lse, dq, dk, dv, cu_seqlens_q, cu_seqlens_k, alibi_slopes,
+                        max_seqlen_q, max_seqlen_k, p_dropout, softmax_scale, zero_tensors, is_causal, window_size_left,
+                        window_size_right, softcap, deterministic, std::move(gen), rng_state,
+                        /*returnSoftmaxD=*/true);
 }
 
 // A rank-4, non-contiguous tensor whose strides match a contiguous BNSD tensor viewed as
@@ -1474,26 +1517,30 @@ static bool IsBnsdTransposedView(const at::Tensor& t)
     if (t.dim() != 4 || t.is_contiguous()) {
         return false;
     }
-    const auto s = t.sizes();
-    return t.stride(3) == 1 && t.stride(1) == s[3] && t.stride(2) == s[1] * s[3];
+    const auto s = t.sym_sizes();
+    return t.sym_stride(3) == 1 && t.sym_stride(1) == s[3] && t.sym_stride(2) == s[1] * s[3];
 }
 
-std::vector<at::Tensor>
-mha_bwd(const at::Tensor& dout,                   // batch_size x seqlen_q x num_heads, x multiple_of(head_size_og, 8)
-        const at::Tensor& q,                      // batch_size x seqlen_q x num_heads x head_size
-        const at::Tensor& k,                      // batch_size x seqlen_k x num_heads_k x head_size
-        const at::Tensor& v,                      // batch_size x seqlen_k x num_heads_k x head_size
-        const at::Tensor& out,                    // batch_size x seqlen_q x num_heads x head_size
-        const at::Tensor& softmax_lse,            // b x h x seqlen_q
-        std::optional<at::Tensor>& dq_,           // batch_size x seqlen_q x num_heads x head_size
-        std::optional<at::Tensor>& dk_,           // batch_size x seqlen_k x num_heads_k x head_size
-        std::optional<at::Tensor>& dv_,           // batch_size x seqlen_k x num_heads_k x head_size
-        std::optional<at::Tensor>& alibi_slopes_, // num_heads or batch_size x num_heads
-        const float p_dropout,                    // probability to drop
-        const float softmax_scale, const bool is_causal, int window_size_left, int window_size_right,
-        const float softcap, const bool deterministic, std::optional<at::Generator> gen_,
-        std::optional<at::Tensor>& rng_state)
+// Run fixed-length BSND backward through General with an optional softmax_d result.
+static std::vector<at::Tensor>
+MhaBwd(const at::Tensor& dout,                   // batch_size x seqlen_q x num_heads, x multiple_of(head_size_og, 8)
+       const at::Tensor& q,                      // batch_size x seqlen_q x num_heads x head_size
+       const at::Tensor& k,                      // batch_size x seqlen_k x num_heads_k x head_size
+       const at::Tensor& v,                      // batch_size x seqlen_k x num_heads_k x head_size
+       const at::Tensor& out,                    // batch_size x seqlen_q x num_heads x head_size
+       const at::Tensor& softmax_lse,            // b x h x seqlen_q
+       std::optional<at::Tensor>& dq_,           // batch_size x seqlen_q x num_heads x head_size
+       std::optional<at::Tensor>& dk_,           // batch_size x seqlen_k x num_heads_k x head_size
+       std::optional<at::Tensor>& dv_,           // batch_size x seqlen_k x num_heads_k x head_size
+       std::optional<at::Tensor>& alibi_slopes_, // num_heads or batch_size x num_heads
+       const float p_dropout,                    // probability to drop
+       const float softmax_scale, const bool is_causal, int window_size_left, int window_size_right,
+       const float softcap, const bool deterministic, std::optional<at::Generator> gen_,
+       std::optional<at::Tensor>& rng_state, bool returnSoftmaxD)
 {
+    ValidateGradBuffer(dq_, q, "dq");
+    ValidateGradBuffer(dk_, k, "dk");
+    ValidateGradBuffer(dv_, v, "dv");
     at::Tensor dq, dk, dv;
     if (dq_.has_value()) {
         dq = dq_.value();
@@ -1545,7 +1592,21 @@ mha_bwd(const at::Tensor& dout,                   // batch_size x seqlen_q x num
     AlibiSlopes alibi = set_params_alibi(alibi_slopes_, qsizes[0], qsizes[2]);
     return launch_fag_general(dout, q, k, v, out, softmax_lse, dq, dk, dv, std::nullopt, std::nullopt, qsizes[1],
                               ksizes[1], scale, softcap, is_causal, window_size_left, window_size_right, deterministic,
-                              p_dropout, rng_state, alibi.ptr, alibi.batchStride);
+                              p_dropout, rng_state, alibi.ptr, alibi.batchStride, returnSoftmaxD);
+}
+
+// Preserve the four-result PyBind contract for fixed-length backward, including softmax_d.
+std::vector<at::Tensor> mha_bwd(const at::Tensor& dout, const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+                                const at::Tensor& out, const at::Tensor& softmax_lse, std::optional<at::Tensor>& dq,
+                                std::optional<at::Tensor>& dk, std::optional<at::Tensor>& dv,
+                                std::optional<at::Tensor>& alibi_slopes, float p_dropout, float softmax_scale,
+                                bool is_causal, int window_size_left, int window_size_right, float softcap,
+                                bool deterministic, std::optional<at::Generator> gen,
+                                std::optional<at::Tensor>& rng_state)
+{
+    return MhaBwd(dout, q, k, v, out, softmax_lse, dq, dk, dv, alibi_slopes, p_dropout, softmax_scale, is_causal,
+                  window_size_left, window_size_right, softcap, deterministic, std::move(gen), rng_state,
+                  /*returnSoftmaxD=*/true);
 }
 
 at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int64_t max_seqlen_k, int64_t num_heads_q,
@@ -1608,6 +1669,8 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     args.alibiSlopesBatchStride = alibi_slopes_batch_stride;
     return GetSchedulerMetadataImpl(args, cache_seqlens, cu_seqlens_q);
 }
+
+#include "fa2_autograd.hpp"
 
 PYBIND11_MODULE(flash_attn_npu, m)
 {

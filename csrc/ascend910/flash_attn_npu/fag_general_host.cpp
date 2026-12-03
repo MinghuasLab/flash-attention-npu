@@ -17,15 +17,14 @@
 #include "fag_general_dispatch.hpp"
 #include "device_triu_mask.h"
 
-std::vector<at::Tensor> launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor& k,
-                                           const at::Tensor& v, const at::Tensor& out, const at::Tensor& softmax_lse,
-                                           at::Tensor& dq, at::Tensor& dk, at::Tensor& dv,
-                                           const std::optional<at::Tensor>& cu_seqlens_q,
-                                           const std::optional<at::Tensor>& cu_seqlens_k, int64_t max_seqlen_q,
-                                           int64_t max_seqlen_k, float softmax_scale, float softcap, bool is_causal,
-                                           int64_t window_size_left, int64_t window_size_right, bool deterministic,
-                                           float p_dropout, const std::optional<at::Tensor>& rng_state,
-                                           uint8_t* alibi_slopes_ptr, int64_t alibi_slopes_batch_stride)
+std::vector<at::Tensor>
+launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+                   const at::Tensor& out, const at::Tensor& softmax_lse, at::Tensor& dq, at::Tensor& dk, at::Tensor& dv,
+                   const std::optional<at::Tensor>& cu_seqlens_q, const std::optional<at::Tensor>& cu_seqlens_k,
+                   int64_t max_seqlen_q, int64_t max_seqlen_k, float softmax_scale, float softcap, bool is_causal,
+                   int64_t window_size_left, int64_t window_size_right, bool deterministic, float p_dropout,
+                   const std::optional<at::Tensor>& rng_state, uint8_t* alibi_slopes_ptr,
+                   int64_t alibi_slopes_batch_stride, bool return_softmax_d)
 {
     const c10::OptionalDeviceGuard device_guard(device_of(q));
     auto aclStream = c10_npu::getCurrentNPUStream().stream(false);
@@ -78,8 +77,8 @@ std::vector<at::Tensor> launch_fag_general(const at::Tensor& dout, const at::Ten
         TORCH_CHECK(qsizes[0] == ksizes[0], "launch_fag_general: q and k must share the same batch size");
         TORCH_CHECK(static_cast<uint32_t>(vsizes[2]) == nheads_k, "launch_fag_general: v nheads_k must match k");
     }
-    uint32_t qk_headdim_kernel = q_headdim <= 64 ? 64 : (q_headdim <= 128 ? 128 : (q_headdim <= 192 ? 192 :
-                                 (q_headdim <= 256 ? 256 : 512)));
+    uint32_t qk_headdim_kernel =
+        q_headdim <= 64 ? 64 : (q_headdim <= 128 ? 128 : (q_headdim <= 192 ? 192 : (q_headdim <= 256 ? 256 : 512)));
     int64_t batch_size = is_varlen_q ? (cu_seqlens_q_tensor.size(0) - 1) : qsizes[0];
 
     // Empty attention has zero derivatives. FAG tiling divides by the number
@@ -88,7 +87,10 @@ std::vector<at::Tensor> launch_fag_general(const at::Tensor& dout, const at::Ten
         dq.zero_();
         dk.zero_();
         dv.zero_();
-        auto softmax_d = torch::zeros({batch_size, nheads, max_seqlen_q}, q.options().dtype(at::kFloat));
+        at::Tensor softmax_d;
+        if (return_softmax_d) {
+            softmax_d = at::zeros({batch_size, nheads, max_seqlen_q}, q.options().dtype(at::kFloat));
+        }
         return {dq, dk, dv, softmax_d};
     }
 
@@ -106,8 +108,8 @@ std::vector<at::Tensor> launch_fag_general(const at::Tensor& dout, const at::Ten
     bool has_dropout = (p_dropout > 0.0f);
     fagInfo.keepProb = 1.0f - p_dropout;
     bool is_local = false;
-    fa_window::NormalizeAttentionWindow(is_causal, max_seqlen_q, max_seqlen_k, window_size_left,
-                                       window_size_right, is_causal, is_local);
+    fa_window::NormalizeAttentionWindow(is_causal, max_seqlen_q, max_seqlen_k, window_size_left, window_size_right,
+                                        is_causal, is_local);
     const bool has_attn_mask = is_causal || is_local;
     if (is_causal) {
         fagInfo.maskType = static_cast<int32_t>(FAGTiling::MaskType::MASK_CAUSUAL);
@@ -178,9 +180,13 @@ std::vector<at::Tensor> launch_fag_general(const at::Tensor& dout, const at::Ten
             fagInfo.kvSeqlenList = uniformK.data();
         } else if (is_varlen_q) {
             cu_seqlens_q_cpu_for_tiling = cu_seqlens_q_tensor.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
-            cu_seqlens_k_cpu_for_tiling = cu_seqlens_k_tensor.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
             fagInfo.qSeqlenList = static_cast<int32_t*>(cu_seqlens_q_cpu_for_tiling.data_ptr()) + 1;
-            fagInfo.kvSeqlenList = static_cast<int32_t*>(cu_seqlens_k_cpu_for_tiling.data_ptr()) + 1;
+            if (cu_seqlens_q_tensor.is_same(cu_seqlens_k_tensor)) {
+                fagInfo.kvSeqlenList = fagInfo.qSeqlenList;
+            } else {
+                cu_seqlens_k_cpu_for_tiling = cu_seqlens_k_tensor.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
+                fagInfo.kvSeqlenList = static_cast<int32_t*>(cu_seqlens_k_cpu_for_tiling.data_ptr()) + 1;
+            }
         }
         FAGTilingData fagTilingData{};
         int64_t tilingStatus = FAGTiling::GetFAGTilingParam(fagInfo, blockDim, aivNum, ubSize, fagTilingData);
@@ -239,13 +245,14 @@ std::vector<at::Tensor> launch_fag_general(const at::Tensor& dout, const at::Ten
             softmax_lse_kernel = softmax_lse.contiguous();
         }
     }
-    auto softMaxLseDevice = static_cast<uint8_t*>(const_cast<void*>(softmax_lse_kernel.storage().data()));
+    auto softMaxLseDevice = static_cast<uint8_t*>(softmax_lse_kernel.data_ptr());
 
     auto workspaceDevice = static_cast<uint8_t*>(const_cast<void*>(workspace_tensor.storage().data()));
     auto tilingDevice = static_cast<uint8_t*>(const_cast<void*>(tiling_gpu_tensor.storage().data()));
-    auto dqDevice = static_cast<uint8_t*>(const_cast<void*>(dq.storage().data()));
-    auto dkDevice = static_cast<uint8_t*>(const_cast<void*>(dk.storage().data()));
-    auto dvDevice = static_cast<uint8_t*>(const_cast<void*>(dv.storage().data()));
+    // Packed gradients are contiguous planes at different storage offsets.
+    auto dqDevice = static_cast<uint8_t*>(dq.data_ptr());
+    auto dkDevice = static_cast<uint8_t*>(dk.data_ptr());
+    auto dvDevice = static_cast<uint8_t*>(dv.data_ptr());
 
     uint8_t* cuSeqQlenDevice = nullptr;
     uint8_t* cuSeqKvlenDevice = nullptr;
@@ -316,7 +323,9 @@ std::vector<at::Tensor> launch_fag_general(const at::Tensor& dout, const at::Ten
         launch_fag_general_dispatch<BSND>(is_bf16, gen_args);
     }
 
-    auto opts = q.options();
-    auto softmax_d = torch::empty({batch_size, nheads, max_seqlen_q}, opts.dtype(at::kFloat));
+    at::Tensor softmax_d;
+    if (return_softmax_d) {
+        softmax_d = at::empty({batch_size, nheads, max_seqlen_q}, q.options().dtype(at::kFloat));
+    }
     return {dq, dk, dv, softmax_d};
 }

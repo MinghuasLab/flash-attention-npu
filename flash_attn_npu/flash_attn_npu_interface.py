@@ -4,7 +4,6 @@
 from typing import Optional, Tuple, Union
 
 import torch
-from torch.utils._python_dispatch import is_in_torch_dispatch_mode
 
 # isort: off
 # We need to import the kernels after importing torch
@@ -70,39 +69,6 @@ def _validate_varlen_query(q, cu_seqlens_q):
 
 
 _HEADDIM_BWD_ALIGN = 64
-_HEADDIM_BWD_ALIGN_LARGE = 16
-
-def _pad_bwd_headdim(dout, q, k, v, out, head_size_og):
-    """
-    Pad headdim for the bwd kernel: a multiple of 64 up to 256 (which matches the
-    kernel buckets exactly), and a multiple of 16 above 256 (16 elements is the
-    hardware granularity; wider D is segmented along K/N inside the kernel).
-    """
-    if dout.size(-1) != head_size_og:
-        raise ValueError(
-            f"dout headdim ({dout.size(-1)}) must equal original q/k/v headdim ({head_size_og})"
-        )
-    qkv_out_headdims = [t.size(-1) for t in (q, k, v, out)]
-    if len(set(qkv_out_headdims)) != 1:
-        raise ValueError(
-            f"q/k/v/out must share the same headdim, got {qkv_out_headdims} "
-            "(unequal headdim is not supported)"
-        )
-    ctx_headdim = qkv_out_headdims[0]
-    if ctx_headdim <= 0 or ctx_headdim > 512:
-        raise ValueError(f"headdim must be in (0, 512], got {ctx_headdim} ")
-    align = _HEADDIM_BWD_ALIGN if ctx_headdim <= 256 else _HEADDIM_BWD_ALIGN_LARGE
-    target = round_multiple(ctx_headdim, align)
-
-    def _pad(t):
-        cur = t.size(-1)
-        if cur == target:
-            return t
-        if cur > target:
-            raise ValueError(f"headdim {cur} > pad target {target}")
-        return torch.nn.functional.pad(t, [0, target - cur])
-
-    return _pad(dout), _pad(q), _pad(k), _pad(v), _pad(out), head_size_og
 
 
 # torch.compile() support is only enabled for pytorch >= 2.4
@@ -583,573 +549,200 @@ def _flash_attn_varlen_backward_fake(
 _wrapped_flash_attn_varlen_backward = _flash_attn_varlen_backward
 
 
-class FlashAttnQKVPackedFunc(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        qkv,
+# Dispatch separate Q, K and V to C++ and preserve the public return format.
+def _fa2_attention(
+    q,
+    k,
+    v,
+    dropout_p,
+    softmax_scale,
+    causal,
+    window_size,
+    softcap,
+    alibi_slopes,
+    deterministic,
+    return_attn_probs,
+    *,
+    cu_seqlens_q=None,
+    cu_seqlens_k=None,
+    max_seqlen_q=0,
+    max_seqlen_k=0,
+    block_table=None,
+    varlen=False,
+):
+    out, lse, probs = torch.ops.flash_attn_npu._fa2_attention.default(
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        alibi_slopes,
+        block_table,
+        max_seqlen_q,
+        max_seqlen_k,
         dropout_p,
         softmax_scale,
         causal,
-        window_size,
+        window_size[0],
+        window_size[1],
         softcap,
-        alibi_slopes,
         deterministic,
-        return_softmax,
-        is_grad_enabled,
-    ):
-        is_grad = is_grad_enabled and qkv.requires_grad
-        if softmax_scale is None:
-            softmax_scale = qkv.shape[-1] ** (-0.5)
-        q, k, v = qkv[:, :, 0].detach(), qkv[:, :, 1].detach(), qkv[:, :, 2].detach()
-        head_size_og = q.size(3)
-        if head_size_og % 8 != 0:
-            q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
-            k = torch.nn.functional.pad(k, [0, 8 - head_size_og % 8])
-            v = torch.nn.functional.pad(v, [0, 8 - head_size_og % 8])
-        out_padded, softmax_lse, S_dmask, rng_state = _wrapped_flash_attn_forward(
-            q,
-            k,
-            v,
-            dropout_p,
-            softmax_scale,
-            causal=causal,
-            window_size_left=window_size[0],
-            window_size_right=window_size[1],
-            softcap=softcap,
-            alibi_slopes=alibi_slopes,
-            return_softmax=return_softmax and dropout_p > 0,
-        )
-        if is_grad:
-            ctx.save_for_backward(q, k, v, out_padded, softmax_lse, rng_state)
-            ctx.dropout_p = dropout_p
-            ctx.softmax_scale = softmax_scale
-            ctx.causal = causal
-            ctx.window_size = window_size
-            ctx.softcap = softcap
-            ctx.alibi_slopes = alibi_slopes
-            ctx.deterministic = deterministic
-            ctx.head_size_og = head_size_og
-        out = out_padded[..., :head_size_og]
-        return out if not return_softmax else (out, softmax_lse, S_dmask)
-
-    @staticmethod
-    def backward(ctx, dout, *args):
-        q, k, v, out, softmax_lse, rng_state = ctx.saved_tensors
-        dout, q, k, v, out, head_size_og = _pad_bwd_headdim(dout, q, k, v, out, ctx.head_size_og)
-        qkv_shape = q.shape[:-2] + (3, *q.shape[-2:])
-        dqkv = torch.empty(qkv_shape, dtype=q.dtype, device=q.device)
-        _wrapped_flash_attn_backward(
-            dout,
-            q,
-            k,
-            v,
-            out,
-            softmax_lse,
-            dqkv[:, :, 0],
-            dqkv[:, :, 1],
-            dqkv[:, :, 2],
-            ctx.dropout_p,
-            ctx.softmax_scale,
-            ctx.causal,
-            ctx.window_size[0],
-            ctx.window_size[1],
-            ctx.softcap,
-            ctx.alibi_slopes,
-            ctx.deterministic,
-            rng_state=rng_state,
-        )
-        dqkv = dqkv[..., :head_size_og]  # We could have padded the head dimension
-        return dqkv, None, None, None, None, None, None, None, None, None
+        return_attn_probs,
+        varlen,
+    )
+    return (out, lse, probs) if return_attn_probs else out
 
 
-class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
+# Keep QKV packed until the C++ autograd entry splits it.
+def _fa2_qkvpacked_attention(
+    qkv,
+    dropout_p,
+    softmax_scale,
+    causal,
+    window_size,
+    softcap,
+    alibi_slopes,
+    deterministic,
+    return_attn_probs,
+    *,
+    cu_seqlens=None,
+    max_seqlen=0,
+    varlen=False,
+):
+    out, lse, probs = torch.ops.flash_attn_npu._fa2_qkvpacked_attention.default(
         qkv,
         cu_seqlens,
+        alibi_slopes,
         max_seqlen,
         dropout_p,
         softmax_scale,
         causal,
-        window_size,
+        window_size[0],
+        window_size[1],
         softcap,
-        alibi_slopes,
         deterministic,
-        return_softmax,
-        is_grad_enabled,
-    ):
-        is_grad = is_grad_enabled and qkv.requires_grad
-        if softmax_scale is None:
-            softmax_scale = qkv.shape[-1] ** (-0.5)
-        q, k, v = qkv[:, 0].detach(), qkv[:, 1].detach(), qkv[:, 2].detach()
-        head_size_og = q.size(2)
-        if head_size_og % 8 != 0:
-            q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
-            k = torch.nn.functional.pad(k, [0, 8 - head_size_og % 8])
-            v = torch.nn.functional.pad(v, [0, 8 - head_size_og % 8])
-        out_padded, softmax_lse, S_dmask, rng_state = _wrapped_flash_attn_varlen_forward(
-            q,
-            k,
-            v,
-            cu_seqlens,
-            cu_seqlens,
-            max_seqlen,
-            max_seqlen,
-            dropout_p,
-            softmax_scale,
-            causal=causal,
-            window_size_left=window_size[0],
-            window_size_right=window_size[1],
-            softcap=softcap,
-            alibi_slopes=alibi_slopes,
-            return_softmax=return_softmax and dropout_p > 0,
-            block_table=None,
-        )
-        if is_grad:
-            ctx.save_for_backward(q, k, v, out_padded, softmax_lse, cu_seqlens, rng_state)
-            ctx.dropout_p = dropout_p
-            ctx.max_seqlen = max_seqlen
-            ctx.softmax_scale = softmax_scale
-            ctx.causal = causal
-            ctx.window_size = window_size
-            ctx.softcap = softcap
-            ctx.alibi_slopes = alibi_slopes
-            ctx.deterministic = deterministic
-            ctx.head_size_og = head_size_og
-        out = out_padded[..., :head_size_og]
-        return out if not return_softmax else (out, softmax_lse, S_dmask)
-
-    @staticmethod
-    def backward(ctx, dout, *args):
-        q, k, v, out, softmax_lse, cu_seqlens, rng_state = ctx.saved_tensors
-        dout, q, k, v, out, head_size_og = _pad_bwd_headdim(dout, q, k, v, out, ctx.head_size_og)
-        qkv_shape = q.shape[:-2] + (3, *q.shape[-2:])
-        dqkv = torch.empty(qkv_shape, dtype=q.dtype, device=q.device)
-        _wrapped_flash_attn_varlen_backward(
-            dout,
-            q,
-            k,
-            v,
-            out,
-            softmax_lse,
-            dqkv[:, 0],
-            dqkv[:, 1],
-            dqkv[:, 2],
-            cu_seqlens,
-            cu_seqlens,
-            ctx.max_seqlen,
-            ctx.max_seqlen,
-            ctx.dropout_p,
-            ctx.softmax_scale,
-            ctx.causal,
-            ctx.window_size[0],
-            ctx.window_size[1],
-            ctx.softcap,
-            ctx.alibi_slopes,
-            ctx.deterministic,
-            rng_state=rng_state,
-        )
-        dqkv = dqkv[..., :head_size_og]  # We could have padded the head dimension
-        return dqkv, None, None, None, None, None, None, None, None, None, None, None
+        return_attn_probs,
+        varlen,
+    )
+    return (out, lse, probs) if return_attn_probs else out
 
 
-class FlashAttnKVPackedFunc(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        q,
-        kv,
-        dropout_p,
-        softmax_scale,
-        causal,
-        window_size,
-        softcap,
-        alibi_slopes,
-        deterministic,
-        return_softmax,
-        is_grad_enabled,
-    ):
-        is_grad = is_grad_enabled and any(x.requires_grad for x in [q, kv])
-        if softmax_scale is None:
-            softmax_scale = q.shape[-1] ** (-0.5)
-        k, v = kv[:, :, 0].detach(), kv[:, :, 1].detach()
-        head_size_og = q.size(3)
-        if head_size_og % 8 != 0:
-            q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
-            k = torch.nn.functional.pad(k, [0, 8 - head_size_og % 8])
-            v = torch.nn.functional.pad(v, [0, 8 - head_size_og % 8])
-        out_padded, softmax_lse, S_dmask, rng_state = _wrapped_flash_attn_forward(
-            q,
-            k,
-            v,
-            dropout_p,
-            softmax_scale,
-            causal=causal,
-            window_size_left=window_size[0],
-            window_size_right=window_size[1],
-            softcap=softcap,
-            alibi_slopes=alibi_slopes,
-            return_softmax=return_softmax and dropout_p > 0,
-        )
-        if is_grad:
-            ctx.save_for_backward(q, k, v, out_padded, softmax_lse, rng_state)
-            ctx.dropout_p = dropout_p
-            ctx.softmax_scale = softmax_scale
-            ctx.causal = causal
-            ctx.window_size = window_size
-            ctx.softcap = softcap
-            ctx.alibi_slopes = alibi_slopes
-            ctx.deterministic = deterministic
-            ctx.head_size_og = head_size_og
-        out = out_padded[..., :head_size_og]
-        return out if not return_softmax else (out, softmax_lse, S_dmask)
-
-    @staticmethod
-    def backward(ctx, dout, *args):
-        q, k, v, out, softmax_lse, rng_state = ctx.saved_tensors
-        dout, q, k, v, out, head_size_og = _pad_bwd_headdim(dout, q, k, v, out, ctx.head_size_og)
-        dq = torch.empty_like(q)
-        kv_shape = k.shape[:-2] + (2, *k.shape[-2:])
-        dkv = torch.empty(kv_shape, dtype=k.dtype, device=k.device)
-        _wrapped_flash_attn_backward(
-            dout,
-            q,
-            k,
-            v,
-            out,
-            softmax_lse,
-            dq,
-            dkv[:, :, 0],
-            dkv[:, :, 1],
-            ctx.dropout_p,
-            ctx.softmax_scale,
-            ctx.causal,
-            ctx.window_size[0],
-            ctx.window_size[1],
-            ctx.softcap,
-            ctx.alibi_slopes,
-            ctx.deterministic,
-            rng_state=rng_state,
-        )
-        dq = dq[..., :head_size_og]  # We could have padded the head dimension
-        dkv = dkv[..., :head_size_og]
-        return dq, dkv, None, None, None, None, None, None, None, None, None
-
-
-class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
+# Keep KV packed and pass the Q and K sequence metadata to C++.
+def _fa2_kvpacked_attention(
+    q,
+    kv,
+    dropout_p,
+    softmax_scale,
+    causal,
+    window_size,
+    softcap,
+    alibi_slopes,
+    deterministic,
+    return_attn_probs,
+    *,
+    cu_seqlens_q=None,
+    cu_seqlens_k=None,
+    max_seqlen_q=0,
+    max_seqlen_k=0,
+    varlen=False,
+):
+    out, lse, probs = torch.ops.flash_attn_npu._fa2_kvpacked_attention.default(
         q,
         kv,
         cu_seqlens_q,
         cu_seqlens_k,
+        alibi_slopes,
         max_seqlen_q,
         max_seqlen_k,
         dropout_p,
         softmax_scale,
         causal,
-        window_size,
+        window_size[0],
+        window_size[1],
         softcap,
-        alibi_slopes,
         deterministic,
-        return_softmax,
-        is_grad_enabled,
-    ):
-        is_grad = is_grad_enabled and any(x.requires_grad for x in [q, kv])
-        if softmax_scale is None:
-            softmax_scale = q.shape[-1] ** (-0.5)
-        k, v = kv[:, 0].detach(), kv[:, 1].detach()
-        head_size_og = q.size(2)
-        if head_size_og % 8 != 0:
-            q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
-            k = torch.nn.functional.pad(k, [0, 8 - head_size_og % 8])
-            v = torch.nn.functional.pad(v, [0, 8 - head_size_og % 8])
-        out_padded, softmax_lse, S_dmask, rng_state = _wrapped_flash_attn_varlen_forward(
-            q,
-            k,
-            v,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            max_seqlen_q,
-            max_seqlen_k,
-            dropout_p,
-            softmax_scale,
-            causal=causal,
-            window_size_left=window_size[0],
-            window_size_right=window_size[1],
-            softcap=softcap,
-            alibi_slopes=alibi_slopes,
-            return_softmax=return_softmax and dropout_p > 0,
-            block_table=None,
-        )
-        if is_grad:
-            ctx.save_for_backward(
-                q, k, v, out_padded, softmax_lse, cu_seqlens_q, cu_seqlens_k, rng_state
-            )
-            ctx.dropout_p = dropout_p
-            ctx.max_seqlen_q = max_seqlen_q
-            ctx.max_seqlen_k = max_seqlen_k
-            ctx.softmax_scale = softmax_scale
-            ctx.causal = causal
-            ctx.window_size = window_size
-            ctx.softcap = softcap
-            ctx.alibi_slopes = alibi_slopes
-            ctx.deterministic = deterministic
-            ctx.head_size_og = head_size_og
-        out = out_padded[..., :head_size_og]
-        return out if not return_softmax else (out, softmax_lse, S_dmask)
-
-    @staticmethod
-    def backward(ctx, dout, *args):
-        q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k, rng_state = ctx.saved_tensors
-        dout, q, k, v, out, head_size_og = _pad_bwd_headdim(dout, q, k, v, out, ctx.head_size_og)
-        dq = torch.empty_like(q)
-        kv_shape = k.shape[:-2] + (2, *k.shape[-2:])
-        dkv = torch.empty(kv_shape, dtype=k.dtype, device=k.device)
-        _wrapped_flash_attn_varlen_backward(
-            dout,
-            q,
-            k,
-            v,
-            out,
-            softmax_lse,
-            dq,
-            dkv[:, 0],
-            dkv[:, 1],
-            cu_seqlens_q,
-            cu_seqlens_k,
-            ctx.max_seqlen_q,
-            ctx.max_seqlen_k,
-            ctx.dropout_p,
-            ctx.softmax_scale,
-            ctx.causal,
-            ctx.window_size[0],
-            ctx.window_size[1],
-            ctx.softcap,
-            ctx.alibi_slopes,
-            ctx.deterministic,
-            rng_state=rng_state,
-        )
-        dq = dq[..., :head_size_og]  # We could have padded the head dimension
-        dkv = dkv[..., :head_size_og]
-        return dq, dkv, None, None, None, None, None, None, None, None, None, None, None, None, None
+        return_attn_probs,
+        varlen,
+    )
+    return (out, lse, probs) if return_attn_probs else out
 
 
-class FlashAttnFunc(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        q,
-        k,
-        v,
-        dropout_p,
-        softmax_scale,
-        causal,
-        window_size,
-        softcap,
-        alibi_slopes,
-        deterministic,
-        return_softmax,
-        is_grad_enabled,
-    ):
-        is_grad = is_grad_enabled and any(x.requires_grad for x in [q, k, v])
-        if softmax_scale is None:
-            softmax_scale = q.shape[-1] ** (-0.5)
-        head_size_og = q.size(3)
-        # Training interfaces do not expose scheduler_metadata (aligned with
-        # official flash-attn); the scheduler metadata is computed internally on
-        # the AICPU so no D2H/H2D sync breaks the pipeline.
-        # Detect the layout first, then pad the head dim: get_scheduler_metadata must
-        # receive the head dim the kernel actually runs on (padded), and the per-layout
-        # sizes must be read from the operand the kernel receives.
-        layout, q, k, v, out_transposed = _detect_layout(q, k, v, None, None)
-        if head_size_og % 8 != 0:
-            q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
-            k = torch.nn.functional.pad(k, [0, 8 - head_size_og % 8])
-            v = torch.nn.functional.pad(v, [0, 8 - head_size_og % 8])
-        out_padded, softmax_lse, S_dmask, rng_state = _wrapped_flash_attn_forward(
-            q,
-            k,
-            v,
-            dropout_p,
-            softmax_scale,
-            causal=causal,
-            window_size_left=window_size[0],
-            window_size_right=window_size[1],
-            softcap=softcap,
-            alibi_slopes=alibi_slopes,
-            return_softmax=return_softmax and dropout_p > 0,
-            scheduler_metadata=None,
-            layout=layout,
-        )
-        if is_grad:
-            ctx.save_for_backward(q, k, v, out_padded, softmax_lse, rng_state)
-            ctx.dropout_p = dropout_p
-            ctx.softmax_scale = softmax_scale
-            ctx.causal = causal
-            ctx.window_size = window_size
-            ctx.softcap = softcap
-            ctx.alibi_slopes = alibi_slopes
-            ctx.deterministic = deterministic
-            ctx.head_size_og = head_size_og
-        out = out_padded[..., :head_size_og]
-        return out if not return_softmax else (out, softmax_lse, S_dmask)
-
-    @staticmethod
-    def backward(ctx, dout, *args):
-        q, k, v, out, softmax_lse, rng_state = ctx.saved_tensors
-        dout, q, k, v, out, head_size_og = _pad_bwd_headdim(dout, q, k, v, out, ctx.head_size_og)
-        dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-        _wrapped_flash_attn_backward(
-            dout,
-            q,
-            k,
-            v,
-            out,
-            softmax_lse,
-            dq,
-            dk,
-            dv,
-            ctx.dropout_p,
-            ctx.softmax_scale,
-            ctx.causal,
-            ctx.window_size[0],
-            ctx.window_size[1],
-            ctx.softcap,
-            ctx.alibi_slopes,
-            ctx.deterministic,
-            rng_state=rng_state,
-        )
-        dq = dq[..., :head_size_og]  # We could have padded the head dimension
-        dk = dk[..., :head_size_og]
-        dv = dv[..., :head_size_og]
-        return dq, dk, dv, None, None, None, None, None, None, None, None, None
+# Infer the output, LSE, and auxiliary tensor metadata for symbolic tracing.
+@_torch_register_fake_wrapper("flash_attn_npu::_fa2_forward")
+def _fa2_forward_fake(
+    q,
+    k,
+    v,
+    cu_q,
+    cu_k,
+    alibi,
+    block_table,
+    max_q,
+    max_k,
+    width,
+    dropout,
+    scale,
+    causal,
+    left,
+    right,
+    softcap,
+    return_softmax,
+    layout,
+):
+    if cu_q is not None:
+        _validate_varlen_query(q, cu_q)
+        tokens, heads, _ = q.shape
+        out_shape, lse_shape = q.shape, (heads, tokens)
+        probs_shape = (cu_q.numel() - 1, heads, max_q, max_k)
+    else:
+        if layout == _LAYOUT_BNSD:
+            batch, heads, seq, dim = q.shape
+            seq_k = k.shape[2]
+        else:
+            batch, seq, heads, dim = q.shape
+            seq_k = k.shape[1]
+        out_shape = (batch, seq, heads, dim)
+        lse_shape = (batch, heads, seq)
+        probs_shape = (*lse_shape, seq_k)
+    return (
+        q.new_empty(out_shape),
+        q.new_empty(lse_shape, dtype=torch.float32),
+        q.new_empty(probs_shape if return_softmax else (0,)),
+        torch.empty((2,), dtype=torch.int64, device="cpu"),
+    )
 
 
-class FlashAttnVarlenFunc(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        q,
-        k,
-        v,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        max_seqlen_q,
-        max_seqlen_k,
-        dropout_p,
-        softmax_scale,
-        causal,
-        window_size,
-        softcap,
-        alibi_slopes,
-        deterministic,
-        return_softmax,
-        block_table,
-        is_grad_enabled,
-    ):
-        _validate_varlen_query(q, cu_seqlens_q)
-        is_grad = is_grad_enabled and any(x.requires_grad for x in [q, k, v])
-        if softmax_scale is None:
-            softmax_scale = q.shape[-1] ** (-0.5)
-        head_size_og = q.size(2)
-        if head_size_og % 8 != 0:
-            q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
-            k = torch.nn.functional.pad(k, [0, 8 - head_size_og % 8])
-            v = torch.nn.functional.pad(v, [0, 8 - head_size_og % 8])
-        # The native entry schedules nonpaged, dropout-free TND directly from
-        # device sequence lengths. Other modes retain their host tiling path.
-        out_padded, softmax_lse, S_dmask, rng_state = _wrapped_flash_attn_varlen_forward(
-            q,
-            k,
-            v,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            max_seqlen_q,
-            max_seqlen_k,
-            dropout_p,
-            softmax_scale,
-            causal=causal,
-            window_size_left=window_size[0],
-            window_size_right=window_size[1],
-            softcap=softcap,
-            alibi_slopes=alibi_slopes,
-            return_softmax=return_softmax and dropout_p > 0,
-            block_table=block_table,
-            scheduler_metadata=None,
-        )
-        if is_grad:
-            ctx.save_for_backward(
-                q, k, v, out_padded, softmax_lse, cu_seqlens_q, cu_seqlens_k, rng_state
-            )
-            ctx.dropout_p = dropout_p
-            ctx.max_seqlen_q = max_seqlen_q
-            ctx.max_seqlen_k = max_seqlen_k
-            ctx.softmax_scale = softmax_scale
-            ctx.causal = causal
-            ctx.window_size = window_size
-            ctx.softcap = softcap
-            ctx.alibi_slopes = alibi_slopes
-            ctx.deterministic = deterministic
-            ctx.head_size_og = head_size_og
-
-        out = out_padded[..., :head_size_og]
-        return out if not return_softmax else (out, softmax_lse, S_dmask)
-
-    @staticmethod
-    def backward(ctx, dout, *args):
-        q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k, rng_state = ctx.saved_tensors
-        dout, q, k, v, out, head_size_og = _pad_bwd_headdim(dout, q, k, v, out, ctx.head_size_og)
-        dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-        _wrapped_flash_attn_varlen_backward(
-            dout,
-            q,
-            k,
-            v,
-            out,
-            softmax_lse,
-            dq,
-            dk,
-            dv,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            ctx.max_seqlen_q,
-            ctx.max_seqlen_k,
-            ctx.dropout_p,
-            ctx.softmax_scale,
-            ctx.causal,
-            ctx.window_size[0],
-            ctx.window_size[1],
-            ctx.softcap,
-            ctx.alibi_slopes,
-            ctx.deterministic,
-            rng_state=rng_state,
-        )
-        dq = dq[..., :head_size_og]  # We could have padded the head dimension
-        dk = dk[..., :head_size_og]
-        dv = dv[..., :head_size_og]
-        return (
-            dq,
-            dk,
-            dv,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
+# Mirror the native backward's padded gradient shapes and packing during tracing.
+@_torch_register_fake_wrapper("flash_attn_npu::_fa2_backward")
+def _fa2_backward_fake(
+    dout,
+    q,
+    k,
+    v,
+    out,
+    lse,
+    rng,
+    cu_q,
+    cu_k,
+    alibi,
+    max_q,
+    max_k,
+    width,
+    dropout,
+    scale,
+    causal,
+    left,
+    right,
+    softcap,
+    deterministic,
+    input_count,
+):
+    padded_dim = round_multiple(q.shape[-1], _HEADDIM_BWD_ALIGN)
+    if input_count == 1 or input_count == 2:
+        count = 3 if input_count == 1 else 2
+        packed = k.new_empty((count, *k.shape[:-1], padded_dim)).movedim(0, -3)
+        return [packed] if input_count == 1 else [q.new_empty((*q.shape[:-1], padded_dim)), packed]
+    return [t.new_empty((*t.shape[:-1], padded_dim)) for t in (q, k, v)]
 
 
 def flash_attn_qkvpacked_func(
@@ -1197,7 +790,7 @@ def flash_attn_qkvpacked_func(
             The output of softmax (possibly with different scaling). It also encodes the dropout
             pattern (negative means that location was dropped, nonnegative means it was kept).
     """
-    return FlashAttnQKVPackedFunc.apply(
+    return _fa2_qkvpacked_attention(
         qkv,
         dropout_p,
         softmax_scale,
@@ -1207,7 +800,6 @@ def flash_attn_qkvpacked_func(
         alibi_slopes,
         deterministic,
         return_attn_probs,
-        torch.is_grad_enabled(),
     )
 
 
@@ -1274,7 +866,7 @@ def flash_attn_kvpacked_func(
             The output of softmax (possibly with different scaling). It also encodes the dropout
             pattern (negative means that location was dropped, nonnegative means it was kept).
     """
-    return FlashAttnKVPackedFunc.apply(
+    return _fa2_kvpacked_attention(
         q,
         kv,
         dropout_p,
@@ -1285,7 +877,6 @@ def flash_attn_kvpacked_func(
         alibi_slopes,
         deterministic,
         return_attn_probs,
-        torch.is_grad_enabled(),
     )
 
 
@@ -1350,7 +941,7 @@ def flash_attn_func(
             The output of softmax (possibly with different scaling). It also encodes the dropout
             pattern (negative means that location was dropped, nonnegative means it was kept).
     """
-    return FlashAttnFunc.apply(
+    return _fa2_attention(
         q,
         k,
         v,
@@ -1362,7 +953,6 @@ def flash_attn_func(
         alibi_slopes,
         deterministic,
         return_attn_probs,
-        torch.is_grad_enabled(),
     )
 
 
@@ -1416,10 +1006,8 @@ def flash_attn_varlen_qkvpacked_func(
             The output of softmax (possibly with different scaling). It also encodes the dropout
             pattern (negative means that location was dropped, nonnegative means it was kept).
     """
-    return FlashAttnVarlenQKVPackedFunc.apply(
+    return _fa2_qkvpacked_attention(
         qkv,
-        cu_seqlens,
-        max_seqlen,
         dropout_p,
         softmax_scale,
         causal,
@@ -1428,7 +1016,9 @@ def flash_attn_varlen_qkvpacked_func(
         alibi_slopes,
         deterministic,
         return_attn_probs,
-        torch.is_grad_enabled(),
+        cu_seqlens=cu_seqlens,
+        max_seqlen=max_seqlen,
+        varlen=True,
     )
 
 
@@ -1505,13 +1095,9 @@ def flash_attn_varlen_kvpacked_func(
             The output of softmax (possibly with different scaling). It also encodes the dropout
             pattern (negative means that location was dropped, nonnegative means it was kept).
     """
-    return FlashAttnVarlenKVPackedFunc.apply(
+    return _fa2_kvpacked_attention(
         q,
         kv,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        max_seqlen_q,
-        max_seqlen_k,
         dropout_p,
         softmax_scale,
         causal,
@@ -1520,7 +1106,11 @@ def flash_attn_varlen_kvpacked_func(
         alibi_slopes,
         deterministic,
         return_attn_probs,
-        torch.is_grad_enabled(),
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        varlen=True,
     )
 
 
@@ -1597,35 +1187,10 @@ def flash_attn_varlen_func(
             The output of softmax (possibly with different scaling). It also encodes the dropout
             pattern (negative means that location was dropped, nonnegative means it was kept).
     """
-    # # Inference needs neither an autograd context nor an output slice when the
-    # # head dimension is already aligned. Instrumented/traced calls keep the
-    # # registered custom op; ordinary eager tensors can call its implementation.
-    # if (dropout_p == 0.0 and q.dim() == 3 and q.shape[-1] % 8 == 0 and
-    #         (not torch.is_grad_enabled() or not (q.requires_grad or k.requires_grad or v.requires_grad))):
-    #     _validate_varlen_query(q, cu_seqlens_q)
-    #     forward = _wrapped_flash_attn_varlen_forward
-    #     tensors = (q, k, v, cu_seqlens_q, cu_seqlens_k, alibi_slopes, block_table)
-    #     if (not torch.compiler.is_compiling() and not torch.jit.is_tracing()
-    #             and not is_in_torch_dispatch_mode()
-    #             and all(x is None or type(x) is torch.Tensor for x in tensors)
-    #             and not torch.overrides.has_torch_function(tensors)):
-    #         forward = _flash_attn_varlen_forward_impl
-    #     out, lse, mask, _ = forward(
-    #         q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
-    #         0.0, q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale,
-    #         causal=causal, window_size_left=window_size[0], window_size_right=window_size[1],
-    #         softcap=softcap, alibi_slopes=alibi_slopes, block_table=block_table,
-    #     )
-    #     return (out, lse, mask) if return_attn_probs else out
-
-    return FlashAttnVarlenFunc.apply(
+    return _fa2_attention(
         q,
         k,
         v,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        max_seqlen_q,
-        max_seqlen_k,
         dropout_p,
         softmax_scale,
         causal,
@@ -1634,8 +1199,12 @@ def flash_attn_varlen_func(
         alibi_slopes,
         deterministic,
         return_attn_probs,
-        block_table,
-        torch.is_grad_enabled(),
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        block_table=block_table,
+        varlen=True,
     )
 
 
