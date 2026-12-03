@@ -227,11 +227,7 @@ def _assert_tnd_matches_ref(
 
 @pytest.fixture
 def metadata_spy(monkeypatch):
-    """Explicitly exercise metadata on training shapes.
-
-    The public v2 training functions now select native scheduling. Inject
-    metadata into their low-level forward calls without changing that default.
-    """
+    """Exercise explicit metadata through the low-level forward on training shapes."""
     from flash_attn_npu import flash_attn_npu_interface as interface
 
     calls = []
@@ -264,44 +260,54 @@ def metadata_spy(monkeypatch):
             else 0,
         )
 
-    fixed = interface._wrapped_flash_attn_forward
-    varlen = interface._wrapped_flash_attn_varlen_forward
-
-    def fixed_with_metadata(q, k, v, dropout, scale, **kwargs):
-        bnsd = kwargs.get("layout", interface._LAYOUT_BSND) == interface._LAYOUT_BNSD
-        seqdim, headdim = (2, 1) if bnsd else (1, 2)
-        lengths = torch.full((q.shape[0],), k.shape[seqdim], dtype=torch.int32, device=q.device)
-        kwargs["scheduler_metadata"] = metadata(
+    # Supply explicit scheduler metadata to the low-level fixed-length or varlen forward.
+    def forward_with_metadata(
+        q,
+        k,
+        v,
+        *varlen,
+        dropout_p=0.0,
+        softmax_scale=None,
+        causal=False,
+        window_size=(-1, -1),
+        softcap=0.0,
+        alibi_slopes=None,
+        return_attn_probs=False,
+    ):
+        if varlen:
+            cuq, cuk, maxq, maxk = varlen
+            lengths = cuk[1:] - cuk[:-1]
+            forward = interface._flash_attn_varlen_forward
+        else:
+            cuq, maxq, maxk = None, q.shape[1], k.shape[1]
+            lengths = torch.full((q.shape[0],), maxk, dtype=torch.int32, device=q.device)
+            forward = interface._flash_attn_forward
+        scale = q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
+        kwargs = dict(
+            causal=causal,
+            window_size_left=window_size[0],
+            window_size_right=window_size[1],
+            softcap=softcap,
+            alibi_slopes=alibi_slopes,
+        )
+        scheduler_metadata = metadata(
+            q, k, maxq, maxk, lengths, cuq, scale, kwargs, q.shape[-2], k.shape[-2]
+        )
+        result = forward(
             q,
             k,
-            q.shape[seqdim],
-            k.shape[seqdim],
-            lengths,
-            None,
+            v,
+            *varlen,
+            dropout_p,
             scale,
-            kwargs,
-            q.shape[headdim],
-            k.shape[headdim],
+            return_softmax=return_attn_probs and dropout_p > 0,
+            scheduler_metadata=scheduler_metadata,
+            **kwargs,
         )
-        return fixed(q, k, v, dropout, scale, **kwargs)
+        return result[:3] if return_attn_probs else result[0]
 
-    def varlen_with_metadata(q, k, v, cuq, cuk, maxq, maxk, dropout, scale, **kwargs):
-        kwargs["scheduler_metadata"] = metadata(
-            q,
-            k,
-            maxq,
-            maxk,
-            cuk[1:] - cuk[:-1],
-            cuq,
-            scale,
-            kwargs,
-            q.shape[1],
-            k.shape[-2],
-        )
-        return varlen(q, k, v, cuq, cuk, maxq, maxk, dropout, scale, **kwargs)
-
-    monkeypatch.setattr(interface, "_wrapped_flash_attn_forward", fixed_with_metadata)
-    monkeypatch.setattr(interface, "_wrapped_flash_attn_varlen_forward", varlen_with_metadata)
+    monkeypatch.setitem(globals(), "flash_attn_func", forward_with_metadata)
+    monkeypatch.setitem(globals(), "flash_attn_varlen_func", forward_with_metadata)
     return calls
 
 
