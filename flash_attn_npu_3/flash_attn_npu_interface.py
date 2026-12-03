@@ -240,8 +240,8 @@ def round_up_headdim(head_size: int) -> int:
 def _backward_head_dims(qk_dim, v_dim):
     """Round asymmetric backward inputs up to an implemented head-dim bucket.
 
-    Up to 256, qk rounds to a 64-bucket. The MLA192 tile keeps the value
-    64/128 bucket; every other pair pads v up to the qk bucket.
+    Up to 256, qk rounds to a 64-bucket. v stays at 128 only for the MLA tile
+    (qk bucket 192 and v <= 128); every other pair pads v up to the qk bucket.
     Widths in (256, 512] align to 16 and share that qk bucket, so the equal
     Aligned512 kernel runs.
     """
@@ -254,7 +254,7 @@ def _backward_head_dims(qk_dim, v_dim):
 
     qk_bucket = _align(qk_dim)
     if qk_dim <= 256:
-        v_bucket = _align(v_dim) if qk_bucket == 192 and v_dim <= 128 else qk_bucket
+        v_bucket = 128 if qk_bucket == 192 and v_dim <= 128 else qk_bucket
     else:
         v_bucket = qk_bucket
     return qk_bucket, v_bucket
