@@ -79,10 +79,6 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
     static constexpr uint32_t L0B_PINGPONG_BUF_SIZE = L0B_SIZE / L0AB_STAGES;
     static constexpr uint32_t L0C_PINGPONG_BUF_SIZE = L0C_SIZE / L0C_STAGES;
 
-    Arch::Resource<ArchTag> resource;
-    uint32_t l1BufAddrStart;
-    uint32_t eventIdStart;
-
     // block M, N, K
     static_assert(BlockTileShape::M == 512, "Only support BlockM==512!");
     static_assert(BlockTileShape::K == 512, "Only support BlockK==512!");
@@ -95,6 +91,14 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
         (L1ATileShape::M == 128) && (L1ATileShape::K == 512) && (L1BTileShape::N == 192) && (L1BTileShape::K == 512) &&
         (L0TileShape::M == 128) && (L0TileShape::N == 192) && (L0TileShape::K == 64) && (L1A_STAGES == 2) &&
         (L1B_STAGES == 1);
+
+    // Borrow only for the MLA slot pipeline; other paths retain the legacy
+    // resource construction and its synchronization behavior.
+    using ResourceStorage =
+        std::conditional_t<ENABLE_MLA_ALIGNED192_L1_TILES, Arch::Resource<ArchTag>*, Arch::Resource<ArchTag>>;
+    ResourceStorage resource;
+    uint32_t l1BufAddrStart;
+    uint32_t eventIdStart;
 
     // Check Layout
     static_assert(std::is_same_v<LayoutA, layout::RowMajor> || std::is_same_v<LayoutA, layout::ColumnMajor>,
@@ -124,9 +128,23 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
     BlockMmadFAG(Arch::Resource<ArchTag>& ArchResource, uint32_t l1BufAddrStart_ = 0,
                  uint32_t eventIdStart_ = 0) // eventIdStart给0或4
     {
-        resource = ArchResource;
+        if constexpr (ENABLE_MLA_ALIGNED192_L1_TILES) {
+            resource = &ArchResource;
+        } else {
+            resource = ArchResource;
+        }
         l1BufAddrStart = l1BufAddrStart_;
         eventIdStart = eventIdStart_;
+    }
+
+    CATLASS_DEVICE
+    Arch::Resource<ArchTag>& GetResource()
+    {
+        if constexpr (ENABLE_MLA_ALIGNED192_L1_TILES) {
+            return *resource;
+        } else {
+            return resource;
+        }
     }
 
     CATLASS_DEVICE
@@ -137,14 +155,14 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
         uint32_t l1BOffset = l1BufAddrStart + L1A_SIZE * L1A_STAGES;
         // Init buffers
         for (uint32_t i = 0; i < L1A_STAGES; i++) {
-            l1ATensorList[i] = resource.l1Buf.template GetBufferByByte<ElementA>(l1AOffset + L1A_SIZE * i);
+            l1ATensorList[i] = GetResource().l1Buf.template GetBufferByByte<ElementA>(l1AOffset + L1A_SIZE * i);
             l1AEventList[i] = i + eventBase; // 0 1  or  4 5
             if (slots == nullptr) {
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[i]);
             }
         }
         for (uint32_t i = 0; i < L1B_STAGES; i++) {
-            l1BTensorList[i] = resource.l1Buf.template GetBufferByByte<ElementB>(l1BOffset + L1B_SIZE * i);
+            l1BTensorList[i] = GetResource().l1Buf.template GetBufferByByte<ElementB>(l1BOffset + L1B_SIZE * i);
             l1BEventList[i] = i + L1A_STAGES + eventBase; // 2    or  6
             if (slots == nullptr) {
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[i]);
@@ -152,8 +170,8 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
         }
 
         for (uint32_t i = 0; i < L0AB_STAGES; i++) {
-            l0ATensorList[i] = resource.l0ABuf.template GetBufferByByte<ElementA>(L0A_PINGPONG_BUF_SIZE * i);
-            l0BTensorList[i] = resource.l0BBuf.template GetBufferByByte<ElementB>(L0B_PINGPONG_BUF_SIZE * i);
+            l0ATensorList[i] = GetResource().l0ABuf.template GetBufferByByte<ElementA>(L0A_PINGPONG_BUF_SIZE * i);
+            l0BTensorList[i] = GetResource().l0BBuf.template GetBufferByByte<ElementB>(L0B_PINGPONG_BUF_SIZE * i);
             l0AEventList[i] = i + eventBase;               // 0 1    or    4 5
             l0BEventList[i] = i + L0AB_STAGES + eventBase; // 2 3    or    6 7
             if (slots == nullptr) {
@@ -163,7 +181,8 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
         }
 
         for (uint32_t i = 0; i < L0C_STAGES; i++) {
-            l0CTensorList[i] = resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(L0C_PINGPONG_BUF_SIZE * i);
+            l0CTensorList[i] =
+                GetResource().l0CBuf.template GetBufferByByte<ElementAccumulator>(L0C_PINGPONG_BUF_SIZE * i);
             l0CEventList[i] = i + eventBase;
             if (slots == nullptr) {
                 AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CEventList[i]);
@@ -434,7 +453,7 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
                 const bool lastN = nOffset + nActual == actualN;
                 const uint32_t cSlot = slots != nullptr ? slots->l0CIndex : 0;
                 const int32_t cEvent = slots != nullptr ? cSlot : l0CEventList[0];
-                auto l0CTile = slots != nullptr ? resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(
+                auto l0CTile = slots != nullptr ? GetResource().l0CBuf.template GetBufferByByte<ElementAccumulator>(
                                                       cSlot * FagMlaCubeSlots::L0_C_SLOT_SIZE)
                                                 : l0CTensorList[0];
 

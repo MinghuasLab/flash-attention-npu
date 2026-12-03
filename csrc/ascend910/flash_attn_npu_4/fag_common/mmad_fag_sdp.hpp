@@ -72,8 +72,6 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
     static constexpr uint32_t L0A_PINGPONG_BUF_SIZE = L0A_SIZE / L0_STAGES;
     static constexpr uint32_t L0B_PINGPONG_BUF_SIZE = L0B_SIZE / L0_STAGES;
 
-    Arch::Resource<ArchTag> resource;
-
     // Check BlockTileShape
     // ==================Todo: 待白盒校验基本块的Tiling组合=========================================
     static_assert(BlockTileShape::M == 512, "BlockM must be 512!");
@@ -93,6 +91,11 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
         (BlockTileShape::M == 512) && (BlockTileShape::N == 512) && (BlockTileShape::K == 192) &&
         (L1TileShape::M == 128) && (L1TileShape::N == 512) && (L1TileShape::K == 192) && (L0TileShape::M == 128) &&
         (L0TileShape::N == 128) && (L0TileShape::K == 96) && (L1A_STAGES == 4) && (L1B_STAGES == 1);
+    // Only the MLA slot pipeline owns all dependencies explicitly. Preserve
+    // the legacy resource construction on the other GEMM paths.
+    using ResourceStorage =
+        std::conditional_t<ENABLE_MLA_ALIGNED192_L1_CACHE, Arch::Resource<ArchTag>*, Arch::Resource<ArchTag>>;
+    ResourceStorage resource;
     static constexpr bool ENABLE_A_TILED_B_TILED =
         (BlockTileShape::M > L1TileShape::M) && (BlockTileShape::N > L1TileShape::N) &&
         (BlockTileShape::K > L1TileShape::K) && (L1A_STAGES == 2) && (L1B_STAGES == 2);
@@ -130,7 +133,21 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
     CATLASS_DEVICE
     BlockMmadFagSdp(Arch::Resource<ArchTag>& ArchResource, uint32_t l1BufAddrStart = 0)
     {
-        resource = ArchResource;
+        if constexpr (ENABLE_MLA_ALIGNED192_L1_CACHE) {
+            resource = &ArchResource;
+        } else {
+            resource = ArchResource;
+        }
+    }
+
+    CATLASS_DEVICE
+    Arch::Resource<ArchTag>& GetResource()
+    {
+        if constexpr (ENABLE_MLA_ALIGNED192_L1_CACHE) {
+            return *resource;
+        } else {
+            return resource;
+        }
     }
 
     CATLASS_DEVICE
@@ -149,12 +166,12 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
         for (uint32_t i = 0; i < L1A_STAGES; i++) {
             const uint32_t offset = slots != nullptr ? (i / 2) * FagMlaCubeSlots::L1_A_SLOT_SIZE + (i % 2) * L1A_SIZE
                                                      : l1AAddrStart + L1A_SIZE * i;
-            l1ATensorList[i] = resource.l1Buf.template GetBufferByByte<ElementA>(offset);
+            l1ATensorList[i] = GetResource().l1Buf.template GetBufferByByte<ElementA>(offset);
             l1AEventList[i] = slots != nullptr ? i / 2 : i;
         }
 
         for (uint32_t i = 0; i < L1B_STAGES; i++) {
-            l1BTensorList[i] = resource.l1Buf.template GetBufferByByte<ElementB>(l1BAddrStart + L1B_SIZE * i);
+            l1BTensorList[i] = GetResource().l1Buf.template GetBufferByByte<ElementB>(l1BAddrStart + L1B_SIZE * i);
             l1BEventList[i] = slots != nullptr ? 2 : i + L1A_STAGES;
         }
 
@@ -179,8 +196,8 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
            2       [0, 1]   [2, 3]
         */
         for (uint32_t i = 0; i < L0_STAGES; i++) {
-            l0ATensorList[i] = resource.l0ABuf.template GetBufferByByte<ElementA>(L0A_PINGPONG_BUF_SIZE * i);
-            l0BTensorList[i] = resource.l0BBuf.template GetBufferByByte<ElementB>(L0B_PINGPONG_BUF_SIZE * i);
+            l0ATensorList[i] = GetResource().l0ABuf.template GetBufferByByte<ElementA>(L0A_PINGPONG_BUF_SIZE * i);
+            l0BTensorList[i] = GetResource().l0BBuf.template GetBufferByByte<ElementB>(L0B_PINGPONG_BUF_SIZE * i);
             l0AEventList[i] = i;
             l0BEventList[i] = i + L0_STAGES;
             if (slots == nullptr) {
@@ -189,13 +206,13 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
             }
         }
 
-        l0CTensor = resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(0);
+        l0CTensor = GetResource().l0CBuf.template GetBufferByByte<ElementAccumulator>(0);
         if (slots == nullptr && (initializeFix || !ENABLE_MLA_ALIGNED192_L1_CACHE)) {
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
         }
         if constexpr (ENABLE_MLA_ALIGNED192_L1_CACHE) {
             static_assert(2 * L0C_TILE_SIZE <= L0C_SIZE, "192/128 L0C ping/pong exceeding the L0C space!");
-            l0CTensorPong = resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(L0C_TILE_SIZE);
+            l0CTensorPong = GetResource().l0CBuf.template GetBufferByByte<ElementAccumulator>(L0C_TILE_SIZE);
             if (slots == nullptr && initializeFix) {
                 AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
             }
