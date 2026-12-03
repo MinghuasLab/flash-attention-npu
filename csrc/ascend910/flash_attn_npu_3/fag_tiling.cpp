@@ -469,29 +469,18 @@ int64_t GetFAGTilingParam(const FAGInfo& fagInfo, uint32_t aicNum, uint32_t aivN
         fagTilingData.coreNum = fagTilingData.aicNum * 2;
     }
 
-    // Keep complete heads on a core; use a divisor to avoid a partial final wave.
-    if (isTnd && fagTilingData.batch == 1 && fagTilingData.g == 1 && fagTilingData.kvHeadNum >= 4 &&
-        !fagTilingData.isDeterministic && fagTilingData.maskType == static_cast<uint32_t>(MaskType::MASK_CAUSUAL) &&
-        fagTilingData.qkHeadDim == 192 && fagTilingData.vHeadDim == 128 && fagTilingData.qSeqlen > 0 &&
-        fagTilingData.qSeqlen <= 256 && fagTilingData.qSeqlen == fagTilingData.kvSeqlen &&
-        fagInfo.qUsedLenList == nullptr && fagInfo.kvUsedLenList == nullptr) {
-        uint32_t activeCores = std::min<uint32_t>(aicNum, fagTilingData.kvHeadNum);
-        while (fagTilingData.kvHeadNum % activeCores != 0) {
-            --activeCores;
-        }
-        if (activeCores * 4 >= std::min<uint32_t>(aicNum, fagTilingData.kvHeadNum) * 3) {
-            fagTilingData.aicNum = activeCores;
-            fagTilingData.coreNum = activeCores * 2;
-        }
-    }
-
     // Independent short TND tasks use CANN's general-path Q/KV geometry.
     // Used-length storage and other mask modes keep their existing scheduler.
+    // Head counts that cannot fill equal whole-head ranges keep all platform
+    // cores and split adjacent Q tiles into balanced contiguous ranges.
+    const bool splitShortHeads = fagTilingData.batch == 1 && fagTilingData.g == 1 && fagTilingData.qSeqlen > 128 &&
+                                 fagTilingData.qSeqlen <= 256 && fagTilingData.qSeqlen == fagTilingData.kvSeqlen &&
+                                 aicNum != 0 && fagTilingData.kvHeadNum % aicNum != 0;
     fagTilingData.shortTndTaskSchedule =
         isTnd && !fagTilingData.isDeterministic && fagTilingData.qkHeadDim == 192 && fagTilingData.vHeadDim == 128 &&
-        fagTilingData.qSeqlen > 256 && fagTilingData.qSeqlen < 1024 && fagTilingData.kvSeqlen > 0 &&
-        fagTilingData.kvSeqlen < 1024 && fagTilingData.keepProb == 1.0f && fagTilingData.softcapValue == 0.0f &&
-        fagInfo.qUsedLenList == nullptr && fagInfo.kvUsedLenList == nullptr &&
+        (fagTilingData.qSeqlen > 256 || splitShortHeads) && fagTilingData.qSeqlen < 1024 &&
+        fagTilingData.kvSeqlen > 0 && fagTilingData.kvSeqlen < 1024 && fagTilingData.keepProb == 1.0f &&
+        fagTilingData.softcapValue == 0.0f && fagInfo.qUsedLenList == nullptr && fagInfo.kvUsedLenList == nullptr &&
         fagTilingData.maskType == static_cast<uint32_t>(MaskType::MASK_CAUSUAL);
     if (fagTilingData.shortTndTaskSchedule) {
         fagTilingData.s1CvInner = 128;

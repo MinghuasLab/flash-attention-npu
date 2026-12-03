@@ -320,9 +320,13 @@ class FlashAttentionScoreGrad {
         const int64_t headsPerBatch = n2 * g;
         const int64_t total = raggedDenseTasks != 0 ? raggedDenseTasks : b * headsPerBatch * s1Outer * s2Outer;
         const int64_t tasksPerCore = (total + cubeCoreNum - 1) / cubeCoreNum;
-        const int64_t first = cCubeBlockIdx * tasksPerCore;
+        // Mix adjacent Q tiles instead of pinning Q0/Q1 to even/odd cores.
+        // Keep complete heads together where possible without reducing core count.
+        const bool balanceShortHeads = shortTndTaskSchedule && s1 <= 256;
+        const int64_t first = balanceShortHeads ? total * cCubeBlockIdx / cubeCoreNum : cCubeBlockIdx * tasksPerCore;
+        const int64_t end = balanceShortHeads ? total * (cCubeBlockIdx + 1) / cubeCoreNum : first + tasksPerCore;
         const int64_t index = first + contiguousTaskCursor;
-        if (contiguousTaskCursor >= tasksPerCore || index >= total) {
+        if (index >= end || index >= total) {
             task.blockId = -1;
             baseIdx = -1;
             return;
