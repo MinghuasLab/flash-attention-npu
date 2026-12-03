@@ -707,8 +707,9 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
             fag_tiling_data.wideDvDirect != 0 ||
             (can_write_dkv_direct && fag_tiling_data.columnPlanKind == 2U && fag_tiling_data.earlyDkvCast == 0 &&
              fag_tiling_data.skipDkvClear != 0 && dv.is_contiguous());
-        if (fag_tiling_data.wideDvResident != 0 && fag_tiling_data.legacyVarlenSchedule != 2U && dv.is_contiguous() &&
-            dv.sizes() == v.sizes() && dv.dtype() == v.dtype()) {
+        if (is_varlen && !deterministic && fag_tiling_data.wideDvResident != 0 &&
+            fag_tiling_data.legacyVarlenSchedule != 2U && dv.is_contiguous() && dv.sizes() == v.sizes() &&
+            dv.dtype() == v.dtype()) {
             const std::initializer_list<const at::Tensor*> dvDependencies{
                 &q, &k, &v, &out, &dout, &softmax_lse, &dq, &dk, &*cu_seqlens_q_, &*cu_seqlens_k_};
             fag_tiling_data.wideDvDirect = std::none_of(dvDependencies.begin(), dvDependencies.end(),
@@ -744,6 +745,32 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
         }
         if (is_local && fag_tiling_data.dqPostAbsorb != 0) {
             dq.zero_();
+        }
+        if (deterministic && ((!is_varlen && !is_bnsd) || fag_tiling_data.detKind == fag_det_host::KIND_GQA_CAUSAL ||
+                              fag_tiling_data.detKind == fag_det_host::KIND_BALANCED_COLUMN ||
+                              fag_tiling_data.detKind == fag_det_host::KIND_RAGGED_COLUMN ||
+                              fag_tiling_data.detKind == fag_det_host::KIND_PADDED_COLUMN ||
+                              FAGTiling950::IsUniformWideDenseTnd(fag_tiling_data) ||
+                              (is_varlen && !fag_info.hasUsedLengths &&
+                               ((fag_info.maskType == FAGTiling950::MaskType::NO_MASK &&
+                                 fag_tiling_data.detKind == fag_det_host::KIND_HEAD_DENSE) ||
+                                (fag_info.maskType == FAGTiling950::MaskType::CAUSAL && fag_info.qSeqlen == 512 &&
+                                 fag_tiling_data.detKind == fag_det_host::KIND_HEAD_CAUSAL)) &&
+                               fag_info.totalQ == fag_info.batch * fag_info.qSeqlen &&
+                               fag_info.totalKv == fag_info.batch * fag_info.kvSeqlen))) {
+            fag_tiling_data.wideDvDirect = FAGTiling950::CanStoreDetColumns(
+                fag_tiling_data, k, v, dk, dv, {&q, &k, &v, &out, &dout, &dq, &softmax_lse},
+                is_varlen ? &*cu_seqlens_q_ : nullptr, is_varlen ? &*cu_seqlens_k_ : nullptr);
+            fag_tiling_data.earlyDkvCast =
+                fag_tiling_data.wideDvDirect && qk_head_dim == 128 && fag_info.fixpipeDkScaleExact;
+            fag_tiling_data.detHeadDkToUb = FAGTiling950::CanReuseHeadDpForDk(fag_info, fag_tiling_data);
+            if (!has_softcap && (fag_tiling_data.groupSize == 4 || fag_tiling_data.detDenseFirst == 2) &&
+                fag_tiling_data.detKind == fag_det_host::KIND_BALANCED_COLUMN &&
+                FAGTiling950::CanCastDetDkInUb(fag_tiling_data)) {
+                fag_tiling_data.dkCastInUb = 1;
+            }
+            fag_tiling_data.tinyVector =
+                FAGTiling950::CanUseTinyBsnd(fag_info, q, softmax_lse, {&q, &k, &v, &out, &dout}, {&dq, &dk, &dv});
         }
         fag_tiling_data.inputStrides = make_input_strides();
         // Deterministic backward requires the BN2S2 schedule.
@@ -884,10 +911,31 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
     const uint32_t column_plan_kind = use_aicpu ? aicpu_state & fag_aicpu::PLAN_KIND_MASK : host_tiling->columnPlanKind;
     const bool d512_partial = use_aicpu ? (aicpu_state & fag_aicpu::PLAN_D512) != 0 : host_tiling->d512Partial != 0;
 
-    const auto launch_args = fag_d512::MakeD512PartialArgs(
-        stream, launch_cores, dout, q, k, v, out, mask, softmax_lse, cu_q, cu_k, seq_used_q, seq_used_k, dq, dk, dv,
-        workspace, tiling_device, q.dtype() == at::kBFloat16, static_cast<uint32_t>(fag_info.layout), has_attn_mask,
-        has_softcap);
+    auto launch_args = fag_d512::MakeD512PartialArgs(stream, launch_cores, dout, q, k, v, out, mask, softmax_lse, cu_q,
+                                                     cu_k, seq_used_q, seq_used_k, dq, dk, dv, workspace, tiling_device,
+                                                     q.dtype() == at::kBFloat16, static_cast<uint32_t>(fag_info.layout),
+                                                     has_attn_mask, has_softcap);
+    if (deterministic && host_tiling) {
+        launch_args.groupedDkInUb = (*host_tiling).dkCastInUb &&
+                                    ((*host_tiling).groupSize == 4 || (*host_tiling).detDenseFirst == 2) &&
+                                    (*host_tiling).detKind == fag_det_host::KIND_BALANCED_COLUMN &&
+                                    !launch_single_vec && !has_softcap && q.dtype() == at::kBFloat16;
+        launch_args.wideDenseSwizzle = !launch_args.seqUsedQ && !launch_args.seqUsedKv && !launch_single_vec &&
+                                       !has_softcap && q.dtype() == at::kBFloat16 &&
+                                       FAGTiling950::UseWideDenseSwizzle(*host_tiling);
+        launch_args.shortFoldGqa = !launch_args.seqUsedQ && !launch_args.seqUsedKv && !launch_single_vec &&
+                                   !has_softcap && q.dtype() == at::kBFloat16 &&
+                                   FAGTiling950::UseShortFoldGqa(*host_tiling);
+        launch_args.narrowDenseSwizzle = !launch_args.seqUsedQ && !launch_args.seqUsedKv && !launch_single_vec &&
+                                         !has_softcap && q.dtype() == at::kBFloat16 &&
+                                         FAGTiling950::UseNarrowDenseSwizzle(*host_tiling);
+        launch_args.sharedTileCount =
+            FAGTiling950::FullSharedTiles(*host_tiling, launch_single_vec, has_softcap, q, k, v, dout);
+        launch_args.groupedHeadCount = (*host_tiling).groupSize;
+        launch_args.fixedDetDim =
+            FAGTiling950::OwnedHeadDimension(*host_tiling, q.dtype() == at::kBFloat16, launch_single_vec, has_softcap);
+        launch_args.useDetColumns = launch_args.fixedDetDim != 0 || FAGTiling950::UseDetColumns(*host_tiling);
+    }
     if (q.dtype() == at::kHalf) {
         LaunchFagBackward<half>(launch_args, column_plan_kind, d512_partial, is_mla, deterministic, launch_single_vec);
     } else {

@@ -74,22 +74,40 @@ class FagPost {
         // directly and dqWorkspace_ is only a single rolling tile — FagPost
         // must not convert dq here (it would read OOB and clobber dqGm_).
         if (tiling_->dqPostAbsorb == 0) {
-            ProcessRegion<true>(dqGm_, dqWorkspace_, dqCount, postScale, vectorCoreId, vectorCoreNum, pingPongIdx,
-                                mte3ToMte2Ping, mte3ToMte2Pong, mte2ToVPing, mte2ToVPong, vToMte3Ping, vToMte3Pong);
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+            if (tiling_->detDqPlanes == 2) {
+                ProcessRegion<true, true>(dqGm_, dqWorkspace_, dqCount, postScale, vectorCoreId, vectorCoreNum,
+                                          pingPongIdx, mte3ToMte2Ping, mte3ToMte2Pong, mte2ToVPing, mte2ToVPong,
+                                          vToMte3Ping, vToMte3Pong);
+            } else {
+#endif
+                ProcessRegion<true>(dqGm_, dqWorkspace_, dqCount, postScale, vectorCoreId, vectorCoreNum, pingPongIdx,
+                                    mte3ToMte2Ping, mte3ToMte2Pong, mte2ToVPing, mte2ToVPong, vToMte3Ping, vToMte3Pong);
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+            }
+#endif
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(mte3ToMte2Ping);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(mte3ToMte2Pong);
     }
 
   private:
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
     template <bool ApplyScale>
+#else
+    template <bool ApplyScale, bool TwoPlanes = false>
+#endif
     CATLASS_DEVICE void ProcessRegion(AscendC::GlobalTensor<DataType>& dst, AscendC::GlobalTensor<float>& src,
                                       uint64_t elementCount, float scale, uint32_t vectorCoreId, uint32_t vectorCoreNum,
                                       uint32_t& pingPongIdx, event_t mte3ToMte2Ping, event_t mte3ToMte2Pong,
                                       event_t mte2ToVPing, event_t mte2ToVPong, event_t vToMte3Ping,
                                       event_t vToMte3Pong)
     {
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         constexpr uint32_t tileElements = 20U * 1024U;
+#else
+        constexpr uint32_t tileElements = (TwoPlanes ? 10U : 20U) * 1024U;
+#endif
         if (vectorCoreNum == 0U)
             return;
         const uint64_t perCore = (elementCount + vectorCoreNum - 1U) / vectorCoreNum;
@@ -110,8 +128,18 @@ class FagPost {
             AscendC::DataCopyPadExtParams<float> inputPad{false, 0, 0, 0};
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(mte3ToMte2Event);
             AscendC::DataCopyPad(srcUb_[slot], src[gmOffset], inputParams, inputPad);
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+            if constexpr (TwoPlanes)
+                AscendC::DataCopyPad(srcUb_[slot][tileElements], src[gmOffset + elementCount], inputParams, inputPad);
+#endif
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+            if constexpr (TwoPlanes) {
+                AscendC::Add(srcUb_[slot], srcUb_[slot], srcUb_[slot][tileElements], current);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+#endif
             if constexpr (ApplyScale) {
                 AscendC::Muls(srcUb_[slot], srcUb_[slot], scale, current);
                 AscendC::PipeBarrier<PIPE_V>();

@@ -17,6 +17,20 @@
 #include "fag_general_dispatch.hpp"
 #include "device_triu_mask.h"
 
+at::Tensor ReplayFagDropoutMask(const std::optional<at::Tensor>& rng_state, int64_t batch, int64_t q_heads,
+                                int64_t max_seqlen_q, int64_t mask_row_bytes, float p_dropout)
+{
+    TORCH_CHECK(rng_state.has_value(), "Attention backward requires rng_state when p_dropout > 0.");
+    const at::Tensor& state = *rng_state;
+    TORCH_CHECK(state.is_cpu() && state.scalar_type() == at::kLong && state.numel() == 2 && state.is_contiguous(),
+                "rng_state must be a contiguous CPU tensor of 2 int64 values (seed, offset).");
+    const auto* seed_offset = state.const_data_ptr<int64_t>();
+    // Preserve the forward bit layout [batch, q_heads, max_seqlen_q, mask_row_bytes].
+    const int64_t mask_bits = batch * q_heads * max_seqlen_q * mask_row_bytes * 8;
+    return at_npu::native::npu_dropout_gen_mask(torch::empty({0}, at::device(at::kPrivateUse1).dtype(at::kFloat)),
+                                                {mask_bits}, p_dropout, seed_offset[0], seed_offset[1], false, false);
+}
+
 std::vector<at::Tensor> launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor& k,
                                            const at::Tensor& v, const at::Tensor& out, const at::Tensor& softmax_lse,
                                            at::Tensor& dq, at::Tensor& dk, at::Tensor& dv,
@@ -78,8 +92,8 @@ std::vector<at::Tensor> launch_fag_general(const at::Tensor& dout, const at::Ten
         TORCH_CHECK(qsizes[0] == ksizes[0], "launch_fag_general: q and k must share the same batch size");
         TORCH_CHECK(static_cast<uint32_t>(vsizes[2]) == nheads_k, "launch_fag_general: v nheads_k must match k");
     }
-    uint32_t qk_headdim_kernel = q_headdim <= 64 ? 64 : (q_headdim <= 128 ? 128 : (q_headdim <= 192 ? 192 :
-                                 (q_headdim <= 256 ? 256 : 512)));
+    uint32_t qk_headdim_kernel =
+        q_headdim <= 64 ? 64 : (q_headdim <= 128 ? 128 : (q_headdim <= 192 ? 192 : (q_headdim <= 256 ? 256 : 512)));
     int64_t batch_size = is_varlen_q ? (cu_seqlens_q_tensor.size(0) - 1) : qsizes[0];
 
     // Empty attention has zero derivatives. FAG tiling divides by the number
@@ -106,8 +120,8 @@ std::vector<at::Tensor> launch_fag_general(const at::Tensor& dout, const at::Ten
     bool has_dropout = (p_dropout > 0.0f);
     fagInfo.keepProb = 1.0f - p_dropout;
     bool is_local = false;
-    fa_window::NormalizeAttentionWindow(is_causal, max_seqlen_q, max_seqlen_k, window_size_left,
-                                       window_size_right, is_causal, is_local);
+    fa_window::NormalizeAttentionWindow(is_causal, max_seqlen_q, max_seqlen_k, window_size_left, window_size_right,
+                                        is_causal, is_local);
     const bool has_attn_mask = is_causal || is_local;
     if (is_causal) {
         fagInfo.maskType = static_cast<int32_t>(FAGTiling::MaskType::MASK_CAUSUAL);
@@ -258,23 +272,10 @@ std::vector<at::Tensor> launch_fag_general(const at::Tensor& dout, const at::Ten
         cuSeqKvlenDevice = static_cast<uint8_t*>(const_cast<void*>(seqlenk_gpu_tensor.data_ptr()));
     }
 
-    // Regenerate the dropout bit-mask from the forward's rng_state (seed,
-    // offset). Same aclnnDropoutGenMask call and the same bit layout as the
-    // forward (batch x heads x max_seqlen_q rows x ceil(max_seqlen_k/8) bytes
-    // per row, bit 1 = keep), so the backward applies the exact same mask
-    // element-wise as the forward.
     at::Tensor drop_mask_npu_tensor;
     if (has_dropout) {
-        TORCH_CHECK(rng_state.has_value(), "launch_fag_general: rng_state must be provided when p_dropout > 0.");
-        const at::Tensor& rng_state_tensor = rng_state.value();
-        TORCH_CHECK(rng_state_tensor.is_cpu() && rng_state_tensor.numel() == 2,
-                    "launch_fag_general: rng_state must be a CPU tensor of 2 int64 (seed, offset).");
-        const uint64_t* rng_state_ptr = reinterpret_cast<const uint64_t*>(rng_state_tensor.data_ptr());
-        int64_t drop_mask_bit_num =
-            static_cast<int64_t>(batch_size) * nheads * max_seqlen_q * ((max_seqlen_k + 7) / 8 * 8);
-        drop_mask_npu_tensor = at_npu::native::npu_dropout_gen_mask(
-            torch::empty({0}, at::device(at::kPrivateUse1).dtype(at::kFloat)), {drop_mask_bit_num}, p_dropout,
-            rng_state_ptr[0], rng_state_ptr[1], false, false);
+        drop_mask_npu_tensor =
+            ReplayFagDropoutMask(rng_state, batch_size, nheads, max_seqlen_q, (max_seqlen_k + 7) / 8, p_dropout);
     }
 
     // FAGGeneral backward kernel launches live in
