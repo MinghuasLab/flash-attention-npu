@@ -77,8 +77,9 @@ public:
     __aicore__ inline
     ~BlockEpilogue() {}
 
+    template <class Resource>
     __aicore__ inline
-    void init(Arch::Resource<ArchTag> &resource, float scaleValue_, float softcapValue_, float rescaleThreshold_ = 4.0f)
+    void init(Resource &resource, float scaleValue_, float softcapValue_, float rescaleThreshold_ = 4.0f)
     {
         // Allocate UB space
         constexpr uint32_t LS_UB_TENSOR_OFFSET = 0;

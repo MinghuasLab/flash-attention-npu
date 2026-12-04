@@ -27,46 +27,70 @@ struct splitNode {
     int64_t oTaskOffset;
 };
 
+constexpr uint32_t MAX_CORE_START_NUM = 64U;
+
+struct CoreStartInfo {
+    uint32_t startBatch;
+    uint32_t preTotalTaskNum;
+    uint32_t curTotalTaskNum;
+    uint32_t qSeqlen;
+    uint32_t qTokenOffset;
+    uint32_t kvSeqlen;
+    uint32_t kvTokenOffset;
+};
+
 struct FAInferTilingData {
+    // --- Hot zone: startup scalars read by every core ---
     uint32_t numHeads;
+    uint32_t kvHeads;
     uint32_t embeddingSize;
     uint32_t embeddingSizeV;
-    uint32_t numBlocks;
-    uint32_t blockSize;
+
+    uint32_t batch;
     uint32_t maxQSeqlen;
     uint32_t maxKvSeqlen;
-    uint32_t kvHeads;
-    uint32_t batch;
-    uint32_t maxNumBlocksPerBatch;
     uint32_t firstBatchTaskNum;
+
     uint32_t totalTaskNum;
+    uint32_t blockSize;
+    uint32_t numBlocks;
+    uint32_t maxNumBlocksPerBatch;
+
     uint32_t maskType;
+    uint32_t coreStartValid = 0U;
+    uint32_t fusedTask; // Non-paged grouped-head scheduling; occupies the former padding3 slot.
+    uint32_t flashDecodeFlag;
+
+    uint32_t kvNewSeqlen;
+    uint32_t kvCacheSeqlen;
+    float scaleValue;
+    float softcapValue;
+
+    float dropoutValue;
+    uint32_t needCoreNum;
+    int64_t alibiSlopesBatchStride;
+    int64_t windowSizeLeft = 0;
+    int64_t windowSizeRight = 0;
+    __gm__ uint8_t* pDevice = nullptr;
+    __gm__ uint8_t* dropMaskDevice = nullptr;
     uint64_t mm1OutSize;
     uint64_t smOnlineOutSize;
     uint64_t mm2OutSize;
+
+    // --- Warm zone (adjacent to hot scalars): per-core O(1) wave-0 start state ---
+    CoreStartInfo coreStarts[MAX_CORE_START_NUM];
+
+    // --- Cold zone: host-only workspace sizes, FlashDecode schedules ---
     uint64_t UpdateSize;
     uint64_t workSpaceSize;
-    float scaleValue;
-    float softcapValue;
-    float dropoutValue;
-    int64_t alibiSlopesBatchStride;
     uint64_t padding1;
     uint64_t padding2;
-    uint32_t fusedTask; // Non-paged grouped-head scheduling; occupies the former padding3 slot.
-    int64_t windowSizeLeft = 0;
-    int64_t windowSizeRight = 0;
     uint64_t splitLseTotalSize;
     uint64_t splitOTotalSize;
     uint32_t totalSplitNodeNum;
-    uint32_t needCoreNum;
-    uint32_t flashDecodeFlag;
     uint32_t numSplits;
-    uint32_t kvNewSeqlen;
-    uint32_t kvCacheSeqlen;
     coreNode coreInfo[25];
     splitNode splitInfo[25];
-    __gm__ uint8_t* pDevice = nullptr;
-    __gm__ uint8_t* dropMaskDevice = nullptr;
 
     uint32_t get_numHeads() const { return numHeads; }
     uint32_t get_embeddingSize() const { return embeddingSize; }

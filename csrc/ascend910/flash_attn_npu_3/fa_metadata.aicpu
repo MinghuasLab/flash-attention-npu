@@ -93,11 +93,22 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV3(void *args)
     uint32_t firstBatchTaskNum = 0;
     uint32_t maxQ = 0;
     uint32_t minQ = 0xFFFFFFFFu;
+    uint32_t nextCore = 0;
+    const uint32_t maxTrackedCores =
+        (metaArgs->blockDim < MAX_CORE_START_NUM) ? metaArgs->blockDim : MAX_CORE_START_NUM;
+    uint32_t qCumSum = 0;
+    uint32_t kvCumSum = 0;
     for (uint32_t batchIdx = 0; batchIdx < metaArgs->batch; ++batchIdx) {
         uint32_t qSeqlen = metaArgs->maxQSeqlen;
         if (seqlensQ != nullptr) {
             qSeqlen = static_cast<uint32_t>(seqlensQ[batchIdx]);
         }
+        const uint32_t kvSeqlen =
+            (cacheSeqlens != nullptr) ? static_cast<uint32_t>(cacheSeqlens[batchIdx]) : 0u;
+        const uint32_t qTokenOffset = qCumSum;
+        const uint32_t kvTokenOffset = kvCumSum;
+        qCumSum += qSeqlen;
+        kvCumSum += kvSeqlen;
         const uint32_t curQNBlockTile = GetQNBlockTile(qSeqlen, groupSize);
         const uint32_t qNBlockNumPerGroup = CeilDiv(groupSize, curQNBlockTile);
         const uint32_t curQNBlockNum = qNBlockNumPerGroup * metaArgs->numHeadsK;
@@ -106,7 +117,19 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV3(void *args)
         if (batchIdx == 0) {
             firstBatchTaskNum = curTaskNum;
         }
+        const uint32_t preTasks = totalTaskNum;
         totalTaskNum += curTaskNum;
+        const uint32_t kvTotalLen = kvSeqlen + metaArgs->kvNewSeqlen;
+        while (nextCore < maxTrackedCores && nextCore < totalTaskNum) {
+            tilingData->coreStarts[nextCore].startBatch = batchIdx;
+            tilingData->coreStarts[nextCore].preTotalTaskNum = preTasks;
+            tilingData->coreStarts[nextCore].curTotalTaskNum = totalTaskNum;
+            tilingData->coreStarts[nextCore].qSeqlen = qSeqlen;
+            tilingData->coreStarts[nextCore].qTokenOffset = qTokenOffset;
+            tilingData->coreStarts[nextCore].kvSeqlen = kvTotalLen;
+            tilingData->coreStarts[nextCore].kvTokenOffset = kvTokenOffset;
+            ++nextCore;
+        }
         if (qSeqlen > maxQ) {
             maxQ = qSeqlen;
         }
@@ -114,6 +137,8 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV3(void *args)
             minQ = qSeqlen;
         }
     }
+    tilingData->coreStartValid = 1U;
+    tilingData->padding1 = 1U;
     tilingData->firstBatchTaskNum = firstBatchTaskNum;
     tilingData->totalTaskNum = totalTaskNum;
 

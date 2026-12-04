@@ -89,7 +89,8 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
         return plan;
     }
 
-    __aicore__ inline void init(Arch::Resource<ArchTag>& resource, float scaleValue_, float softcapValue_)
+    template <class Resource>
+    __aicore__ inline void init(Resource& resource, float scaleValue_, float softcapValue_)
     {
         // Allocate UB space
         constexpr uint32_t LS_UB_TENSOR_OFFSET = 0;
@@ -123,20 +124,19 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
         glUbTensor = resource.ubBuf.template GetBufferByByte<float>(GL_UB_TENSOR_OFFSET);
     }
 
-    __aicore__ inline void InitArithMask(Arch::Resource<ArchTag>& resource)
+    template <class Resource>
+    __aicore__ inline void InitArithMask(Resource& resource)
     {
         keepUbTensor = resource.ubBuf.template GetBufferByByte<uint8_t>(CAUSAL_KEEP_UB_OFFSET);
         selectScalarUbTensor = resource.ubBuf.template GetBufferByByte<float>(SELECT_SCALAR_UB_OFFSET);
-        maskSToVEventId = GetTPipePtr()->FetchEventID(AscendC::HardEvent::S_V);
-        maskVToSEventId = GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_S);
+        maskSToVEventId = EVENT_ID0;
+        maskVToSEventId = EVENT_ID0;
         AscendC::Duplicate(selectScalarUbTensor, -3.0e38f, FLOAT_BLOCK_SIZE);
         AscendC::PipeBarrier<PIPE_V>();
     }
 
     __aicore__ inline void ReleaseArithMaskEvents()
     {
-        GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::S_V>(maskSToVEventId);
-        GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_S>(maskVToSEventId);
     }
 
     __aicore__ inline void ApplyArithMask(uint32_t sUbOffset, uint32_t rowNumCurLoop, uint32_t columnNum,
