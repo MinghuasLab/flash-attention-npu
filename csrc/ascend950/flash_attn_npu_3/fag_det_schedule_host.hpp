@@ -41,6 +41,7 @@ enum Kind : uint32_t {
     KIND_RAGGED_COLUMN = 14,
     KIND_BALANCED_COLUMN = 15,
     KIND_SHORT_PAIR = 16,
+    KIND_MLA_COLUMNS = 17,
 };
 
 inline int64_t HMin(int64_t a, int64_t b)

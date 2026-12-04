@@ -195,6 +195,27 @@ inline int64_t GetBackwardTiling(const FAGInfo& info, FAGTilingData& t, bool dir
                          t.detKind == fag_det_host::KIND_BALANCED_COLUMN),
                     "Unsupported A5 deterministic MLA backward schedule: ", t.detKind);
     }
+    if (status == 0 && info.deterministic && info.layout == Layout::TND && info.qkHeadDim == 192 &&
+        info.vHeadDim == 128 && info.qHeadNum == 16 && info.kvHeadNum == 8 && info.batch <= 4 &&
+        info.maskType == MaskType::CAUSAL && !info.hasUsedLengths && info.softcapValue == 0 && info.qSeqlen == 256 &&
+        info.kvSeqlen == 256 && info.actualSeqQ && info.actualSeqKv &&
+        std::all_of(info.actualSeqQ, info.actualSeqQ + info.batch, [](auto s) { return s == 256; }) &&
+        std::all_of(info.actualSeqKv, info.actualSeqKv + info.batch, [](auto s) { return s == 256; })) {
+        t.detKind = fag_det_host::KIND_MLA_COLUMNS;
+        t.qTile = t.kvTile = 128;
+        t.usedCoreNum = info.aicNum;
+        t.detPrivDkv = 0;
+        // Each dQ plane belongs to one KV column. The two dK/dV planes
+        // belong to the two query groups sharing a KV head.
+        const uint64_t qBytes = info.totalQ * info.qHeadNum * 192 * sizeof(float);
+        const uint64_t kBytes = info.totalKv * info.kvHeadNum * 192 * sizeof(float);
+        const uint64_t vBytes = info.totalKv * info.kvHeadNum * 128 * sizeof(float);
+        t.dqOffset = GM_ALIGNMENT;
+        t.dkOffset = t.dqOffset + 2 * qBytes;
+        t.dvOffset = t.dkOffset + 2 * kBytes;
+        t.deltaOffset = t.dvOffset + 2 * vBytes;
+        t.workspaceSize = t.deltaOffset + info.totalQ * info.qHeadNum * 8;
+    }
     return status;
 }
 
@@ -264,6 +285,9 @@ inline void ConfigureDetStores(FAGTilingData& t, const FAGInfo& info, bool softc
 inline void ConfigureDetColumns(FagD512PartialLaunchArgs& args, const FAGTilingData& t, bool singleVec,
                                 const at::Tensor& q)
 {
+    args.detMlaColumns = t.detKind == fag_det_host::KIND_MLA_COLUMNS;
+    if (args.detMlaColumns)
+        return;
     args.headOwned = HeadOwned(t);
     if (args.headOwned)
         return;
