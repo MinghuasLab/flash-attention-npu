@@ -79,7 +79,8 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float, HAS_DROPOUT_>, Ou
 
     __aicore__ inline ~BlockEpilogue() {}
 
-    __aicore__ inline void init(Arch::Resource<ArchTag>& resource, float dropoutValue_)
+    template <class Resource>
+    __aicore__ inline void init(Resource& resource, float dropoutValue_)
     {
         // Allocate UB space
         constexpr uint32_t LO_UB_TENSOR_OFFSET = 6 * UB_UINT8_BLOCK_SIZE;

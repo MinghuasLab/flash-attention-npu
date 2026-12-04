@@ -27,6 +27,18 @@ struct splitNode {
     int64_t oTaskOffset;
 };
 
+constexpr uint32_t MAX_CORE_START_NUM = 64U;
+
+struct CoreStartInfo {
+    uint32_t startBatch;
+    uint32_t preTotalTaskNum;
+    uint32_t curTotalTaskNum;
+    uint32_t qSeqlen;
+    uint32_t qTokenOffset;
+    uint32_t kvSeqlen;
+    uint32_t kvTokenOffset;
+};
+
 struct FAInferTilingData {
     uint32_t numHeads;
     uint32_t embeddingSize;
@@ -67,6 +79,8 @@ struct FAInferTilingData {
     splitNode splitInfo[25];
     __gm__ uint8_t* pDevice = nullptr;
     __gm__ uint8_t* dropMaskDevice = nullptr;
+    uint32_t coreStartValid = 0U;
+    CoreStartInfo coreStarts[MAX_CORE_START_NUM];
 
     uint32_t get_numHeads() const { return numHeads; }
     uint32_t get_embeddingSize() const { return embeddingSize; }

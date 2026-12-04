@@ -109,10 +109,25 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV2(void *args)
     tilingData->fusedTask = fusedTask ? 1U : 0U;
     uint32_t totalTaskNum = 0;
     uint32_t firstBatchTaskNum = 0;
+    uint32_t nextCore = 0;
+    const uint32_t maxTrackedCores =
+        (metaArgs->blockDim < MAX_CORE_START_NUM) ? metaArgs->blockDim : MAX_CORE_START_NUM;
     for (uint32_t batchIdx = 0; batchIdx < metaArgs->batch; ++batchIdx) {
         uint32_t qSeqlen = metaArgs->maxQSeqlen;
+        uint32_t qTokenOffset = batchIdx * metaArgs->maxQSeqlen;
         if (metaArgs->isVarlen != 0) {
+            qTokenOffset = static_cast<uint32_t>(cuSeqlensQ[batchIdx]);
             qSeqlen = static_cast<uint32_t>(cuSeqlensQ[batchIdx + 1] - cuSeqlensQ[batchIdx]);
+        }
+        uint32_t kvSeqlen = maxKvSeqlen;
+        uint32_t kvTokenOffset = 0;
+        if (seqlensK != nullptr) {
+            if (metaArgs->isVarlenKv != 0) {
+                kvTokenOffset = static_cast<uint32_t>(seqlensK[batchIdx]);
+                kvSeqlen = static_cast<uint32_t>(seqlensK[batchIdx + 1] - seqlensK[batchIdx]);
+            } else {
+                kvSeqlen = static_cast<uint32_t>(seqlensK[batchIdx]);
+            }
         }
         const uint32_t curQNBlockTile = GetQNBlockTile(qSeqlen, groupSize);
         const uint32_t qNBlockNumPerGroup = CeilDiv(groupSize, curQNBlockTile);
@@ -126,8 +141,21 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV2(void *args)
         if (batchIdx == 0) {
             firstBatchTaskNum = curTaskNum;
         }
+        const uint32_t preTasks = totalTaskNum;
         totalTaskNum += curTaskNum;
+        while (nextCore < maxTrackedCores && nextCore < totalTaskNum) {
+            tilingData->coreStarts[nextCore].startBatch = batchIdx;
+            tilingData->coreStarts[nextCore].preTotalTaskNum = preTasks;
+            tilingData->coreStarts[nextCore].curTotalTaskNum = totalTaskNum;
+            tilingData->coreStarts[nextCore].qSeqlen = qSeqlen;
+            tilingData->coreStarts[nextCore].qTokenOffset = qTokenOffset;
+            tilingData->coreStarts[nextCore].kvSeqlen = kvSeqlen;
+            tilingData->coreStarts[nextCore].kvTokenOffset = kvTokenOffset;
+            ++nextCore;
+        }
     }
+    tilingData->coreStartValid = 2U;
+    tilingData->padding1 = 2U;
     tilingData->firstBatchTaskNum = firstBatchTaskNum;
     tilingData->totalTaskNum = totalTaskNum;
 

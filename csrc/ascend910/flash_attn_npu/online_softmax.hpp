@@ -81,8 +81,9 @@ public:
     __aicore__ inline
     ~BlockEpilogue() {}
 
+    template <class Resource>
     __aicore__ inline
-    void init(Arch::Resource<ArchTag> &resource, float scaleValue_, float softcapValue_,
+    void init(Resource &resource, float scaleValue_, float softcapValue_,
         AscendC::GlobalTensor<ElementOutput> gPret_, uint64_t stridePret_, AscendC::GlobalTensor<ElementMask> gDrop_,
         uint64_t strideDrop_, uint32_t maxKvSeqlen_, AscendC::GlobalTensor<float> alibiSlopesGm_)
     {
