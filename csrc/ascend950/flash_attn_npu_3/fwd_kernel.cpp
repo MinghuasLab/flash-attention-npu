@@ -86,42 +86,53 @@ class FAIKernel950 {
 
     __aicore__ inline FAIKernel950() {}
 
-    // Parameters of one kv tile that must survive until the tile's PV, RS
-    struct PvTileDesc {
-        // cube side: V matmul
+    // Per-task parameters that survive until the task's delayed PV / rescale
+    // completes, split by core type so Cube and Vector only store fields they read.
+    struct PvTaskDesc {
+#ifdef __DAV_CUBE__
         uint64_t gmOffsetV;
         uint64_t blockBOffset;
         uint32_t kShapeRow;
         uint32_t vShapeCol;
         uint32_t kvNumTokens;
-        // vector side: rescale O and final lse
+        uint32_t rowNum;
+        uint32_t rowNumRound;
+        uint32_t segmentRows;
+        uint32_t segmentCount;
+        int64_t vHeadStride;
+#endif
+#ifdef __DAV_VEC__
         uint64_t gmOffsetO;
         uint64_t lseOffset;
         uint32_t strideO;
         uint32_t oHeadStride;
         uint32_t lseHeadStride;
-        // shared geometry / bookkeeping
-        uint32_t kvSTileIdx;
-        uint32_t kvSTileSizeAct;
         uint32_t rowNum;
-        uint32_t rowNumRound;
-        uint32_t pipelineTileSeq;
-        uint32_t relIdx;
         uint32_t kvSLoopCount;
         uint32_t qSBlockSize;
         uint32_t qNBlockSize;
-        // Cross-group fused tasks run one serial segment per KV head.
-        uint32_t segmentRows;
-        uint32_t segmentCount;
-        int64_t vHeadStride;
-        uint32_t fullyMaskedRowsPerHead;
         uint32_t statsSlot;
+        uint32_t fullyMaskedRowsPerHead;
         uint32_t partialId;
         int32_t delStartRow;
         int32_t delEndRow;
-        int64_t qSeqlen;
-        int64_t qSTileStart;
+        uint32_t qSeqlen;
+        uint32_t qSTileStart;
         bool writePartial;
+#endif
+    };
+
+    // Lightweight per-tile descriptor (12 bytes per slot); pipelineTileSeq is
+    // identical to pvIssued when consumed in FIFO order.
+    struct PvTileDesc {
+        uint32_t kvSTileSizeAct;
+#ifdef __DAV_CUBE__
+        uint32_t kvSTileIdx;
+#endif
+#ifdef __DAV_VEC__
+        uint32_t relIdx;
+#endif
+        uint32_t taskSlot;
     };
 
     // *Used* lengths from seqused when provided; cu stays the region layout.
@@ -390,7 +401,8 @@ class FAIKernel950 {
         uint32_t tileIssued = 0U;
         uint32_t pvIssued = 0U;
         uint32_t taskSeq = 0U;
-        PvTileDesc pvDescs[PV_DESC_SLOTS];
+        PvTaskDesc pvTasks[PV_DESC_SLOTS];
+        PvTileDesc pvTiles[PV_DESC_SLOTS];
         // L0 A/B stage counters in exact issue order
         uint64_t l0AStagesIssued = 0U;
         uint64_t l0BStagesIssued = 0U;
@@ -709,6 +721,49 @@ class FAIKernel950 {
             auto gmKTensorTlaDN = tla::MakeTensor(gK[gmOffsetK], gmKLayoutTlaDN, Arch::PositionGM{});
 #endif
             const uint32_t taskStatsSlot = taskSeq % fa950_plan::STATS_TASK_STAGES;
+            const uint32_t taskDescSlot = taskSeq % PV_DESC_SLOTS;
+            if (kvSLoopCount != 0U) {
+                PvTaskDesc& pvTask = pvTasks[taskDescSlot];
+#ifdef __DAV_CUBE__
+                pvTask.gmOffsetV = static_cast<uint64_t>(gmOffsetV);
+                pvTask.blockBOffset = static_cast<uint64_t>(blockBOffset);
+                pvTask.kShapeRow = kShapeRow;
+                pvTask.vShapeCol = vShapeCol;
+                pvTask.kvNumTokens = kvNumTokens;
+                pvTask.rowNum = rowNum;
+                pvTask.rowNumRound = rowNumRound;
+                if constexpr (FusedGroups) {
+                    pvTask.segmentRows = segmentRows;
+                    pvTask.segmentCount = segmentCount;
+                    pvTask.vHeadStride = vHeadStride;
+                }
+#endif
+#ifdef __DAV_VEC__
+                pvTask.gmOffsetO = static_cast<uint64_t>(gmOffsetO);
+                pvTask.lseOffset = lseOffset;
+                pvTask.strideO = static_cast<uint32_t>(strideO);
+                pvTask.oHeadStride = static_cast<uint32_t>(oHeadStride);
+                pvTask.lseHeadStride = lseHeadStride;
+                pvTask.rowNum = rowNum;
+                pvTask.kvSLoopCount = kvSLoopCount;
+                pvTask.qSBlockSize = qSBlockSize;
+                pvTask.qNBlockSize = qNBlockSize;
+                pvTask.statsSlot = taskStatsSlot;
+                if constexpr (maskCategory == MaskCategory::MASK_CAUSAL) {
+                    pvTask.fullyMaskedRowsPerHead = fullyMaskedRowsPerHead;
+                } else {
+                    pvTask.fullyMaskedRowsPerHead = 0U;
+                }
+                if constexpr (maskCategory == MaskCategory::MASK_SWA) {
+                    pvTask.delStartRow = delStartRow;
+                    pvTask.delEndRow = delEndRow;
+                    pvTask.qSeqlen = static_cast<uint32_t>(qSeqlen);
+                    pvTask.qSTileStart = static_cast<uint32_t>(qSTileStart);
+                }
+                pvTask.partialId = partialId;
+                pvTask.writePartial = writePartial;
+#endif
+            }
             // Only the last task flushes the delayed PV queue
             const bool lastTaskOnCore = (taskIdx + taskStep >= taskEnd);
             const bool flushPvQueue = lastTaskOnCore || emptySpan;
@@ -728,38 +783,16 @@ class FAIKernel950 {
                     int64_t stride = 64;
                     uint32_t qkReadyFlagId = ubSBufId;
                     Arch::CrossCoreFlag qkReadyFlag(qkReadyFlagId);
-                    // Snapshot everything the delayed PV/rescale of this tile
-                    // needs; the task-local variables may describe another task
-                    // by the time it executes.
-                    PvTileDesc& pvDesc = pvDescs[tileIssued % PV_DESC_SLOTS];
-                    pvDesc.gmOffsetV = static_cast<uint64_t>(gmOffsetV);
-                    pvDesc.gmOffsetO = static_cast<uint64_t>(gmOffsetO);
-                    pvDesc.lseOffset = lseOffset;
-                    pvDesc.blockBOffset = static_cast<uint64_t>(blockBOffset);
-                    pvDesc.kvSTileIdx = kvSTileIdx;
-                    pvDesc.kvSTileSizeAct = kvSTileSizeAct;
-                    pvDesc.rowNum = rowNum;
-                    pvDesc.rowNumRound = rowNumRound;
-                    pvDesc.pipelineTileSeq = pipelineTileSeq;
-                    pvDesc.relIdx = kvSTileRelIdx;
-                    pvDesc.kvSLoopCount = kvSLoopCount;
-                    pvDesc.qSBlockSize = qSBlockSize;
-                    pvDesc.qNBlockSize = qNBlockSize;
-                    pvDesc.segmentRows = segmentRows;
-                    pvDesc.segmentCount = segmentCount;
-                    pvDesc.vHeadStride = vHeadStride;
-                    pvDesc.fullyMaskedRowsPerHead = fullyMaskedRowsPerHead;
-                    pvDesc.statsSlot = taskStatsSlot;
-                    pvDesc.partialId = partialId;
-                    pvDesc.delStartRow = delStartRow;
-                    pvDesc.delEndRow = delEndRow;
-                    pvDesc.qSeqlen = qSeqlen;
-                    pvDesc.qSTileStart = qSTileStart;
-                    pvDesc.strideO = static_cast<uint32_t>(strideO);
-                    pvDesc.oHeadStride = static_cast<uint32_t>(oHeadStride);
-                    pvDesc.lseHeadStride = lseHeadStride;
-                    pvDesc.kvNumTokens = kvNumTokens;
-                    pvDesc.writePartial = writePartial;
+                    // Only per-tile fields are recorded inside the KV loop.
+                    PvTileDesc& pvTile = pvTiles[tileIssued % PV_DESC_SLOTS];
+                    pvTile.kvSTileSizeAct = kvSTileSizeAct;
+#ifdef __DAV_CUBE__
+                    pvTile.kvSTileIdx = kvSTileIdx;
+#endif
+#ifdef __DAV_VEC__
+                    pvTile.relIdx = kvSTileRelIdx;
+#endif
+                    pvTile.taskSlot = taskDescSlot;
 #ifdef __DAV_CUBE__
                     auto ubSCur = resource.ubBuf.template GetBufferByByte<ElementS>(ubPlan.s + ubPlan.sBytes * ubSBufId);
                     auto ubSLayoutTla =
@@ -769,8 +802,6 @@ class FAIKernel950 {
                     auto ubSTensorTlaDN = tla::MakeTensor(ubSCur, ubSLayoutTlaDN, Arch::PositionUB{});
                     uint64_t prefixSumL0AStages = l0AStagesIssued;
                     uint64_t prefixSumL0BStages = l0BStagesIssued;
-                    pvDesc.kShapeRow = kShapeRow;
-                    pvDesc.vShapeCol = vShapeCol;
                     if constexpr (IsDN) {
                         blockMmadQK(gmKTensorTlaDN, ubSTensorTlaDN, gBlockTable[blockBOffset], actualBlockShapeQK,
                                     blockSize_, kvSTileIdx, pipelineTileSeq, 0, kvHeads_, kvNumTokens, kvBaseTile_, 0,
@@ -920,10 +951,10 @@ class FAIKernel950 {
                 }
                 if (pvIssued < tileIssued && (inDrain || pvIssued + PRE_LAUNCH < tileIssued)) {
                     // Tile issued PRE_LAUNCH tiles ago (maybe by the previous task).
-                    const PvTileDesc& pvDesc = pvDescs[pvIssued % PV_DESC_SLOTS];
-                    const uint32_t kvSTileRelIdxNow = pvDesc.relIdx;
-                    const uint32_t pipelineTileSeqNow = pvDesc.pipelineTileSeq;
-                    GemmCoord actualBlockShapePV{pvDesc.rowNum, embedV_, pvDesc.kvSTileSizeAct};
+                    const PvTileDesc& pvTile = pvTiles[pvIssued % PV_DESC_SLOTS];
+                    const PvTaskDesc& pvTask = pvTasks[pvTile.taskSlot];
+                    const uint32_t pipelineTileSeqNow = pvIssued;
+                    GemmCoord actualBlockShapePV{pvTask.rowNum, embedV_, pvTile.kvSTileSizeAct};
                     uint32_t ubOTmpBufId = pipelineTileSeqNow % otmpStages_;
                     uint32_t pvReadyFlagId = ubOTmpBufId + UB_S_OTMP_BUF_STAGES + pL1BufNum_;
 #ifdef __DAV_CUBE__
@@ -932,18 +963,25 @@ class FAIKernel950 {
                     auto ubOTmpCur = resource.ubBuf.template GetBufferByByte<ElementOTmp>(
                         ubPlan.lo + ubPlan.loBytes * ubOTmpBufId);
                     auto ubOTmpLayoutTla =
-                        tla::MakeLayout<ElementOTmp, LayoutOTmp>(pvDesc.rowNumRound, d512 ? 128U : embedVRound);
+                        tla::MakeLayout<ElementOTmp, LayoutOTmp>(pvTask.rowNumRound, d512 ? 128U : embedVRound);
                     auto ubOTmpTensorTla =
                         tla::MakeTensor(ubOTmpCur, ubOTmpLayoutTla, Arch::PositionUB{});
                     uint32_t softmaxReadyFlagId = l1PBufId + UB_S_OTMP_BUF_STAGES;
                     Arch::CrossCoreFlag softmaxReadyFlag(softmaxReadyFlagId);
                     Arch::CrossCoreFlag pvReadyFlag(pvReadyFlagId);
-                    auto gmVLayoutTlaNow = tla::MakeLayout<ElementV, LayoutV>(pvDesc.kShapeRow, pvDesc.vShapeCol);
-                    auto gmVTensorTlaNow = tla::MakeTensor(gV[pvDesc.gmOffsetV], gmVLayoutTlaNow, Arch::PositionGM{});
-                    if (pvDesc.segmentCount == 1U) {
-                        blockMmadPV(gmVTensorTlaNow, ubOTmpTensorTla, gBlockTable[pvDesc.blockBOffset],
-                                    actualBlockShapePV, blockSize_, pvDesc.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_,
-                                    pvDesc.kvNumTokens, kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag,
+                    auto gmVLayoutTlaNow = tla::MakeLayout<ElementV, LayoutV>(pvTask.kShapeRow, pvTask.vShapeCol);
+                    auto gmVTensorTlaNow = tla::MakeTensor(gV[pvTask.gmOffsetV], gmVLayoutTlaNow, Arch::PositionGM{});
+                    if constexpr (!FusedGroups) {
+                        blockMmadPV(gmVTensorTlaNow, ubOTmpTensorTla, gBlockTable[pvTask.blockBOffset],
+                                    actualBlockShapePV, blockSize_, pvTile.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_,
+                                    pvTask.kvNumTokens, kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag,
+                                    l0AStagesIssued, l0BStagesIssued, d512);
+                        l0AStagesIssued += pvL0ATotalStages_;
+                        l0BStagesIssued += pvL0BTotalStages_;
+                    } else if (pvTask.segmentCount == 1U) {
+                        blockMmadPV(gmVTensorTlaNow, ubOTmpTensorTla, gBlockTable[pvTask.blockBOffset],
+                                    actualBlockShapePV, blockSize_, pvTile.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_,
+                                    pvTask.kvNumTokens, kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag,
                                     l0AStagesIssued, l0BStagesIssued, d512);
                         l0AStagesIssued += pvL0ATotalStages_;
                         l0BStagesIssued += pvL0BTotalStages_;
@@ -952,19 +990,20 @@ class FAIKernel950 {
                         // for a piece before waking AIV, then reuse LO for the next
                         // piece; segment-major delivery would overwrite unread rows.
                         for (uint32_t piece = 0U; piece < 4U; ++piece) {
-                            for (uint32_t seg = 0U; seg < pvDesc.segmentCount; ++seg) {
+                            for (uint32_t seg = 0U; seg < pvTask.segmentCount; ++seg) {
                                 auto gmSegmentV =
-                                    tla::MakeTensor(gV[pvDesc.gmOffsetV + seg * pvDesc.vHeadStride + piece * 128U],
+                                    tla::MakeTensor(gV[pvTask.gmOffsetV + seg * pvTask.vHeadStride + piece * 128U],
                                                     gmVLayoutTlaNow, Arch::PositionGM{});
-                                GemmCoord segmentShape{pvDesc.segmentRows, 128U, pvDesc.kvSTileSizeAct};
+                                GemmCoord segmentShape{pvTask.segmentRows, 128U, pvTile.kvSTileSizeAct};
                                 blockMmadPV(
-                                    gmSegmentV, ubOTmpTensorTla, gBlockTable[pvDesc.blockBOffset], segmentShape,
-                                    blockSize_, pvDesc.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_, pvDesc.kvNumTokens,
+                                    gmSegmentV, ubOTmpTensorTla, gBlockTable[pvTask.blockBOffset], segmentShape,
+                                    blockSize_, pvTile.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_, pvTask.kvNumTokens,
                                     kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag, l0AStagesIssued,
                                     l0BStagesIssued, true,
-                                    seg * RoundUp(pvDesc.segmentRows, 16U) * RoundUp(pvDesc.kvSTileSizeAct, 16U),
-                                    seg * pvDesc.segmentRows, pvDesc.rowNum, seg == 0U, seg + 1U == pvDesc.segmentCount,
-                                    seg, pvDesc.segmentCount, piece == 0U, piece == 3U);
+                                    seg * RoundUp(pvTask.segmentRows, 16U) * RoundUp(pvTile.kvSTileSizeAct, 16U),
+                                    seg * pvTask.segmentRows, pvTask.rowNum, seg == 0U,
+                                    seg + 1U == pvTask.segmentCount, seg, pvTask.segmentCount, piece == 0U,
+                                    piece == 3U);
                                 l0AStagesIssued += pvL0ATotalStages_;
                                 l0BStagesIssued += pvL0BTotalStages_;
                             }
@@ -972,49 +1011,50 @@ class FAIKernel950 {
                     } else {
                         // One PV per KV head: each segment starts a new 16-row
                         // slice of the P tile and lands on its own O rows.
-                        for (uint32_t seg = 0U; seg < pvDesc.segmentCount; ++seg) {
-                            auto gmSegmentV = tla::MakeTensor(gV[pvDesc.gmOffsetV + seg * pvDesc.vHeadStride],
+                        for (uint32_t seg = 0U; seg < pvTask.segmentCount; ++seg) {
+                            auto gmSegmentV = tla::MakeTensor(gV[pvTask.gmOffsetV + seg * pvTask.vHeadStride],
                                                               gmVLayoutTlaNow, Arch::PositionGM{});
-                            GemmCoord segmentShape{pvDesc.segmentRows, embedV_, pvDesc.kvSTileSizeAct};
-                            blockMmadPV(gmSegmentV, ubOTmpTensorTla, gBlockTable[pvDesc.blockBOffset], segmentShape,
-                                        blockSize_, pvDesc.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_,
-                                        pvDesc.kvNumTokens, kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag,
+                            GemmCoord segmentShape{pvTask.segmentRows, embedV_, pvTile.kvSTileSizeAct};
+                            blockMmadPV(gmSegmentV, ubOTmpTensorTla, gBlockTable[pvTask.blockBOffset], segmentShape,
+                                        blockSize_, pvTile.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_,
+                                        pvTask.kvNumTokens, kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag,
                                         l0AStagesIssued, l0BStagesIssued, false,
-                                        seg * RoundUp(pvDesc.segmentRows, 16U) * RoundUp(pvDesc.kvSTileSizeAct, 16U),
-                                        seg * pvDesc.segmentRows, pvDesc.rowNum, seg == 0U,
-                                        seg + 1U == pvDesc.segmentCount, seg, pvDesc.segmentCount);
+                                        seg * RoundUp(pvTask.segmentRows, 16U) * RoundUp(pvTile.kvSTileSizeAct, 16U),
+                                        seg * pvTask.segmentRows, pvTask.rowNum, seg == 0U,
+                                        seg + 1U == pvTask.segmentCount, seg, pvTask.segmentCount);
                             l0AStagesIssued += pvL0ATotalStages_;
                             l0BStagesIssued += pvL0BTotalStages_;
                         }
                     }
 #endif
 #ifdef __DAV_VEC__
+                    const uint32_t kvSTileRelIdxNow = pvTile.relIdx;
                     Arch::CrossCoreFlag pvReadyFlag(pvReadyFlagId);
                     uint32_t curTileMod = pipelineTileSeqNow % (PRE_LAUNCH + 1);
                     // Read the statistics slot of the task that owns this tile.
-                    epilogueRescaleO.SetStatsSlot(pvDesc.statsSlot);
-                    uint32_t fmRowsPerHead = pvDesc.fullyMaskedRowsPerHead;
+                    epilogueRescaleO.SetStatsSlot(pvTask.statsSlot);
+                    uint32_t fmRowsPerHead = pvTask.fullyMaskedRowsPerHead;
                     int32_t swaDelStartRow = 0;
                     int32_t swaDelEndRow = 0;
                     uint32_t swaQSeqlen = 0;
                     uint32_t swaQSTileStart = 0;
                     if constexpr (maskCategory == MaskCategory::MASK_SWA) {
                         fmRowsPerHead = 0U;
-                        swaDelStartRow = pvDesc.delStartRow;
-                        swaDelEndRow = pvDesc.delEndRow;
-                        swaQSeqlen = static_cast<uint32_t>(pvDesc.qSeqlen);
-                        swaQSTileStart = static_cast<uint32_t>(pvDesc.qSTileStart);
+                        swaDelStartRow = pvTask.delStartRow;
+                        swaDelEndRow = pvTask.delEndRow;
+                        swaQSeqlen = pvTask.qSeqlen;
+                        swaQSTileStart = pvTask.qSTileStart;
                     }
-                    auto gmOLayoutTlaNow = tla::MakeLayout<ElementO, LayoutO>(qBaseTile_, pvDesc.strideO);
-                    auto gmOTensorTlaNow = tla::MakeTensor(gO[pvDesc.gmOffsetO], gmOLayoutTlaNow, Arch::PositionGM{});
+                    auto gmOLayoutTlaNow = tla::MakeLayout<ElementO, LayoutO>(qBaseTile_, pvTask.strideO);
+                    auto gmOTensorTlaNow = tla::MakeTensor(gO[pvTask.gmOffsetO], gmOLayoutTlaNow, Arch::PositionGM{});
                     // Keep the D512 four-piece LO128 path and the producing task's
                     // output geometry, LSE offset and flash-decode partial state.
                     epilogueRescaleO.template operator()<LseMode>(
-                        gmOTensorTlaNow, gLse[pvDesc.lseOffset], actualBlockShapePV, curTileMod, pipelineTileSeqNow,
-                        (kvSTileRelIdxNow == 0), (kvSTileRelIdxNow == pvDesc.kvSLoopCount - 1), pvReadyFlag, IsDN,
-                        fmRowsPerHead, pvDesc.qSBlockSize, pvDesc.qNBlockSize, pvDesc.lseHeadStride, pvDesc.strideO,
-                        pvDesc.oHeadStride, swaDelStartRow, swaDelEndRow, swaQSeqlen, swaQSTileStart, gPartialO,
-                        gPartialLse, pvDesc.writePartial && !IsDN, pvDesc.partialId, fdRowCapacity_, fdLseSubStride_,
+                        gmOTensorTlaNow, gLse[pvTask.lseOffset], actualBlockShapePV, curTileMod, pipelineTileSeqNow,
+                        (kvSTileRelIdxNow == 0), (kvSTileRelIdxNow == pvTask.kvSLoopCount - 1), pvReadyFlag, IsDN,
+                        fmRowsPerHead, pvTask.qSBlockSize, pvTask.qNBlockSize, pvTask.lseHeadStride, pvTask.strideO,
+                        pvTask.oHeadStride, swaDelStartRow, swaDelEndRow, swaQSeqlen, swaQSTileStart, gPartialO,
+                        gPartialLse, pvTask.writePartial && !IsDN, pvTask.partialId, fdRowCapacity_, fdLseSubStride_,
                         1.0f, d512);
 #endif
                     ++pvIssued;
