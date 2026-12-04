@@ -351,10 +351,12 @@ class BlockEpilogue<EpilogueAtlasA2MlaSameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTE
         mulWorkSpaceGm.SetGlobalBuffer(
             (__gm__ T1*)(workspace + workspaceOffsets + cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
         if constexpr (DS_HILO) {
-            // dS lo 分量缓冲区：紧随 matmul 工作区之后，每个 cube core 两个 ping-pong 缓冲（与 AIC 侧一致）。
-            int64_t dsLoOffset = workspaceOffsets + cubeCoreNum * matmulWorkspaceSize * 2 * GM_DOUBLE_BUFFER +
-                                 cCubeBlockIdx * DsLoStride() * GM_DOUBLE_BUFFER * sizeof(T1);
-            dsLoWorkSpaceGm.SetGlobalBuffer((__gm__ T1*)(workspace + dsLoOffset));
+            // 与 FillWorkSpaceTilingData 相同：仅 s1/s2 各一个 tile 时才有 lo 区。大 shape 不绑指针。
+            if (s1Outer == 1 && s2Outer == 1) {
+                int64_t dsLoOffset = workspaceOffsets + cubeCoreNum * matmulWorkspaceSize * 2 * GM_DOUBLE_BUFFER +
+                                     cCubeBlockIdx * DsLoStride() * GM_DOUBLE_BUFFER * sizeof(T1);
+                dsLoWorkSpaceGm.SetGlobalBuffer((__gm__ T1*)(workspace + dsLoOffset));
+            }
         }
 
         pipe_in->InitBuffer(buf, TOTAL_SIZE);
