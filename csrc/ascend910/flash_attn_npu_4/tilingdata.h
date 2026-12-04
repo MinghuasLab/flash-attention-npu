@@ -27,6 +27,18 @@ struct splitNode {
     int64_t oTaskOffset;
 };
 
+constexpr uint32_t MAX_CORE_START_NUM = 64U;
+
+struct CoreStartInfo {
+    uint32_t startBatch;
+    uint32_t preTotalTaskNum;
+    uint32_t curTotalTaskNum;
+    uint32_t qSeqlen;
+    uint32_t qTokenOffset;
+    uint32_t kvSeqlen;
+    uint32_t kvTokenOffset;
+};
+
 // Read-only scheduling data shared by all calls using the same metadata.
 struct FAInferStaticTilingData {
     uint32_t numHeads;
@@ -57,6 +69,8 @@ struct FAInferStaticTilingData {
     uint32_t numSplits;
     coreNode coreInfo[25];
     splitNode splitInfo[25];
+    uint32_t coreStartValid = 0U;
+    CoreStartInfo coreStarts[MAX_CORE_START_NUM];
 
     uint32_t get_numHeads() const
     {

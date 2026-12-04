@@ -43,8 +43,9 @@ public:
     __aicore__ inline
     ~CombineScale() {}
 
+    template <class Resource>
     __aicore__ inline
-    void init(Arch::Resource<ArchTag> &resource) {
+    void init(Resource &resource) {
         constexpr uint32_t LL_UB_OFFSET = 0;
         constexpr uint32_t LM_UB_OFFSET = 1 * STAGE2_UB_UINT8_BLOCK_SIZE;
         constexpr uint32_t BROADCAST_OFFSET = 2 * STAGE2_UB_UINT8_BLOCK_SIZE;

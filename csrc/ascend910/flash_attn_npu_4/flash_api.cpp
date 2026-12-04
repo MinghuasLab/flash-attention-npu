@@ -513,6 +513,11 @@ std::vector<at::Tensor> mha_fwd(
         tiling_cpu_ptr->set_maxKvSeqlen(static_cast<uint32_t>(max_kv_seqlen));
 
         uint32_t totalTaskNum = 0;
+        uint32_t nextCore = 0;
+        const uint32_t maxTrackedCores =
+            (static_cast<uint32_t>(blockDim) < MAX_CORE_START_NUM) ? static_cast<uint32_t>(blockDim) : MAX_CORE_START_NUM;
+        uint32_t qCumSum = 0;
+        uint32_t kvCumSum = 0;
         uint32_t groupSize = num_heads / num_heads_k;
         for (int32_t batchIdx = 0; batchIdx < batch_size; batchIdx++) {
             uint64_t qSeqlen = seqlen_q;
@@ -520,6 +525,10 @@ std::vector<at::Tensor> mha_fwd(
                 qSeqlen = *(seqlens_q_cpu + batchIdx);
             }
             uint64_t kvSeqlen = *(seqlens_k_cpu + batchIdx);
+            const uint32_t qTokenOffset = qCumSum;
+            const uint32_t kvTokenOffset = kvCumSum;
+            qCumSum += static_cast<uint32_t>(qSeqlen);
+            kvCumSum += static_cast<uint32_t>(kvSeqlen);
             uint64_t curQNBlockTile = fa_split::GetQNBlockTile(qSeqlen, groupSize);
             uint64_t qNBlockNumPerGroup = (groupSize + curQNBlockTile - 1) / curQNBlockTile;
             uint64_t curQNBlockNum = qNBlockNumPerGroup * num_heads_k;
@@ -529,8 +538,21 @@ std::vector<at::Tensor> mha_fwd(
             if (batchIdx == 0) {
                 tiling_cpu_ptr->set_firstBatchTaskNum(curTaskNum);
             }
+            const uint32_t preTasks = totalTaskNum;
             totalTaskNum += curTaskNum;
+            while (nextCore < maxTrackedCores && nextCore < totalTaskNum) {
+                tiling_cpu_ptr->coreStarts[nextCore].startBatch = static_cast<uint32_t>(batchIdx);
+                tiling_cpu_ptr->coreStarts[nextCore].preTotalTaskNum = preTasks;
+                tiling_cpu_ptr->coreStarts[nextCore].curTotalTaskNum = totalTaskNum;
+                tiling_cpu_ptr->coreStarts[nextCore].qSeqlen = static_cast<uint32_t>(qSeqlen);
+                tiling_cpu_ptr->coreStarts[nextCore].qTokenOffset = qTokenOffset;
+                tiling_cpu_ptr->coreStarts[nextCore].kvSeqlen = static_cast<uint32_t>(kvSeqlen);
+                tiling_cpu_ptr->coreStarts[nextCore].kvTokenOffset = kvTokenOffset;
+                ++nextCore;
+            }
         }
+        tiling_cpu_ptr->coreStartValid = 1U;
+        tiling_cpu_ptr->padding1 = 1U;
         tiling_cpu_ptr->set_totalTaskNum(totalTaskNum);
 
         int64_t maxQSeqlenCalc = 0;
