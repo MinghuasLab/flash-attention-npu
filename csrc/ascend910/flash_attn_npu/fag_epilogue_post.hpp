@@ -307,6 +307,266 @@ class BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, TilingData, std::bo
     }
 };
 
+// FAGv2 uses its own workspace layout and fixed-order gradient reduction.
+template <class ElementVecDtype>
+class BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, FAGv2TilingData, std::false_type> {
+  public:
+    using TilingData = FAGv2TilingData;
+    using DispatchPolicy = EpilogueAtlasA2FAGPost;
+    using ArchTag = typename DispatchPolicy::ArchTag;
+
+    constexpr static uint32_t POST_BUFFER_NUM = 1;
+
+    AscendC::TPipe* pipe;
+    TBuf<QuePosition::VECIN> inBuffer;
+    TBuf<QuePosition::VECOUT> outBuffer;
+
+    // input
+    AscendC::GlobalTensor<float> dqWorkSpaceGm, dkWorkSpaceGm, dvWorkSpaceGm;
+    // output
+    AscendC::GlobalTensor<ElementVecDtype> dqGm, dkGm, dvGm;
+
+    int64_t cBlockIdx;
+    int64_t ubBaseSize;
+    int64_t qPostBlockFactor;
+    uint64_t qPostBlockTotal;
+    int64_t qPostBaseNum;
+    int64_t qPostTailNum;
+    int64_t kvPostBlockFactor;
+    uint64_t kvPostBlockTotal;
+    uint32_t kvPartitions;
+    bool directDkv;
+    bool balanceFull;
+    int64_t kvPostBaseNum;
+    int64_t kvPostTailNum;
+    float scaleValue;
+
+    CATLASS_DEVICE
+    BlockEpilogue(Arch::Resource<ArchTag>& resource, AscendC::TPipe* pipe_in, __gm__ uint8_t* dq, __gm__ uint8_t* dk,
+                  __gm__ uint8_t* dv, __gm__ uint8_t* workspace, __gm__ uint8_t* tiling_in)
+    {
+        cBlockIdx = GetBlockIdx();
+        pipe = pipe_in;
+
+        __gm__ TilingData* tilingData = reinterpret_cast<__gm__ TilingData*>(tiling_in);
+        int64_t dqWorkSpaceOffset = tilingData->dqWorkSpaceOffset;
+        int64_t dkWorkSpaceOffset = tilingData->dkWorkSpaceOffset;
+        int64_t dvWorkSpaceOffset = tilingData->dvWorkSpaceOffset;
+        int64_t qSize = tilingData->qSize;
+        int64_t kvSize = tilingData->kvSize;
+        uint32_t coreNum = tilingData->coreNum;
+        scaleValue = tilingData->directDq ? 1.0f : tilingData->scaleValue;
+        kvPartitions = tilingData->kvPartitions;
+        directDkv = tilingData->directDkv;
+        balanceFull = tilingData->balanceFull;
+
+        dqGm.SetGlobalBuffer((__gm__ ElementVecDtype*)dq);
+        dkGm.SetGlobalBuffer((__gm__ ElementVecDtype*)dk);
+        dvGm.SetGlobalBuffer((__gm__ ElementVecDtype*)dv);
+
+        dqWorkSpaceGm.SetGlobalBuffer((__gm__ float*)workspace + tilingData->dqWorkSpaceOffset / sizeof(float));
+        dkWorkSpaceGm.SetGlobalBuffer((__gm__ float*)workspace + tilingData->dkWorkSpaceOffset / sizeof(float));
+        dvWorkSpaceGm.SetGlobalBuffer((__gm__ float*)workspace + tilingData->dvWorkSpaceOffset / sizeof(float));
+
+        // compute tiling
+        constexpr static uint32_t WORKSPACE_NUM_ALIGN = 256;
+        const uint32_t stagedPlanes = kvPartitions == 4 ? 4 : 2;
+        const uint32_t curPostCoexNode = stagedPlanes + 1;
+        uint32_t ubSize = ArchTag::UB_SIZE;
+        ubBaseSize = ubSize / curPostCoexNode / POST_BUFFER_NUM;
+        ubBaseSize = ubBaseSize / WORKSPACE_NUM_ALIGN * WORKSPACE_NUM_ALIGN;
+
+        // dq
+        qPostBaseNum = ubBaseSize / sizeof(float);
+        qPostBlockTotal = tilingData->directDq ? 0 : qSize;
+
+        int64_t qPostTailNumTmp = qPostBlockTotal % qPostBaseNum;
+        int64_t qPostBlockOuterTotal = (qPostBlockTotal + qPostBaseNum - 1) / qPostBaseNum;
+
+        qPostTailNum = qPostTailNumTmp == 0 ? qPostBaseNum : qPostTailNumTmp;
+        qPostBlockFactor = (qPostBlockOuterTotal + coreNum - 1) / coreNum;
+
+        // dkv
+        kvPostBaseNum = qPostBaseNum;
+        kvPostBlockTotal = kvSize;
+
+        int64_t kvPostTailNumTmp = kvPostBlockTotal % kvPostBaseNum;
+        int64_t kvPostBlockOuterTotal = (kvPostBlockTotal + kvPostBaseNum - 1) / kvPostBaseNum;
+
+        kvPostTailNum = kvPostTailNumTmp == 0 ? kvPostBaseNum : kvPostTailNumTmp;
+        kvPostBlockFactor = (kvPostBlockOuterTotal + coreNum - 1) / coreNum;
+
+        pipe->InitBuffer(inBuffer, ubBaseSize * stagedPlanes);
+        pipe->InitBuffer(outBuffer, ubBaseSize);
+    }
+
+    CATLASS_DEVICE
+    ~BlockEpilogue() {}
+
+    CATLASS_DEVICE
+    void operator()()
+    {
+        if (!balanceFull && kvPartitions == 1 && !directDkv && qPostBlockTotal >= 16 * 1024 * 1024 &&
+            kvPostBlockTotal >= 16 * 1024 * 1024) {
+            WritePipelined(dqWorkSpaceGm, dqGm, qPostBlockTotal, qPostBlockFactor, true);
+            WritePipelined(dkWorkSpaceGm, dkGm, kvPostBlockTotal, kvPostBlockFactor, true);
+            WritePipelined(dvWorkSpaceGm, dvGm, kvPostBlockTotal, kvPostBlockFactor, false);
+            return;
+        }
+        uint64_t qBegin = cBlockIdx * qPostBlockFactor * qPostBaseNum;
+        uint64_t qEnd = (cBlockIdx + 1) * qPostBlockFactor * qPostBaseNum;
+
+        if (((cBlockIdx + 1) * qPostBlockFactor * qPostBaseNum) > qPostBlockTotal) {
+            qEnd = qPostBlockTotal;
+        }
+        event_t Mte2WaitMte3 = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE3_MTE2));
+        for (uint64_t i = qBegin; i < qEnd; i = i + qPostBaseNum) {
+
+            AscendC::LocalTensor<float> vecIn = inBuffer.Get<float>();
+            AscendC::LocalTensor<ElementVecDtype> vecOut = outBuffer.Get<ElementVecDtype>();
+            uint64_t dataSize = i + qPostBaseNum < qPostBlockTotal ? qPostBaseNum : qPostTailNum;
+            LoadAndReduce(vecIn, dqWorkSpaceGm, i, dataSize, qPostBlockTotal, balanceFull ? 2 : 1);
+            Muls(vecIn, vecIn, scaleValue, dataSize);
+            AscendC::PipeBarrier<PIPE_V>();
+            Cast(vecOut, vecIn, AscendC::RoundMode::CAST_RINT, dataSize);
+            event_t Mte3WaitV = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE3));
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(Mte3WaitV);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(Mte3WaitV);
+
+            DataCopy(dqGm[i], vecOut, (dataSize + 15) / 16 * 16); // dataSize(fp16) align 32B
+
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(Mte2WaitMte3);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(Mte2WaitMte3);
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+        if (directDkv) {
+            return;
+        }
+        uint64_t kvBegin = cBlockIdx * kvPostBlockFactor * kvPostBaseNum;
+        uint64_t kvEnd = (cBlockIdx + 1) * kvPostBlockFactor * kvPostBaseNum;
+        if (((cBlockIdx + 1) * kvPostBlockFactor * kvPostBaseNum) > kvPostBlockTotal) {
+            kvEnd = kvPostBlockTotal;
+        }
+
+        for (uint64_t i = kvBegin; i < kvEnd; i = i + kvPostBaseNum) {
+            AscendC::LocalTensor<float> vecIn = inBuffer.Get<float>();
+            AscendC::LocalTensor<ElementVecDtype> vecOut = outBuffer.Get<ElementVecDtype>();
+            uint64_t dataSize = i + kvPostBaseNum < kvPostBlockTotal ? kvPostBaseNum : kvPostTailNum;
+            LoadAndReduce(vecIn, dkWorkSpaceGm, i, dataSize, kvPostBlockTotal, kvPartitions);
+            Muls(vecIn, vecIn, scaleValue, dataSize);
+            AscendC::PipeBarrier<PIPE_V>();
+            Cast(vecOut, vecIn, AscendC::RoundMode::CAST_RINT, dataSize);
+
+            event_t Mte3WaitV = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE3));
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(Mte3WaitV);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(Mte3WaitV);
+
+            DataCopy(dkGm[i], vecOut, (dataSize + 15) / 16 * 16); // dataSize(fp16) align 32B
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(Mte2WaitMte3);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(Mte2WaitMte3);
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+
+        for (uint64_t i = kvBegin; i < kvEnd; i = i + kvPostBaseNum) {
+            AscendC::LocalTensor<float> vecIn = inBuffer.Get<float>();
+            AscendC::LocalTensor<ElementVecDtype> vecOut = outBuffer.Get<ElementVecDtype>();
+            uint64_t dataSize = i + kvPostBaseNum < kvPostBlockTotal ? kvPostBaseNum : kvPostTailNum;
+            LoadAndReduce(vecIn, dvWorkSpaceGm, i, dataSize, kvPostBlockTotal, kvPartitions);
+            Cast(vecOut, vecIn, AscendC::RoundMode::CAST_RINT, dataSize);
+            event_t Mte3WaitV = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE3));
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(Mte3WaitV);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(Mte3WaitV);
+
+            DataCopy(dvGm[i], vecOut, (dataSize + 15) / 16 * 16); // dataSize(fp16) align 32B
+            if (i + kvPostBaseNum < kvEnd) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(Mte2WaitMte3);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(Mte2WaitMte3);
+            }
+        }
+    }
+
+  private:
+    CATLASS_DEVICE
+    void WritePipelined(GlobalTensor<float> source, GlobalTensor<ElementVecDtype> destination, uint64_t total,
+                        uint64_t blocksPerCore, bool applyScale)
+    {
+        const uint64_t base = qPostBaseNum;
+        const uint64_t begin = cBlockIdx * blocksPerCore * base;
+        const uint64_t limit = begin + blocksPerCore * base;
+        const uint64_t end = limit < total ? limit : total;
+        if (begin >= end) {
+            return;
+        }
+        const event_t reuse[2] = {static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_MTE2>()),
+                                  static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_MTE2>())};
+        const auto loaded = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE2_V));
+        const auto converted = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE3));
+        uint32_t slot = 0;
+        for (uint64_t offset = begin; offset < end; offset += base) {
+            const uint64_t size = offset + base <= end ? base : end - offset;
+            LocalTensor<float> input = inBuffer.Get<float>()[slot * base];
+            LocalTensor<ElementVecDtype> output = outBuffer.Get<ElementVecDtype>()[slot * base];
+            if (offset >= begin + 2 * base) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(reuse[slot]);
+            }
+            DataCopy(input, source[offset], (size + 7) / 8 * 8);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(loaded);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(loaded);
+            if (applyScale) {
+                Muls(input, input, scaleValue, size);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            Cast(output, input, AscendC::RoundMode::CAST_RINT, size);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(converted);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(converted);
+            DataCopy(destination[offset], output, (size + 15) / 16 * 16);
+            if (offset + 2 * base < end) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(reuse[slot]);
+            }
+            slot ^= 1;
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+        GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(reuse[0]);
+        GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(reuse[1]);
+    }
+
+    CATLASS_DEVICE
+    void LoadAndReduce(LocalTensor<float> sum, GlobalTensor<float> partials, uint64_t offset, uint32_t size,
+                       uint64_t planeSize, uint32_t planes)
+    {
+        const uint32_t aligned = (size + 7) / 8 * 8;
+        const uint32_t stride = ubBaseSize / sizeof(float);
+        if (planes <= 2 || planes == 4) {
+            for (uint32_t partition = 0; partition < planes; ++partition) {
+                DataCopy(sum[partition * stride], partials[offset + partition * planeSize], aligned);
+            }
+            auto ready = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE2_V));
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ready);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ready);
+            for (uint32_t partition = 1; partition < planes; ++partition) {
+                Add(sum, sum, sum[partition * stride], size);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            return;
+        }
+        DataCopy(sum, partials[offset], aligned);
+        auto loaded = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE2_V));
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(loaded);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(loaded);
+        LocalTensor<float> next = sum[ubBaseSize / sizeof(float)];
+        for (uint32_t partition = 1; partition < planes; ++partition) {
+            DataCopy(next, partials[offset + partition * planeSize], (size + 7) / 8 * 8);
+            auto ready = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE2_V));
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ready);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ready);
+            Add(sum, sum, next, size);
+            auto consumed = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE2));
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(consumed);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(consumed);
+        }
+    }
+};
+
 } // namespace Catlass::Epilogue::Block
 
 #endif // CATLASS_EPILOGUE_BLOCK_BLOCK_EPILOGUE_FAG_POST_HPP

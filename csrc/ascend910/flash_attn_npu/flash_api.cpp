@@ -24,6 +24,7 @@
 #include "fag_tiling.cpp"
 #include "fag_general_host.hpp"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
+#include "torch_npu/csrc/core/npu/NPUFormat.h"
 #include "torch_npu/csrc/aten/NPUGeneratorImpl.h"
 #include "third_party/op-plugin/op_plugin/include/ops.h"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
@@ -34,6 +35,11 @@
 #include "fa_split.h"
 #include "fwd_dispatch.hpp"
 #include "varlen_bwd_dispatch.hpp"
+#include <ATen/PythonTorchFunctionTLS.h>
+#include <c10/core/impl/TorchDispatchModeTLS.h>
+#include <torch/csrc/autograd/custom_function.h>
+#include <torch/csrc/jit/frontend/tracer.h>
+#include "fag_varlen_tiny_det.hpp"
 #include <cmath>
 #include <unordered_map>
 #include <deque>
@@ -1246,34 +1252,45 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
                const float p_dropout,  // probability to drop
                const float softmax_scale, const bool zero_tensors, const bool is_causal, int window_size_left,
                int window_size_right, const float softcap, const bool deterministic, std::optional<at::Generator> gen_,
-               std::optional<at::Tensor>& rng_state)
+               std::optional<at::Tensor>& rng_state, bool return_softmax_d)
 {
     const c10::OptionalDeviceGuard device_guard(device_of(q));
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(false);
+    const auto bwdStream = c10_npu::getCurrentNPUStream();
+    const auto aclStream = bwdStream.stream(false);
     uint32_t blockDim = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
 
     // input/output tensor
-    at::Tensor seqlens_q, seqlens_k;
+    const auto& seqlens_q = cu_seqlens_q;
+    const auto& seqlens_k = cu_seqlens_k;
     at::Tensor dq, dk, dv;
     bool is_bf16 = q.dtype() == torch::kBFloat16;
 
-    seqlens_q = cu_seqlens_q;
-    seqlens_k = cu_seqlens_k;
+    // Allocate directly in packed ND for ordinary eager gradients.
+    const bool nativeAllocation =
+        !return_softmax_d && deterministic && !at::GradMode::is_enabled() && !c10::impl::dispatch_mode_enabled();
+    const auto newGradient = [nativeAllocation](const at::Tensor& input) {
+        if (nativeAllocation && input.device().type() == at::kPrivateUse1 && input.is_contiguous() &&
+            !input.unsafeGetTensorImpl()->is_python_dispatch() &&
+            at_npu::native::get_npu_format(input) == ACL_FORMAT_ND) {
+            return at::empty(input.sizes(), input.options());
+        }
+        return torch::empty_like(input);
+    };
 
     if (dq_.has_value()) {
         dq = dq_.value();
     } else {
-        dq = torch::empty_like(q);
+        dq = newGradient(q);
     }
     if (dk_.has_value()) {
         dk = dk_.value();
     } else {
-        dk = torch::empty_like(k);
+        dk = newGradient(k);
     }
     if (dv_.has_value()) {
         dv = dv_.value();
     } else {
-        dv = torch::empty_like(v);
+        dv = newGradient(v);
     }
 
     // parse shape args
@@ -1321,31 +1338,98 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     const bool requires_general_dropout =
         has_dropout && (has_softcap || has_alibi || max_seqlen_q <= 0 || max_seqlen_k <= 0);
 
-    // varlen optimized kernel only supports headdim equal to 128
     // Valid packed prefixes start at zero, end at tensor total, and each
     // segment is <= max_seqlen. If total == batch*max, every segment must
     // equal max. This proves equality without reading or caching device data.
     const int64_t bwdBatch = seqlens_q.numel() - 1;
-    const bool uniformEqualPrefixes = bwdBatch > 0 && seqlens_k.numel() == seqlens_q.numel() &&
-                                      max_seqlen_q == max_seqlen_k && max_seqlen_q > 0 &&
-                                      qsizes[0] == bwdBatch * max_seqlen_q && ksizes[0] == bwdBatch * max_seqlen_k;
-    // The ported Opt kernel supports independent Q/K prefixes for full attention.
-    // Only causal attention needs the equality check; retain Host proofs/identity fast paths.
+    const bool uniformQ = bwdBatch > 0 && max_seqlen_q > 0 && qsizes[0] == bwdBatch * max_seqlen_q;
+    const bool uniformK = bwdBatch > 0 && max_seqlen_k > 0 && ksizes[0] == bwdBatch * max_seqlen_k &&
+                          seqlens_k.numel() == seqlens_q.numel();
+    const bool uniformEqualPrefixes = uniformQ && uniformK && max_seqlen_q == max_seqlen_k;
+    // The causal kernel requires matching Q and K prefixes. Check tensor identity
+    // and uniform lengths before comparing prefix values.
     const bool unequalCausalPrefixes =
         local_is_causal && (qsizes[0] != ksizes[0] ||
                             (!uniformEqualPrefixes && !seqlens_q.is_same(seqlens_k) && !seqlens_q.equal(seqlens_k)));
-    // The optimized TND kernel does not enforce deterministic gradient accumulation.
-    if (deterministic || is_local || requires_general_dropout || headdim != 128 || unequalCausalPrefixes) {
+    const bool supportedOptDim = headdim == 128 || (deterministic && headdim % 64 == 0);
+    // The native deterministic TND kernel handles attention without dropout.
+    const bool deterministicDropout = deterministic && has_dropout;
+    if (is_local || deterministicDropout || requires_general_dropout || !supportedOptDim || unequalCausalPrefixes) {
         return launch_fag_general(dout, q, k, v, out, softmax_lse, dq, dk, dv, seqlens_q, seqlens_k, max_seqlen_q,
                                   max_seqlen_k, softmax_scale, softcap, local_is_causal, local_window_size_left,
                                   local_window_size_right, deterministic, p_dropout, rng_state, alibi.ptr,
                                   alibi.batchStride);
     }
 
+    auto makeResult = [&] {
+        if (!return_softmax_d) {
+            return std::vector<at::Tensor>{dq, dk, dv};
+        }
+        auto softmax_d = torch::empty({bwdBatch, nheads, max_seqlen_q}, q.options().dtype(at::kFloat));
+        return std::vector<at::Tensor>{dq, dk, dv, softmax_d};
+    };
+    if (qsizes[0] == 0 || ksizes[0] == 0) {
+        dq.zero_();
+        dk.zero_();
+        dv.zero_();
+        return makeResult();
+    }
+
+    const bool useTinyDet = deterministic && is_bf16 && headdim == 128 && uniformEqualPrefixes && max_seqlen_q <= 4 &&
+                            nheads == nheads_k && nheads % 8 == 0 && softcap <= 0.0f && !has_alibi &&
+                            q.is_contiguous() && k.is_contiguous() && v.is_contiguous() && dout.is_contiguous() &&
+                            dq.is_contiguous() && dk.is_contiguous() && dv.is_contiguous();
+    if (useTinyDet) {
+        const auto blocks = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAiv();
+        const float scale = softmax_scale > 0.0f ? softmax_scale : 1.0f / std::sqrt(128.0f);
+        const auto batch = static_cast<uint32_t>(bwdBatch);
+        const auto rows = static_cast<uint32_t>(max_seqlen_q);
+        auto launch = [=]() -> int {
+            auto qPtr = static_cast<uint8_t*>(q.data_ptr());
+            auto kPtr = static_cast<uint8_t*>(k.data_ptr());
+            auto vPtr = static_cast<uint8_t*>(v.data_ptr());
+            auto doutPtr = static_cast<uint8_t*>(dout.data_ptr());
+            auto dqPtr = static_cast<uint8_t*>(dq.data_ptr());
+            auto dkPtr = static_cast<uint8_t*>(dk.data_ptr());
+            auto dvPtr = static_cast<uint8_t*>(dv.data_ptr());
+            if (local_is_causal) {
+                FAG::FAGVarlenTinyDet<true><<<blocks, nullptr, aclStream>>>(qPtr, kPtr, vPtr, doutPtr, dqPtr, dkPtr,
+                                                                            dvPtr, rows, nheads, batch, scale);
+            } else {
+                FAG::FAGVarlenTinyDet<false><<<blocks, nullptr, aclStream>>>(qPtr, kPtr, vPtr, doutPtr, dqPtr, dkPtr,
+                                                                             dvPtr, rows, nheads, batch, scale);
+            }
+            return 0;
+        };
+        at_npu::native::OpCommand::RunOpApiV2("ascendc_fag_varlen_tiny_det", launch);
+        return makeResult();
+    }
+
     // tiling args set
     FAGTiling::FAGInfo fagInfo;
     int64_t sum_of_list = qsizes[0];
     fagInfo.seqQShapeSize = cu_seqlens_q.sizes()[0] - 1;
+    fagInfo.isDeterministic = deterministic;
+    // Positive K sequences guarantee a first dQ write for every packed query.
+    // Positive Q sequences independently guarantee the dK/dV writes.
+    fagInfo.writeFirstDq = deterministic && (local_is_causal || uniformK);
+    fagInfo.writeFirstDkv = deterministic && (local_is_causal || uniformQ);
+    // Each KV tile has one Q tile from one head. At unit scale the cube
+    // can write the final output type without an FP32 staging buffer.
+    fagInfo.directDkv = deterministic && uniformQ && nheads == nheads_k && max_seqlen_q <= 128 &&
+                        softmax_scale == 1.0f && softcap <= 0.0f;
+    // Fuse the gradient scale into dS before its BF16 cast so the cube can write dQ directly.
+    fagInfo.directDq = deterministic && is_bf16 && fagInfo.writeFirstDq && max_seqlen_q <= 512 && max_seqlen_k <= 512 &&
+                       softcap <= 0.0f && softmax_scale >= 0.015625f && softmax_scale <= 4.0f;
+    const auto headGroups = bwdBatch * nheads;
+    const uint64_t dqBytes = q.numel() * sizeof(float);
+    const bool balanceWide = !local_is_causal && headdim == 256 && max_seqlen_q >= 4096;
+    fagInfo.balanceFull = deterministic && !fagInfo.directDq &&
+                          (local_is_causal ? uniformEqualPrefixes : uniformQ && uniformK) && max_seqlen_q >= 512 &&
+                          max_seqlen_k >= 512 && headGroups >= blockDim && headGroups < 2 * blockDim &&
+                          dqBytes <= 128 * 1024 * 1024 && (headdim <= 128 || max_seqlen_q < 1024 || balanceWide);
+    fagInfo.planCausalCuts =
+        local_is_causal && uniformEqualPrefixes && headdim == 128 && nheads > nheads_k && max_seqlen_q >= 4096;
     fagInfo.queryShape_0 = sum_of_list;
     fagInfo.keyShape_0 = ksizes[0];
     fagInfo.queryShape_1 = nheads;
@@ -1358,9 +1442,10 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     }
     fagInfo.softcapValue = softcap;
     fagInfo.alibiSlopesBatchStride = alibi.batchStride;
-    const auto bwdStream = c10_npu::getCurrentNPUStream();
     auto tilingKey = std::make_tuple(q.get_device(), bwdStream.id(), fagInfo.seqQShapeSize, sum_of_list, ksizes[0],
-                                     nheads, nheads_k, headdim, softmax_scale, softcap, alibi.batchStride, blockDim);
+                                     nheads, nheads_k, headdim, softmax_scale, softcap, alibi.batchStride, blockDim,
+                                     deterministic, fagInfo.writeFirstDq, fagInfo.writeFirstDkv, fagInfo.directDkv,
+                                     fagInfo.balanceFull, fagInfo.planCausalCuts, fagInfo.directDq);
     struct BwdTilingEntry {
         decltype(tilingKey) key;
         at::Tensor tensor;
@@ -1369,15 +1454,15 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     static thread_local std::deque<BwdTilingEntry> bwdTilingCache;
     at::Tensor tiling_gpu_tensor;
     uint64_t workspaceSize = 0;
-    for (const auto& entry : bwdTilingCache) {
-        if (entry.key == tilingKey) {
-            tiling_gpu_tensor = entry.tensor;
-            workspaceSize = entry.workspace;
+    for (auto entry = bwdTilingCache.rbegin(); entry != bwdTilingCache.rend(); ++entry) {
+        if (entry->key == tilingKey) {
+            tiling_gpu_tensor = entry->tensor;
+            workspaceSize = entry->workspace;
             break;
         }
     }
     if (!tiling_gpu_tensor.defined()) {
-        const uint32_t tilingSize = TILING_PARA_NUM * sizeof(int64_t);
+        constexpr auto tilingSize = sizeof(FAGv2TilingData);
         auto tiling_cpu_tensor = at::empty({tilingSize}, at::device(c10::kCPU).dtype(at::kByte));
         FAGTiling::GetFATilingParam(fagInfo, blockDim,
                                     reinterpret_cast<int64_t*>(tiling_cpu_tensor.data_ptr<uint8_t>()), workspaceSize);
@@ -1390,16 +1475,17 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     }
 
     // alloc workspace
-    at::Tensor workspace_tensor =
-        at::empty({static_cast<long>(workspaceSize)}, at::device(at::kPrivateUse1).dtype(at::kByte));
+    const auto workspaceOptions = at::device(at::kPrivateUse1).dtype(at::kByte);
+    at::Tensor workspace_tensor = at::empty({static_cast<int64_t>(workspaceSize)}, workspaceOptions);
 
     // alloc custom attn_mask
     at::Tensor mask_gpu_tensor;
     if (local_is_causal) {
-        mask_gpu_tensor = MakeDeviceTriuMask();
+        mask_gpu_tensor = MakeDeviceTriuMask(bwdStream.device_index());
     }
-    at::Tensor seqlenq_gpu_tensor = seqlens_q.to(at::Device(at::kPrivateUse1));
-    at::Tensor seqlenk_gpu_tensor = seqlens_k.to(at::Device(at::kPrivateUse1));
+    const auto device = q.device();
+    const at::Tensor seqlenq_gpu_tensor = seqlens_q.device() == device ? seqlens_q : seqlens_q.to(device);
+    const at::Tensor seqlenk_gpu_tensor = seqlens_k.device() == device ? seqlens_k : seqlens_k.to(device);
 
     at::Tensor softmax_lse_kernel = softmax_lse;
     TORCH_CHECK(softmax_lse.dim() == 2, "mha_varlen_bwd: softmax_lse for TND must be a 2D tensor.");
@@ -1413,24 +1499,31 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     uint64_t fftsAddr{0};
     uint32_t fftsLen{0};
     rtError_t error = rtGetC2cCtrlAddr(&fftsAddr, &fftsLen);
-    auto qDevice = static_cast<uint8_t*>(const_cast<void*>(q.storage().data()));
-    auto kDevice = static_cast<uint8_t*>(const_cast<void*>(k.storage().data()));
-    auto vDevice = static_cast<uint8_t*>(const_cast<void*>(v.storage().data()));
-    auto outDevice = static_cast<uint8_t*>(const_cast<void*>(out.storage().data()));
-    auto dOutDevice = static_cast<uint8_t*>(const_cast<void*>(dout.storage().data()));
-    uint8_t* attenMaskDevice = nullptr;
-    if (local_is_causal) {
-        attenMaskDevice = static_cast<uint8_t*>(const_cast<void*>(mask_gpu_tensor.storage().data()));
-    }
-    auto cuSeqQlenDevice = static_cast<uint8_t*>(const_cast<void*>(seqlenq_gpu_tensor.storage().data()));
-    auto cuSeqKvlenDevice = static_cast<uint8_t*>(const_cast<void*>(seqlenk_gpu_tensor.storage().data()));
-    auto softMaxLseDevice = static_cast<uint8_t*>(const_cast<void*>(softmax_lse_kernel.storage().data()));
-
-    auto workspaceDevice = static_cast<uint8_t*>(const_cast<void*>(workspace_tensor.storage().data()));
-    auto tilingDevice = static_cast<uint8_t*>(const_cast<void*>(tiling_gpu_tensor.storage().data()));
-    auto dqDevice = static_cast<uint8_t*>(const_cast<void*>(dq.storage().data()));
-    auto dkDevice = static_cast<uint8_t*>(const_cast<void*>(dk.storage().data()));
-    auto dvDevice = static_cast<uint8_t*>(const_cast<void*>(dv.storage().data()));
+    // The optimized kernel uses packed token/head strides. QKV-packed calls
+    // can supply strided input and gradient views even when D is aligned.
+    const auto qPacked = q.is_contiguous() ? q : q.contiguous();
+    const auto kPacked = k.is_contiguous() ? k : k.contiguous();
+    const auto vPacked = v.is_contiguous() ? v : v.contiguous();
+    const auto outPacked = out.is_contiguous() ? out : out.contiguous();
+    const auto doutPacked = dout.is_contiguous() ? dout : dout.contiguous();
+    auto dqPacked = dq.is_contiguous() ? dq : at::empty(dq.sizes(), dq.options());
+    auto dkPacked = dk.is_contiguous() ? dk : at::empty(dk.sizes(), dk.options());
+    auto dvPacked = dv.is_contiguous() ? dv : at::empty(dv.sizes(), dv.options());
+    auto devicePtr = [](const at::Tensor& tensor) { return static_cast<uint8_t*>(tensor.data_ptr()); };
+    auto qDevice = devicePtr(qPacked);
+    auto kDevice = devicePtr(kPacked);
+    auto vDevice = devicePtr(vPacked);
+    auto outDevice = devicePtr(outPacked);
+    auto dOutDevice = devicePtr(doutPacked);
+    auto attenMaskDevice = local_is_causal ? devicePtr(mask_gpu_tensor) : nullptr;
+    auto cuSeqQlenDevice = devicePtr(seqlenq_gpu_tensor);
+    auto cuSeqKvlenDevice = devicePtr(seqlenk_gpu_tensor);
+    auto softMaxLseDevice = devicePtr(softmax_lse_kernel);
+    auto workspaceDevice = devicePtr(workspace_tensor);
+    auto tilingDevice = devicePtr(tiling_gpu_tensor);
+    auto dqDevice = devicePtr(dqPacked);
+    auto dkDevice = devicePtr(dkPacked);
+    auto dvDevice = devicePtr(dvPacked);
 
     const int64_t dropMaskRowBytes = has_dropout ? (static_cast<int64_t>(max_seqlen_k) + 7) / 8 : 0;
     at::Tensor drop_mask_npu_tensor;
@@ -1444,6 +1537,10 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     // the dispatch).
     VarlenBwdLaunchArgs vb_args;
     vb_args.blockDim = blockDim;
+    const bool staticGqa = headdim == 128 && nheads == 8 && nheads_k == 2 && uniformQ && uniformK &&
+                           (local_is_causal ? max_seqlen_q >= 4096 : max_seqlen_q < 4096);
+    vb_args.fixed_head_dim =
+        deterministic && is_bf16 && max_seqlen_q >= 2048 && (headdim == 256 || staticGqa) ? headdim : 0;
     vb_args.aclStream = aclStream;
     vb_args.fftsAddr = fftsAddr;
     vb_args.is_bf16 = is_bf16;
@@ -1476,9 +1573,16 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
         launch_varlen_bwd_impl<half>(vb_args);
     }
 
-    auto opts = q.options();
-    auto softmax_d = torch::empty({fagInfo.seqQShapeSize, nheads, max_seqlen_q}, opts.dtype(at::kFloat));
-    return {dq, dk, dv, softmax_d};
+    if (!dq.is_same(dqPacked)) {
+        dq.copy_(dqPacked);
+    }
+    if (!dk.is_same(dkPacked)) {
+        dk.copy_(dkPacked);
+    }
+    if (!dv.is_same(dvPacked)) {
+        dv.copy_(dvPacked);
+    }
+    return makeResult();
 }
 
 // A rank-4, non-contiguous tensor whose strides match a contiguous BNSD tensor viewed as
@@ -1624,6 +1728,63 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     return GetSchedulerMetadataImpl(args, cache_seqlens, cu_seqlens_q);
 }
 
+namespace {
+
+struct EagerPackedAttention : torch::autograd::Function<EagerPackedAttention> {
+    static at::Tensor forward(torch::autograd::AutogradContext* ctx, at::Tensor q, const at::Tensor& k,
+                              const at::Tensor& v, const at::Tensor& cuQ, const at::Tensor& cuK, int64_t maxQ,
+                              int64_t maxK, double scale, bool causal)
+    {
+        std::optional<at::Tensor> out, usedK, blockTable, alibi;
+        std::optional<const at::Tensor> leftpad;
+        auto values = mha_varlen_fwd(q, k, v, out, cuQ, cuK, usedK, leftpad, blockTable, alibi, static_cast<int>(maxQ),
+                                     static_cast<int>(maxK), 0.0f, static_cast<float>(scale), false, causal, -1, -1,
+                                     0.0f, false, std::nullopt, std::nullopt);
+        ctx->save_for_backward({q, k, v, values[0], values[1], cuQ, cuK});
+        ctx->saved_data["max_q"] = maxQ;
+        ctx->saved_data["max_k"] = maxK;
+        ctx->saved_data["scale"] = scale;
+        ctx->saved_data["causal"] = causal;
+        return values[0];
+    }
+
+    static torch::autograd::variable_list backward(torch::autograd::AutogradContext* ctx,
+                                                   torch::autograd::variable_list grad)
+    {
+        auto saved = ctx->get_saved_variables();
+        const int64_t maxQ = ctx->saved_data.at("max_q").toInt();
+        const int64_t maxK = ctx->saved_data.at("max_k").toInt();
+        const double scale = ctx->saved_data.at("scale").toDouble();
+        const bool causal = ctx->saved_data.at("causal").toBool();
+        if (at::GradMode::is_enabled() || c10::impl::dispatch_mode_enabled() ||
+            at::impl::torch_function_mode_enabled() || torch::jit::tracer::isTracing() ||
+            grad.front().unsafeGetTensorImpl()->is_python_dispatch()) {
+            pybind11::gil_scoped_acquire gil;
+            auto slowBackward = pybind11::module_::import("flash_attn_npu.flash_attn_npu_interface")
+                                    .attr("_eager_packed_backward_fallback");
+            auto result = slowBackward(grad.front(), saved[0], saved[1], saved[2], saved[3], saved[4], saved[5],
+                                       saved[6], maxQ, maxK, scale, causal);
+            auto gradients = result.cast<std::vector<at::Tensor>>();
+            return {gradients[0], gradients[1], gradients[2], {}, {}, {}, {}, {}, {}};
+        }
+        const auto& dout = grad.front();
+        std::optional<at::Tensor> dq, dk, dv, alibi, rng;
+        auto gradients =
+            mha_varlen_bwd(dout, saved[0], saved[1], saved[2], saved[3], saved[4], dq, dk, dv, saved[5], saved[6],
+                           alibi, static_cast<int>(maxQ), static_cast<int>(maxK), 0.0f, static_cast<float>(scale),
+                           false, causal, -1, -1, 0.0f, true, std::nullopt, rng, false);
+        return {gradients[0], gradients[1], gradients[2], {}, {}, {}, {}, {}, {}};
+    }
+};
+
+at::Tensor eager_packed_attention(at::Tensor q, const at::Tensor& k, const at::Tensor& v, const at::Tensor& cuQ,
+                                  const at::Tensor& cuK, int64_t maxQ, int64_t maxK, double scale, bool causal)
+{
+    return EagerPackedAttention::apply(q, k, v, cuQ, cuK, maxQ, maxK, scale, causal);
+}
+
+} // namespace
+
 PYBIND11_MODULE(flash_attn_npu, m)
 {
     m.doc() = "FlashAttention";
@@ -1631,6 +1792,12 @@ PYBIND11_MODULE(flash_attn_npu, m)
     m.def("bwd", &mha_bwd, "Backward pass");
     m.def("fwd_kvcache", &mha_fwd_kvcache, "Forward pass, with KV-cache");
     m.def("varlen_fwd", &mha_varlen_fwd, "Forward pass (variable length)");
-    m.def("varlen_bwd", &mha_varlen_bwd, "Backward pass (variable length)");
+    m.def("_eager_packed_attention", &eager_packed_attention, "Deterministic packed eager autograd");
+    using pybind11::arg;
+    m.def("varlen_bwd", &mha_varlen_bwd, "Backward pass (variable length)", arg("dout"), arg("q"), arg("k"), arg("v"),
+          arg("out"), arg("softmax_lse"), arg("dq"), arg("dk"), arg("dv"), arg("cu_seqlens_q"), arg("cu_seqlens_k"),
+          arg("alibi_slopes"), arg("max_seqlen_q"), arg("max_seqlen_k"), arg("dropout_p"), arg("softmax_scale"),
+          arg("zero_tensors"), arg("is_causal"), arg("window_size_left"), arg("window_size_right"), arg("softcap"),
+          arg("deterministic"), arg("generator"), arg("rng_state"), arg("return_softmax_d") = true);
     m.def("get_scheduler_metadata", &get_scheduler_metadata, "Precompute scheduler metadata (tiling) on AICPU");
 }

@@ -57,6 +57,7 @@ struct BlockMmad<MmadAtlasA2FAGCube3, L1TileShape_, L0TileShape_, AType_, BType_
     using LayoutAInL0 = typename CopyL1ToL0A::LayoutDst;
     using LayoutBInL0 = typename CopyL1ToL0B::LayoutDst;
     using LayoutCInL0 = layout::zN;
+    using CopyDirectToGm = Gemm::Tile::CopyL0CToGm<ArchTag, ElementAccumulator, Gemm::GemmType<ElementA, LayoutC>>;
 
     using L1AAlignHelper = Gemm::helper::L1AlignHelper<ElementA, LayoutA>;
     using L1BAlignHelper = Gemm::helper::L1AlignHelper<ElementB, LayoutB>;
@@ -84,11 +85,19 @@ struct BlockMmad<MmadAtlasA2FAGCube3, L1TileShape_, L0TileShape_, AType_, BType_
 
     /// Construct
     CATLASS_DEVICE
-    BlockMmad(Arch::Resource<ArchTag>& resource, uint64_t nheadsIn, uint64_t nheadsKIn, uint64_t headDimIn)
+    BlockMmad(Arch::Resource<ArchTag>& resource, uint64_t nheadsIn, uint64_t nheadsKIn, uint64_t headDimIn,
+              uint32_t kvPartitionsIn = 1, uint64_t kvSizeIn = 0, bool writeFirstGradientIn = false,
+              bool keyCacheMode = false, uint32_t scoreCacheCountIn = 0)
     {
         nheads = nheadsIn;
         nheads_k = nheadsKIn;
         headdim = headDimIn;
+        kvPartitions = kvPartitionsIn;
+        kvSize = kvSizeIn;
+        writeFirstGradient = writeFirstGradientIn;
+        scoreCacheCount = scoreCacheCountIn;
+        const bool wideScoreCache = scoreCacheCount > 4;
+        singleL1B = keyCacheMode || wideScoreCache;
         globalBlockOffset = GetBlockIdx() * 16 * 128 * 128;
 
         AscendC::SetLoadDataPaddingValue<uint64_t>(0);
@@ -97,9 +106,18 @@ struct BlockMmad<MmadAtlasA2FAGCube3, L1TileShape_, L0TileShape_, AType_, BType_
 
         // init L1 tensor
         l1_a_ping_tensor = resource.l1Buf.template GetBufferByByte<ElementA>(0);
-        l1_a_pong_tensor = resource.l1Buf.template GetBufferByByte<ElementA>(SIZE_128 * SIZE_ONE_K);
-        l1_b_ping_tensor = resource.l1Buf.template GetBufferByByte<ElementA>(SIZE_256 * SIZE_ONE_K);
-        l1_b_pong_tensor = resource.l1Buf.template GetBufferByByte<ElementA>(SIZE_384 * SIZE_ONE_K);
+        l1_a_pong_tensor = resource.l1Buf.template GetBufferByByte<ElementA>(scoreCacheCount > 0 ? SIZE_32 * SIZE_ONE_K
+                                                                             : keyCacheMode      ? SIZE_64 * SIZE_ONE_K
+                                                                                            : SIZE_128 * SIZE_ONE_K);
+        l1_score_cache = resource.l1Buf.template GetBufferByByte<ElementA>(SIZE_64 * SIZE_ONE_K);
+        l1_b_ping_tensor = resource.l1Buf.template GetBufferByByte<ElementA>((wideScoreCache ? SIZE_384
+                                                                              : keyCacheMode ? SIZE_128
+                                                                                             : SIZE_256) *
+                                                                             SIZE_ONE_K);
+        l1_b_pong_tensor =
+            resource.l1Buf.template GetBufferByByte<ElementA>(keyCacheMode ? 192 * SIZE_ONE_K : SIZE_384 * SIZE_ONE_K);
+        l1_b_consumed_keys[0] = resource.l1Buf.template GetBufferByByte<ElementB>(SIZE_256 * SIZE_ONE_K);
+        l1_b_consumed_keys[1] = resource.l1Buf.template GetBufferByByte<ElementB>(SIZE_384 * SIZE_ONE_K);
 
         // init L0A/L0B/L0C tensor
         l0_a_ping_tensor = resource.l0ABuf.template GetBufferByByte<ElementA>(0);
@@ -118,7 +136,21 @@ struct BlockMmad<MmadAtlasA2FAGCube3, L1TileShape_, L0TileShape_, AType_, BType_
     CATLASS_DEVICE
     void operator()(const CubeAddrInfo& addrs, __gm__ ElementA* left, __gm__ ElementB* right, __gm__ float* out,
                     uint32_t& pingpongFlagL1A, uint32_t& pingpongFlagL0A, uint32_t& pingpongFlagL1B,
-                    uint32_t& pingpongFlagL0B, uint32_t& pingpongFlagC)
+                    uint32_t& pingpongFlagL0B, uint32_t& pingpongFlagC, __gm__ ElementA* directOut = nullptr,
+                    bool consumeScoreCache = false)
+    {
+        for (uint32_t offset = 0; offset < headdim; offset += SIZE_128) {
+            const uint32_t count = Min(static_cast<uint32_t>(headdim) - offset, SIZE_128);
+            ComputeHeadSlice(addrs, left, right, out, pingpongFlagL1A, pingpongFlagL0A, pingpongFlagL1B,
+                             pingpongFlagL0B, pingpongFlagC, offset, count, directOut, consumeScoreCache);
+        }
+    }
+
+    CATLASS_DEVICE
+    void ComputeHeadSlice(const CubeAddrInfo& addrs, __gm__ ElementA* left, __gm__ ElementB* right, __gm__ float* out,
+                          uint32_t& pingpongFlagL1A, uint32_t& pingpongFlagL0A, uint32_t& pingpongFlagL1B,
+                          uint32_t& pingpongFlagL0B, uint32_t& pingpongFlagC, uint32_t dOffset, uint32_t dCount,
+                          __gm__ ElementA* directOut, bool consumeScoreCache)
     {
         pingPongIdx = addrs.taskId % 2;
         globalBlockOffset = GetBlockIdx() * BLOCK_WORKSPACE * 2 + pingPongIdx * BLOCK_WORKSPACE;
@@ -135,7 +167,7 @@ struct BlockMmad<MmadAtlasA2FAGCube3, L1TileShape_, L0TileShape_, AType_, BType_
 
             uint32_t l1_m_size = km;
             uint32_t l1_n_size = kn;
-            uint32_t l1_k_size = headdim;
+            uint32_t l1_k_size = dCount;
 
             uint32_t l1_m_size_align = RoundUp<C0_SIZE>(l1_m_size);
             uint32_t l1_n_size_align = RoundUp<C0_SIZE>(l1_n_size);
@@ -149,8 +181,10 @@ struct BlockMmad<MmadAtlasA2FAGCube3, L1TileShape_, L0TileShape_, AType_, BType_
 
             // *2: half* view into float mm workspace (basic cube3_op.h); P/dS overwrite mm1/mm2.
             __gm__ ElementA* gm_a = left + (shapeInfo.out + globalBlockOffset) * 2;
-            __gm__ ElementB* gm_b = right + shapeInfo.left;
-            __gm__ float* gm_out = out + shapeInfo.right;
+            __gm__ ElementB* gm_b = right + shapeInfo.left + dOffset;
+            // The head lane is also the FP32 output plane for this contribution.
+            const uint64_t lane = kvPartitions == 1 ? 0 : (shapeInfo.left / headdim) % kvPartitions;
+            __gm__ float* gm_out = out + lane * kvSize + shapeInfo.right + dOffset;
 
             AscendC::GlobalTensor<ElementA> gLeft;
             gLeft.SetGlobalBuffer((__gm__ ElementA*)gm_a);
@@ -160,29 +194,38 @@ struct BlockMmad<MmadAtlasA2FAGCube3, L1TileShape_, L0TileShape_, AType_, BType_
 
             AscendC::GlobalTensor<ElementC> gOut;
             gOut.SetGlobalBuffer((__gm__ ElementC*)gm_out);
+            AscendC::GlobalTensor<ElementA> gDirectOut;
+            if (directOut != nullptr) {
+                gDirectOut.SetGlobalBuffer(directOut + shapeInfo.right + dOffset);
+            }
 
             bool lowerLeft = !shapeInfo.lowerLeft;
             bool upperRight = !shapeInfo.upperRight;
+            const bool tall = m_loop == 4;
+            const bool causalTall = tall && shapeInfo.isCausal;
+            const int32_t columnsToFirstEnd = shapeInfo.S1Idx + 2 - shapeInfo.S2Idx;
+            const int32_t firstPairK =
+                causalTall ? Max(0, Min(columnsToFirstEnd, static_cast<int32_t>(n_loop))) : n_loop;
+            const uint32_t firstPairTiles =
+                2 * firstPairK - (causalTall && firstPairK > 0 && firstPairK == columnsToFirstEnd);
 
-            LocalTensor<ElementB>* l1_b_buf_tensor = pingpongFlagL1B ? &l1_b_pong_tensor : &l1_b_ping_tensor;
+            const uint32_t l1BSlot = singleL1B ? 0 : pingpongFlagL1B;
+            auto valueTile = scoreCacheCount == 4 ? l1_b_consumed_keys[pingPongIdx]
+                                                  : (l1BSlot ? l1_b_pong_tensor : l1_b_ping_tensor);
+            auto* l1_b_buf_tensor = &valueTile;
 
-            LayoutB layoutB(km, headdim, nheads * headdim);
-            // move right matrix Q(ky, headdim) from GM to L1B
-            // Use aligned M in L1 (basic dstNzC0Stride) so ky=1 pads to C0=16.
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(pingpongFlagL1B);
-
-            auto layoutTileB = layoutB.GetTileLayout(MakeCoord(l1_m_size, l1_k_size));
-            LayoutBInL1 layoutBInL1 = LayoutBInL1::template MakeLayout<ElementB>(l1_m_size_align, l1_k_size);
+            LayoutB layoutB(km, dCount, nheads * headdim);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BSlot);
+            const auto layoutTileB = layoutB.GetTileLayout(MakeCoord(l1_m_size, l1_k_size));
+            const auto layoutBInL1 = LayoutBInL1::template MakeLayout<ElementB>(l1_m_size_align, l1_k_size);
             copyGmToL1B(*l1_b_buf_tensor, gRight, layoutBInL1, layoutTileB);
-
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(pingpongFlagL1B);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(pingpongFlagL1B);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BSlot);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BSlot);
 
             // Match basic cube3_op.h: load L0B per (n,m) from L1B (no one-shot preload).
             AscendC::LoadData2dParams loadParamsB{0, 128, 128, 0, 0, true, 0};
             for (uint32_t n_loop_index = 0; n_loop_index < n_loop; n_loop_index++) {
                 for (uint32_t m_loop_index = 0; m_loop_index < m_loop; m_loop_index++) {
-                    LocalTensor<ElementA>* l1_a_buf_tensor = pingpongFlagL1A ? &l1_a_pong_tensor : &l1_a_ping_tensor;
                     LocalTensor<ElementA>* l0_a_buf_tensor = pingpongFlagL0A ? &l0_a_pong_tensor : &l0_a_ping_tensor;
                     LocalTensor<ElementB>* l0_b_buf_tensor =
                         ping_pong_flag_l0_b_last ? &l0_b_ping_tensor : &l0_b_pong_tensor;
@@ -206,6 +249,12 @@ struct BlockMmad<MmadAtlasA2FAGCube3, L1TileShape_, L0TileShape_, AType_, BType_
                     if (n_loop_index == 0 && m_loop_index == (m_loop - 1) && lowerLeft) {
                         is_skip = true;
                     }
+                    if (causalTall) {
+                        const int32_t firstVisible =
+                            static_cast<int32_t>(shapeInfo.S2Idx + n_loop_index) - shapeInfo.S1Idx;
+                        is_skip = static_cast<int32_t>(m_loop_index) < firstVisible;
+                        init_c = m_loop_index == static_cast<uint32_t>(Max(0, firstVisible));
+                    }
                     if (is_skip) {
                         skip_num++;
                     }
@@ -215,7 +264,7 @@ struct BlockMmad<MmadAtlasA2FAGCube3, L1TileShape_, L0TileShape_, AType_, BType_
                         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(ping_pong_flag_l0_b_last + 2 + FLAG_SHIFT);
                         int32_t m_remain_align =
                             (m_loop_index == m_loop - 1) ? static_cast<int32_t>(l1_m_block_size_align_tail) : 128;
-                        int32_t l1_b_buf_offset = 128 * 16 * static_cast<int32_t>(m_loop_index);
+                        uint32_t l1_b_buf_offset = SIZE_128 * C0_SIZE * m_loop_index;
                         loadParamsB.repeatTimes = static_cast<uint16_t>(l1_k_size / C0_SIZE);
                         loadParamsB.srcStride = static_cast<uint16_t>(l1_m_size_align / C0_SIZE);
                         for (int32_t j = 0; j < m_remain_align / static_cast<int32_t>(C0_SIZE); ++j) {
@@ -227,27 +276,23 @@ struct BlockMmad<MmadAtlasA2FAGCube3, L1TileShape_, L0TileShape_, AType_, BType_
                         AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(ping_pong_flag_l0_b_last + 2);
                     }
 
+                    // Four rows are produced as two column-major rectangles.
+                    uint32_t tileIdx = n_loop_index * m_loop + m_loop_index - skip_num;
+                    if (tall) {
+                        const uint32_t pair = m_loop_index / 2;
+                        const bool skipCorner =
+                            causalTall && shapeInfo.S2Idx + n_loop_index == shapeInfo.S1Idx + pair * 2 + 1;
+                        tileIdx = pair * firstPairTiles + 2 * n_loop_index + m_loop_index % 2 - skipCorner;
+                    }
+                    const uint32_t scoreIndex = shapeInfo.out / SIZE_LONG_BLOCK + tileIdx;
+                    const bool retainScore = scoreIndex < scoreCacheCount && (consumeScoreCache || headdim > SIZE_128);
+                    auto scoreTile = retainScore ? l1_score_cache[scoreIndex * SIZE_LONG_BLOCK]
+                                                 : (pingpongFlagL1A ? l1_a_pong_tensor : l1_a_ping_tensor);
+                    auto* l1_a_buf_tensor = &scoreTile;
                     AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(pingpongFlagL1A + 2);
-                    if (!is_skip) {
-                        // half alias: mUp/mDown + 2*tile (basic vec/cube3)
-                        uint32_t tileIdx = n_loop_index * m_loop + m_loop_index - skip_num;
-                        int32_t mUp = (static_cast<int32_t>(real_m) + 1) / 2;
-                        int32_t mDown = static_cast<int32_t>(real_m) - mUp;
+                    if (!is_skip && (!retainScore || (!consumeScoreCache && dOffset == 0))) {
                         auto gmTile = gLeft[2 * tileIdx * SIZE_128 * SIZE_128];
-                        AscendC::Nd2NzParams nd2nzParams;
-                        nd2nzParams.ndNum = 1;
-                        nd2nzParams.nValue = mUp;
-                        nd2nzParams.dValue = real_n;
-                        nd2nzParams.srcNdMatrixStride = 0;
-                        nd2nzParams.srcDValue = 128;
-                        nd2nzParams.dstNzC0Stride = real_m_align;
-                        nd2nzParams.dstNzNStride = 1;
-                        nd2nzParams.dstNzMatrixStride = 0;
-                        AscendC::DataCopy(*l1_a_buf_tensor, gmTile, nd2nzParams);
-                        if (mDown > 0) {
-                            nd2nzParams.nValue = mDown;
-                            AscendC::DataCopy((*l1_a_buf_tensor)[mUp * C0_SIZE], gmTile[2 * mUp * 128], nd2nzParams);
-                        }
+                        LoadVectorScoreTile(*l1_a_buf_tensor, gmTile, real_m, real_n, real_m_align);
                     }
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(pingpongFlagL1A + 2);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(pingpongFlagL1A + 2);
@@ -279,21 +324,38 @@ struct BlockMmad<MmadAtlasA2FAGCube3, L1TileShape_, L0TileShape_, AType_, BType_
                     AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(pingpongFlagL0A + FLAG_SHIFT);
 
                     if (!is_skip && out_c) {
-                        AscendC::SetAtomicType<float>();
+                        // Full attention first sees K in Q row tile 0. For equal-prefix
+                        // causal attention the first visible Q tile is on the diagonal.
+                        const uint32_t firstQ = shapeInfo.isCausal ? shapeInfo.S2Idx + n_loop_index : 0;
+                        const bool firstHead =
+                            kvPartitions > 1 || (shapeInfo.left / headdim) % (nheads / nheads_k) == 0;
+                        const bool accumulate = !writeFirstGradient || !firstHead || firstQ < shapeInfo.S1Idx ||
+                                                firstQ >= shapeInfo.S1Idx + m_loop;
                         auto blockShape = MakeCoord(real_n, l1_k_size);
                         auto layoutInL0C = LayoutCInL0::MakeLayoutInL0C(blockShape);
                         LayoutC layoutC(real_n, l1_k_size, nheads_k * headdim);
-                        copyL0CToGm(gOut[n_loop_index * 128 * nheads_k * headdim], *l0_c_buf_tensor, layoutC,
-                                    layoutInL0C, 3);
-                        AscendC::SetAtomicNone();
+                        const uint64_t offset = n_loop_index * SIZE_128 * nheads_k * headdim;
+                        if (directOut != nullptr) {
+                            CopyDirectToGm{}(gDirectOut[offset], *l0_c_buf_tensor, layoutC, layoutInL0C, 3);
+                        } else {
+                            if (accumulate) {
+                                AscendC::SetAtomicType<float>();
+                            }
+                            copyL0CToGm(gOut[offset], *l0_c_buf_tensor, layoutC, layoutInL0C, 3);
+                            if (accumulate) {
+                                AscendC::SetAtomicNone();
+                            }
+                        }
                     }
                     pingpongFlagL1A = 1 - pingpongFlagL1A;
                     pingpongFlagL0A = 1 - pingpongFlagL0A;
                 }
                 pingpongFlagC = 1 - pingpongFlagC;
             }
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(pingpongFlagL1B);
-            pingpongFlagL1B = 1 - pingpongFlagL1B;
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BSlot);
+            if (!singleL1B) {
+                pingpongFlagL1B = 1 - pingpongFlagL1B;
+            }
         }
     }
 
@@ -308,8 +370,11 @@ struct BlockMmad<MmadAtlasA2FAGCube3, L1TileShape_, L0TileShape_, AType_, BType_
 
     LocalTensor<ElementA> l1_a_ping_tensor;
     LocalTensor<ElementA> l1_a_pong_tensor;
+    LocalTensor<ElementA> l1_score_cache;
+    uint32_t scoreCacheCount = 0;
     LocalTensor<ElementB> l1_b_ping_tensor;
     LocalTensor<ElementB> l1_b_pong_tensor;
+    LocalTensor<ElementB> l1_b_consumed_keys[2];
 
     // L0A L0B
     LocalTensor<ElementA> l0_a_ping_tensor;
@@ -326,6 +391,10 @@ struct BlockMmad<MmadAtlasA2FAGCube3, L1TileShape_, L0TileShape_, AType_, BType_
     uint64_t nheads;
     uint64_t nheads_k;
     uint64_t headdim;
+    uint32_t kvPartitions;
+    uint64_t kvSize;
+    bool writeFirstGradient;
+    bool singleL1B;
 
     uint32_t pingPongIdx = 0;
     uint64_t globalBlockOffset = 0;

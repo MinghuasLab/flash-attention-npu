@@ -1,6 +1,8 @@
 // Copyright (c) 2026, Minghua Shen.
 
 #include <acl/acl.h>
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <iostream>
 #include <fstream>
@@ -13,6 +15,13 @@
 
 namespace FAGTiling {
 struct FAGInfo {
+    bool isDeterministic;
+    bool writeFirstDq;
+    bool writeFirstDkv;
+    bool directDkv;
+    bool balanceFull;
+    bool planCausalCuts;
+    bool directDq;
     float scaleValue;
     float softcapValue;
     int64_t alibiSlopesBatchStride;
@@ -25,6 +34,67 @@ struct FAGInfo {
     int64_t valueShape_0;
     int64_t valueShape_1;
 };
+
+// A causal K tile contributes one score tile for each visible Q tile.
+// Find the smallest maximum load over contiguous K ranges.
+static void SetCausalCuts(FAGv2TilingData& tiling, uint32_t cubes, uint32_t heads)
+{
+    constexpr uint64_t tileSize = 128;
+    const uint64_t tiles = (tiling.qSeqlen + tileSize - 1) / tileSize;
+    if (cubes == 0 || cubes > FAGV2_MAX_PARTITION_CUBES || tiles < 16) {
+        return;
+    }
+    const uint64_t groups = tiling.batch * heads;
+    const uint64_t assignmentCount = groups * tiles;
+    const uint64_t totalWeight = assignmentCount * (tiles + 1) / 2;
+    const auto greedy = [tiles, assignmentCount, cubes](uint64_t limit, uint64_t* cuts) {
+        uint64_t weight = 0;
+        uint32_t segments = 1;
+        for (uint64_t tile = 0; tile < assignmentCount; ++tile) {
+            const uint64_t cost = tiles - tile % tiles;
+            if (weight + cost > limit) {
+                if (cuts != nullptr) {
+                    cuts[segments] = tile;
+                }
+                if (++segments > cubes) {
+                    return segments;
+                }
+                weight = 0;
+            }
+            weight += cost;
+        }
+        if (cuts != nullptr) {
+            cuts[segments] = assignmentCount;
+        }
+        return segments;
+    };
+    uint64_t left = std::max(tiles, (totalWeight + cubes - 1) / cubes);
+    uint64_t right = std::min(totalWeight, left + tiles);
+    while (left < right) {
+        const uint64_t mid = (left + right) / 2;
+        if (greedy(mid, nullptr) <= cubes) {
+            right = mid;
+        } else {
+            left = mid + 1;
+        }
+    }
+    std::array<uint64_t, FAGV2_MAX_PARTITION_CUBES + 1> cuts{};
+    if (greedy(left, cuts.data()) != cubes) {
+        return;
+    }
+    uint64_t lastSplit = groups;
+    for (uint32_t index = 1; index < cubes; ++index) {
+        if (cuts[index] % tiles != 0) {
+            const uint64_t head = cuts[index] / tiles;
+            if (head == lastSplit) {
+                return;
+            }
+            lastSplit = head;
+        }
+    }
+    tiling.causalCutCount = cubes + 1;
+    std::copy_n(cuts.begin(), cubes + 1, tiling.causalCuts);
+}
 
 int32_t GetFATilingParam(const FAGInfo fagInfo, uint32_t& blockDim, int64_t* tilingHost, uint64_t& workspaceSize)
 {
@@ -62,6 +132,21 @@ int32_t GetFATilingParam(const FAGInfo fagInfo, uint32_t& blockDim, int64_t* til
     uint32_t coreNum = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
     uint32_t vectorCoreNum = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAiv();
     fagV2TilingData->coreNum = vectorCoreNum;
+    fagV2TilingData->deterministic = fagInfo.isDeterministic;
+    fagV2TilingData->writeFirstDq = fagInfo.writeFirstDq;
+    fagV2TilingData->writeFirstDkv = fagInfo.writeFirstDkv;
+    fagV2TilingData->directDkv = fagInfo.directDkv;
+    fagV2TilingData->directDq = fagInfo.directDq;
+    // Split a GQA group across cubes when whole groups underfill the device.
+    // Bound the extra FP32 dK/dV planes for large packed inputs.
+    constexpr uint64_t maxExtraKvBytes = 96 * 1024 * 1024;
+    const bool splitGroupedHeads = fagInfo.isDeterministic && g > 1 &&
+                                   (fagInfo.balanceFull || fagInfo.seqQShapeSize * fagInfo.keyShape_1 < coreNum) &&
+                                   2 * sizeof(float) * kvSize * (g - 1) <= maxExtraKvBytes;
+    const uint32_t kvPartitions = splitGroupedHeads ? g : 1;
+    fagV2TilingData->kvPartitions = kvPartitions;
+    const bool balanceTiles = fagInfo.balanceFull && (g == 1 || splitGroupedHeads);
+    fagV2TilingData->balanceFull = balanceTiles;
     fagV2TilingData->softcapValue = fagInfo.softcapValue;
     fagV2TilingData->scaleValue = fagInfo.scaleValue;
     fagV2TilingData->batch = fagInfo.seqQShapeSize;
@@ -71,6 +156,9 @@ int32_t GetFATilingParam(const FAGInfo fagInfo, uint32_t& blockDim, int64_t* til
     fagV2TilingData->g = g;
     fagV2TilingData->qkHeadDim = fagInfo.queryShape_2;
     fagV2TilingData->qSeqlen = fagV2TilingData->t1 / fagV2TilingData->batch;
+    if (balanceTiles && fagInfo.planCausalCuts) {
+        SetCausalCuts(*fagV2TilingData, blockDim, fagInfo.queryShape_1);
+    }
     fagV2TilingData->qSize = qSize;
     fagV2TilingData->kvSize = kvSize;
     fagV2TilingData->alibiSlopesBatchStride = fagInfo.alibiSlopesBatchStride;
@@ -84,13 +172,15 @@ int32_t GetFATilingParam(const FAGInfo fagInfo, uint32_t& blockDim, int64_t* til
     size_t workspaceOffset = WORKSPACE_RSV_BYTE;
     // matmal3 q
     fagV2TilingData->dqWorkSpaceOffset = workspaceOffset;
-    workspaceOffset = (workspaceOffset + qSize * sizeof(float) + GM_ALIGN) / GM_ALIGN * GM_ALIGN;
+    const uint64_t dqElements = fagInfo.directDq ? 0 : qSize * (balanceTiles ? 2 : 1);
+    workspaceOffset = (workspaceOffset + dqElements * sizeof(float) + GM_ALIGN) / GM_ALIGN * GM_ALIGN;
+    const auto kvWorkspaceElements = fagInfo.directDkv ? 0 : kvSize * kvPartitions;
     // matmal3 k
     fagV2TilingData->dkWorkSpaceOffset = workspaceOffset;
-    workspaceOffset = (workspaceOffset + kvSize * sizeof(float) + GM_ALIGN) / GM_ALIGN * GM_ALIGN;
+    workspaceOffset = (workspaceOffset + kvWorkspaceElements * sizeof(float) + GM_ALIGN) / GM_ALIGN * GM_ALIGN;
     // matmal3 v
     fagV2TilingData->dvWorkSpaceOffset = workspaceOffset;
-    workspaceOffset = (workspaceOffset + kvSize * sizeof(float) + GM_ALIGN) / GM_ALIGN * GM_ALIGN;
+    workspaceOffset = (workspaceOffset + kvWorkspaceElements * sizeof(float) + GM_ALIGN) / GM_ALIGN * GM_ALIGN;
     // sfmg workspace
     fagV2TilingData->sfmgPreBeginAddr = workspaceOffset;
     workspaceOffset = (workspaceOffset + sfmgSize * sizeof(float) + GM_ALIGN) / GM_ALIGN * GM_ALIGN;
