@@ -882,18 +882,12 @@ class FAIKernel950 {
                     } else if constexpr (maskCategory == MaskCategory::MASK_SWA) {
                         int64_t kvSStartIdxI = static_cast<int64_t>(kvSTileIdx) * kvBaseTile_;
                         int64_t kvSEndIdxI = kvSStartIdxI + kvSTileSizeAct;
-                        bool doTriUPreMask =
-                            notPreMask
-                                ? false
-                                : (windowSizeLeftStartLen >= kvSStartIdxI && windowSizeLeftStartLen < kvSEndIdxI) ||
-                                      (windowSizeLeftEndLen > kvSStartIdxI && windowSizeLeftEndLen <= kvSEndIdxI) ||
-                                      (windowSizeLeftStartLen <= kvSStartIdxI && windowSizeLeftEndLen >= kvSEndIdxI);
-                        bool doTriUNextMask =
-                            notNextMask
-                                ? false
-                                : (windowSizeRightStartLen >= kvSStartIdxI && windowSizeRightStartLen < kvSEndIdxI) ||
-                                      (windowSizeRightEndLen > kvSStartIdxI && windowSizeRightEndLen <= kvSEndIdxI) ||
-                                      (windowSizeRightStartLen <= kvSStartIdxI && windowSizeRightEndLen >= kvSEndIdxI);
+                        // Boundary intervals are half-open. Skip a mask when even the most
+                        // restrictive row on that side admits every key in the tile.
+                        const bool doTriUPreMask = !notPreMask && windowSizeLeftStartLen < kvSEndIdxI &&
+                                                   windowSizeLeftEndLen > kvSStartIdxI + 1;
+                        const bool doTriUNextMask = !notNextMask && windowSizeRightStartLen < kvSEndIdxI - 1 &&
+                                                    windowSizeRightEndLen > kvSStartIdxI;
                         if (d512) {
                             if (doTriUPreMask || doTriUNextMask) {
                                 // Window bounds are clamped to the effective
