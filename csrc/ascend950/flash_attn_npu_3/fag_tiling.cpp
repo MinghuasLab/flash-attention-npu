@@ -858,7 +858,9 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
             (info.qSeqlen == 4096 || (shortUniformMha && heads < 4ULL * info.aicNum) ||
              (info.qSeqlen == 1024 && heads == 32 && info.aicNum == 28 && info.kvHeadNum <= 16));
         const bool shortMlaGqa = fullPacked && info.qkHeadDim == 192 && info.vHeadDim == 128 && info.qSeqlen == 256 &&
-                                 tiling.groupSize == 2 && heads >= info.aicNum && info.maskType == MaskType::CAUSAL &&
+                                 tiling.groupSize == 2 && info.batch <= 16 && info.kvHeadNum <= 16 &&
+                                 heads >= info.aicNum && heads <= TND_SWIZZLE_PREFIX_NUM &&
+                                 info.aicNum <= LEGACY_VARLEN_CORES && info.maskType == MaskType::CAUSAL &&
                                  info.kvHeadNum % 2 == 0;
         paddedTnd |= shortMlaGqa;
         if (info.layout == Layout::TND && !paddedTnd && !uniformWideDense && !shortPackedHeads && !shortDenseCohorts &&

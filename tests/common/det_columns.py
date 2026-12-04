@@ -32,6 +32,7 @@ column_cases = pytest.mark.parametrize(
             ("three-token-head", ("tnd",), (3,) * 129, 4, 4, 128, True, torch.bfloat16),
             ("ragged-head", ("tnd",), (129, 143) * 65, 2, 2, 128, False, torch.bfloat16),
             ("mla", ("tnd",), (128, 256), 4, 2, (192, 128), True, torch.float16),
+            ("mla-batch-129", ("tnd",), (256,) * 129, 4, 2, (192, 128), True, torch.float16),
             ("mla-single-batch", ("tnd",), (256,), 16, 8, (192, 128), True, torch.bfloat16),
             ("mla-columns", ("tnd",), (256,) * 4, 16, 8, (192, 128), True, torch.float16),
             ("small-fp16", ("tnd",), (512,), 4, 4, 128, False, torch.float16),

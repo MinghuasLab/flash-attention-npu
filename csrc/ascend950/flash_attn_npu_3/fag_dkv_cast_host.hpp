@@ -162,7 +162,6 @@ inline bool CanStoreDetColumns(const FAGTilingData& tiling, const at::Tensor& k,
                         [&](const at::Tensor* r) { return dk.is_alias_of(*r) || dv.is_alias_of(*r); });
 }
 
-// A direct Fixpipe store must initialize every element of both outputs.
 inline bool MayOwnTndHeads(const FAGInfo& info)
 {
     return info.layout == Layout::TND && info.deterministic && !info.hasUsedLengths && info.batch > 128 &&
@@ -186,9 +185,20 @@ inline int64_t GetBackwardTiling(const FAGInfo& info, FAGTilingData& t, bool dir
             return 0;
         }
     }
-    return GetFAGTilingParam(info, t, direct);
+    const auto status = GetFAGTilingParam(info, t, direct);
+    if (status == 0 && info.deterministic && info.qkHeadDim == 192 && info.vHeadDim == 128) {
+        // The generic BN2S2 kernel handles independent QK and V dimensions.
+        // Reject any other schedule before dispatching deterministic MLA.
+        TORCH_CHECK(info.layout == Layout::TND && t.detSchedule == static_cast<uint32_t>(DetSchedule::BN2S2) &&
+                        (t.detKind == fag_det_host::KIND_TND_GQA_DENSE || t.detKind == fag_det_host::KIND_TND_DENSE ||
+                         t.detKind == fag_det_host::KIND_TND_CAUSAL || t.detKind == fag_det_host::KIND_GQA_CAUSAL ||
+                         t.detKind == fag_det_host::KIND_BALANCED_COLUMN),
+                    "Unsupported A5 deterministic MLA backward schedule: ", t.detKind);
+    }
+    return status;
 }
 
+// A direct Fixpipe store must initialize every element of both outputs.
 // Dense and right-aligned causal TND visit every KV column for nonempty Q.
 // A band, a used-length cap, or an unused packed tail can leave holes.
 inline bool AllowsDirectDkvSchedule(const FAGInfo& info)
@@ -228,7 +238,7 @@ inline void ConfigureDetStores(FAGTilingData& t, const FAGInfo& info, bool softc
 {
     if (HeadOwned(t)) {
         t.tinyVector = CanUseTinyCausal(info, t, q, lse, {&q, &k, &v, &out, &dout}, {&dq, &dk, &dv}) &&
-                       !dq.is_alias_of(*cuQ) && !dq.is_alias_of(*cuKv);
+                       (!cuQ || !dq.is_alias_of(*cuQ)) && (!cuKv || !dq.is_alias_of(*cuKv));
         return;
     }
     if (!info.deterministic)
