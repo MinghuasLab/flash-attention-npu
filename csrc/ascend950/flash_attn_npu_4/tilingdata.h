@@ -91,47 +91,79 @@ struct FdCombineCoreSchedule {
 
 // Read-only scheduling data shared by calls using the same metadata.
 struct FAInferStaticTilingData {
+    // --- Hot zone (offset 0..~152 B): startup scalars read by every core ---
     uint32_t numHeads;
+    uint32_t kvHeads;
     uint32_t embeddingSize;
     uint32_t embeddingSizeV;
+
+    uint32_t batch;
     uint32_t maxQSeqlen;
     uint32_t maxKvSeqlen;
-    uint32_t kvHeads;
-    uint32_t batch;
     uint32_t firstBatchTaskNum;
+
     uint32_t totalTaskNum;
+    uint32_t qBaseTile;
+    uint32_t kvBaseTile;
+    uint32_t actSeqAval;
+
+    uint32_t qkL1TileM;
+    uint32_t qkL1TileN;
+    uint32_t qkL1TileKLeft;
+    uint32_t qkL1TileKRight;
+
+    uint32_t pvL1TileM;
+    uint32_t pvL1TileN;
+    uint32_t pvL1TileKLeft;
+    uint32_t pvL1TileKRight;
+
+    uint32_t qL1BufNum;
+    uint32_t kL1BufNum;
+    uint32_t vL1BufNum;
+    uint32_t pL1BufNum;
+
+    uint32_t flashDecodeFlag;
+    // 0/1 retain the former fusedCrossGroup boolean. New metadata stores 2 + group budget.
+    uint32_t headGroupBudget = 0U;
+    uint32_t coreStartNum = 0U;
+    uint32_t quantMode = 0;
+
+    uint32_t fdCombineTaskNum;
+    uint32_t fdRowCapacity;
+    uint32_t fdLseSubStride;
+    uint32_t innerPrec;
+
+    uint64_t uniformBatchTaskCount = 0; // Formerly reserved; zero selects variable task counts.
+    int64_t qSeqlenAligned;
+    int64_t kvSeqlenAligned;
+
+    // --- Warm zone (adjacent to hot scalars): per-core O(1) wave-0 start state ---
+    CoreStartInfo coreStarts[MAX_CORE_START_NUM];
+
+    // --- Cold zone: host-only workspace sizes, FlashDecode schedules, legacy arrays ---
     uint64_t qkOutSize;
     uint64_t smOnlineOutSize;
     uint64_t pvOutSize;
     uint64_t UpdateSize;
     uint64_t workSpaceSize;
-    uint64_t uniformBatchTaskCount = 0; // Formerly reserved; zero selects variable task counts.
     uint64_t padding2;
-    // 0/1 retain the former fusedCrossGroup boolean. New metadata stores 2 + group budget.
-    uint32_t headGroupBudget = 0U;
     int64_t preToken = 0;
     int64_t nextToken = 0;
     int32_t sparseMode = 0;
     uint32_t globalWindowSize = 4;
     uint32_t localWindowSize = 0;
+    uint32_t cacheLayout = 0U; // 0: ND, 1: NZ
     uint64_t splitLseTotalSize;
     uint64_t splitOTotalSize;
     uint32_t totalSplitNodeNum;
     uint32_t needCoreNum;
-    coreNode coreInfo[25];
-    splitNode splitInfo[25];
-    uint32_t cacheLayout = 0U; // 0: ND, 1: NZ
 
-    uint32_t flashDecodeFlag;
     uint32_t splitMode;
     uint32_t requestedNumSplits;
     uint32_t fdActiveCoreNum;
     uint32_t fdBaseTaskNum;
-    uint32_t fdCombineTaskNum;
     uint32_t fdPartialTaskNum;
     uint32_t fdPartialCapacity;
-    uint32_t fdRowCapacity;
-    uint32_t fdLseSubStride;
     uint32_t fdCombineRowNum;
     // Share the original reserved word. At most 64 AIVs and two mode bits;
     // keeping the policy beside main FD fields avoids another GM cache line.
@@ -142,35 +174,11 @@ struct FAInferStaticTilingData {
     uint64_t fdWorkspaceEnd;
     FdDecodeSchedule fdDecodeSchedules[MAX_FD_ACTIVE_CORE_NUM];
     FdCombineSchedule fdCombineSchedules[MAX_FD_COMBINE_TASK_NUM];
-
-    int64_t qSeqlenAligned;
-    int64_t kvSeqlenAligned;
-    uint32_t innerPrec;
-    uint32_t actSeqAval;
-    uint32_t qBaseTile;
-    uint32_t kvBaseTile;
-    uint32_t qkL1TileM;
-    uint32_t qkL1TileN;
-    uint32_t qkL1TileKLeft;
-    uint32_t qkL1TileKRight;
-    uint32_t pvL1TileM;
-    uint32_t pvL1TileN;
-    uint32_t pvL1TileKLeft;
-    uint32_t pvL1TileKRight;
-    uint32_t qL1BufNum;
-    uint32_t kL1BufNum;
-    uint32_t vL1BufNum;
-    uint32_t pL1BufNum;
-    uint32_t quantMode = 0;
-
-    // Append combine-only metadata to preserve all main-attention field offsets.
     FdCombineTaskInfo fdCombineTaskInfo[MAX_FD_COMBINE_TASK_NUM];
     FdCombineCoreSchedule fdCombineCoreSchedules[MAX_FD_COMBINE_AIV_NUM];
 
-    // Per-core wave-0 start metadata for O(1) ragged/varlen startup without GM chase.
-    uint32_t coreStartNum = 0U;
-    uint32_t coreStartPad = 0U;
-    CoreStartInfo coreStarts[MAX_CORE_START_NUM];
+    coreNode coreInfo[25];
+    splitNode splitInfo[25];
 
     // Getter functions
     uint32_t get_numHeads() const
