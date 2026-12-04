@@ -21,6 +21,7 @@
 #include "catlass/gemm/helper.hpp"
 #include "catlass/gemm/tile/tile_copy.hpp"
 #include "catlass/gemm/tile/tile_mmad.hpp"
+#include "../../flash_attn_npu/fag_block.h"
 
 namespace Catlass::Gemm::Block {
 
@@ -78,10 +79,6 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
     static constexpr uint32_t L0B_PINGPONG_BUF_SIZE = L0B_SIZE / L0AB_STAGES;
     static constexpr uint32_t L0C_PINGPONG_BUF_SIZE = L0C_SIZE / L0C_STAGES;
 
-    Arch::Resource<ArchTag> resource;
-    uint32_t l1BufAddrStart;
-    uint32_t eventIdStart;
-
     // block M, N, K
     static_assert(BlockTileShape::M == 512, "Only support BlockM==512!");
     static_assert(BlockTileShape::K == 512, "Only support BlockK==512!");
@@ -94,6 +91,13 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
         (L1ATileShape::M == 128) && (L1ATileShape::K == 512) && (L1BTileShape::N == 192) && (L1BTileShape::K == 512) &&
         (L0TileShape::M == 128) && (L0TileShape::N == 192) && (L0TileShape::K == 64) && (L1A_STAGES == 2) &&
         (L1B_STAGES == 1);
+    // Borrow only for the MLA slot pipeline; other paths retain the legacy
+    // resource construction and its synchronization behavior.
+    using ResourceStorage =
+        std::conditional_t<ENABLE_MLA_ALIGNED192_L1_TILES, Arch::Resource<ArchTag>*, Arch::Resource<ArchTag>>;
+    ResourceStorage resource;
+    uint32_t l1BufAddrStart;
+    uint32_t eventIdStart;
 
     // Check Layout
     static_assert(std::is_same_v<LayoutA, layout::RowMajor> || std::is_same_v<LayoutA, layout::ColumnMajor>,
@@ -123,43 +127,67 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
     BlockMmadFAG(Arch::Resource<ArchTag>& ArchResource, uint32_t l1BufAddrStart_ = 0,
                  uint32_t eventIdStart_ = 0) // eventIdStart给0或4
     {
-        resource = ArchResource;
+        if constexpr (ENABLE_MLA_ALIGNED192_L1_TILES) {
+            resource = &ArchResource;
+        } else {
+            resource = ArchResource;
+        }
         l1BufAddrStart = l1BufAddrStart_;
         eventIdStart = eventIdStart_;
     }
 
     CATLASS_DEVICE
-    void SetFlag()
+    Arch::Resource<ArchTag>& GetResource()
     {
+        if constexpr (ENABLE_MLA_ALIGNED192_L1_TILES) {
+            return *resource;
+        } else {
+            return resource;
+        }
+    }
+
+    CATLASS_DEVICE
+    void SetFlag(FagMlaCubeSlots* slots = nullptr)
+    {
+        const uint32_t eventBase = slots != nullptr ? 0 : eventIdStart;
         uint32_t l1AOffset = l1BufAddrStart;
         uint32_t l1BOffset = l1BufAddrStart + L1A_SIZE * L1A_STAGES;
         // Init buffers
         for (uint32_t i = 0; i < L1A_STAGES; i++) {
-            l1ATensorList[i] = resource.l1Buf.template GetBufferByByte<ElementA>(l1AOffset + L1A_SIZE * i);
-            l1AEventList[i] = i + eventIdStart; // 0 1  or  4 5
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[i]);
+            l1ATensorList[i] = GetResource().l1Buf.template GetBufferByByte<ElementA>(l1AOffset + L1A_SIZE * i);
+            l1AEventList[i] = i + eventBase; // 0 1  or  4 5
+            if (slots == nullptr) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[i]);
+            }
         }
         for (uint32_t i = 0; i < L1B_STAGES; i++) {
-            l1BTensorList[i] = resource.l1Buf.template GetBufferByByte<ElementB>(l1BOffset + L1B_SIZE * i);
-            l1BEventList[i] = i + L1A_STAGES + eventIdStart; // 2    or  6
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[i]);
+            l1BTensorList[i] = GetResource().l1Buf.template GetBufferByByte<ElementB>(l1BOffset + L1B_SIZE * i);
+            l1BEventList[i] = i + L1A_STAGES + eventBase; // 2    or  6
+            if (slots == nullptr) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[i]);
+            }
         }
 
         for (uint32_t i = 0; i < L0AB_STAGES; i++) {
-            l0ATensorList[i] = resource.l0ABuf.template GetBufferByByte<ElementA>(L0A_PINGPONG_BUF_SIZE * i);
-            l0BTensorList[i] = resource.l0BBuf.template GetBufferByByte<ElementB>(L0B_PINGPONG_BUF_SIZE * i);
-            l0AEventList[i] = i + eventIdStart;               // 0 1    or    4 5
-            l0BEventList[i] = i + L0AB_STAGES + eventIdStart; // 2 3    or    6 7
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[i]);
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[i]);
+            l0ATensorList[i] = GetResource().l0ABuf.template GetBufferByByte<ElementA>(L0A_PINGPONG_BUF_SIZE * i);
+            l0BTensorList[i] = GetResource().l0BBuf.template GetBufferByByte<ElementB>(L0B_PINGPONG_BUF_SIZE * i);
+            l0AEventList[i] = i + eventBase;               // 0 1    or    4 5
+            l0BEventList[i] = i + L0AB_STAGES + eventBase; // 2 3    or    6 7
+            if (slots == nullptr) {
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[i]);
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[i]);
+            }
         }
 
         for (uint32_t i = 0; i < L0C_STAGES; i++) {
-            l0CTensorList[i] = resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(L0C_PINGPONG_BUF_SIZE * i);
-            l0CEventList[i] = i + eventIdStart;
-            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CEventList[i]);
+            l0CTensorList[i] =
+                GetResource().l0CBuf.template GetBufferByByte<ElementAccumulator>(L0C_PINGPONG_BUF_SIZE * i);
+            l0CEventList[i] = i + eventBase;
+            if (slots == nullptr) {
+                AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CEventList[i]);
+            }
         }
-        mmadSyncEventId = (eventIdStart + 7) % 8;
+        mmadSyncEventId = slots != nullptr ? 0 : (eventIdStart + 7) % 8;
     }
 
     CATLASS_DEVICE
@@ -191,13 +219,22 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
                     AscendC::GlobalTensor<ElementB> gmBlockB, // dO: (M, N)
                     AscendC::GlobalTensor<ElementC> gmBlockC, // dk: (D, N)
                     LayoutA layoutA, LayoutB layoutB, LayoutC layoutC, GemmCoord actualShape, const bool enAtomic,
-                    uint32_t atomicRows = 0xffffffffU)
+                    uint32_t atomicRows = 0xffffffffU, uint32_t nzColumnRows = 0, FagMlaCubeSlots* slots = nullptr)
     {
-        SetFlag();
+        SetFlag(slots);
+        if (slots != nullptr) {
+            l0AListId = slots->l0AIndex;
+            l0BListId = slots->l0BIndex;
+        }
         if constexpr (ENABLE_MLA_ALIGNED192_L1_TILES) {
             GemmMlaAligned192L1Tiles(gmBlockA, gmBlockB, gmBlockC, layoutA, layoutB, layoutC, actualShape, enAtomic,
-                                     atomicRows);
-            WaitFlag();
+                                     atomicRows, nzColumnRows, slots);
+            if (slots != nullptr) {
+                slots->l0AIndex = l0AListId;
+                slots->l0BIndex = l0BListId;
+            } else {
+                WaitFlag();
+            }
             return;
         }
         uint32_t actualN = actualShape.n();
@@ -374,29 +411,35 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
     CATLASS_DEVICE
     void GemmMlaAligned192L1Tiles(AscendC::GlobalTensor<ElementA> gmBlockA, AscendC::GlobalTensor<ElementB> gmBlockB,
                                   AscendC::GlobalTensor<ElementC> gmBlockC, LayoutA layoutA, LayoutB layoutB,
-                                  LayoutC layoutC, GemmCoord actualShape, const bool enAtomic, uint32_t atomicRows)
+                                  LayoutC layoutC, GemmCoord actualShape, const bool enAtomic, uint32_t atomicRows,
+                                  uint32_t nzColumnRows, FagMlaCubeSlots* slots)
     {
         constexpr uint32_t L1_K_COPY_TILE = 128;
         constexpr uint32_t L1_N_COPY_TILE = 128;
+
+        // One NZ D shard and its K=128 reduction slice fit in each L0A/B slot.
+        static_assert(L1ATileShape::M * L1_K_COPY_TILE * sizeof(ElementA) <= L0A_PINGPONG_BUF_SIZE);
+        static_assert(L1_N_COPY_TILE * L1_K_COPY_TILE * sizeof(ElementB) <= L0B_PINGPONG_BUF_SIZE);
+        const uint32_t l0KTileSize = slots != nullptr || nzColumnRows != 0 ? L1_K_COPY_TILE : L0TileShape::K;
 
         uint32_t actualM = actualShape.m();
         uint32_t actualN = actualShape.n(); // dQ/dK 为192；dV/dY 仍为128
         uint32_t actualK = actualShape.k();
 
         uint32_t mRound = RoundUp<L1AAlignHelper::M_ALIGNED>(actualM);
-        uint32_t nRound = RoundUp<L1BAlignHelper::N_ALIGNED>(actualN);
         uint32_t kRound = RoundUp<L1BAlignHelper::K_ALIGNED>(actualK);
 
         LayoutAInL1 layoutAInL1 = LayoutAInL1::template MakeLayout<ElementA>(L1ATileShape::M, L1ATileShape::K);
         LayoutBInL1 layoutBInL1 = LayoutBInL1::template MakeLayout<ElementB>(L1BTileShape::K, L1BTileShape::N);
 
         // 保持原有事件计数语义：L1B 常驻，开始时补一个 free flag 供最终 WaitFlag 消费。
-        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
+        if (slots == nullptr) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
+        }
 
         uint32_t mL1TileCount = CeilDiv<L1ATileShape::M>(mRound);
         uint32_t kL1CopyCount = CeilDiv<L1_K_COPY_TILE>(kRound);
-        uint32_t nL1CopyCount = CeilDiv<L1_N_COPY_TILE>(nRound);
 
         AscendC::SetAtomicNone();
 
@@ -409,105 +452,152 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
 
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1ASlot]);
 
-            for (uint32_t kL1CopyIdx = 0; kL1CopyIdx < kL1CopyCount; kL1CopyIdx++) {
-                uint32_t kCopyOffset = kL1CopyIdx * L1_K_COPY_TILE;
-                uint32_t kCopyActual = (kL1CopyIdx < kL1CopyCount - 1) ? L1_K_COPY_TILE : (actualK - kCopyOffset);
+            const uint32_t nTileSize = slots != nullptr || nzColumnRows != 0 ? L1_N_COPY_TILE : actualN;
+            for (uint32_t nOffset = 0; nOffset < actualN; nOffset += nTileSize) {
+                const uint32_t nActual = nTileSize < actualN - nOffset ? nTileSize : actualN - nOffset;
+                const bool firstN = nOffset == 0;
+                const bool lastN = nOffset + nActual == actualN;
+                const uint32_t cSlot = slots != nullptr ? slots->l0CIndex : 0;
+                const int32_t cEvent = slots != nullptr ? cSlot : l0CEventList[0];
+                auto l0CTile = slots != nullptr ? GetResource().l0CBuf.template GetBufferByByte<ElementAccumulator>(
+                                                      cSlot * FagMlaCubeSlots::L0_C_SLOT_SIZE)
+                                                : l0CTensorList[0];
 
-                if (mL1TileIdx == 0) {
-                    // B(K/Q/dY) 只在第一个 m 条带时装入。dk/dq 为 128+64 两段；
-                    // dv 的 actualN=128，因此只装第一段。
-                    for (uint32_t nL1CopyIdx = 0; nL1CopyIdx < nL1CopyCount; nL1CopyIdx++) {
-                        uint32_t nCopyOffset = nL1CopyIdx * L1_N_COPY_TILE;
-                        uint32_t nCopyActual =
-                            (nL1CopyIdx < nL1CopyCount - 1) ? L1_N_COPY_TILE : (actualN - nCopyOffset);
-                        MatrixCoord BGMTileOffset{kCopyOffset, nCopyOffset};
-                        auto gmBTile = gmBlockB[layoutB.GetOffset(BGMTileOffset)];
-                        auto layoutTileBInGM = layoutB.GetTileLayout(MakeCoord(kCopyActual, nCopyActual));
-                        MatrixCoord l1BCoord{kCopyOffset, nCopyOffset};
+                for (uint32_t kL1CopyIdx = 0; kL1CopyIdx < kL1CopyCount; kL1CopyIdx++) {
+                    const uint32_t kCopyOffset = kL1CopyIdx * L1_K_COPY_TILE;
+                    const uint32_t kCopyActual =
+                        (kL1CopyIdx < kL1CopyCount - 1) ? L1_K_COPY_TILE : actualK - kCopyOffset;
+
+                    if (mL1TileIdx == 0) {
+                        if (slots != nullptr && firstN && kL1CopyIdx == 0) {
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
+                        }
+                        const uint32_t nCopyEnd = (nOffset + nActual + L1_N_COPY_TILE - 1) / L1_N_COPY_TILE;
+                        for (uint32_t nCopyIdx = nOffset / L1_N_COPY_TILE; nCopyIdx < nCopyEnd; nCopyIdx++) {
+                            const uint32_t nCopyOffset = nCopyIdx * L1_N_COPY_TILE;
+                            const uint32_t nCopyActual =
+                                L1_N_COPY_TILE < actualN - nCopyOffset ? L1_N_COPY_TILE : actualN - nCopyOffset;
+                            MatrixCoord bCoord{kCopyOffset, nCopyOffset};
+                            auto gmBTile = gmBlockB[layoutB.GetOffset(bCoord)];
+                            auto l1BTile = l1BTensorList[0][layoutBInL1.GetOffset(bCoord)];
+                            copyGmToL1B(l1BTile, gmBTile, layoutBInL1,
+                                        layoutB.GetTileLayout(MakeCoord(kCopyActual, nCopyActual)));
+                        }
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[0]);
+                    }
+
+                    if (firstN) {
+                        // A(dS/P) 按 128(K) 分块装入当前 128(M)x512(K) stage。
+                        MatrixCoord AGMTileOffset{mL1TileIdx * L1ATileShape::M, kCopyOffset};
+                        auto gmATile = gmBlockA[layoutA.GetOffset(AGMTileOffset)];
+                        auto layoutTileAInGM = layoutA.GetTileLayout(MakeCoord(mAL1Actual, kCopyActual));
+                        MatrixCoord l1ACopyCoord{0, kCopyOffset};
+                        auto l1ACopyTile = l1ATensor[layoutAInL1.GetOffset(l1ACopyCoord)];
+                        if (nzColumnRows != 0) {
+                            // dS/P are stored as [KV16, Q, 16]. The transpose views this as nZ.
+                            constexpr uint32_t c0 = 32 / sizeof(ElementA);
+                            constexpr bool transposed = std::is_same_v<LayoutA, layout::ColumnMajor>;
+                            const uint32_t qOffset = transposed ? kCopyOffset : mL1TileIdx * L1ATileShape::M;
+                            const uint32_t kvOffset = transposed ? mL1TileIdx * L1ATileShape::M : kCopyOffset;
+                            const uint32_t rows = transposed ? kCopyActual : mAL1Actual;
+                            const uint32_t cols = transposed ? mAL1Actual : kCopyActual;
+                            constexpr uint32_t l1ColumnRows = transposed ? L1ATileShape::K : L1ATileShape::M;
+                            static_assert(transposed ? std::is_same_v<LayoutAInL1, layout::nZ>
+                                                     : std::is_same_v<LayoutAInL1, layout::zN>);
+                            AscendC::DataCopy(l1ACopyTile, gmBlockA[kvOffset * nzColumnRows + qOffset * c0],
+                                              AscendC::DataCopyParams{static_cast<uint16_t>((cols + c0 - 1) / c0),
+                                                                      static_cast<uint16_t>(rows),
+                                                                      static_cast<uint16_t>(nzColumnRows - rows),
+                                                                      static_cast<uint16_t>(l1ColumnRows - rows)});
+                        } else {
+                            copyGmToL1A(l1ACopyTile, gmATile, layoutAInL1, layoutTileAInGM);
+                        }
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1ASlot]);
+
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1ASlot]);
+                    }
+                    if (mL1TileIdx == 0) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[0]);
+                    }
+
+                    const uint32_t kL0TileCount = (kCopyActual + l0KTileSize - 1) / l0KTileSize;
+                    for (uint32_t kL0TileIdx = 0; kL0TileIdx < kL0TileCount; kL0TileIdx++) {
+                        const uint32_t kL0Offset = kCopyOffset + kL0TileIdx * l0KTileSize;
+                        const uint32_t kRemaining = kCopyActual - kL0TileIdx * l0KTileSize;
+                        const uint32_t kL0Actual = kRemaining < l0KTileSize ? kRemaining : l0KTileSize;
+                        uint32_t kL0Round = RoundUp<L1AAlignHelper::K_ALIGNED>(kL0Actual);
+
+                        auto l0ATile = l0ATensorList[l0AListId];
+                        LayoutAInL0 layoutAInL0 = LayoutAInL0::template MakeLayout<ElementA>(mAL1Round, kL0Round);
+                        MatrixCoord l1ACoord{0, kL0Offset};
+                        auto l1ATile = l1ATensor[layoutAInL1.GetOffset(l1ACoord)];
+                        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
+                        copyL1ToL0A(l0ATile, l1ATile, layoutAInL0, layoutAInL1);
+                        if (lastN && kL1CopyIdx == kL1CopyCount - 1 && kL0TileIdx == kL0TileCount - 1) {
+                            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1ASlot]);
+                        }
+
+                        auto l0BTile = l0BTensorList[l0BListId];
+                        LayoutBInL0 layoutBInL0 = LayoutBInL0::template MakeLayout<ElementB>(kL0Round, nActual);
+                        MatrixCoord l1BCoord{kL0Offset, nOffset};
                         auto l1BTile = l1BTensorList[0][layoutBInL1.GetOffset(l1BCoord)];
-                        copyGmToL1B(l1BTile, gmBTile, layoutBInL1, layoutTileBInGM);
+                        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[l0BListId]);
+                        copyL1ToL0B(l0BTile, l1BTile, layoutBInL0, layoutBInL1);
+                        if (slots != nullptr && mL1TileIdx + 1 == mL1TileCount && lastN &&
+                            kL1CopyIdx + 1 == kL1CopyCount && kL0TileIdx + 1 == kL0TileCount) {
+                            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
+                        }
+
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(mmadSyncEventId);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(mmadSyncEventId);
+
+                        bool initC = (kL1CopyIdx == 0) && (kL0TileIdx == 0);
+                        if (initC) {
+                            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(cEvent);
+                        }
+
+                        uint8_t unitFlag = 0b00;
+                        if constexpr (ENABLE_UNIT_FLAG) {
+                            bool isLastK = (kL1CopyIdx == kL1CopyCount - 1) && (kL0TileIdx == kL0TileCount - 1);
+                            unitFlag = isLastK ? 0b11 : 0b10;
+                        }
+                        if (slots != nullptr) {
+                            slots->Mmad(l0CTile, l0ATile, l0BTile, mAL1Round, nActual, kL0Actual, initC, unitFlag,
+                                        cSlot);
+                        } else {
+                            tileMmad(l0CTile, l0ATile, l0BTile, mAL1Round, nActual, kL0Actual, initC, unitFlag);
+                        }
+
+                        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[l0BListId]);
+                        l0BListId = (l0BListId + 1 < L0AB_STAGES) ? (l0BListId + 1) : 0;
+                        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
+                        l0AListId = (l0AListId + 1 < L0AB_STAGES) ? (l0AListId + 1) : 0;
                     }
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[0]);
                 }
 
-                // A(dS/P) 按 128(K) 分块装入当前 128(M)x512(K) stage。
-                MatrixCoord AGMTileOffset{mL1TileIdx * L1ATileShape::M, kCopyOffset};
-                auto gmATile = gmBlockA[layoutA.GetOffset(AGMTileOffset)];
-                auto layoutTileAInGM = layoutA.GetTileLayout(MakeCoord(mAL1Actual, kCopyActual));
-                MatrixCoord l1ACopyCoord{0, kCopyOffset};
-                auto l1ACopyTile = l1ATensor[layoutAInL1.GetOffset(l1ACopyCoord)];
-                copyGmToL1A(l1ACopyTile, gmATile, layoutAInL1, layoutTileAInGM);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1ASlot]);
+                LayoutC layoutBlock = layoutC.GetTileLayout(MakeCoord(mAL1Actual, nActual));
+                auto layoutInL0C = LayoutCInL0::MakeLayoutInL0C(MakeCoord(mAL1Round, nActual));
+                MatrixCoord gmCoordC{mL1TileIdx * L1ATileShape::M, nOffset};
+                auto gmTileC = gmBlockC[layoutC.GetOffset(gmCoordC)];
 
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1ASlot]);
-                if (mL1TileIdx == 0) {
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[0]);
+                if (slots == nullptr) {
+                    AscendC::SetFlag<AscendC::HardEvent::M_FIX>(cEvent);
+                    AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(cEvent);
                 }
-
-                uint32_t kL0TileCount = CeilDiv<L0TileShape::K>(kCopyActual);
-                for (uint32_t kL0TileIdx = 0; kL0TileIdx < kL0TileCount; kL0TileIdx++) {
-                    uint32_t kL0Offset = kCopyOffset + kL0TileIdx * L0TileShape::K;
-                    uint32_t kL0Actual =
-                        (kL0TileIdx < kL0TileCount - 1) ? L0TileShape::K : (kCopyActual - kL0TileIdx * L0TileShape::K);
-                    uint32_t kL0Round = RoundUp<L1AAlignHelper::K_ALIGNED>(kL0Actual);
-
-                    auto l0ATile = l0ATensorList[l0AListId];
-                    LayoutAInL0 layoutAInL0 = LayoutAInL0::template MakeLayout<ElementA>(mAL1Round, kL0Round);
-                    MatrixCoord l1ACoord{0, kL0Offset};
-                    auto l1ATile = l1ATensor[layoutAInL1.GetOffset(l1ACoord)];
-                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
-                    copyL1ToL0A(l0ATile, l1ATile, layoutAInL0, layoutAInL1);
-                    if ((kL1CopyIdx == kL1CopyCount - 1) && (kL0TileIdx == kL0TileCount - 1)) {
-                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1ASlot]);
-                    }
-
-                    auto l0BTile = l0BTensorList[l0BListId];
-                    LayoutBInL0 layoutBInL0 = LayoutBInL0::template MakeLayout<ElementB>(kL0Round, actualN);
-                    MatrixCoord l1BCoord{kL0Offset, 0};
-                    auto l1BTile = l1BTensorList[0][layoutBInL1.GetOffset(l1BCoord)];
-                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[l0BListId]);
-                    copyL1ToL0B(l0BTile, l1BTile, layoutBInL0, layoutBInL1);
-
-                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(mmadSyncEventId);
-                    auto l0CTile = l0CTensorList[0];
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(mmadSyncEventId);
-
-                    bool initC = (kL1CopyIdx == 0) && (kL0TileIdx == 0);
-                    if (initC) {
-                        AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CEventList[0]);
-                    }
-
-                    uint8_t unitFlag = 0b00;
-                    if constexpr (ENABLE_UNIT_FLAG) {
-                        bool isLastK = (kL1CopyIdx == kL1CopyCount - 1) && (kL0TileIdx == kL0TileCount - 1);
-                        unitFlag = isLastK ? 0b11 : 0b10;
-                    }
-                    tileMmad(l0CTile, l0ATile, l0BTile, mAL1Round, actualN, kL0Actual, initC, unitFlag);
-
-                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[l0BListId]);
-                    l0BListId = (l0BListId + 1 < L0AB_STAGES) ? (l0BListId + 1) : 0;
-                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
-                    l0AListId = (l0AListId + 1 < L0AB_STAGES) ? (l0AListId + 1) : 0;
+                // The head-owned causal path accumulates only the K rows written by
+                // earlier Q blocks. Its prefix boundary is aligned to this 128-row tile.
+                if (enAtomic && mL1TileIdx * L1ATileShape::M < atomicRows) {
+                    AscendC::SetAtomicType<float>();
+                    copyL0CToGm(gmTileC, l0CTile, layoutBlock, layoutInL0C, 0b11);
+                    AscendC::SetAtomicNone();
+                } else {
+                    copyL0CToGm(gmTileC, l0CTile, layoutBlock, layoutInL0C, 0b11);
+                }
+                AscendC::SetFlag<AscendC::HardEvent::FIX_M>(cEvent);
+                if (slots != nullptr) {
+                    slots->l0CIndex = 1 - cSlot;
                 }
             }
-
-            LayoutC layoutBlock = layoutC.GetTileLayout(MakeCoord(mAL1Actual, actualN));
-            auto layoutInL0C = LayoutCInL0::MakeLayoutInL0C(MakeCoord(mAL1Round, actualN));
-            MatrixCoord gmCoordC{mL1TileIdx * L1ATileShape::M, 0};
-            auto gmTileC = gmBlockC[layoutC.GetOffset(gmCoordC)];
-
-            AscendC::SetFlag<AscendC::HardEvent::M_FIX>(l0CEventList[0]);
-            AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(l0CEventList[0]);
-            // The head-owned causal path accumulates only the K rows written by
-            // earlier Q blocks. Its prefix boundary is aligned to this 128-row tile.
-            if (enAtomic && mL1TileIdx * L1ATileShape::M < atomicRows) {
-                AscendC::SetAtomicType<float>();
-                copyL0CToGm(gmTileC, l0CTensorList[0], layoutBlock, layoutInL0C, 0b11);
-                AscendC::SetAtomicNone();
-            } else {
-                copyL0CToGm(gmTileC, l0CTensorList[0], layoutBlock, layoutInL0C, 0b11);
-            }
-            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CEventList[0]);
         }
     }
 

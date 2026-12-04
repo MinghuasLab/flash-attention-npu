@@ -24,13 +24,13 @@
 #include "catlass/gemm_coord.hpp"
 #include "catlass/matrix_coord.hpp"
 
-#include "../flash_attn_npu/fag_mla/fag_block.h"
+#include "../flash_attn_npu/fag_block.h"
 #include "../flash_attn_npu/fag_kernel_common.hpp"
 #include "fag_common/epilogue_fag_deterministic_add.hpp"
-#include "../flash_attn_npu/fag_mla/fag_epilogue_sfmg.hpp"
-#include "../flash_attn_npu/fag_mla/fag_epilogue_op.hpp"
-#include "../flash_attn_npu/fag_mla/fag_epilogue_post.hpp"
-#include "../flash_attn_npu/fag_mla/fag_epilogue_pre.hpp"
+#include "../flash_attn_npu/fag_epilogue_sfmg.hpp"
+#include "../flash_attn_npu/fag_epilogue_op.hpp"
+#include "../flash_attn_npu/fag_epilogue_post.hpp"
+#include "../flash_attn_npu/fag_epilogue_pre.hpp"
 #include "fag_common/mmad_fag_sdp.hpp"
 #include "fag_common/mmad_fag_dqkv.hpp"
 #include <type_traits>
@@ -72,6 +72,7 @@ template <class BlockMmad_, class BlockMmad2_, class BlockMmad3_, class Epilogue
 class FlashAttentionScoreGrad {
   public:
     using BlockMmad = BlockMmad_;
+    static constexpr bool USE_MLA_CUBE_SLOTS = BlockMmad::ENABLE_MLA_ALIGNED192_L1_CACHE && IS_DTM == 0;
     using ArchTag = typename BlockMmad::ArchTag;
     using ElementA = typename BlockMmad::ElementA;
     using LayoutA = typename BlockMmad::LayoutA;
@@ -172,6 +173,22 @@ class FlashAttentionScoreGrad {
         s2CvInner = fagTilingData->s2CvInner;
         s2CvTail = s2 - (s2Outer - 1) * s2CvInner;
         cubeBaseMN = s1CvInner * s2CvInner;
+        l1CustomMm12 = fagTilingData->l1CustomMm12;
+        mm1IsNZOut = fagTilingData->mm1IsNZOut;
+        shortTndTaskSchedule = fagTilingData->shortTndTaskSchedule && USE_MLA_CUBE_SLOTS;
+        if (shortTndTaskSchedule) {
+            raggedDenseTasks = fagTilingData->raggedDenseTasks;
+        }
+        if constexpr (IS_ATTEN_MASK != ENABLE && IS_DTM != ENABLE) {
+            contiguousDenseSchedule = fagTilingData->contiguousDenseSchedule;
+            if (contiguousDenseSchedule) {
+                if constexpr (INPUT_LAYOUT == TND) {
+                    raggedDenseTasks = fagTilingData->raggedDenseTasks;
+                }
+                cachedActualSeqQlen = s1;
+                cachedActualSeqKvlen = s2;
+            }
+        }
 
         actual_seq_qlen_addr = params.cu_seq_qlen;
         actual_seq_kvlen_addr = params.cu_seq_kvlen;
@@ -298,8 +315,88 @@ class FlashAttentionScoreGrad {
         }
     }
 
+    __aicore__ inline void GetContiguousDenseBlock(int64_t& baseIdx, DBParams& task)
+    {
+        const int64_t headsPerBatch = n2 * g;
+        const int64_t total = raggedDenseTasks != 0 ? raggedDenseTasks : b * headsPerBatch * s1Outer * s2Outer;
+        const int64_t tasksPerCore = (total + cubeCoreNum - 1) / cubeCoreNum;
+        // Mix adjacent Q tiles instead of pinning Q0/Q1 to even/odd cores.
+        // Keep complete heads together where possible without reducing core count.
+        const bool balanceShortHeads = shortTndTaskSchedule && s1 <= 256;
+        const int64_t first = balanceShortHeads ? total * cCubeBlockIdx / cubeCoreNum : cCubeBlockIdx * tasksPerCore;
+        const int64_t end = balanceShortHeads ? total * (cCubeBlockIdx + 1) / cubeCoreNum : first + tasksPerCore;
+        const int64_t index = first + contiguousTaskCursor;
+        if (index >= end || index >= total) {
+            task.blockId = -1;
+            baseIdx = -1;
+            return;
+        }
+
+        int64_t local = index;
+        int64_t batchOffset = 0;
+        if constexpr (INPUT_LAYOUT == TND) {
+            if (raggedDenseTasks != 0) {
+                // Each core traverses an increasing interval, so each sample's geometry is read once.
+                if (contiguousTaskCursor == 0 || index >= raggedBatchBegin + headsPerBatch * s1Outer * s2Outer) {
+                    if (contiguousTaskCursor != 0) {
+                        raggedBatchBegin += headsPerBatch * s1Outer * s2Outer;
+                        ++bDimIdx;
+                    }
+                    while (bDimIdx < b) {
+                        GetSeqQlenKvlenByBidx(bDimIdx, cachedActualSeqQlen, cachedActualSeqKvlen);
+                        s1Outer = (cachedActualSeqQlen + s1CvInner - 1) / s1CvInner;
+                        s2Outer = (cachedActualSeqKvlen + s2CvInner - 1) / s2CvInner;
+                        const int64_t batchTasks = headsPerBatch * s1Outer * s2Outer;
+                        if (index < raggedBatchBegin + batchTasks) {
+                            s1CvTail = cachedActualSeqQlen - (s1Outer - 1) * s1CvInner;
+                            s2CvTail = cachedActualSeqKvlen - (s2Outer - 1) * s2CvInner;
+                            break;
+                        }
+                        raggedBatchBegin += batchTasks;
+                        ++bDimIdx;
+                    }
+                }
+                batchOffset = bDimIdx;
+                local -= raggedBatchBegin;
+            }
+        }
+        const int64_t tilesPerHead = s1Outer * s2Outer;
+        const int64_t head = local / tilesPerHead;
+        task.bIdx = batchOffset + head / headsPerBatch;
+        task.n2Idx = head / g % n2;
+        task.gIdx = head % g;
+        task.s1oIdx = shortTndTaskSchedule ? local % tilesPerHead % s1Outer : (local % tilesPerHead) / s2Outer;
+        task.s2oIdx = shortTndTaskSchedule ? local % tilesPerHead / s1Outer : local % s2Outer;
+        task.s1CvExtend = task.s1oIdx == s1Outer - 1 ? s1CvTail : s1CvInner;
+        task.s2CvExtend = task.s2oIdx == s2Outer - 1 ? s2CvTail : s2CvInner;
+        task.s1CvExtendAlign = (task.s1CvExtend + 15) / 16 * 16;
+        task.s2CvExtendAlign = (task.s2CvExtend + 15) / 16 * 16;
+        task.blockId = index;
+        baseIdx = ++contiguousTaskCursor;
+    }
+
     __aicore__ inline bool CalcValidBlock(int64_t& baseIdx, int64_t& startCoreId, DBParams& dbParam)
     {
+        if (shortTndTaskSchedule) {
+            GetContiguousDenseBlock(baseIdx, dbParam);
+            if (dbParam.blockId != -1 && IS_ATTEN_MASK == ENABLE) {
+                const int64_t right =
+                    ((dbParam.s1oIdx + 1) * s1CvInner + cachedActualSeqKvlen - cachedActualSeqQlen + 63) / 64 * 64;
+                const int64_t kvBegin = dbParam.s2oIdx * s2CvInner;
+                if (right <= kvBegin) {
+                    return false;
+                }
+                dbParam.s2CvExtend = AscendC::Std::min<int64_t>(dbParam.s2CvExtend, right - kvBegin);
+                dbParam.s2CvExtendAlign = (dbParam.s2CvExtend + 15) / 16 * 16;
+            }
+            return true;
+        }
+        if constexpr (IS_ATTEN_MASK != ENABLE && IS_DTM != ENABLE) {
+            if (contiguousDenseSchedule) {
+                GetContiguousDenseBlock(baseIdx, dbParam);
+                return true;
+            }
+        }
         if (shortHeadSchedule) {
             // Match CANN's contiguous per-AIV head ranges: AIV 2c and 2c+1
             // own adjacent heads, each traversing Q blocks in increasing order.
@@ -519,6 +616,8 @@ class FlashAttentionScoreGrad {
         int64_t specify_for_v_s1Stride = inputStrides.dout.sequence;
         int64_t specify_for_v_s2Stride = inputStrides.v.sequence;
 
+        auto* slots = USE_MLA_CUBE_SLOTS ? &mlaCubeSlots : nullptr;
+
         // mm-dyv
         GemmCoord actualBlockShape1(dbParam.s1CvExtend, dbParam.s2CvExtend, value_d);
         LayoutA layoutA1{actualBlockShape1.m(), actualBlockShape1.k(), specify_for_v_s1Stride};
@@ -530,11 +629,11 @@ class FlashAttentionScoreGrad {
             BlockMmad blockMmadDyV(resource);
             blockMmadDyV(dxGm[specify_for_v_aTensorOffsetCv], layoutA1, valueGm[specify_for_v_bTensorOffsetCv],
                          layoutB1, mm1WorkspaceGm[pingpongIdx * cubeBaseMN], layoutC1, actualBlockShape1, true,
-                         !shortHeadSchedule);
+                         !shortHeadSchedule && !USE_MLA_CUBE_SLOTS, mm1IsNZOut, slots);
         }
 
-        // L1/L0A/L0B are drained; short tasks carry L0C free flags into QK.
-        if (!shortHeadSchedule) {
+        // NZ calls leave free-slot events for the next GEMM to consume.
+        if (!shortHeadSchedule && !USE_MLA_CUBE_SLOTS) {
             AscendC::PipeBarrier<PIPE_MTE3>();
         }
 
@@ -546,11 +645,13 @@ class FlashAttentionScoreGrad {
         BlockMmad blockMmadQk(resource);
         blockMmadQk(queryGm[InputOffset(inputStrides.q, dbParam, true)], layoutA,
                     keyGm[InputOffset(inputStrides.k, dbParam, false)], layoutB,
-                    mm2WorkspaceGm[pingpongIdx * cubeBaseMN], layoutC, actualBlockShape, !shortHeadSchedule, true);
+                    mm2WorkspaceGm[pingpongIdx * cubeBaseMN], layoutC, actualBlockShape,
+                    !shortHeadSchedule && !USE_MLA_CUBE_SLOTS, true, mm1IsNZOut, slots);
     }
 
     __aicore__ inline void ComputeMMDqkv(DBParams& dbParam, int64_t nextBlockId)
     {
+        auto* slots = USE_MLA_CUBE_SLOTS ? &mlaCubeSlots : nullptr;
         pingpongIdx = dbParam.taskId % 2;
         const bool accumulateDq = !shortHeadSchedule;
         const bool accumulateKv = !shortHeadSchedule || dbParam.s1oIdx != 0;
@@ -573,6 +674,7 @@ class FlashAttentionScoreGrad {
         int64_t s1_size = dbParam.actualS1Len;
 
         int64_t s2_size = dbParam.s2CvExtendAlign * DTYPE_FACTOR;
+        const uint32_t nzColumnRows = mm1IsNZOut ? dbParam.s1CvExtendAlign * DTYPE_FACTOR : 0;
         int64_t dvOutMStride = dbParam.actualS2Len;
 
         // mm4 切分s1
@@ -622,11 +724,14 @@ class FlashAttentionScoreGrad {
         {
             BlockMmad2 blockMmad2(resource);
             blockMmad2(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * 2], keyGm[InputOffset(inputStrides.k, dbParam, false)],
-                       dqWorkSpaceGm[dqOffset], layoutA1, layoutB1, layoutC1, actualBlockShape1, accumulateDq);
+                       dqWorkSpaceGm[dqOffset], layoutA1, layoutB1, layoutC1, actualBlockShape1, accumulateDq,
+                       0xffffffffU, nzColumnRows, slots);
         }
 
-        // dq GM write done; blockMmad3 reuses same L1
-        AscendC::PipeBarrier<PIPE_MTE3>();
+        // NZ calls share the same physical slots and free-slot events.
+        if (!USE_MLA_CUBE_SLOTS) {
+            AscendC::PipeBarrier<PIPE_MTE3>();
+        }
 
         BlockMmad3 blockMmad3(resource, 0, 4);
         // ///////////////////////////////////////////////////////////////
@@ -638,9 +743,11 @@ class FlashAttentionScoreGrad {
         LayoutC3 layoutC2{actualBlockShape2.m(), actualBlockShape2.n(), dkvKc};
         blockMmad3(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * 2], queryGm[InputOffset(inputStrides.q, dbParam, true)],
                    dkWorkSpaceGm[dkvOffset], layoutA2, layoutB2, layoutC2, actualBlockShape2, accumulateKv,
-                   atomicKvRows);
+                   atomicKvRows, nzColumnRows, slots);
 
-        AscendC::PipeBarrier<PIPE_MTE3>();
+        if (!USE_MLA_CUBE_SLOTS) {
+            AscendC::PipeBarrier<PIPE_MTE3>();
+        }
 
         // ///////////////////////////////////////////////////////////////
         // // Matmal5 dv
@@ -651,8 +758,8 @@ class FlashAttentionScoreGrad {
         LayoutB3 layoutB3{actualBlockShape3.k(), actualBlockShape3.n(), inputStrides.dout.sequence};
         LayoutC3 layoutC3{actualBlockShape3.m(), actualBlockShape3.n(), dvKc};
         blockMmad3(dropWorkSpaceGm[pingpongIdx * cubeBaseMN * 2], dxGm[InputOffset(inputStrides.dout, dbParam, true)],
-                   dvWorkSpaceGm[dvOffset], layoutA3, layoutB3, layoutC3, actualBlockShape3, accumulateKv,
-                   atomicKvRows);
+                   dvWorkSpaceGm[dvOffset], layoutA3, layoutB3, layoutC3, actualBlockShape3, accumulateKv, atomicKvRows,
+                   nzColumnRows, slots);
     }
 
     __aicore__ inline void DTMComputeMMDqkv(DBParams& dbParam, int64_t nextBlockId)
@@ -773,6 +880,9 @@ class FlashAttentionScoreGrad {
         cCubeBlockIdx = AscendC::GetBlockIdx();
         cBlockIdx = cCubeBlockIdx * 2;
         Init(params, fagTilingData);
+        if constexpr (USE_MLA_CUBE_SLOTS) {
+            mlaCubeSlots.Initialize();
+        }
 
         bool isFinish = false;
         int64_t startCoreId = 0;
@@ -833,6 +943,9 @@ class FlashAttentionScoreGrad {
                 extraLoopNum -= 1;
             }
         }
+        if constexpr (USE_MLA_CUBE_SLOTS) {
+            mlaCubeSlots.Finish();
+        }
         // -----确定性计算，最后做一次全核同步，保证所有核的atomicAdd做完-----
         if constexpr (IS_DTM == ENABLE) {
             SyncAll();
@@ -849,7 +962,7 @@ class FlashAttentionScoreGrad {
         __gm__ FAGTilingData* fagTilingData = reinterpret_cast<__gm__ FAGTilingData*>(params.tiling);
         Init(params, fagTilingData);
 
-        if (!shortHeadSchedule) {
+        if (!shortHeadSchedule && !shortTndTaskSchedule) {
             AscendC::TPipe pipePre;
             EpilogueFAGPre epilogueFagPre(resource, &pipePre, params.dq, params.dk, params.dv, params.drop_mask,
                                           params.workspace, params.tiling);
@@ -901,7 +1014,7 @@ class FlashAttentionScoreGrad {
         } else if (!shortOwnedWrite) {
             AscendC::SyncAll();
         }
-        epilogueFAGSabVec.taskSfmgEnabled = shortHeadSchedule;
+        epilogueFAGSabVec.taskSfmgEnabled = shortHeadSchedule || shortTndTaskSchedule;
         epilogueFAGSabVec.singleAivTask = independentHeadStreams;
         if constexpr (IS_DTM == ENABLE) {
             extraLoopNum = 2;
@@ -917,7 +1030,7 @@ class FlashAttentionScoreGrad {
             if (taskId > 0 && dbParams[(taskId - 1) % 3].blockId != -1) {
                 const bool ownsTask = !shortHeadSchedule || !independentHeadStreams ||
                                       dbParams[(taskId - 1) % 3].n2Idx == 2 * cCubeBlockIdx + cSubIdx;
-                if (shortHeadSchedule && ownsTask) {
+                if ((shortHeadSchedule || shortTndTaskSchedule) && ownsTask) {
                     epilogueFAGSabVec.PrepareTaskSfmg(dbParams[(taskId - 1) % 3]);
                 }
                 AscendC::CrossCoreWaitFlag(SYNC_C1_V1_FLAG[dbParams[(taskId - 1) % 3].taskId % 2]);
@@ -972,6 +1085,10 @@ class FlashAttentionScoreGrad {
     bool shortOwnedWrite = false;
     bool independentHeadStreams = false;
     int64_t shortTaskCursor = 0;
+    bool contiguousDenseSchedule = false;
+    int64_t contiguousTaskCursor = 0;
+    uint32_t raggedDenseTasks = 0;
+    int64_t raggedBatchBegin = 0;
     DBParams dbParams[3];
     // base info
     int64_t bDimIdx{0};
@@ -1028,6 +1145,10 @@ class FlashAttentionScoreGrad {
     uint32_t pingpongIdx = 1;
 
     uint32_t cubeBaseMN;
+    Catlass::Gemm::Block::FagMlaCubeSlots mlaCubeSlots;
+    bool l1CustomMm12 = false;
+    bool mm1IsNZOut = false;
+    bool shortTndTaskSchedule = false;
 };
 
 // 基础模板
@@ -1256,14 +1377,15 @@ CATLASS_GLOBAL void FAGGeneral(uint64_t fftsAddr, GM_ADDR dout, GM_ADDR q, GM_AD
     // VEC_Op：计算S = Mask(Q*K^T)，并完成重计算 P = Softmax(S)，再计算dS = P * Sub(dP, Sfmg)
     // qk>v 和垫成等宽的不等头都保留 SFMG 行和，不改写成 P·dP。
     using EpilogueAtlasA2SameAbVec =
-        Catlass::Epilogue::EpilogueAtlasA2MlaSameAbVec<INPUT_LAYOUT, IS_DROP, IS_ATTEN_MASK, HAS_SOFTCAP, false,
-                                                       IS_MLA || USE_ACTUAL_OUT>;
+        Catlass::Epilogue::EpilogueAtlasA2SameAbVec<INPUT_LAYOUT, IS_DROP, IS_ATTEN_MASK, HAS_SOFTCAP, false,
+                                                    IS_MLA || USE_ACTUAL_OUT>;
     using EpilogueFAGSabVec =
         Catlass::Epilogue::Block::BlockEpilogue<EpilogueAtlasA2SameAbVec, OutputType, InputType, FAGTilingData>;
 
     // VEC_Post：dQ*scale 和 dK*scale，并搬运输出 dQ/dK/dV。dV 按 vSize 切。
     using EpilogueFAGPost =
-        Catlass::Epilogue::Block::BlockEpilogue<Catlass::Epilogue::EpilogueAtlasA2FAGPost, InputType, FAGTilingData>;
+        Catlass::Epilogue::Block::BlockEpilogue<Catlass::Epilogue::EpilogueAtlasA2FAGPost, InputType, FAGTilingData,
+                                                std::bool_constant<IS_MLA>>;
 
     // VEC_DeterministicAdd：确定性计算累加
     using EpilogueAtlasA2FAGDtmAdd = Catlass::Epilogue::EpilogueAtlasA2FAGDtmAdd<INPUT_LAYOUT>;

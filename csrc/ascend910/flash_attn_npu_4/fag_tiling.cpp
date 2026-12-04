@@ -2,7 +2,7 @@
 
 #include "fag_tiling.h"
 #include "../flash_attn_npu/softmax_tiling.cpp"
-#include "../flash_attn_npu/fag_kernel_common.hpp"
+#include "../flash_attn_npu/fag_dense_schedule.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -79,6 +79,27 @@ void AdjustCvInner(FAGTilingData& fagTilingData)
         }
         return;
     }
+    // A small tail past the short causal range still benefits from pipelining Q.
+    // Keep a single KV tile so each Q tile can trim its valid causal span.
+    if (fagTilingData.layoutType == TND && fagTilingData.batch == 1 && fagTilingData.g == 1 &&
+        fagTilingData.maskType == static_cast<uint32_t>(MaskType::MASK_CAUSUAL) && fagTilingData.keepProb == 1.0f &&
+        fagTilingData.qkHeadDim == 192 && fagTilingData.vHeadDim == 128 &&
+        fagTilingData.qSeqlen == fagTilingData.kvSeqlen && fagTilingData.qSeqlen > 256 &&
+        fagTilingData.qSeqlen <= 272) {
+        fagTilingData.s1CvInner = 128;
+        return;
+    }
+
+    // Balance Q tiles when the default split leaves a tiny tail. Keep the KV span for L1 reuse.
+    if (fagTilingData.layoutType == TND && fagTilingData.maskType == static_cast<uint32_t>(MaskType::NO_MASK) &&
+        fagTilingData.qkHeadDim == 192 && fagTilingData.vHeadDim == 128 &&
+        fagTilingData.qSeqlen == fagTilingData.kvSeqlen && fagTilingData.qSeqlen > SAMEAB_S1_BASE &&
+        fagTilingData.qSeqlen <= SAMEAB_S1_BASE + 16) {
+        fagTilingData.s1CvInner = ((fagTilingData.qSeqlen + 31) / 32) * 16;
+        fagTilingData.s2CvInner = SAMEAB_S2_BASE;
+        return;
+    }
+
     // calculate best cvInner
     if (fagTilingData.isSparse == false && fagTilingData.kvSeqlen < 4 * SAMEAB_S1_BASE) {
         if (fagTilingData.qkHeadDim == 64 && fagTilingData.qSeqlen >= fagTilingData.s1CvInner &&
@@ -437,24 +458,62 @@ int64_t GetFAGTilingParam(const FAGInfo& fagInfo, uint32_t aicNum, uint32_t aivN
         fagTilingData.kvSeqlen = blobMaxKv;
     }
 
-    // Keep complete heads on a core; use a divisor to avoid a partial final wave.
-    if (isTnd && fagTilingData.batch == 1 && fagTilingData.g == 1 && fagTilingData.kvHeadNum >= 4 &&
-        !fagTilingData.isDeterministic && fagTilingData.maskType == static_cast<uint32_t>(MaskType::MASK_CAUSUAL) &&
-        fagTilingData.qkHeadDim == 192 && fagTilingData.vHeadDim == 128 && fagTilingData.qSeqlen > 0 &&
-        fagTilingData.qSeqlen <= 256 && fagTilingData.qSeqlen == fagTilingData.kvSeqlen &&
-        fagInfo.qUsedLenList == nullptr && fagInfo.kvUsedLenList == nullptr) {
-        uint32_t activeCores = std::min<uint32_t>(aicNum, fagTilingData.kvHeadNum);
-        while (fagTilingData.kvHeadNum % activeCores != 0) {
-            --activeCores;
-        }
-        if (activeCores * 4 >= std::min<uint32_t>(aicNum, fagTilingData.kvHeadNum) * 3) {
-            fagTilingData.aicNum = activeCores;
-            fagTilingData.coreNum = activeCores * 2;
-        }
+    // One token block per head on tiny dense TND MLA.
+    if (isTnd && fagTilingData.batch == 1 && fagTilingData.g == 1 && !fagTilingData.isDeterministic &&
+        fagTilingData.maskType == static_cast<uint32_t>(MaskType::NO_MASK) && fagTilingData.qkHeadDim == 192 &&
+        fagTilingData.vHeadDim == 128 && fagTilingData.qSeqlen > 0 && fagTilingData.qSeqlen <= 64 &&
+        fagTilingData.qSeqlen == fagTilingData.kvSeqlen && fagTilingData.kvHeadNum > 0 &&
+        fagTilingData.kvHeadNum < aicNum) {
+        fagTilingData.aicNum = fagTilingData.kvHeadNum;
+        fagTilingData.coreNum = fagTilingData.aicNum * 2;
+    }
+
+    // Independent short TND tasks use CANN's general-path Q/KV geometry.
+    // Used-length storage and other mask modes keep their existing scheduler.
+    // Head counts that cannot fill equal whole-head ranges keep all platform
+    // cores and split adjacent Q tiles into balanced contiguous ranges.
+    const bool splitShortHeads = fagTilingData.batch == 1 && fagTilingData.g == 1 && fagTilingData.qSeqlen > 128 &&
+                                 fagTilingData.qSeqlen <= 256 && fagTilingData.qSeqlen == fagTilingData.kvSeqlen &&
+                                 aicNum != 0 && fagTilingData.kvHeadNum % aicNum != 0;
+    fagTilingData.shortTndTaskSchedule =
+        isTnd && !fagTilingData.isDeterministic && fagTilingData.qkHeadDim == 192 && fagTilingData.vHeadDim == 128 &&
+        (fagTilingData.qSeqlen > 256 || splitShortHeads) && fagTilingData.qSeqlen < 1024 &&
+        fagTilingData.kvSeqlen > 0 && fagTilingData.kvSeqlen < 1024 && fagTilingData.keepProb == 1.0f &&
+        fagTilingData.softcapValue == 0.0f && fagInfo.qUsedLenList == nullptr && fagInfo.kvUsedLenList == nullptr &&
+        fagTilingData.maskType == static_cast<uint32_t>(MaskType::MASK_CAUSUAL);
+    if (fagTilingData.shortTndTaskSchedule) {
+        fagTilingData.s1CvInner = 128;
+        fagTilingData.s2CvInner = 512;
     }
 
     fagTilingData.s1Outer = (fagTilingData.qSeqlen + fagTilingData.s1CvInner - 1) / fagTilingData.s1CvInner;
     fagTilingData.s2Outer = (fagTilingData.kvSeqlen + fagTilingData.s2CvInner - 1) / fagTilingData.s2CvInner;
+
+    if (fagTilingData.g > 1 && !fagTilingData.isDeterministic &&
+        fagTilingData.maskType == static_cast<uint32_t>(MaskType::NO_MASK) && fagTilingData.keepProb == 1.0f &&
+        fagTilingData.qkHeadDim == 192 && fagTilingData.vHeadDim == 128 && fagTilingData.softcapValue == 0.0f) {
+        const auto allEqual = [](const auto& lengths, const auto expected) {
+            return std::all_of(lengths.begin(), lengths.end(), [expected](auto length) { return length == expected; });
+        };
+        if (!isTnd || (fagInfo.qUsedLenList == nullptr && fagInfo.kvUsedLenList == nullptr)) {
+            const bool ragged = isTnd && (!allEqual(fagTilingData.actualSeqQlen, fagTilingData.qSeqlen) ||
+                                          !allEqual(fagTilingData.actualSeqKvlen, fagTilingData.kvSeqlen));
+            fagTilingData.contiguousDenseSchedule = PreferContiguousDenseSchedule(fagTilingData, ragged);
+        }
+    }
+
+    if (fagTilingData.shortTndTaskSchedule) {
+        // Count physical per-sample tasks, including masked candidates. Both
+        // AIVs and their AIC skip the same invalid candidates on device.
+        uint64_t tasks = 0;
+        for (int64_t i = 0; i < fagTilingData.batch; ++i) {
+            const uint64_t qTiles = (fagTilingData.actualSeqQlen[i] + 127) / 128;
+            const uint64_t kTiles = (fagTilingData.actualSeqKvlen[i] + 511) / 512;
+            tasks += qTiles * kTiles * fagTilingData.kvHeadNum * fagTilingData.g;
+        }
+        fagTilingData.raggedDenseTasks = static_cast<uint32_t>(tasks);
+        fagTilingData.contiguousDenseSchedule = false;
+    }
 
     uint32_t s1TailTmp = fagTilingData.qSeqlen % fagTilingData.s1Inner;
     uint32_t s1CvTailTmp = fagTilingData.qSeqlen % fagTilingData.s1CvInner;

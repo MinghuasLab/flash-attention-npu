@@ -98,6 +98,11 @@ struct FAGTilingData {
     int64_t dropMaskMaxQ = 0;
     int64_t dropMaskMaxK = 0;
     bool fullPackedTensors = false;
+    bool contiguousDenseSchedule = false;
+    uint32_t raggedDenseTasks = 0;
+    bool l1CustomMm12 = false;
+    bool mm1IsNZOut = false;
+    bool shortTndTaskSchedule = false;
 };
 
 struct FAGv2TilingData {
