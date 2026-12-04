@@ -4,6 +4,9 @@
 #define FLASH_ATTN_NPU_ASCEND950_FAG_DKV_CAST_HOST_HPP
 
 #include "fag_common.h"
+#include "fag_bwd_d512_partial.hpp"
+#include "fag_ub_layout.hpp"
+#include "fag_det_schedule_host.hpp"
 
 #include <algorithm>
 #include <initializer_list>
@@ -11,6 +14,147 @@
 #include <ATen/core/Tensor.h>
 
 namespace FAGTiling950 {
+
+inline bool CanCastDetDkInUb(const FAGTilingData& t)
+{
+    constexpr uint32_t slab = 64 * 128 * sizeof(float) + 16 * 128 * sizeof(uint16_t);
+    return t.detPrivDkv && t.detBufNum == 1 && t.wideDvDirect && !t.earlyDkvCast && t.qkHeadDim == 128 &&
+           t.vHeadDim == 128 && t.qTile == 128 && t.kvTile == 128 && !t.shortQ && !t.shortBiDir &&
+           FagUbLayout::PipelineBytes(t.qTile, false, true) + slab <= t.ubSize;
+}
+
+inline uint32_t OwnedHeadDimension(const FAGTilingData& t)
+{
+    const bool packedTail =
+        t.layout == static_cast<uint32_t>(Layout::TND) && t.totalQ == t.batch * 512 && t.totalKv == t.batch * 512;
+    if ((!packedTail && t.layout != static_cast<uint32_t>(Layout::BSND)) ||
+        (t.detKind != fag_det_host::KIND_HEAD_DENSE && t.detKind != fag_det_host::KIND_HEAD_CAUSAL) || t.qTile != 128 ||
+        t.kvTile != 128 || t.qSeqlen != 512 || t.kvSeqlen != 512 || t.groupSize != 1 || t.qkHeadDim != t.vHeadDim)
+        return 0;
+    return t.qkHeadDim == 128 || t.qkHeadDim == 256 ? t.qkHeadDim : 0;
+}
+
+inline bool CanReuseHeadDpForDk(const FAGInfo& info, const FAGTilingData& t)
+{
+    const bool uniform =
+        !info.hasUsedLengths && info.totalQ == info.batch * info.qSeqlen && info.totalKv == info.batch * info.kvSeqlen;
+    const bool causalHead = t.detKind == fag_det_host::KIND_HEAD_CAUSAL && t.groupSize == 1 && t.qSeqlen >= 1024 &&
+                            t.qSeqlen <= 4096 && t.qSeqlen % 128 == 0;
+    const bool shortGrouped = t.detKind == fag_det_host::KIND_GQA_CAUSAL && (t.groupSize == 2 || t.groupSize == 4) &&
+                              t.qSeqlen >= 128 && t.qSeqlen <= 512;
+    const bool partialCausal = t.detKind == fag_det_host::KIND_BALANCED_COLUMN && t.detDenseFirst == 5 &&
+                               t.groupSize == 1 && t.qSeqlen > 256 && t.qSeqlen < 384 && t.detColumnRounds == 6 &&
+                               !t.dkCastInUb;
+    const bool denseCohort = info.maskType == MaskType::NO_MASK && t.detKind == fag_det_host::KIND_BALANCED_COLUMN &&
+                             t.detDenseFirst == 6 && t.groupSize == 1 && (t.qSeqlen == 512 || t.qSeqlen == 2048);
+    return uniform &&
+           (info.layout == Layout::BSND ||
+            (info.layout == Layout::TND &&
+             (partialCausal || (shortGrouped && t.qSeqlen == 256 && t.groupSize == 2)))) &&
+           ((info.maskType == MaskType::CAUSAL && (causalHead || shortGrouped || partialCausal)) || denseCohort) &&
+           t.qSeqlen == t.kvSeqlen && t.wideDvDirect && !t.earlyDkvCast && t.softcapValue == 0 && t.detBufNum == 1 &&
+           t.detPrivDkv && t.qTile == 128 && t.kvTile == 128 && t.qkHeadDim == 128 && t.vHeadDim == 128;
+}
+
+inline bool IsUniformWideDenseTnd(const FAGTilingData& t)
+{
+    return t.layout == static_cast<uint32_t>(Layout::TND) && t.maskType == static_cast<uint32_t>(MaskType::NO_MASK) &&
+           t.detKind == fag_det_host::KIND_DENSE_SWIZZLE && t.wideDvResident && t.qkHeadDim == 256 &&
+           t.vHeadDim == 256 && t.groupSize == 1 && (t.qSeqlen == 512 || t.qSeqlen == 4096) &&
+           t.kvSeqlen == t.qSeqlen && t.totalQ == t.batch * t.qSeqlen && t.totalKv == t.batch * t.kvSeqlen;
+}
+
+inline bool UseWideDenseSwizzle(const FAGTilingData& t)
+{
+    return (t.layout == static_cast<uint32_t>(Layout::BSND) || IsUniformWideDenseTnd(t)) &&
+           t.maskType == static_cast<uint32_t>(MaskType::NO_MASK) && t.groupSize == 1 &&
+           t.detKind == fag_det_host::KIND_DENSE_SWIZZLE && t.detPrivDkv && t.detBufNum == 1 && t.wideDvResident &&
+           t.qSeqlen == 4096 && t.kvSeqlen == 4096 && t.qTile == 128 && t.kvTile == 128 && t.qkHeadDim == 256 &&
+           t.vHeadDim == 256 && t.detColumnRounds == 32;
+}
+
+inline bool UseShortFoldGqa(const FAGTilingData& t)
+{
+    const bool packed = t.layout == static_cast<uint32_t>(Layout::TND) && t.totalQ == t.batch * t.qSeqlen &&
+                        t.totalKv == t.batch * t.kvSeqlen;
+    return (t.layout == static_cast<uint32_t>(Layout::BSND) || packed) &&
+           t.maskType == static_cast<uint32_t>(MaskType::CAUSAL) && t.groupSize == 2 &&
+           t.detKind == fag_det_host::KIND_GQA_CAUSAL && t.detPrivDkv && t.detBufNum == 1 && t.detHeadDkToUb &&
+           t.wideDvDirect && t.qSeqlen == 256 && t.kvSeqlen == 256 && t.qTile == 128 && t.kvTile == 128 &&
+           t.qkHeadDim == 128 && t.vHeadDim == 128 && t.detColumnRounds == 4 && t.usedCoreNum != 0 &&
+           t.usedCoreNum % 3 == 0 && t.batch * t.kvHeadNum % 2 == 0 && t.usedCoreNum <= t.batch * t.kvHeadNum;
+}
+
+inline bool UseDetColumns(const FAGTilingData& t)
+{
+    if (t.layout != static_cast<uint32_t>(Layout::BSND) && t.layout != static_cast<uint32_t>(Layout::TND))
+        return false;
+    const bool longDenseWide =
+        (t.layout == static_cast<uint32_t>(Layout::BSND) || IsUniformWideDenseTnd(t)) &&
+        t.maskType == static_cast<uint32_t>(MaskType::NO_MASK) && t.detPrivDkv && t.detBufNum == 1 &&
+        t.wideDvResident && t.qkHeadDim == 256 && t.vHeadDim == 256 && t.groupSize == 1 && t.qSeqlen >= 4096 &&
+        t.qSeqlen == t.kvSeqlen && t.qTile == 128 && t.kvTile == 128 &&
+        (t.detKind == fag_det_host::KIND_DENSE_INDEX || t.detKind == fag_det_host::KIND_DENSE_SWIZZLE);
+    return longDenseWide || t.detHeadDkToUb || t.detKind == fag_det_host::KIND_SHORT_PAIR ||
+           t.detKind == fag_det_host::KIND_BALANCED_COLUMN || t.detKind == fag_det_host::KIND_RAGGED_COLUMN ||
+           (t.detKind == fag_det_host::KIND_GQA_CAUSAL && (t.groupSize == 1 || t.qkHeadDim == 256)) ||
+           (t.wideDvResident && t.qSeqlen <= 512);
+}
+
+inline bool CanUseTinyBsnd(const FAGInfo& info, const at::Tensor& q, const at::Tensor& lse,
+                           std::initializer_list<const at::Tensor*> reads,
+                           std::initializer_list<const at::Tensor*> writes)
+{
+    if (!info.deterministic || info.layout != Layout::BSND || info.maskType != MaskType::CAUSAL ||
+        info.softcapValue > 0 || info.qSeqlen != 3 || info.kvSeqlen != 3 || info.batch < 64 ||
+        info.qHeadNum != info.kvHeadNum || info.qkHeadDim != 128 || info.vHeadDim != 128 ||
+        q.scalar_type() != at::kBFloat16 || !lse.is_contiguous() || lse.scalar_type() != at::kFloat || lse.dim() != 3 ||
+        lse.size(0) != q.size(0) || lse.size(1) != q.size(2) || lse.size(2) != 3) {
+        return false;
+    }
+    const auto dense = [&](const at::Tensor* t) {
+        return t->is_contiguous() && t->sizes() == q.sizes() && t->dtype() == q.dtype();
+    };
+    for (const auto* w : writes) {
+        if (!dense(w) || w->is_alias_of(lse) ||
+            std::any_of(reads.begin(), reads.end(), [&](const auto* r) { return w->is_alias_of(*r); }) ||
+            std::any_of(writes.begin(), writes.end(), [&](const auto* t) { return w != t && w->is_alias_of(*t); })) {
+            return false;
+        }
+    }
+    return std::all_of(reads.begin(), reads.end(), dense);
+}
+
+inline bool CanStoreDetColumns(const FAGTilingData& tiling, const at::Tensor& k, const at::Tensor& v,
+                               const at::Tensor& dk, const at::Tensor& dv,
+                               std::initializer_list<const at::Tensor*> reads, const at::Tensor* cuQ,
+                               const at::Tensor* cuKv)
+{
+    const bool owned =
+        tiling.detKind == fag_det_host::KIND_HEAD_DENSE || tiling.detKind == fag_det_host::KIND_HEAD_CAUSAL;
+    const bool small = tiling.qkHeadDim == 128 && tiling.vHeadDim == 128;
+    const bool denseColumn =
+        (tiling.layout == static_cast<uint32_t>(Layout::BSND) || IsUniformWideDenseTnd(tiling)) &&
+        (tiling.qSeqlen >= 4096 || tiling.qSeqlen <= 512) &&
+        (tiling.detKind == fag_det_host::KIND_DENSE_INDEX || tiling.detKind == fag_det_host::KIND_DENSE_SWIZZLE);
+    const bool wide =
+        (owned || denseColumn || tiling.detKind == fag_det_host::KIND_GQA_CAUSAL ||
+         tiling.detKind == fag_det_host::KIND_RAGGED_COLUMN || tiling.detKind == fag_det_host::KIND_BALANCED_COLUMN) &&
+        tiling.qkHeadDim == 256 && tiling.vHeadDim == 256;
+    // The wide resident kernel casts its final dV tile to either 16-bit output type.
+    const bool storeType = k.scalar_type() == at::kBFloat16 || (k.scalar_type() == at::kHalf && tiling.wideDvResident);
+    if ((!small && !wide) || !tiling.detPrivDkv || tiling.detBufNum != 1 || !storeType || dk.dtype() != k.dtype() ||
+        dv.dtype() != v.dtype() || dk.sizes() != k.sizes() || dv.sizes() != v.sizes() || !dk.is_contiguous() ||
+        !dv.is_contiguous() || dk.is_alias_of(dv)) {
+        return false;
+    }
+    if ((cuQ && (dk.is_alias_of(*cuQ) || dv.is_alias_of(*cuQ))) ||
+        (cuKv && (dk.is_alias_of(*cuKv) || dv.is_alias_of(*cuKv)))) {
+        return false;
+    }
+    return std::none_of(reads.begin(), reads.end(),
+                        [&](const at::Tensor* r) { return dk.is_alias_of(*r) || dv.is_alias_of(*r); });
+}
 
 // A direct Fixpipe store must initialize every element of both outputs.
 // Dense and right-aligned causal TND visit every KV column for nonempty Q.
@@ -43,6 +187,49 @@ inline bool CanWriteDkvDirect(const FAGInfo& info, const std::vector<int64_t>& q
     return kvEnd == k.size(0) && kvEnd == v.size(0) &&
            std::none_of(queryLengths.begin(), queryLengths.end(), [](int64_t length) { return length == 0; }) &&
            MayWriteDkvDirect(info, k, v, dk, dv, otherTensors);
+}
+
+inline void ConfigureDetStores(FAGTilingData& t, const FAGInfo& info, bool softcap, const at::Tensor& q,
+                               const at::Tensor& k, const at::Tensor& v, const at::Tensor& out, const at::Tensor& dout,
+                               const at::Tensor& lse, const at::Tensor& dq, const at::Tensor& dk, const at::Tensor& dv,
+                               const at::Tensor* cuQ, const at::Tensor* cuKv)
+{
+    if (!info.deterministic)
+        return;
+    const bool uniformHead =
+        info.layout == Layout::TND && !info.hasUsedLengths && info.totalQ == info.batch * info.qSeqlen &&
+        info.totalKv == info.batch * info.kvSeqlen &&
+        ((info.maskType == MaskType::NO_MASK && t.detKind == fag_det_host::KIND_HEAD_DENSE) ||
+         (info.maskType == MaskType::CAUSAL && info.qSeqlen == 512 && t.detKind == fag_det_host::KIND_HEAD_CAUSAL));
+    if (info.layout != Layout::BSND && !uniformHead && !IsUniformWideDenseTnd(t) &&
+        t.detKind != fag_det_host::KIND_GQA_CAUSAL && t.detKind != fag_det_host::KIND_BALANCED_COLUMN &&
+        t.detKind != fag_det_host::KIND_RAGGED_COLUMN && t.detKind != fag_det_host::KIND_PADDED_COLUMN)
+        return;
+    t.wideDvDirect = CanStoreDetColumns(t, k, v, dk, dv, {&q, &k, &v, &out, &dout, &dq, &lse}, cuQ, cuKv);
+    t.earlyDkvCast = t.wideDvDirect && info.qkHeadDim == 128 && info.fixpipeDkScaleExact;
+    t.detHeadDkToUb = CanReuseHeadDpForDk(info, t);
+    if (!softcap && (t.groupSize == 4 || t.detDenseFirst == 2) && t.detKind == fag_det_host::KIND_BALANCED_COLUMN &&
+        CanCastDetDkInUb(t))
+        t.dkCastInUb = 1;
+    t.tinyVector = CanUseTinyBsnd(info, q, lse, {&q, &k, &v, &out, &dout}, {&dq, &dk, &dv});
+}
+
+inline void ConfigureDetColumns(FagD512PartialLaunchArgs& args, const FAGTilingData& t, bool singleVec,
+                                const at::Tensor& q)
+{
+    const bool bf16 = q.scalar_type() == at::kBFloat16;
+    const bool full = bf16 && !singleVec && !args.isSoftcap;
+    const bool uniform = full && !args.seqUsedQ && !args.seqUsedKv;
+    args.groupedDkInUb = full && t.dkCastInUb && (t.groupSize == 4 || t.detDenseFirst == 2) &&
+                         t.detKind == fag_det_host::KIND_BALANCED_COLUMN;
+    args.groupedHeadCount = t.groupSize;
+    args.wideDenseSwizzle = uniform && UseWideDenseSwizzle(t);
+    args.shortPair = t.detKind == fag_det_host::KIND_SHORT_PAIR;
+    TORCH_CHECK(!args.shortPair || t.layout == static_cast<uint32_t>(Layout::TND),
+                "FAG950 short-pair tiling requires TND layout");
+    args.shortFoldGqa = uniform && UseShortFoldGqa(t);
+    args.fixedDetDim = uniform ? OwnedHeadDimension(t) : 0;
+    args.useDetColumns = args.fixedDetDim || UseDetColumns(t);
 }
 
 } // namespace FAGTiling950

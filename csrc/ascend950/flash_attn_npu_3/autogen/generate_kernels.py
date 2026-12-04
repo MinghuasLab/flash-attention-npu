@@ -72,6 +72,18 @@ def bwd_kernel(dtype_key: str, layout: tuple) -> Kernel:
     return Kernel(dtype_key, layout_key, f"bwd_dispatch_{dtype_key}_{layout_key}.cpp", content)
 
 
+def bwd_column_kernel(dtype_key: str, layout: tuple) -> Kernel:
+    layout_key, display, _ = layout
+    ctype = DTYPE_MAP[dtype_key]
+    content = (
+        PRELUDE + '#include "../fag_bwd_column_dispatch.hpp"\n'
+        f"template void fag_bwd::LaunchDetColumns<{ctype}, fag_bwd::Layout::{display}>(const fag_bwd::LaunchArgs&, bool);\n"
+    )
+    return Kernel(
+        dtype_key, layout_key, f"bwd_dispatch_columns_{dtype_key}_{layout_key}.cpp", content
+    )
+
+
 def bwd_mla_kernel(dtype_key: str) -> Kernel:
     ctype = DTYPE_MAP[dtype_key]
     content = (
@@ -87,6 +99,12 @@ def get_all_kernels() -> List[Kernel]:
     return (
         [fwd_kernel(dtype, layout) for dtype in DTYPE_MAP for layout in LAYOUTS]
         + [bwd_kernel(dtype, layout) for dtype in bwd_dtypes for layout in LAYOUTS]
+        + [
+            bwd_column_kernel(dtype, layout)
+            for dtype in bwd_dtypes
+            for layout in LAYOUTS
+            if layout[0] != "bnsd"
+        ]
         + [bwd_mla_kernel(dtype) for dtype in bwd_dtypes]
     )
 

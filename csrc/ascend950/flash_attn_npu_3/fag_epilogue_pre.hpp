@@ -14,6 +14,7 @@
 
 #include "catlass/arch/resource.hpp"
 #include "fag_common.h"
+#include "fag_column_schedule.hpp"
 
 namespace Catlass::Epilogue::Block {
 
@@ -32,7 +33,19 @@ class FagPre {
 
     CATLASS_DEVICE void operator()(uint32_t vectorCoreId, uint32_t vectorCoreNum, event_t vToMte3Event)
     {
-        if (tiling_->wideHeadOwn != 0) {
+        // A head-owned deterministic lane overwrites every dQ row in column zero.
+        // Its private KV slots also initialize on first use.
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+        const bool grouped = tiling_->detKind == fag_det::KIND_GQA_CAUSAL ||
+#else
+        const bool causalPlan = tiling_->detKind == fag_det::KIND_BALANCED_COLUMN &&
+                                tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::CAUSAL);
+        const bool grouped = tiling_->detDenseFirst || causalPlan || tiling_->detKind == fag_det::KIND_GQA_CAUSAL ||
+#endif
+                             tiling_->detKind == fag_det::KIND_PADDED_COLUMN ||
+                             (tiling_->layout != static_cast<uint32_t>(FAGTiling950::Layout::TND) &&
+                              tiling_->detKind == fag_det::KIND_TND_GQA_COLUMN);
+        if (tiling_->wideHeadOwn != 0 || fag_det::OwnsHead(tiling_->detKind) || grouped) {
             return;
         }
         constexpr uint32_t tileElements = 20U * 1024U;

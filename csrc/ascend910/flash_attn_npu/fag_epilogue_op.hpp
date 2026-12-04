@@ -1069,9 +1069,9 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
 
 // v2 specialization
 template <class ElementVecDtype, InputLayout inputLayout, class TilingData, uint32_t MASK_TYPE_, bool HAS_SOFTCAP_,
-          bool HAS_ALIBI_>
+          bool HAS_ALIBI_, bool HAS_DROPOUT_>
 class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, ElementVecDtype,
-                    std::integral_constant<InputLayout, inputLayout>, TilingData> {
+                    std::integral_constant<InputLayout, inputLayout>, TilingData, std::bool_constant<HAS_DROPOUT_>> {
   public:
     using DispatchPolicy = EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>;
     using ArchTag = typename DispatchPolicy::ArchTag;
@@ -1088,6 +1088,7 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
     TBuf<> unifiedBuffer;
 
     GlobalTensor<uint8_t> attenMaskU8Gm;
+    GlobalTensor<uint8_t> dropMaskGm;
     GlobalTensor<float> mm1WorkspaceGm;
     GlobalTensor<float> mm2WorkspaceGm;
     GlobalTensor<ElementVecDtype> dropWorkSpaceGm, mulWorkSpaceGm;
@@ -1152,6 +1153,23 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
     constexpr static int32_t S1_CUBESIZE = 128;
     constexpr static int32_t S2_CUBESIZE = 128;
 
+    // Each AIV handles at most half a Q tile. DataCopyPad gives every mask row
+    // a 32-byte stride, disjoint from the resident causal mask and Select scratch.
+    constexpr static uint32_t DROP_MASK_UB_OFFSET = TMP_UB_OFFSET + TMP_UB_SIZE;
+    constexpr static uint32_t DROP_MASK_UB_SIZE = S1_CUBESIZE / 2 * BLOCK_SIZE;
+    constexpr static uint32_t PACKED_MASK_UB_OFFSET = DROP_MASK_UB_OFFSET + DROP_MASK_UB_SIZE;
+    constexpr static uint32_t PACKED_MASK_UB_SIZE = S1_CUBESIZE / 2 * (S2_CUBESIZE / 8);
+    constexpr static uint32_t DROPOUT_TOTAL_SIZE = PACKED_MASK_UB_OFFSET + PACKED_MASK_UB_SIZE;
+    constexpr static uint32_t MASK_PATTERN_UB_OFFSET =
+        T1Begin + S1_CUBESIZE / 2 * S2_CUBESIZE * sizeof(ElementVecDtype);
+    constexpr static int32_t MASK_PACK_MIN_ROWS = 8;
+    static_assert(DROPOUT_TOTAL_SIZE <= 184 * 1024, "Leave the final 8 KiB of UB for Select on DAV_2201");
+    static_assert(MASK_PATTERN_UB_OFFSET + BLOCK_SIZE <= BoolBegin, "Leave one block after the cast output");
+
+    int64_t dropMaskMaxQ = 0;
+    int64_t dropMaskRowBytes = 0;
+    float dropoutScale = 1.0f;
+
     int32_t s1Extend;
     int32_t s2Extend;
     int32_t s2ExtendAlign;
@@ -1177,7 +1195,8 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
     CATLASS_DEVICE
     BlockEpilogue(Arch::Resource<ArchTag>& resource, AscendC::TPipe* pipe_in, __gm__ uint8_t* row_lse,
                   __gm__ uint8_t* atten_mask, __gm__ uint8_t* cu_seq_qlen, __gm__ uint8_t* cu_seq_kvlen,
-                  __gm__ uint8_t* alibi_slopes, __gm__ uint8_t* workspace, int32_t batchIn, __gm__ uint8_t* tiling_in)
+                  __gm__ uint8_t* alibi_slopes, __gm__ uint8_t* workspace, int32_t batchIn, __gm__ uint8_t* tiling_in,
+                  __gm__ uint8_t* drop_mask, int64_t dropMaskMaxQ_, int64_t dropMaskRowBytes_, float dropoutScale_)
     {
         b = batchIn;
         pipe = pipe_in;
@@ -1228,7 +1247,15 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
         softmaxTilingData.tailSplitSize = tilingData->softmaxTilingData.tailSplitSize;
         softmaxTilingData.tailReduceSize = tilingData->softmaxTilingData.tailReduceSize;
 
-        pipe->InitBuffer(unifiedBuffer, TOTAL_SIZE);
+        if constexpr (HAS_DROPOUT_) {
+            dropMaskGm.SetGlobalBuffer(drop_mask);
+            dropMaskMaxQ = dropMaskMaxQ_;
+            dropMaskRowBytes = dropMaskRowBytes_;
+            dropoutScale = dropoutScale_;
+            pipe->InitBuffer(unifiedBuffer, DROPOUT_TOTAL_SIZE);
+        } else {
+            pipe->InitBuffer(unifiedBuffer, TOTAL_SIZE);
+        }
         rowLseGm.SetGlobalBuffer((__gm__ float*)row_lse);
         attenMaskU8Gm.SetGlobalBuffer((__gm__ uint8_t*)atten_mask);
 
@@ -1347,7 +1374,59 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
     }
 
     CATLASS_DEVICE
-    void SubGrapA(int64_t curIdx, const VecBlockInfo& blockInfo, event_t mte2WaitMte3A)
+    void CopyDropMask(const VecBlockInfo& blockInfo)
+    {
+        const int64_t head = static_cast<int64_t>(blockInfo.batchIdx) * nheads_k * g + blockInfo.nheadsIdx;
+        const int64_t qRow = static_cast<int64_t>(blockInfo.SeqQIdx) * S1_CUBESIZE + curSeqQIdx * s1VecSize;
+        const int64_t kByte = static_cast<int64_t>(blockInfo.SeqKIdx) * S2_CUBESIZE / 8;
+        const int64_t offset = (head * dropMaskMaxQ + qRow) * dropMaskRowBytes + kByte;
+        const uint32_t tileRowBytes = (s2Extend + 7) / 8;
+        const auto mask = unifiedBuffer.GetWithOffset<uint8_t>(DROP_MASK_UB_SIZE, DROP_MASK_UB_OFFSET);
+        const DataCopyExtParams copyParams{static_cast<uint16_t>(s1Extend), tileRowBytes,
+                                           static_cast<uint32_t>(dropMaskRowBytes - tileRowBytes), 0, 0};
+        AscendC::DataCopyPad(mask, dropMaskGm[offset], copyParams,
+                             {true, 0, static_cast<uint8_t>(BLOCK_SIZE - tileRowBytes), 0});
+    }
+
+    CATLASS_DEVICE
+    void PackDropMask()
+    {
+        // Gather the valid 16-bit words from each aligned input row. Select
+        // can then consume a compact bit stream for the entire vector tile.
+        constexpr uint32_t wordsPerBlock = BLOCK_SIZE / sizeof(uint16_t);
+        auto rows = unifiedBuffer.GetWithOffset<uint16_t>(DROP_MASK_UB_SIZE / sizeof(uint16_t), DROP_MASK_UB_OFFSET);
+        auto packed =
+            unifiedBuffer.GetWithOffset<uint16_t>(PACKED_MASK_UB_SIZE / sizeof(uint16_t), PACKED_MASK_UB_OFFSET);
+        auto pattern = unifiedBuffer.GetWithOffset<uint16_t>(wordsPerBlock, MASK_PATTERN_UB_OFFSET);
+        const auto activeWords = static_cast<uint16_t>((1u << (s2ExtendAlign / 16)) - 1);
+        AscendC::Duplicate(pattern, activeWords, wordsPerBlock);
+        AscendC::PipeBarrier<PIPE_V>();
+        uint64_t packedWords = 0;
+        AscendC::GatherMask(packed, rows, pattern, true, wordsPerBlock, {1, static_cast<uint16_t>(s1Extend), 1, 0},
+                            packedWords);
+    }
+
+    CATLASS_DEVICE
+    void ApplyDropMask(const LocalTensor<float>& dst, const LocalTensor<float>& src)
+    {
+        const uint32_t elements = s1Extend * s2ExtendAlign;
+        AscendC::Muls(dst, src, dropoutScale, elements);
+        AscendC::PipeBarrier<PIPE_V>();
+        if (s1Extend >= MASK_PACK_MIN_ROWS) {
+            const auto mask = unifiedBuffer.GetWithOffset<uint8_t>(PACKED_MASK_UB_SIZE, PACKED_MASK_UB_OFFSET);
+            AscendC::Select(dst, mask, dst, 0.0f, AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, elements);
+            return;
+        }
+        const auto mask = unifiedBuffer.GetWithOffset<uint8_t>(DROP_MASK_UB_SIZE, DROP_MASK_UB_OFFSET);
+        for (int32_t row = 0; row < s1Extend; ++row) {
+            auto dstRow = dst[row * s2ExtendAlign];
+            AscendC::Select(dstRow, mask[row * BLOCK_SIZE], dstRow, 0.0f, AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE,
+                            s2ExtendAlign);
+        }
+    }
+
+    CATLASS_DEVICE
+    void SubGrapA(int64_t curIdx, const VecBlockInfo& blockInfo, event_t mte2WaitMte3A, event_t maskConsumed)
     {
         uint32_t ubBufferOffset = 0;
 
@@ -1364,6 +1443,15 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
             unifiedBuffer.GetWithOffset<float>(32 * 1024 / sizeof(float), ubBufferOffset + T2Begin);
 
         AscendC::DataCopyPad(vecClc2Buffer, mm2WorkspaceGm[copyInOffset], copyInParam, {false, 0, 0, 0});
+
+        if constexpr (HAS_DROPOUT_) {
+            if (curIdx > 0) {
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(maskConsumed);
+            }
+            if (s1Extend > 0) {
+                CopyDropMask(blockInfo);
+            }
+        }
 
         event_t vWaitMte2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE2_V));
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(vWaitMte2);
@@ -1445,6 +1533,17 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
         CalcSoftMax(simpleSoftmaxResBuf, scoreWithAlibiBuffer, vecInBuffer3, s1Extend, s2Extend, s2ExtendAlign,
                     softmaxTilingData);
         LocalTensor<float> vecDropBuffer = simpleSoftmaxResBuf;
+        if constexpr (HAS_DROPOUT_) {
+            if (s1Extend > 0) {
+                if (s1Extend >= MASK_PACK_MIN_ROWS) {
+                    PackDropMask();
+                }
+                // Keep pre-dropout P in DbBegin for the softmax Jacobian in SubGrapB.
+                vecDropBuffer = unifiedBuffer.GetWithOffset<float>(TMP_UB_SIZE / sizeof(float), TMP_UB_OFFSET);
+                AscendC::PipeBarrier<PIPE_V>();
+                ApplyDropMask(vecDropBuffer, simpleSoftmaxResBuf);
+            }
+        }
 
         ///////////////////////////////////////////////////////////////
         // cast fp322bf16
@@ -1466,7 +1565,7 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
     }
 
     CATLASS_DEVICE
-    void SubGrapB(int64_t curIdx, const VecBlockInfo& blockInfo, event_t mte2WaitMte3B)
+    void SubGrapB(int64_t curIdx, const VecBlockInfo& blockInfo, event_t mte2WaitMte3B, event_t maskConsumed)
     {
         uint32_t ubBufferOffset = DbBegin;
 
@@ -1499,6 +1598,15 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
         event_t vWaitMte2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE2_V));
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(vWaitMte2);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(vWaitMte2);
+
+        if constexpr (HAS_DROPOUT_) {
+            if (s1Extend > 0) {
+                ApplyDropMask(vecClc1Buffer, vecClc1Buffer);
+            }
+            if (curIdx < blockLen - 1) {
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(maskConsumed);
+            }
+        }
 
         ///////////////////////////////////////////////////////////////
         // sub
@@ -1589,6 +1697,10 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
         }
         AscendC::PipeBarrier<PIPE_V>();
 
+        event_t maskConsumed{};
+        if constexpr (HAS_DROPOUT_) {
+            maskConsumed = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE2>());
+        }
         for (uint32_t i = 0; i < blockLen; ++i) {
 
             auto& blockInfo = addrs.VecBlkInfo[i];
@@ -1662,10 +1774,13 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
             ///////////////////////////////////////////////////////////////
             event_t mte2WaitMte3A = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_MTE2>());
             event_t mte2WaitMte3B = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_MTE2>());
-            SubGrapA(i, blockInfo, mte2WaitMte3A);
-            SubGrapB(i, blockInfo, mte2WaitMte3B);
+            SubGrapA(i, blockInfo, mte2WaitMte3A, maskConsumed);
+            SubGrapB(i, blockInfo, mte2WaitMte3B, maskConsumed);
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(mte2WaitMte3A);
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(mte2WaitMte3B);
+        }
+        if constexpr (HAS_DROPOUT_) {
+            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE2>(maskConsumed);
         }
     }
 };

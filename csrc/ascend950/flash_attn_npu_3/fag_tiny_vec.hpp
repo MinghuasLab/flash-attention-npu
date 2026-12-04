@@ -44,7 +44,7 @@ __simd_callee__ inline void Dot(RegTensor<float>& z, RegTensor<float>& a, RegTen
     Duplicate<float, HighLowPart::LOWEST>(z, sum, m);
 }
 
-template <class T>
+template <class T, uint32_t HeadPack>
 __simd_vf__ inline void Backward(__ubuf__ T* q, __ubuf__ T* k, __ubuf__ T* v, __ubuf__ T* dy, __ubuf__ T* o,
                                  __ubuf__ float* lse, __ubuf__ T* dq, __ubuf__ T* dk, __ubuf__ T* dv, float scale)
 {
@@ -53,27 +53,27 @@ __simd_vf__ inline void Backward(__ubuf__ T* q, __ubuf__ T* k, __ubuf__ T* v, __
     RegTensor<float> q0e, q0o;
     LoadRow(q + 0, q0e, q0o, m16);
     RegTensor<float> q1e, q1o;
-    LoadRow(q + 128, q1e, q1o, m16);
+    LoadRow(q + 128 * HeadPack, q1e, q1o, m16);
     RegTensor<float> q2e, q2o;
-    LoadRow(q + 256, q2e, q2o, m16);
+    LoadRow(q + 256 * HeadPack, q2e, q2o, m16);
     RegTensor<float> k0e, k0o;
     LoadRow(k + 0, k0e, k0o, m16);
     RegTensor<float> k1e, k1o;
-    LoadRow(k + 128, k1e, k1o, m16);
+    LoadRow(k + 128 * HeadPack, k1e, k1o, m16);
     RegTensor<float> k2e, k2o;
-    LoadRow(k + 256, k2e, k2o, m16);
+    LoadRow(k + 256 * HeadPack, k2e, k2o, m16);
     RegTensor<float> v0e, v0o;
     LoadRow(v + 0, v0e, v0o, m16);
     RegTensor<float> v1e, v1o;
-    LoadRow(v + 128, v1e, v1o, m16);
+    LoadRow(v + 128 * HeadPack, v1e, v1o, m16);
     RegTensor<float> v2e, v2o;
-    LoadRow(v + 256, v2e, v2o, m16);
+    LoadRow(v + 256 * HeadPack, v2e, v2o, m16);
     RegTensor<float> dy0e, dy0o;
     LoadRow(dy + 0, dy0e, dy0o, m16);
     RegTensor<float> dy1e, dy1o;
-    LoadRow(dy + 128, dy1e, dy1o, m16);
+    LoadRow(dy + 128 * HeadPack, dy1e, dy1o, m16);
     RegTensor<float> dy2e, dy2o;
-    LoadRow(dy + 256, dy2e, dy2o, m16);
+    LoadRow(dy + 256 * HeadPack, dy2e, dy2o, m16);
     RegTensor<float> delta0;
     {
         RegTensor<float> oe, oo;
@@ -96,7 +96,7 @@ __simd_vf__ inline void Backward(__ubuf__ T* q, __ubuf__ T* k, __ubuf__ T* v, __
     RegTensor<float> delta1;
     {
         RegTensor<float> oe, oo;
-        LoadRow(o + 128, oe, oo, m16);
+        LoadRow(o + 128 * HeadPack, oe, oo, m16);
         Dot(delta1, dy1e, dy1o, oe, oo, m);
     }
     RegTensor<float> p10, ds10;
@@ -128,7 +128,7 @@ __simd_vf__ inline void Backward(__ubuf__ T* q, __ubuf__ T* k, __ubuf__ T* v, __
     RegTensor<float> delta2;
     {
         RegTensor<float> oe, oo;
-        LoadRow(o + 256, oe, oo, m16);
+        LoadRow(o + 256 * HeadPack, oe, oo, m16);
         Dot(delta2, dy2e, dy2o, oe, oo, m);
     }
     RegTensor<float> p20, ds20;
@@ -212,7 +212,7 @@ __simd_vf__ inline void Backward(__ubuf__ T* q, __ubuf__ T* k, __ubuf__ T* v, __
         Mul(to, k1o, ds11, m);
         Add(e, e, te, m);
         Add(o, o, to, m);
-        StoreRow(dq + 128, e, o, m16);
+        StoreRow(dq + 128 * HeadPack, e, o, m16);
     }
     {
         RegTensor<float> e, o, te, to;
@@ -222,7 +222,7 @@ __simd_vf__ inline void Backward(__ubuf__ T* q, __ubuf__ T* k, __ubuf__ T* v, __
         Mul(to, q2o, ds21, m);
         Add(e, e, te, m);
         Add(o, o, to, m);
-        StoreRow(dk + 128, e, o, m16);
+        StoreRow(dk + 128 * HeadPack, e, o, m16);
     }
     {
         RegTensor<float> e, o, te, to;
@@ -232,7 +232,7 @@ __simd_vf__ inline void Backward(__ubuf__ T* q, __ubuf__ T* k, __ubuf__ T* v, __
         Mul(to, dy2o, p21, m);
         Add(e, e, te, m);
         Add(o, o, to, m);
-        StoreRow(dv + 128, e, o, m16);
+        StoreRow(dv + 128 * HeadPack, e, o, m16);
     }
     {
         RegTensor<float> e, o, te, to;
@@ -246,23 +246,23 @@ __simd_vf__ inline void Backward(__ubuf__ T* q, __ubuf__ T* k, __ubuf__ T* v, __
         Mul(to, k2o, ds22, m);
         Add(e, e, te, m);
         Add(o, o, to, m);
-        StoreRow(dq + 256, e, o, m16);
+        StoreRow(dq + 256 * HeadPack, e, o, m16);
     }
     {
         RegTensor<float> e, o, te, to;
         Mul(e, q2e, ds22, m);
         Mul(o, q2o, ds22, m);
-        StoreRow(dk + 256, e, o, m16);
+        StoreRow(dk + 256 * HeadPack, e, o, m16);
     }
     {
         RegTensor<float> e, o, te, to;
         Mul(e, dy2e, p22, m);
         Mul(o, dy2o, p22, m);
-        StoreRow(dv + 256, e, o, m16);
+        StoreRow(dv + 256 * HeadPack, e, o, m16);
     }
 }
-template <class T>
-CATLASS_DEVICE void Run(FAGKernelParams const& p, const __gm__ FAGTiling950::FAGTilingData* tiling)
+template <class T, bool FixedLayout, uint32_t HeadPack>
+CATLASS_DEVICE void RunPacked(FAGKernelParams const& p, const __gm__ FAGTiling950::FAGTilingData* tiling)
 {
     using namespace AscendC;
     Catlass::Arch::Resource<Catlass::Arch::Ascend950> resource;
@@ -279,16 +279,17 @@ CATLASS_DEVICE void Run(FAGKernelParams const& p, const __gm__ FAGTiling950::FAG
     lse.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(p.softmaxLse));
 
     const uint32_t heads = tiling->qHeadNum;
-    const uint32_t total = tiling->batch * heads;
+    const uint32_t packs = heads / HeadPack;
+    const uint32_t total = tiling->batch * packs;
     const uint32_t columns = tiling->totalQ;
     const float scale = tiling->scaleValue;
     const uint32_t rank = GetBlockIdx();
     const uint32_t cores = tiling->usedCoreNum * GetSubBlockNum();
-    constexpr uint32_t n = 3 * 128;
-    constexpr uint32_t slotBytes = 8 * n * sizeof(T) + 32;
-    const uint32_t gap = (heads - 1) * 128 * sizeof(T);
-    DataCopyExtParams in{3, 128 * sizeof(T), gap, 0, 0}, out{3, 128 * sizeof(T), 0, gap, 0};
-    DataCopyExtParams stat{1, 3 * sizeof(float), 0, 0, 0};
+    constexpr uint32_t n = 3 * 128 * HeadPack;
+    constexpr uint32_t slotBytes = 8 * n * sizeof(T) + ((3 * HeadPack * sizeof(float) + 31) / 32) * 32;
+    const uint32_t gap = (heads - HeadPack) * 128 * sizeof(T);
+    DataCopyExtParams in{3, 128 * HeadPack * sizeof(T), gap, 0, 0}, out{3, 128 * HeadPack * sizeof(T), 0, gap, 0};
+    DataCopyExtParams stat{1, 3 * HeadPack * sizeof(float), 0, 0, 0};
     DataCopyPadExtParams<T> pad{false, 0, 0, 0};
     DataCopyPadExtParams<float> spad{false, 0, 0, 0};
     for (uint32_t i = 0; i < 2; ++i) {
@@ -296,8 +297,8 @@ CATLASS_DEVICE void Run(FAGKernelParams const& p, const __gm__ FAGTiling950::FAG
         SetFlag<HardEvent::MTE3_V>(i);
     }
     for (uint32_t task = rank, i = 0; task < total; task += cores, ++i) {
-        const uint32_t head = task % heads;
-        const uint32_t batch = task / heads;
+        const uint32_t head = (task % packs) * HeadPack;
+        const uint32_t batch = task / packs;
         const uint64_t addr = (static_cast<uint64_t>(batch) * 3 * heads + head) * 128;
         const uint32_t ev = i & 1U;
         auto buf = resource.ubBuf.template GetBufferByByte<T>(ev * slotBytes);
@@ -308,13 +309,19 @@ CATLASS_DEVICE void Run(FAGKernelParams const& p, const __gm__ FAGTiling950::FAG
         DataCopyPad(buf[2 * n], v[addr], in, pad);
         DataCopyPad(buf[3 * n], dy[addr], in, pad);
         DataCopyPad(buf[4 * n], o[addr], in, pad);
-        DataCopyPad(stats, lse[static_cast<uint64_t>(head) * columns + batch * 3U], stat, spad);
+        const uint64_t lseOffset = FixedLayout ? static_cast<uint64_t>(task) * HeadPack * 3U
+                                               : static_cast<uint64_t>(head) * columns + batch * 3U;
+        DataCopyPad(stats, lse[lseOffset], stat, spad);
         SetFlag<HardEvent::MTE2_V>(ev);
         WaitFlag<HardEvent::MTE2_V>(ev);
         WaitFlag<HardEvent::MTE3_V>(ev);
         auto x = reinterpret_cast<__ubuf__ T*>(buf.GetPhyAddr());
-        Backward(x, x + n, x + 2 * n, x + 3 * n, x + 4 * n, reinterpret_cast<__ubuf__ float*>(stats.GetPhyAddr()),
-                 x + 5 * n, x + 6 * n, x + 7 * n, scale);
+        auto statPtr = reinterpret_cast<__ubuf__ float*>(stats.GetPhyAddr());
+        for (uint32_t headInPack = 0; headInPack < HeadPack; ++headInPack) {
+            auto row = x + headInPack * 128;
+            Backward<T, HeadPack>(row, row + n, row + 2 * n, row + 3 * n, row + 4 * n, statPtr + 3 * headInPack,
+                                  row + 5 * n, row + 6 * n, row + 7 * n, scale);
+        }
         SetFlag<HardEvent::V_MTE2>(ev);
         SetFlag<HardEvent::V_MTE3>(ev);
         WaitFlag<HardEvent::V_MTE3>(ev);
@@ -327,6 +334,17 @@ CATLASS_DEVICE void Run(FAGKernelParams const& p, const __gm__ FAGTiling950::FAG
         WaitFlag<HardEvent::V_MTE2>(i);
         WaitFlag<HardEvent::MTE3_V>(i);
     }
+}
+template <class T, bool FixedLayout>
+CATLASS_DEVICE void Run(FAGKernelParams const& p, const __gm__ FAGTiling950::FAGTilingData* tiling)
+{
+    if constexpr (FixedLayout) {
+        if (tiling->qHeadNum >= 4 && tiling->qHeadNum % 4 == 0) {
+            RunPacked<T, true, 4>(p, tiling);
+            return;
+        }
+    }
+    RunPacked<T, FixedLayout, 1>(p, tiling);
 }
 } // namespace FagTiny
 #endif

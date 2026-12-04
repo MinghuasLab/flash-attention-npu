@@ -143,6 +143,14 @@ struct BlockMmadTla<MmadAscend950FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
     }
 
     CATLASS_DEVICE
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    void SetDqAccumulator(uint32_t slot)
+    {
+        dqSlot_ = slot;
+    }
+    uint32_t dqSlot_ = SLOT_DQ;
+    CATLASS_DEVICE
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     uint32_t L0ABStage() const
     {
         return l0AListId;
@@ -155,6 +163,10 @@ struct BlockMmadTla<MmadAscend950FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
         l0BListId = stage;
     }
 
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    bool useOwnedRows = false;
+    uint32_t ownedRowOffset = 0;
+#endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     CATLASS_DEVICE
     uint32_t QSlotOf(uint32_t taskPing) const
     {
@@ -213,7 +225,11 @@ struct BlockMmadTla<MmadAscend950FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
                                     GemmCoord const& actualShape, uint32_t taskPing, bool waitResidentK,
                                     bool enAtomicDq, bool initDk, bool flushDk, bool enAtomicDk,
                                     float fixpipeScaleDk = 1.0f, bool reuseKT = false, bool keepDv = false,
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
                                     bool alternateC = false)
+#else
+                                    bool alternateC = false, bool holdHalfDk = false)
+#endif
     {
         const uint32_t sqActual = actualShape.m();
         const uint32_t dActual = actualShape.n();
@@ -223,7 +239,11 @@ struct BlockMmadTla<MmadAscend950FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
                                     initDk, flushDk, enAtomicDk, fixpipeScaleDk);
         } else {
             ComputeDqDkLargeHeadDim(dsNz, k, dq, dk, sqActual, skvActual, dActual, taskPing, enAtomicDq, enAtomicDk,
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
                                     reuseKT, keepDv, alternateC);
+#else
+                                    reuseKT, keepDv, alternateC, holdHalfDk, initDk, flushDk);
+#endif
         }
     }
 
@@ -274,12 +294,27 @@ struct BlockMmadTla<MmadAscend950FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
         // accumulate → UNITFLAG_ENABLE (0b10) with no Fixpipe; flush → 0b11 + Fixpipe.
         constexpr uint8_t kUfLast = 0b11;
         constexpr uint8_t kUfCont = 0b10;
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         GemmRow(dsNz, l1K, l0CTensorList[SLOT_DQ], sqRound, dRound, skvRound, sqActual, dActual, skvActual, true,
                 kUfLast, SLOT_DQ, L1_EVENT_K, /*waitB=*/waitResidentK, /*releaseB=*/false,
+#else
+        const uint32_t dqSlot = dqSlot_;
+        GemmRow(dsNz, l1K, l0CTensorList[dqSlot], sqRound, dRound, skvRound, sqActual, dActual, skvActual, true,
+                kUfLast, dqSlot, L1_EVENT_K, /*waitB=*/waitResidentK, /*releaseB=*/false,
+#endif
                 /*useKEvent=*/true);
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         FixpipeTla(dq, l0CTensorList[SLOT_DQ], sqActual, dActual, sqRound, enAtomicDq, SLOT_DQ);
+#else
+        FixpipeTla(dq, l0CTensorList[dqSlot], sqActual, dActual, sqRound, enAtomicDq, dqSlot);
+#endif
         const uint8_t ufDk = flushDk ? kUfLast : kUfCont;
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         GemmColA(dsNz, l1Q[qBuf], l0CTensorList[SLOT_DK], skvRound, dRound, sqRound, skvActual, dActual, sqActual,
+#else
+        GemmColA(dsNz, l1Q[useOwnedRows ? 0U : qBuf][ownedRowOffset], l0CTensorList[SLOT_DK], skvRound, dRound, sqRound,
+                 skvActual, dActual, sqActual,
+#endif
                  initDk, ufDk, SLOT_DK, qEvent, /*waitB=*/false, /*releaseB=*/true);
         if (flushDk) {
             if constexpr (DkToUb) {
@@ -311,7 +346,12 @@ struct BlockMmadTla<MmadAscend950FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
         constexpr uint8_t kUfLast = 0b11;
         constexpr uint8_t kUfCont = 0b10;
         const uint8_t ufDv = flushDv ? kUfLast : kUfCont;
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
         GemmColA(pNz, l1Dy[dyBuf], l0CTensorList[SLOT_DV], skvRound, dvRound, sqRound, skvActual, dvActual, sqActual,
+#else
+        GemmColA(pNz, l1Dy[useOwnedRows ? 0U : dyBuf][ownedRowOffset], l0CTensorList[SLOT_DV], skvRound, dvRound,
+                 sqRound, skvActual, dvActual, sqActual,
+#endif
                  initDv, ufDv, SLOT_DV, dyEvent, /*waitB=*/false, /*releaseB=*/true);
         if (flushDv) {
             FixpipeTla(dv, l0CTensorList[SLOT_DV], skvActual, dvActual, skvRound, enAtomicDv, SLOT_DV, fixpipeScaleDv);
@@ -322,7 +362,12 @@ struct BlockMmadTla<MmadAscend950FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
     CATLASS_DEVICE void ComputeDqDkLargeHeadDim(AscendC::LocalTensor<ElementA> dsNz, TensorK& k, TensorDq& dq,
                                                 TensorDk& dk, uint32_t sqActual, uint32_t skvActual, uint32_t dActual,
                                                 uint32_t taskPing, bool enAtomicDq, bool enAtomicDk, bool reuseKT,
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
                                                 bool keepDv, bool alternateC)
+#else
+                                                bool keepDv, bool alternateC, bool holdHalfDk, bool initDk,
+                                                bool flushDk)
+#endif
     {
         // D>BASE: Fixpipe each D-slice. Q is full in L1 from C1; K streams
         // slice-by-slice into the DY scratch slot. Each GM slice honors
@@ -340,9 +385,20 @@ struct BlockMmadTla<MmadAscend950FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
             const uint32_t nAct = Min(BASE, dActual - nOff);
             const uint32_t nRound = RoundUp<L1BAlignHelper::N_ALIGNED>(nAct);
             // Keep alternating physical slots across both slices when dV owns the upper slots.
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
             const bool pingDq = alternateC || (dIdx & 1U) != 0;
+#else
+            const bool holdSlice = holdHalfDk && dIdx == 0;
+            const bool pingDq = !holdHalfDk && (alternateC || (dIdx & 1U) != 0);
+#endif
             const uint32_t slotDq = pingDq ? SLOT_DQ_PING : SLOT_DQ;
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
             const uint32_t slotDk = keepDv ? (pingDq ? SLOT_DQ : SLOT_DQ_PING) : SLOT_DK;
+#else
+            const uint32_t slotDk = holdHalfDk ? (holdSlice ? SLOT_DQ_PING : SLOT_DQ)
+                                    : keepDv   ? (pingDq ? SLOT_DQ : SLOT_DQ_PING)
+                                               : SLOT_DK;
+#endif
             const bool lastSlice = (dIdx + 1 == dLoops);
             auto kTile = GetTile(k, tla::MakeCoord(0u, nOff), tla::MakeShape(skvActual, nAct));
             auto dqTile = GetTile(dq, tla::MakeCoord(0u, nOff), tla::MakeShape(sqActual, nAct));
@@ -357,11 +413,22 @@ struct BlockMmadTla<MmadAscend950FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
                         true, 0b11, slotDq, dyEvent, /*waitB=*/true, /*releaseB=*/true);
             }
             FixpipeTla(dqTile, l0CTensorList[slotDq], sqActual, nAct, sqRound, enAtomicDq, slotDq);
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
             GemmColA(dsNz, l1Q[qBuf], l0CTensorList[slotDk], skvRound, nRound, sqRound, skvActual, nAct, sqActual, true,
                      0b11, slotDk, qEvent,
+#else
+            GemmColA(dsNz, l1Q[qBuf], l0CTensorList[slotDk], skvRound, nRound, sqRound, skvActual, nAct, sqActual,
+                     !holdSlice || initDk, holdSlice && !flushDk ? 0b10 : 0b11, slotDk, qEvent,
+#endif
                      /*waitB=*/false, /*releaseB=*/lastSlice,
                      /*bNOff=*/nOff, /*bNFull=*/dFullRound);
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
             FixpipeTla(dkTile, l0CTensorList[slotDk], skvActual, nAct, skvRound, enAtomicDk, slotDk);
+#else
+            if (!holdSlice || flushDk) {
+                FixpipeTla(dkTile, l0CTensorList[slotDk], skvActual, nAct, skvRound, !holdSlice && enAtomicDk, slotDk);
+            }
+#endif
         }
     }
 

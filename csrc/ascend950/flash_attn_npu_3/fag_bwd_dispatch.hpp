@@ -15,6 +15,9 @@ using LaunchArgs = FagD512PartialLaunchArgs;
 using Layout = FAGTiling950::Layout;
 
 template <typename DType, Layout L>
+void LaunchDetColumns(const LaunchArgs& args, bool singleVec);
+
+template <typename DType, Layout L>
 void LaunchGeneric(const LaunchArgs& args, bool deterministic, bool singleVec);
 
 template <typename DType>

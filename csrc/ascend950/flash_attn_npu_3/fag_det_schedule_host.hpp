@@ -33,6 +33,14 @@ enum Kind : uint32_t {
     KIND_TND_DENSE = 6,
     KIND_TND_GQA_DENSE = 7,
     KIND_TND_CAUSAL = 8,
+    KIND_TND_GQA_COLUMN = 9,
+    KIND_GQA_CAUSAL = 10,
+    KIND_HEAD_DENSE = 11,
+    KIND_HEAD_CAUSAL = 12,
+    KIND_PADDED_COLUMN = 13,
+    KIND_RAGGED_COLUMN = 14,
+    KIND_BALANCED_COLUMN = 15,
+    KIND_SHORT_PAIR = 16,
 };
 
 inline int64_t HMin(int64_t a, int64_t b)
@@ -120,10 +128,11 @@ inline Selection SelectSchedule(bool causal, int64_t batchBh, int64_t m, int64_t
         sel.supported = true;
         return sel;
     }
-    // GQA: dense columns with the causal mask applied in the epilogue (the
-    // fold-based causal schedule assumes g == 1).  Masked blocks contribute
-    // exact zeros; the shared ordered-atomic accumulation stays deterministic.
-    sel.kind = KIND_GQA_DENSE;
+    // The fixed-layout tiler enables folding only for equal token lengths.
+    // Smaller grids can need fewer rounds with the dense schedule.
+    const bool folded = causal && m == n && m > 1 && batchBh % 2 == 0 &&
+                        LeftUpCausalSwizzleMaxRound(k, m, n, batchBh) * g < GqaDenseMaxRound(k, m, n, batchBh, g);
+    sel.kind = folded ? KIND_GQA_CAUSAL : KIND_GQA_DENSE;
     sel.supported = true;
     return sel;
 }
@@ -131,6 +140,13 @@ inline Selection SelectSchedule(bool causal, int64_t batchBh, int64_t m, int64_t
 inline int64_t ScheduleMaxRound(uint32_t kind, int64_t batchBh, int64_t m, int64_t n, int64_t g, int64_t k)
 {
     switch (kind) {
+    case KIND_PADDED_COLUMN:
+    case KIND_TND_GQA_COLUMN:
+        return HCeil(batchBh * n, k) * m * g;
+    case KIND_HEAD_DENSE:
+        return HCeil(batchBh, k) * m * n;
+    case KIND_HEAD_CAUSAL:
+        return HCeil(batchBh, k) * m * (m + 1) / 2;
     case KIND_DENSE_SWIZZLE:
     case KIND_DENSE_INDEX:
         return DenseMaxRound(k, m, n, batchBh);
@@ -139,6 +155,8 @@ inline int64_t ScheduleMaxRound(uint32_t kind, int64_t batchBh, int64_t m, int64
         return LeftUpCausalSwizzleMaxRound(k, m, n, batchBh);
     case KIND_GQA_DENSE:
         return GqaDenseMaxRound(k, m, n, batchBh, g);
+    case KIND_GQA_CAUSAL:
+        return LeftUpCausalSwizzleMaxRound(k, m, n, batchBh) * g;
     default:
         return 0;
     }

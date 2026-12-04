@@ -86,6 +86,12 @@ constexpr uint32_t LEGACY_VARLEN_CORES = 32;
 constexpr uint32_t LEGACY_VARLEN_HEADS = 32;
 constexpr uint32_t LEGACY_VARLEN_COLUMNS = 32;
 
+// Packed task descriptor shared by the host planner and the column kernel.
+struct PairTile {
+    static constexpr uint16_t Valid = 1U << 9, ColumnKey = 0x3e0, LocalFence = 1U << 10, FirstDq = 1U << 11,
+                              FirstKv = 1U << 12, WaitShift = 13;
+};
+
 struct FAGTilingData {
     // Column ownership by [core, packed batch/KV head]. Each set bit is a KV column.
     uint32_t legacyVarlenSchedule = 0;
@@ -177,6 +183,8 @@ struct FAGTilingData {
     uint32_t columnPlanKind = 0;
     uint16_t columnPlanCount[LEGACY_VARLEN_CORES] = {};
     uint16_t columnPlan[LEGACY_VARLEN_CORES][MAX_PLANNED_COLUMNS] = {};
+    uint32_t detDenseFirst = 0;
+    uint32_t detHeadDkToUb = 0;
 };
 
 static_assert(std::is_standard_layout_v<FAGTilingData>, "FAGTilingData must have a stable host/device layout");

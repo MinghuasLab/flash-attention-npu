@@ -1,0 +1,102 @@
+# Copyright (c) 2026, Minghua Shen.
+"""Numerical and bitwise regression tests for deterministic A5 column schedules."""
+
+from functools import partial
+from itertools import accumulate
+
+import pytest
+import torch
+
+from tests.fa_small_op_golden import golden_tnd_bwd_from_fwd
+
+
+column_cases = pytest.mark.parametrize(
+    "layout,lengths,hq,hkv,dim,causal,dtype",
+    [
+        pytest.param(layout, lengths, hq, hkv, dim, causal, dtype, id=f"{layout}-{name}")
+        for name, layouts, lengths, hq, hkv, dim, causal, dtype in [
+            ("head-dense", ("bsnd", "tnd"), (512,) * 7, 16, 16, 128, False, torch.bfloat16),
+            ("head-causal", ("bsnd", "tnd"), (512,) * 7, 16, 16, 128, True, torch.bfloat16),
+            ("gqa-fold", ("bsnd", "tnd"), (256,) * 2, 32, 16, 128, True, torch.bfloat16),
+            ("gqa-columns", ("bsnd", "tnd-max-kv"), (1024,) * 7, 2, 1, 128, False, torch.bfloat16),
+            ("balanced", ("bsnd",), (256,), 2, 1, 128, True, torch.bfloat16),
+            ("balanced", ("tnd",), (1024, 512), 4, 4, 128, False, torch.bfloat16),
+            ("ragged", ("tnd",), (1024, 512), 4, 4, 256, True, torch.bfloat16),
+            ("padded", ("tnd",), (1024,) * 7, 1, 1, 128, False, torch.bfloat16),
+            ("short-pair", ("tnd",), (512,), 32, 8, 128, False, torch.bfloat16),
+            ("short-pair-1024", ("tnd",), (1024,), 32, 8, 128, False, torch.bfloat16),
+            ("short-pair-causal", ("tnd",), (512,), 32, 8, 128, True, torch.bfloat16),
+            ("wide-swizzle", ("bsnd", "tnd"), (4096,), 1, 1, 256, False, torch.bfloat16),
+            ("wide-fp16", ("bsnd", "tnd"), (4096,), 1, 1, 256, False, torch.float16),
+            ("small-fp16", ("tnd",), (512,), 4, 4, 128, False, torch.float16),
+        ]
+        for layout in layouts
+    ],
+)
+
+
+def check_det_column_gradients(backend, layout, lengths, hq, hkv, dim, causal, dtype):
+    gen = torch.Generator().manual_seed(42)
+    cu = list(accumulate(lengths, initial=0))
+    scale = dim**-0.5
+
+    def inputs(heads):
+        return (torch.rand((cu[-1], heads, dim), generator=gen) * 2 - 1).to(dtype)
+
+    q, k, v, dout = (inputs(heads) for heads in (hq, hkv, hkv, hq))
+    out, lse = backend.torch_ref_fwd_tnd(q, k, v, cu, cu, scale, causal, -1, -1)
+    expected = golden_tnd_bwd_from_fwd(
+        q,
+        k,
+        v,
+        dout,
+        out,
+        lse,
+        hq,
+        hkv,
+        lengths,
+        lengths,
+        scale,
+        0.0,
+        0.0,
+        causal,
+        -1,
+        -1,
+        gtype=torch.float64,
+    )
+    tensors = [x.npu() for x in (q, k, v, dout, out)]
+    if layout != "bsnd":
+        # A conservative KV bound selects the packed GQA column planner.
+        max_kv = max(lengths) + (128 if layout == "tnd-max-kv" else 0)
+        offsets = torch.tensor(cu, dtype=torch.int32, device="npu")
+        run = partial(
+            backend.run_bwd_varlen,
+            *tensors,
+            lse.npu(),
+            offsets,
+            offsets,
+            max(lengths),
+            max_kv,
+            scale,
+            causal,
+            True,
+            -1,
+            -1,
+        )
+    else:
+        batch = len(lengths)
+        dense = [x.unflatten(0, (batch, lengths[0])) for x in tensors]
+        dense_lse = lse.unflatten(1, (batch, lengths[0])).transpose(0, 1).contiguous().npu()
+        run = partial(backend.run_bwd_bsnd, *dense, dense_lse, scale, causal, True, -1, -1)
+
+    baseline = run()
+    for name, grad, ref in zip(("dQ", "dK", "dV"), baseline, expected):
+        actual = grad.cpu().reshape_as(ref)
+        torch.testing.assert_close(actual, ref, rtol=1e-2, atol=1e-2)
+        assert (actual.float() - ref.float()).norm() <= 0.01 * ref.float().norm(), name
+
+    for i in range(100):
+        for name, grad, first in zip(("dQ", "dK", "dV"), run(), baseline):
+            assert torch.equal(grad.view(torch.int16), first.view(torch.int16)), (
+                f"{name}, repeat {i + 1}"
+            )
