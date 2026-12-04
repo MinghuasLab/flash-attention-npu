@@ -183,18 +183,32 @@ void FillWorkSpaceTilingData(FAGTilingData& fagTilingData)
          vectorCoreNum * fagTilingData.s1CvInner * fagTilingData.s2CvInner * FP32_BYTES * MATMUL_INPUT_NUM + GM_ALIGN) /
         GM_ALIGN * GM_ALIGN;
 
-    workspaceSize += WORKSPACE_BUFFER;
+    // dS lo 分量缓冲区（hi/lo 拆分，仅 S1/S2 各落在单个 tile 内时使用）：每个 cube core 两个 ping-pong 缓冲，
+    // 单个缓冲 qSeqlen * align16(kvSeqlen) * 2 个 fp16 元素（向上取整到 256，保证 512B 对齐）。
+    if (fagTilingData.s1Outer == 1 && fagTilingData.s2Outer == 1) {
+        // 行步长与 hi 一致：align16(kvSeqlen) * 2 个 fp16 元素（沿用 fp32 槽位布局）。
+        const int64_t dsLoStride =
+            (static_cast<int64_t>(fagTilingData.qSeqlen) * ((fagTilingData.kvSeqlen + 15) / 16 * 16) * 2 + 255) / 256 *
+            256;
+        // AIC 侧按 aicNum * 双缓冲 * fp16 推进。与 cubeCoreNum * GM_DOUBLE_BUFFER * sizeof(ElementA) 相同。
+        workspaceSize += AlignTo(static_cast<int64_t>(fagTilingData.aicNum) * dsLoStride * DB_NUM * FP16_BYTES,
+                                 static_cast<int64_t>(GM_ALIGN));
+    }
 
-    // 确定性计算
+    // 确定性计算的部分和缓冲区：AIC 侧以“matmul 工作区 + dS lo 缓冲区”之后的地址为基址（见 fag_kernel.cpp Init），
+    // 位于 WORKSPACE_BUFFER 预留区内，这里按相同顺序显式计入。
     if (fagTilingData.isDeterministic) {
         int64_t dAlign = (fagTilingData.qkHeadDim + FP16_BLOCK_NUMS - 1) / FP16_BLOCK_NUMS * FP16_BLOCK_NUMS;
         int64_t value_dAlign = (fagTilingData.vHeadDim + FP16_BLOCK_NUMS - 1) / FP16_BLOCK_NUMS * FP16_BLOCK_NUMS;
         int64_t cvS2Inner = fagTilingData.s2CvInner;
         workspaceSize +=
-            AlignUp(fagTilingData.s1CvInner * dAlign * FP32_BYTES * fagTilingData.aicNum * DB_NUM, GM_ALIGN);
-        workspaceSize += AlignUp(cvS2Inner * dAlign * FP32_BYTES * fagTilingData.aicNum * DB_NUM, GM_ALIGN);
-        workspaceSize += AlignUp(cvS2Inner * value_dAlign * FP32_BYTES * fagTilingData.aicNum * DB_NUM, GM_ALIGN);
+            AlignUp(fagTilingData.s1CvInner * dAlign * FP32_BYTES * fagTilingData.aicNum * GM_DTM_BUFFER, GM_ALIGN);
+        workspaceSize += AlignUp(cvS2Inner * dAlign * FP32_BYTES * fagTilingData.aicNum * GM_DTM_BUFFER, GM_ALIGN);
+        workspaceSize +=
+            AlignUp(cvS2Inner * value_dAlign * FP32_BYTES * fagTilingData.aicNum * GM_DTM_BUFFER, GM_ALIGN);
     }
+
+    workspaceSize += WORKSPACE_BUFFER;
 
     fagTilingData.workspaceSize = workspaceSize;
 }
