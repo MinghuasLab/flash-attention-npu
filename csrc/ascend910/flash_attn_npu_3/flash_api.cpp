@@ -1220,7 +1220,8 @@ std::vector<at::Tensor> mha_bwd(
     bwd_args.is_bf16 = is_bf16;
     bwd_args.is_softcap = has_softcap;
     bwd_args.has_attn_mask = has_attn_mask;
-    bwd_args.deterministic = deterministic;
+    // 单 tile 且 g==1 时 AdjustCvInner 会关闭确定性并跳过 DTM 预留，启动标志与 tiling 结果保持一致。
+    bwd_args.deterministic = fagTilingData.isDeterministic;
     bwd_args.original_qk_gt_v = original_qk_gt_v || q_headdim > v_headdim;
     bwd_args.qk_headdim_kernel = qk_headdim_kernel;
     bwd_args.v_headdim_kernel = v_headdim_kernel;

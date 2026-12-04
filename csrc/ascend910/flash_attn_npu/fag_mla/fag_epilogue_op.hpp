@@ -41,13 +41,13 @@ constexpr int64_t CAUSAL_COMPRESS_MODE = 1;
 constexpr int64_t BAND_COMPRESS_MODE = 2;
 
 template <class OutputType_, class InputType_, uint32_t INPUT_LAYOUT_, uint32_t IS_DROP_, uint32_t IS_ATTEN_MASK_,
-          class TilingData, bool HAS_SOFTCAP_, bool HAS_ALIBI_, bool KEEP_SFMG_>
-class BlockEpilogue<
-    EpilogueAtlasA2MlaSameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_MASK_, HAS_SOFTCAP_, HAS_ALIBI_, KEEP_SFMG_>,
-    OutputType_, InputType_, TilingData> {
+          class TilingData, bool HAS_SOFTCAP_, bool HAS_ALIBI_, bool KEEP_SFMG_, bool DS_HILO_>
+class BlockEpilogue<EpilogueAtlasA2MlaSameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_MASK_, HAS_SOFTCAP_, HAS_ALIBI_,
+                                                KEEP_SFMG_, DS_HILO_>,
+                    OutputType_, InputType_, TilingData> {
   public:
-    using DispatchPolicy =
-        EpilogueAtlasA2MlaSameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_MASK_, HAS_SOFTCAP_, HAS_ALIBI_, KEEP_SFMG_>;
+    using DispatchPolicy = EpilogueAtlasA2MlaSameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_MASK_, HAS_SOFTCAP_,
+                                                       HAS_ALIBI_, KEEP_SFMG_, DS_HILO_>;
     using ArchTag = typename DispatchPolicy::ArchTag;
     using T1 = InputType_;
     using T2 = OutputType_;
@@ -56,6 +56,7 @@ class BlockEpilogue<
     static constexpr bool IS_ATTEN_MASK = IS_ATTEN_MASK_;
     static constexpr bool HAS_SOFTCAP = HAS_SOFTCAP_;
     static constexpr bool KEEP_SFMG = KEEP_SFMG_;
+    static constexpr bool DS_HILO = DS_HILO_;
     static constexpr bool HAS_ALIBI = HAS_ALIBI_;
 
     AscendC::TPipe* pipe;
@@ -76,7 +77,7 @@ class BlockEpilogue<
 
     GlobalTensor<float> dqWorkSpaceGm, dkWorkSpaceGm, dvWorkSpaceGm, sfmgWorkspaceGm;
 
-    GlobalTensor<T1> dropWorkSpaceGm, mulWorkSpaceGm;
+    GlobalTensor<T1> dropWorkSpaceGm, mulWorkSpaceGm, dsLoWorkSpaceGm;
 
     GlobalTensor<T2> mm1WorkspaceGm;
     GlobalTensor<T2> mm2WorkspaceGm;
@@ -349,6 +350,12 @@ class BlockEpilogue<
 
         mulWorkSpaceGm.SetGlobalBuffer(
             (__gm__ T1*)(workspace + workspaceOffsets + cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
+        if constexpr (DS_HILO) {
+            // dS lo 分量缓冲区：紧随 matmul 工作区之后，每个 cube core 两个 ping-pong 缓冲（与 AIC 侧一致）。
+            int64_t dsLoOffset = workspaceOffsets + cubeCoreNum * matmulWorkspaceSize * 2 * GM_DOUBLE_BUFFER +
+                                 cCubeBlockIdx * DsLoStride() * GM_DOUBLE_BUFFER * sizeof(T1);
+            dsLoWorkSpaceGm.SetGlobalBuffer((__gm__ T1*)(workspace + dsLoOffset));
+        }
 
         pipe_in->InitBuffer(buf, TOTAL_SIZE);
         unifiedBuffer = buf;
@@ -1016,26 +1023,111 @@ class BlockEpilogue<
             }
         }
 
-        LocalTensor<T1> vecCopyOutBuffer = vecClc1Buffer.template ReinterpretCast<T1>();
-        if constexpr (!AscendC::IsSameType<T1, float>::value) {
-            vecCopyOutBuffer = unifiedBuffer.GetWithOffset<T1>(17 * 1024 / sizeof(T1), ubBufferOffset + T1Begin);
-            AscendC::Cast(vecCopyOutBuffer, vecClc1Buffer, RoundMode::CAST_RINT, s1ExtendSubGraph * s2ExtendAlign);
-        }
-
         int64_t copyOutOffset = 0;
         DataCopyParams copyOutParam;
         copyOutOffset = pingpongIdx * cubeBaseMN * DTYPE_FACTOR +
                         curS1Idx * s1VecSize * dbParam.s2CvExtendAlign * DTYPE_FACTOR + curS2Idx * s2VecSize;
         copyOutParam = {static_cast<uint16_t>(s1ExtendSubGraph), static_cast<uint16_t>(s2ExtendAlign * sizeof(T1)), 0,
                         static_cast<uint16_t>((dbParam.s2CvExtendAlign * DTYPE_FACTOR - s2ExtendAlign) * sizeof(T1))};
-        event_t mte3WaitV = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE3));
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(mte3WaitV);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(mte3WaitV);
+        // 与 cube 侧 DsLoEnabled 判定一致：S1/S2 各落在单个 tile 内的小 shape 做 ds hi/lo 拆分。
+        bool dsLoOut = false;
+        if constexpr (DS_HILO) {
+            dsLoOut = !AscendC::IsSameType<T1, float>::value && s1Outer == 1 && s2Outer == 1;
+        } else {
+            dsLoOut = false;
+        }
+        if (dsLoOut) {
+            CopyOutDsHiLo(vecClc1Buffer, s1ExtendSubGraph, s2ExtendAlign, copyOutOffset,
+                          dbParam.s2CvExtendAlign * DTYPE_FACTOR, copyOutParam);
+        } else {
+            LocalTensor<T1> vecCopyOutBuffer = vecClc1Buffer.template ReinterpretCast<T1>();
+            if constexpr (!AscendC::IsSameType<T1, float>::value) {
+                vecCopyOutBuffer = unifiedBuffer.GetWithOffset<T1>(17 * 1024 / sizeof(T1), ubBufferOffset + T1Begin);
+                AscendC::Cast(vecCopyOutBuffer, vecClc1Buffer, RoundMode::CAST_RINT, s1ExtendSubGraph * s2ExtendAlign);
+            }
 
-        AscendC::DataCopyPad(mulWorkSpaceGm[copyOutOffset], vecCopyOutBuffer, copyOutParam);
+            event_t mte3WaitV = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE3));
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(mte3WaitV);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(mte3WaitV);
+
+            AscendC::DataCopyPad(mulWorkSpaceGm[copyOutOffset], vecCopyOutBuffer, copyOutParam);
+        }
 
         if (curIdx < vecLoopEnd - vecLoopStart - 1) {
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(mte2WaitMte3B);
+        }
+    }
+
+    // ds hi/lo 拆分输出：hi = RINT(ds)，lo = RINT(ds - hi)，分别写入 mul/dsLo 工作区的对应位置。
+    // 借用已用完的 P 缓冲区（32KB）：hiF32 占后 16KB，hi/lo 的 T1 分块共用前 8KB，每块最多 4096 个元素。
+    // ds lo 单个 ping-pong 缓冲的元素数：s1 行 × align16(s2) × 2（行步长同 hi），向上取整到 256（512B 对齐）。
+    // tiling 与 AIC 侧（FlashAttentionScoreGrad::DsLoStride）使用同一公式。
+    CATLASS_DEVICE
+    int64_t DsLoStride() const
+    {
+        // 行步长与 hi 一致：align16(s2) * 2 个 T1 元素（沿用 fp32 槽位布局）。
+        return (s1 * ((s2 + 15) / 16 * 16) * 2 + 255) / 256 * 256;
+    }
+
+    CATLASS_DEVICE
+    void CopyOutDsHiLo(const LocalTensor<T2>& ds, uint32_t rows, uint32_t rowAlign, int64_t copyOutOffset,
+                       uint32_t gmRowStride, const DataCopyParams& copyOutParam)
+    {
+        constexpr uint32_t CHUNK = 4096;
+        LocalTensor<T2> hiF32 = unifiedBuffer.GetWithOffset<T2>(CHUNK, DbBegin + CHUNK * sizeof(T2));
+        LocalTensor<T1> hiLoT1 = unifiedBuffer.GetWithOffset<T1>(CHUNK * sizeof(T2) / sizeof(T1), DbBegin);
+        // s2 tile 不超过 512，一行能放进 CHUNK。更宽的行按列切开，并且一次只处理一行。
+        const uint32_t colStep = (rowAlign == 0 || rowAlign > CHUNK) ? CHUNK : rowAlign;
+        const uint32_t rowsPerChunk = (colStep == rowAlign && colStep != 0) ? CHUNK / colStep : 1;
+        // lo 缓冲区与 hi（mul 工作区）的 ping-pong 基址不同，缓冲区内的行列偏移相同。
+        const int64_t hiBase = copyOutOffset - static_cast<int64_t>(pingpongIdx) * cubeBaseMN * DTYPE_FACTOR;
+        const int64_t loBase = static_cast<int64_t>(pingpongIdx) * DsLoStride() + hiBase;
+        event_t mte3WaitV = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE3));
+        event_t vWaitMte3 = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE3_V));
+        for (uint32_t r0 = 0; r0 < rows; r0 += rowsPerChunk) {
+            const uint32_t rowsN = rows - r0 < rowsPerChunk ? rows - r0 : rowsPerChunk;
+            for (uint32_t c0 = 0; c0 < rowAlign; c0 += colStep) {
+                const uint32_t cols = rowAlign - c0 < colStep ? rowAlign - c0 : colStep;
+                // 整行连续时一次处理 rowsN 行。列切分时每行之间隔着 rowAlign，必须逐行搬。
+                const uint32_t rowStep = (cols == rowAlign) ? rowsN : 1;
+                for (uint32_t r = 0; r < rowsN; r += rowStep) {
+                    const uint32_t rowsHere = rowStep;
+                    const uint32_t cnt = rowsHere * cols;
+                    DataCopyParams chunkParam = copyOutParam;
+                    chunkParam.blockCount = static_cast<uint16_t>(rowsHere);
+                    if (cols != rowAlign) {
+                        chunkParam.blockCount = 1;
+                        chunkParam.blockLen = static_cast<uint16_t>(cols * sizeof(T1));
+                        chunkParam.srcStride = 0;
+                        chunkParam.dstStride = 0;
+                    }
+                    const int64_t rowGm = static_cast<int64_t>(r0 + r) * gmRowStride + static_cast<int64_t>(c0);
+                    const int64_t off = copyOutOffset + rowGm;
+                    const int64_t loOff = loBase + rowGm;
+
+                    AscendC::Cast(hiLoT1, ds[(r0 + r) * rowAlign + c0], RoundMode::CAST_RINT, cnt);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Cast(hiF32, hiLoT1, RoundMode::CAST_NONE, cnt);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Sub(hiF32, ds[(r0 + r) * rowAlign + c0], hiF32, cnt);
+                    AscendC::PipeBarrier<PIPE_V>();
+
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(mte3WaitV);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(mte3WaitV);
+                    AscendC::DataCopyPad(mulWorkSpaceGm[off], hiLoT1, chunkParam);
+
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(vWaitMte3);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(vWaitMte3);
+                    AscendC::Cast(hiLoT1, hiF32, RoundMode::CAST_RINT, cnt); // lo 复用 hi 的 T1 缓冲
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(mte3WaitV);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(mte3WaitV);
+                    AscendC::DataCopyPad(dsLoWorkSpaceGm[loOff], hiLoT1, chunkParam);
+                    // lo 搬运结束前 hiLoT1 仍在被 MTE3 读取，下一块不能立即覆写。
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(vWaitMte3);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(vWaitMte3);
+                }
+            }
         }
     }
 

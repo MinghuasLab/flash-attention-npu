@@ -126,11 +126,44 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
     static_assert((L0B_TILE_SIZE * L0_STAGES) <= L0B_SIZE, "L0TileShape exceeding the L0B space!");
     static_assert(L0C_TILE_SIZE <= L0C_SIZE, "L0TileShape exceeding the L0C space!");
 
+    CATLASS_DEVICE
+    BlockMmadFagSdp() : flagsReady(false) {}
+
     /// Construct
     CATLASS_DEVICE
     BlockMmadFagSdp(Arch::Resource<ArchTag>& ArchResource, uint32_t l1BufAddrStart = 0)
     {
+        Init(ArchResource, l1BufAddrStart);
+    }
+
+    CATLASS_DEVICE
+    void Init(Arch::Resource<ArchTag>& ArchResource, uint32_t l1BufAddrStart = 0)
+    {
+        (void)l1BufAddrStart;
         resource = ArchResource;
+        ClearArm();
+    }
+
+    /// Drop software event arming. Hardware events must already be quiescent.
+    /// Next operator() will SetFlag again.
+    CATLASS_DEVICE
+    void ClearArm()
+    {
+        flagsReady = false;
+        l1AListId = 0;
+        l1BListId = 0;
+        l0AListId = 0;
+        l0BListId = 0;
+    }
+
+    // Drain + clear flagsReady so the next call re-arms via SetFlag.
+    CATLASS_DEVICE
+    void Drain()
+    {
+        if (flagsReady) {
+            WaitFlag(true);
+            flagsReady = false;
+        }
     }
 
     CATLASS_DEVICE
@@ -228,17 +261,31 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
                 AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
             }
         }
+        // Match stack-object lifetime: reset pingpong cursors after a drain
+        // so a later SetFlag()/call on a persistent member starts at slot 0.
+        l1AListId = 0;
+        l1BListId = 0;
+        l0AListId = 0;
+        l0BListId = 0;
     }
 
-    /// Perform a block-scoped matrix multiply-accumulate
+    /// Perform a block-scoped matrix multiply-accumulate.
+    /// initializeFix/drainFix keep the short-head L0C flag handoff.
+    /// sync=false: skip final WaitFlag so a follow-up call on the same object
+    /// can overlap. CrossCoreSetFlag(PIPE_FIX) still requires the last call of
+    /// ComputeMM1 to use sync=true. Cube1 stays stack-local (sync defaults true).
     CATLASS_DEVICE
     void operator()(AscendC::GlobalTensor<ElementA> const& gmBlockA, LayoutA const& layoutA,
                     AscendC::GlobalTensor<ElementB> const& gmBlockB, LayoutB const& layoutB,
                     AscendC::GlobalTensor<ElementC> const& gmBlockC, LayoutC const& layoutC,
                     // actualShape is the data assigned to this block; it may be a full tile or a tail tile.
-                    GemmCoord const& actualShape, bool initializeFix = true, bool drainFix = true)
+                    GemmCoord const& actualShape, bool initializeFix = true, bool drainFix = true,
+                    const bool sync = true)
     {
-        SetFlag(0, initializeFix);
+        if (!flagsReady) {
+            SetFlag(0, initializeFix);
+            flagsReady = true;
+        }
         if constexpr (ENABLE_A_B_FullLoad) {
             GemmABFullLoad(gmBlockA, layoutA, gmBlockB, layoutB, gmBlockC, layoutC, actualShape);
         } else if constexpr (ENABLE_MLA_ALIGNED192_L1_CACHE) {
@@ -250,7 +297,10 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
         } else if constexpr (ENABLE_A_TILED_B_K_TILED) {
             GemmATiledBKTiled(gmBlockA, layoutA, gmBlockB, layoutB, gmBlockC, layoutC, actualShape);
         }
-        WaitFlag(drainFix);
+        if (sync) {
+            WaitFlag(drainFix);
+            flagsReady = false;
+        }
     }
 
     CATLASS_DEVICE
@@ -1149,6 +1199,7 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
     uint32_t l1BListId{0};
     uint32_t l0AListId{0};
     uint32_t l0BListId{0};
+    bool flagsReady{false};
 
     TileMmad tileMmad;
     CopyGmToL1A copyGmToL1A;

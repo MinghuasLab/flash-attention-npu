@@ -17,10 +17,12 @@
 
 namespace Catlass::Epilogue {
 template <uint32_t INPUT_LAYOUT_, bool IS_DROP_, bool IS_ATTEN_MASK_, bool HAS_SOFTCAP_, bool HAS_ALIBI_,
-          bool KEEP_SFMG_ = false>
+          bool KEEP_SFMG_ = false, bool DS_HILO_ = false>
 struct EpilogueAtlasA2MlaSameAbVec
     : EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_MASK_, HAS_SOFTCAP_, HAS_ALIBI_> {
     static constexpr bool KEEP_SFMG = KEEP_SFMG_;
+    // dS 采用 hi/lo 双 fp16 拆分输出，供 dq/dk 矩阵乘做二次累加。
+    static constexpr bool DS_HILO = DS_HILO_;
 };
 } // namespace Catlass::Epilogue
 
