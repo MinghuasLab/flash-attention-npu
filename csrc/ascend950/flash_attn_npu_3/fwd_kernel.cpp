@@ -233,23 +233,11 @@ class FAIKernel950 {
         fdRowCapacity_ = faiTilingData->fdRowCapacity;
         fdLseSubStride_ = faiTilingData->fdLseSubStride;
 
-        AscendC::LocalTensor<ElementP> l1PTensor[MAX_CROSS_CORE_BUF_STAGES];
-        AscendC::LocalTensor<ElementS> ubSTensor[UB_S_BUF_STAGES];
-        AscendC::LocalTensor<ElementOTmp> ubOTmpTensor[UB_S_OTMP_BUF_STAGES];
         auto pvL1AddrStart_ = qkL1TileM_ * qkL1TileKLeft_ * qL1BufNum_ * sizeof(ElementQ) +
                               qkL1TileKRight_ * qkL1TileN_ * kL1BufNum_ * sizeof(ElementK);
-        for (uint32_t i = 0; i < pL1BufNum_; i++) {
-            l1PTensor[i] = resource.l1Buf.template GetBufferByByte<ElementP>(
-                pvL1AddrStart_ + pvL1TileM_ * pvL1TileKLeft_ * sizeof(ElementP) * i);
-        }
+        const uint32_t pvL1StrideBytes = pvL1TileM_ * pvL1TileKLeft_ * sizeof(ElementP);
         const auto ubPlan = fa950_plan::KernelUbPlan(embedV_, qBaseTile_);
         otmpStages_ = ubPlan.otmpStages;
-        for (uint32_t i = 0; i < UB_S_BUF_STAGES; ++i) {
-            ubSTensor[i] = resource.ubBuf.template GetBufferByByte<ElementS>(ubPlan.s + ubPlan.sBytes * i);
-        }
-        for (uint32_t i = 0; i < otmpStages_; ++i) {
-            ubOTmpTensor[i] = resource.ubBuf.template GetBufferByByte<ElementOTmp>(ubPlan.lo + ubPlan.loBytes * i);
-        }
         const uint32_t ubSRoundTile = 128;
 
         Gemm::Block::BlockMmadQKTileHelper qkL1TileHelper(qkL1TileM_, qkL1TileN_, qkL1TileKLeft_, qkL1TileKRight_,
@@ -738,11 +726,6 @@ class FAIKernel950 {
                     GemmCoord actualBlockShapeQK{rowNum, kvSTileSizeAct, embed_};
                     uint32_t ubSBufId = pipelineTileSeq % UB_S_OTMP_BUF_STAGES;
                     int64_t stride = 64;
-                    auto ubSLayoutTla =
-                        tla::MakeLayout<ElementS, LayoutS>(qkRowNumRound, RoundUp(kvSTileSizeAct, ubSRoundTile));
-                    auto ubSLayoutTlaDN = tla::MakeLayout<ElementS, LayoutS>(RoundUp(kvSTileSizeAct, 16), 64);
-                    auto ubSTensorTla = tla::MakeTensor(ubSTensor[ubSBufId], ubSLayoutTla, Arch::PositionUB{});
-                    auto ubSTensorTlaDN = tla::MakeTensor(ubSTensor[ubSBufId], ubSLayoutTlaDN, Arch::PositionUB{});
                     uint32_t qkReadyFlagId = ubSBufId;
                     Arch::CrossCoreFlag qkReadyFlag(qkReadyFlagId);
                     // Snapshot everything the delayed PV/rescale of this tile
@@ -778,6 +761,12 @@ class FAIKernel950 {
                     pvDesc.kvNumTokens = kvNumTokens;
                     pvDesc.writePartial = writePartial;
 #ifdef __DAV_CUBE__
+                    auto ubSCur = resource.ubBuf.template GetBufferByByte<ElementS>(ubPlan.s + ubPlan.sBytes * ubSBufId);
+                    auto ubSLayoutTla =
+                        tla::MakeLayout<ElementS, LayoutS>(qkRowNumRound, RoundUp(kvSTileSizeAct, ubSRoundTile));
+                    auto ubSLayoutTlaDN = tla::MakeLayout<ElementS, LayoutS>(RoundUp(kvSTileSizeAct, 16), 64);
+                    auto ubSTensorTla = tla::MakeTensor(ubSCur, ubSLayoutTla, Arch::PositionUB{});
+                    auto ubSTensorTlaDN = tla::MakeTensor(ubSCur, ubSLayoutTlaDN, Arch::PositionUB{});
                     uint64_t prefixSumL0AStages = l0AStagesIssued;
                     uint64_t prefixSumL0BStages = l0BStagesIssued;
                     pvDesc.kShapeRow = kShapeRow;
@@ -817,9 +806,11 @@ class FAIKernel950 {
                     uint32_t l1PBufId = pipelineTileSeq % pL1BufNum_;
                     uint32_t softmaxReadyFlagId = l1PBufId + UB_S_OTMP_BUF_STAGES;
                     Arch::CrossCoreFlag softmaxReadyFlag(softmaxReadyFlagId);
-                    auto l1PLayoutTla = tla::MakeLayout<ElementP, Catlass::layout::zN>(rowNum, kvSTileSizeAct);
-                    auto l1PTensorTla = tla::MakeTensor(l1PTensor[l1PBufId], l1PLayoutTla, Arch::PositionL1{});
 #ifdef __DAV_VEC__
+                    auto l1PCur = resource.l1Buf.template GetBufferByByte<ElementP>(
+                        pvL1AddrStart_ + pvL1StrideBytes * l1PBufId);
+                    auto l1PLayoutTla = tla::MakeLayout<ElementP, Catlass::layout::zN>(rowNum, kvSTileSizeAct);
+                    auto l1PTensorTla = tla::MakeTensor(l1PCur, l1PLayoutTla, Arch::PositionL1{});
                     // Task n's final lse rescale may still read the other slot.
                     epilogueOnlineSoftmax.SetStatsSlot(taskStatsSlot);
                     if constexpr (maskCategory == MaskCategory::MASK_CAUSAL) {
@@ -938,10 +929,12 @@ class FAIKernel950 {
 #ifdef __DAV_CUBE__
                     uint32_t l1PBufId = pipelineTileSeqNow % pL1BufNum_;
                     // D512 LO holds one 128-column piece; use the delayed tile's rows.
+                    auto ubOTmpCur = resource.ubBuf.template GetBufferByByte<ElementOTmp>(
+                        ubPlan.lo + ubPlan.loBytes * ubOTmpBufId);
                     auto ubOTmpLayoutTla =
                         tla::MakeLayout<ElementOTmp, LayoutOTmp>(pvDesc.rowNumRound, d512 ? 128U : embedVRound);
                     auto ubOTmpTensorTla =
-                        tla::MakeTensor(ubOTmpTensor[ubOTmpBufId], ubOTmpLayoutTla, Arch::PositionUB{});
+                        tla::MakeTensor(ubOTmpCur, ubOTmpLayoutTla, Arch::PositionUB{});
                     uint32_t softmaxReadyFlagId = l1PBufId + UB_S_OTMP_BUF_STAGES;
                     Arch::CrossCoreFlag softmaxReadyFlag(softmaxReadyFlagId);
                     Arch::CrossCoreFlag pvReadyFlag(pvReadyFlagId);
