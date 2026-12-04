@@ -44,6 +44,7 @@ def prepare_pds_simt(
     dps,
     lse,
     delta,
+    tangent,
     scale,
     b,
     h,
@@ -80,7 +81,10 @@ def prepare_pds_simt(
                     p = tla.exp(z - lse[qr])
                 dz = tla.Float32(0.0)
                 if p > 0.0:
-                    dz = p * (dps[kr, qr] - delta[qr])
+                    residual = dps[kr, qr] - delta[qr]
+                    if tla.const_expr(len(tangent) > 0):
+                        residual = residual + tangent[0][qr]
+                    dz = p * residual
                 if z != float("-inf"):
                     ds = score_grad(dz, x, b, h, qi, ki, info, aux, scalars)
             scores[kr, qr] = p
