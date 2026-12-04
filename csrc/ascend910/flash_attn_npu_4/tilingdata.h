@@ -41,15 +41,26 @@ struct CoreStartInfo {
 
 // Read-only scheduling data shared by all calls using the same metadata.
 struct FAInferStaticTilingData {
+    // --- Hot zone: startup scalars read by every core ---
     uint32_t numHeads;
+    uint32_t kvHeads;
     uint32_t embeddingSize;
     uint32_t embeddingSizeV;
+
+    uint32_t batch;
     uint32_t maxQSeqlen;
     uint32_t maxKvSeqlen;
-    uint32_t kvHeads;
-    uint32_t batch;
     uint32_t firstBatchTaskNum;
+
     uint32_t totalTaskNum;
+    uint32_t coreStartValid = 0U;
+    uint32_t flashDecodeFlag;
+    uint32_t needCoreNum;
+
+    // --- Warm zone (adjacent to hot scalars): per-core O(1) wave-0 start state ---
+    CoreStartInfo coreStarts[MAX_CORE_START_NUM];
+
+    // --- Cold zone: host-only workspace sizes, FlashDecode schedules ---
     uint64_t mm1OutSize;
     uint64_t smOnlineOutSize;
     uint64_t mm2OutSize;
@@ -58,19 +69,13 @@ struct FAInferStaticTilingData {
     uint64_t padding1;
     uint64_t padding2;
     uint32_t padding3;
-    // P0 (G2): per-batch KV-split budget sunk by the host for the absorbed-MLA
-    // decode gemv kernel; tasks re-derived on device; 2336-byte ABI unchanged.
     uint32_t nsplitPerBatch;
     uint64_t splitLseTotalSize;
     uint64_t splitOTotalSize;
     uint32_t totalSplitNodeNum;
-    uint32_t needCoreNum;
-    uint32_t flashDecodeFlag;
     uint32_t numSplits;
     coreNode coreInfo[25];
     splitNode splitInfo[25];
-    uint32_t coreStartValid = 0U;
-    CoreStartInfo coreStarts[MAX_CORE_START_NUM];
 
     uint32_t get_numHeads() const
     {

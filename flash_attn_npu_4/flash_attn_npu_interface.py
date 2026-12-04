@@ -329,7 +329,7 @@ def _flash_attn_forward(
 # get_scheduler_metadata() implementation.
 # ----------------------------------------------------------------------
 
-_SCHEDULER_METADATA_TILING_BYTES = 4136
+_SCHEDULER_METADATA_TILING_BYTES = 4128
 
 
 @torch.library.custom_op(
