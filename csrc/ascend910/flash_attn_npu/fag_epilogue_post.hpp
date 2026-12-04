@@ -337,6 +337,7 @@ class BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, FAGv2TilingData, st
     uint32_t kvPartitions;
     bool directDkv;
     bool balanceFull;
+    __gm__ const TilingData* headwiseDqTiling = nullptr;
     int64_t kvPostBaseNum;
     int64_t kvPostTailNum;
     float scaleValue;
@@ -359,6 +360,9 @@ class BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, FAGv2TilingData, st
         kvPartitions = tilingData->kvPartitions;
         directDkv = tilingData->directDkv;
         balanceFull = tilingData->balanceFull;
+        if (tilingData->causalCutCount != 0 && tilingData->qkHeadDim == 128) {
+            headwiseDqTiling = tilingData;
+        }
 
         dqGm.SetGlobalBuffer((__gm__ ElementVecDtype*)dq);
         dkGm.SetGlobalBuffer((__gm__ ElementVecDtype*)dk);
@@ -413,31 +417,36 @@ class BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, FAGv2TilingData, st
             WritePipelined(dvWorkSpaceGm, dvGm, kvPostBlockTotal, kvPostBlockFactor, false);
             return;
         }
-        uint64_t qBegin = cBlockIdx * qPostBlockFactor * qPostBaseNum;
-        uint64_t qEnd = (cBlockIdx + 1) * qPostBlockFactor * qPostBaseNum;
+        if (headwiseDqTiling != nullptr) {
+            WriteHeadwiseDq();
+        } else {
+            uint64_t qBegin = cBlockIdx * qPostBlockFactor * qPostBaseNum;
+            uint64_t qEnd = (cBlockIdx + 1) * qPostBlockFactor * qPostBaseNum;
 
-        if (((cBlockIdx + 1) * qPostBlockFactor * qPostBaseNum) > qPostBlockTotal) {
-            qEnd = qPostBlockTotal;
+            if (((cBlockIdx + 1) * qPostBlockFactor * qPostBaseNum) > qPostBlockTotal) {
+                qEnd = qPostBlockTotal;
+            }
+            event_t Mte2WaitMte3 = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE3_MTE2));
+            for (uint64_t i = qBegin; i < qEnd; i = i + qPostBaseNum) {
+
+                AscendC::LocalTensor<float> vecIn = inBuffer.Get<float>();
+                AscendC::LocalTensor<ElementVecDtype> vecOut = outBuffer.Get<ElementVecDtype>();
+                uint64_t dataSize = i + qPostBaseNum < qPostBlockTotal ? qPostBaseNum : qPostTailNum;
+                LoadAndReduce(vecIn, dqWorkSpaceGm, i, dataSize, qPostBlockTotal, balanceFull ? 2 : 1);
+                Muls(vecIn, vecIn, scaleValue, dataSize);
+                AscendC::PipeBarrier<PIPE_V>();
+                Cast(vecOut, vecIn, AscendC::RoundMode::CAST_RINT, dataSize);
+                event_t Mte3WaitV = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE3));
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(Mte3WaitV);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(Mte3WaitV);
+
+                DataCopy(dqGm[i], vecOut, (dataSize + 15) / 16 * 16); // dataSize(fp16) align 32B
+
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(Mte2WaitMte3);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(Mte2WaitMte3);
+            }
         }
         event_t Mte2WaitMte3 = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE3_MTE2));
-        for (uint64_t i = qBegin; i < qEnd; i = i + qPostBaseNum) {
-
-            AscendC::LocalTensor<float> vecIn = inBuffer.Get<float>();
-            AscendC::LocalTensor<ElementVecDtype> vecOut = outBuffer.Get<ElementVecDtype>();
-            uint64_t dataSize = i + qPostBaseNum < qPostBlockTotal ? qPostBaseNum : qPostTailNum;
-            LoadAndReduce(vecIn, dqWorkSpaceGm, i, dataSize, qPostBlockTotal, balanceFull ? 2 : 1);
-            Muls(vecIn, vecIn, scaleValue, dataSize);
-            AscendC::PipeBarrier<PIPE_V>();
-            Cast(vecOut, vecIn, AscendC::RoundMode::CAST_RINT, dataSize);
-            event_t Mte3WaitV = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE3));
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(Mte3WaitV);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(Mte3WaitV);
-
-            DataCopy(dqGm[i], vecOut, (dataSize + 15) / 16 * 16); // dataSize(fp16) align 32B
-
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(Mte2WaitMte3);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(Mte2WaitMte3);
-        }
         AscendC::PipeBarrier<PIPE_ALL>();
         if (directDkv) {
             return;
@@ -528,6 +537,68 @@ class BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, FAGv2TilingData, st
         AscendC::PipeBarrier<PIPE_ALL>();
         GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(reuse[0]);
         GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(reuse[1]);
+    }
+
+    CATLASS_DEVICE
+    void WriteHeadwiseDq()
+    {
+        constexpr uint32_t headDim = 128;
+        constexpr uint16_t inputBlocks = headDim * sizeof(float) / 32;
+        constexpr uint16_t outputBlocks = headDim * sizeof(ElementVecDtype) / 32;
+        const uint32_t heads = headwiseDqTiling->kvHeadNum * headwiseDqTiling->g;
+        const uint32_t sequence = headwiseDqTiling->qSeqlen;
+        const uint32_t rowsPerTile = qPostBaseNum / headDim;
+        const uint32_t tilesPerHead = (sequence + rowsPerTile - 1) / rowsPerTile;
+        const uint32_t totalTiles = headwiseDqTiling->batch * heads * tilesPerHead;
+        const uint32_t cores = headwiseDqTiling->coreNum;
+        const uint32_t tilesPerCore = (totalTiles + cores - 1) / cores;
+        const uint32_t endTile = AscendC::Std::min(totalTiles, (static_cast<uint32_t>(cBlockIdx) + 1) * tilesPerCore);
+        const uint16_t inputStride = (heads - 1) * inputBlocks;
+        const uint16_t outputStride = (heads - 1) * outputBlocks;
+        const auto loaded = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE2_V));
+        const auto cast = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE3));
+        const auto stored = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE3_MTE2));
+
+        for (uint32_t tile = cBlockIdx * tilesPerCore; tile < endTile; ++tile) {
+            const uint32_t head = tile / tilesPerHead;
+            const uint32_t firstRow = (tile % tilesPerHead) * rowsPerTile;
+            const uint32_t endRow = AscendC::Std::min(sequence, firstRow + rowsPerTile);
+            const uint32_t splitRow = headwiseDqTiling->dqSecondPlaneStart[head];
+            const uint64_t headOffset =
+                (static_cast<uint64_t>(head / heads) * sequence * heads + head % heads) * headDim;
+
+            for (uint32_t row = firstRow; row < endRow;) {
+                // Earlier rows have no second-plane contribution and its workspace is uninitialized.
+                const bool reduce = row >= splitRow;
+                const uint32_t regionEnd = reduce ? endRow : AscendC::Std::min(endRow, splitRow);
+                const uint16_t rows = regionEnd - row;
+                const uint32_t dataSize = rows * headDim;
+                const uint64_t offset = headOffset + static_cast<uint64_t>(row) * heads * headDim;
+                auto vecIn = inBuffer.Get<float>();
+                auto vecOut = outBuffer.Get<ElementVecDtype>();
+                const AscendC::DataCopyParams inParams{rows, inputBlocks, inputStride, 0};
+                DataCopy(vecIn, dqWorkSpaceGm[offset], inParams);
+                if (reduce) {
+                    DataCopy(vecIn[qPostBaseNum], dqWorkSpaceGm[qPostBlockTotal + offset], inParams);
+                }
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(loaded);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(loaded);
+                if (reduce) {
+                    Add(vecIn, vecIn, vecIn[qPostBaseNum], dataSize);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
+                Muls(vecIn, vecIn, scaleValue, dataSize);
+                AscendC::PipeBarrier<PIPE_V>();
+                Cast(vecOut, vecIn, AscendC::RoundMode::CAST_RINT, dataSize);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(cast);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(cast);
+                const AscendC::DataCopyParams outParams{rows, outputBlocks, 0, outputStride};
+                DataCopy(dqGm[offset], vecOut, outParams);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(stored);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(stored);
+                row = regionEnd;
+            }
+        }
     }
 
     CATLASS_DEVICE

@@ -241,11 +241,12 @@ struct BlockMmad<MmadAtlasA2FAGCube1, L1TileShape_, L0TileShape_, AType_, BType_
     void operator()(const CubeAddrInfo& addrs, __gm__ ElementA* left, __gm__ ElementB* right, __gm__ float* out,
                     uint32_t& pingpongFlagL1A, uint32_t& pingpongFlagL0A, uint32_t& pingpongFlagL1B,
                     uint32_t& pingpongFlagL0B, uint32_t& pingpongFlagC, bool stashK = false, bool stashV = false,
-                    bool retainKeys = false)
+                    bool retainKeys = false, bool retainFourthValuePanel = false)
     {
         pingPongIdx = addrs.taskId % 2;
         globalBlockOffset = GetBlockIdx() * BLOCK_WORKSPACE * 2 + pingPongIdx * BLOCK_WORKSPACE;
         constexpr uint32_t keyPanels = 4;
+        const uint32_t valuePanels = retainFourthValuePanel ? 4 : 3;
         uint32_t cachedPanels = retainKeys ? keyPanels : 0;
         if (singleQueryBuffer) {
             pingpongFlagL1A = 0;
@@ -307,8 +308,8 @@ struct BlockMmad<MmadAtlasA2FAGCube1, L1TileShape_, L0TileShape_, AType_, BType_
                     bool upper_right_flag = (upperRight && n_index == n_loop - 1);
 
                     const uint32_t tileElements = SIZE_128 * headdim;
-                    const bool cachePanel =
-                        (stashK && static_cast<uint32_t>(n_index) < keyPanels) || (stashV && n_index < 3);
+                    const bool cachePanel = (stashK && static_cast<uint32_t>(n_index) < keyPanels) ||
+                                            (stashV && static_cast<uint32_t>(n_index) < valuePanels);
                     auto kTile = pingpongFlagL1B ? l1_b_pong_tensor : l1_b_ping_tensor;
                     if (stashK && cachePanel) {
                         kTile = l1_key_cache[pingPongIdx][n_index * tileElements];

@@ -169,7 +169,8 @@ class BlockEpilogue<EpilogueAtlasA2FAGPre, ElementVecDtype, FAGv2TilingData> {
         int64_t qSize = tilingData->qSize;
         int64_t kvSize = tilingData->kvSize * tilingData->kvPartitions;
         uint32_t coreNum = tilingData->coreNum;
-        initDq = !tilingData->writeFirstDq || tilingData->balanceFull;
+        const bool headwiseDq = tilingData->causalCutCount != 0 && tilingData->qkHeadDim == 128;
+        initDq = !tilingData->writeFirstDq || (tilingData->balanceFull && !headwiseDq);
         initDkv = !tilingData->writeFirstDkv;
 
         // compute tiling params

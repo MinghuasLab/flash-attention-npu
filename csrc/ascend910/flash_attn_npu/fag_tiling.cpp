@@ -33,6 +33,9 @@ struct FAGInfo {
     int64_t keyShape_1;
     int64_t valueShape_0;
     int64_t valueShape_1;
+    int64_t dropMaskMaxQ;
+    int64_t dropMaskRowBytes;
+    float dropoutScale;
 };
 
 // A causal K tile contributes one score tile for each visible Q tile.
@@ -45,6 +48,9 @@ static void SetCausalCuts(FAGv2TilingData& tiling, uint32_t cubes, uint32_t head
         return;
     }
     const uint64_t groups = tiling.batch * heads;
+    if (groups > FAGV2_MAX_PARTITION_CUBES * 2) {
+        return;
+    }
     const uint64_t assignmentCount = groups * tiles;
     const uint64_t totalWeight = assignmentCount * (tiles + 1) / 2;
     const auto greedy = [tiles, assignmentCount, cubes](uint64_t limit, uint64_t* cuts) {
@@ -90,6 +96,15 @@ static void SetCausalCuts(FAGv2TilingData& tiling, uint32_t cubes, uint32_t head
                 return;
             }
             lastSplit = head;
+        }
+    }
+    // An unsplit head never writes a second dQ plane. For a split head the
+    // second plane starts at the first query row that can see its K partition.
+    std::fill_n(tiling.dqSecondPlaneStart, groups, static_cast<uint32_t>(tiling.qSeqlen));
+    for (uint32_t index = 1; index < cubes; ++index) {
+        const uint64_t split = cuts[index] % tiles;
+        if (split != 0) {
+            tiling.dqSecondPlaneStart[cuts[index] / tiles] = split * tileSize;
         }
     }
     tiling.causalCutCount = cubes + 1;
@@ -203,6 +218,9 @@ int32_t GetFATilingParam(const FAGInfo fagInfo, uint32_t& blockDim, int64_t* til
 
     std::memcpy(&(fagV2TilingData->softmaxTilingData), &softmaxTilingData, sizeof(SoftMaxTiling));
     std::memcpy(&(fagV2TilingData->softmaxGradTilingData), &softmaxGradTilingData, sizeof(SoftMaxTiling));
+    fagV2TilingData->dropMaskMaxQ = fagInfo.dropMaskMaxQ;
+    fagV2TilingData->dropMaskRowBytes = fagInfo.dropMaskRowBytes;
+    fagV2TilingData->dropoutScale = fagInfo.dropoutScale;
     return 0;
 }
 

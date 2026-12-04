@@ -35,8 +35,7 @@ inline void LaunchVarlenBwdKernel(const VarlenBwdLaunchArgs& a, uint8_t* ptrDump
             a.fftsAddr, a.qDevice, a.kDevice, a.vDevice, a.dOutDevice, nullptr, nullptr, nullptr,
             HasDropout ? a.dropMaskDevice : nullptr, nullptr, a.attenMaskDevice, a.softMaxLseDevice, nullptr,
             a.outDevice, nullptr, a.cuSeqQlenDevice, a.cuSeqKvlenDevice, nullptr, nullptr, a.dqDevice, a.dkDevice,
-            a.dvDevice, a.alibiSlopesDevice, a.workspaceDevice, a.tilingDevice, ptrDump,
-            HasDropout ? a.dropMaskMaxQ : 0, HasDropout ? a.dropMaskRowBytes : 0, HasDropout ? a.dropoutScale : 1.0f);
+            a.dvDevice, a.alibiSlopesDevice, a.workspaceDevice, a.tilingDevice, ptrDump);
 }
 
 template <typename DType, bool HasSoftcap, bool HasAlibi, bool HasDropout = false, uint32_t FixedHeadDim = 0>

@@ -210,8 +210,12 @@ struct BlockMmad<MmadAtlasA2FAGCube3, L1TileShape_, L0TileShape_, AType_, BType_
                 2 * firstPairK - (causalTall && firstPairK > 0 && firstPairK == columnsToFirstEnd);
 
             const uint32_t l1BSlot = singleL1B ? 0 : pingpongFlagL1B;
-            auto valueTile = scoreCacheCount == 4 ? l1_b_consumed_keys[pingPongIdx]
-                                                  : (l1BSlot ? l1_b_pong_tensor : l1_b_ping_tensor);
+            auto valueTile = l1BSlot ? l1_b_pong_tensor : l1_b_ping_tensor;
+            if (scoreCacheCount == 4) {
+                // For D=128, two Q tiles fit in L1 above the narrow score cache without overwriting the K cache.
+                valueTile =
+                    headdim == SIZE_128 && km <= 2 * SIZE_128 ? l1_b_pong_tensor : l1_b_consumed_keys[pingPongIdx];
+            }
             auto* l1_b_buf_tensor = &valueTile;
 
             LayoutB layoutB(km, dCount, nheads * headdim);

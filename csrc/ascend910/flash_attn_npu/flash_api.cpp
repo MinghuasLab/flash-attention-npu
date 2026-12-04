@@ -1442,10 +1442,14 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     }
     fagInfo.softcapValue = softcap;
     fagInfo.alibiSlopesBatchStride = alibi.batchStride;
+    fagInfo.dropMaskMaxQ = has_dropout ? max_seqlen_q : 0;
+    fagInfo.dropMaskRowBytes = has_dropout ? (static_cast<int64_t>(max_seqlen_k) + 7) / 8 : 0;
+    fagInfo.dropoutScale = has_dropout ? 1.0f / (1.0f - p_dropout) : 1.0f;
     auto tilingKey = std::make_tuple(q.get_device(), bwdStream.id(), fagInfo.seqQShapeSize, sum_of_list, ksizes[0],
                                      nheads, nheads_k, headdim, softmax_scale, softcap, alibi.batchStride, blockDim,
                                      deterministic, fagInfo.writeFirstDq, fagInfo.writeFirstDkv, fagInfo.directDkv,
-                                     fagInfo.balanceFull, fagInfo.planCausalCuts, fagInfo.directDq);
+                                     fagInfo.balanceFull, fagInfo.planCausalCuts, fagInfo.directDq,
+                                     fagInfo.dropMaskMaxQ, fagInfo.dropMaskRowBytes, fagInfo.dropoutScale);
     struct BwdTilingEntry {
         decltype(tilingKey) key;
         at::Tensor tensor;
@@ -1525,11 +1529,10 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     auto dkDevice = devicePtr(dkPacked);
     auto dvDevice = devicePtr(dvPacked);
 
-    const int64_t dropMaskRowBytes = has_dropout ? (static_cast<int64_t>(max_seqlen_k) + 7) / 8 : 0;
     at::Tensor drop_mask_npu_tensor;
     if (has_dropout) {
-        drop_mask_npu_tensor =
-            ReplayFagDropoutMask(rng_state, bwdBatch, nheads, max_seqlen_q, dropMaskRowBytes, p_dropout);
+        drop_mask_npu_tensor = ReplayFagDropoutMask(rng_state, bwdBatch, nheads, fagInfo.dropMaskMaxQ,
+                                                    fagInfo.dropMaskRowBytes, p_dropout);
     }
 
     // Varlen backward kernel launches live in varlen_bwd_dispatch_{bf16,fp16}.cpp
@@ -1549,9 +1552,6 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     vb_args.has_alibi = has_alibi;
     vb_args.has_dropout = has_dropout;
     vb_args.dropMaskDevice = has_dropout ? static_cast<uint8_t*>(drop_mask_npu_tensor.data_ptr()) : nullptr;
-    vb_args.dropMaskMaxQ = has_dropout ? max_seqlen_q : 0;
-    vb_args.dropMaskRowBytes = dropMaskRowBytes;
-    vb_args.dropoutScale = has_dropout ? 1.0f / (1.0f - p_dropout) : 1.0f;
     vb_args.alibiSlopesDevice = alibi.ptr;
     vb_args.qDevice = qDevice;
     vb_args.kDevice = kDevice;

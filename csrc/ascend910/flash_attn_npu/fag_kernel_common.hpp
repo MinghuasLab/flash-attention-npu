@@ -138,8 +138,12 @@ struct FAGv2TilingData {
     bool balanceFull;
     uint32_t causalCutCount;
     uint64_t causalCuts[FAGV2_MAX_PARTITION_CUBES + 1];
+    uint32_t dqSecondPlaneStart[FAGV2_MAX_PARTITION_CUBES * 2];
     SoftMaxTiling softmaxTilingData;
     SoftMaxTiling softmaxGradTilingData;
+    int64_t dropMaskMaxQ;
+    int64_t dropMaskRowBytes;
+    float dropoutScale;
 };
 
 struct DBParams {

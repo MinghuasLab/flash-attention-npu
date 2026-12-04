@@ -1416,7 +1416,7 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
     BlockEpilogue(Arch::Resource<ArchTag>& resource, AscendC::TPipe* pipe_in, __gm__ uint8_t* row_lse,
                   __gm__ uint8_t* atten_mask, __gm__ uint8_t* cu_seq_qlen, __gm__ uint8_t* cu_seq_kvlen,
                   __gm__ uint8_t* alibi_slopes, __gm__ uint8_t* workspace, int32_t batchIn, __gm__ uint8_t* tiling_in,
-                  __gm__ uint8_t* drop_mask, int64_t dropMaskMaxQ_, int64_t dropMaskRowBytes_, float dropoutScale_)
+                  __gm__ uint8_t* drop_mask)
     {
         b = batchIn;
         pipe = pipe_in;
@@ -1470,9 +1470,9 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
 
         if constexpr (HAS_DROPOUT_) {
             dropMaskGm.SetGlobalBuffer(drop_mask);
-            dropMaskMaxQ = dropMaskMaxQ_;
-            dropMaskRowBytes = dropMaskRowBytes_;
-            dropoutScale = dropoutScale_;
+            dropMaskMaxQ = tilingData->dropMaskMaxQ;
+            dropMaskRowBytes = tilingData->dropMaskRowBytes;
+            dropoutScale = tilingData->dropoutScale;
             pipe->InitBuffer(unifiedBuffer, DROPOUT_TOTAL_SIZE);
         } else {
             pipe->InitBuffer(unifiedBuffer, TOTAL_SIZE);
@@ -1785,7 +1785,7 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
         }
     }
 
-    template <bool UniformUnmasked>
+    template <bool UniformPrefixes>
     CATLASS_DEVICE void SubGrapB(int64_t curIdx, const VecBlockInfo& blockInfo, event_t mte2WaitMte3B,
                                  event_t maskConsumed)
     {
@@ -1869,9 +1869,14 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
             AscendC::PipeBarrier<PIPE_V>();
         }
 
-        if constexpr (UniformUnmasked) {
+        if constexpr (UniformPrefixes) {
             if (cuKSeqLen <= 1 && s1Extend > 0) {
                 AscendC::Duplicate(vecClc1Buffer, 0.0f, s1Extend * s2ExtendAlign);
+            } else if constexpr (MASK_TYPE == static_cast<uint32_t>(MaskType::MASK_CAUSAL)) {
+                // Equal-length causal attention leaves one visible key in the first query row.
+                if (blockInfo.SeqQIdx == 0 && curSeqQIdx == 0 && s1Extend > 0) {
+                    AscendC::Duplicate(vecClc1Buffer, 0.0f, s2ExtendAlign);
+                }
             }
         } else {
             // Rows with zero or one visible key have a zero softmax Jacobian.
@@ -1910,7 +1915,7 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
         }
     }
 
-    template <bool UniformUnmasked = false>
+    template <bool UniformPrefixes = false>
     CATLASS_DEVICE void operator()(const VecAddrInfo& addrs, uint32_t firstPair = 0)
     {
         taskId = addrs.taskId;
@@ -1934,24 +1939,29 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
             maskConsumed = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE2>());
         }
         event_t firstEvent{}, secondEvent{};
-        if constexpr (UniformUnmasked) {
+        if constexpr (UniformPrefixes) {
             firstEvent = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_MTE2>());
             secondEvent = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_MTE2>());
         }
+        int32_t previousBatch = -1;
+        int64_t packedQStart = 0;
         for (uint32_t i = 0; i < blockLen; ++i) {
-
             auto& blockInfo = addrs.VecBlkInfo[i];
 
             ///////////////////////////////////////////////////////////////
             // do scalar calculate
             ///////////////////////////////////////////////////////////////
 
-            if constexpr (UniformUnmasked) {
+            if constexpr (UniformPrefixes) {
                 // The host only selects this specialization for uniform packed prefixes.
                 cuQSeqLen = seq_q;
                 cuKSeqLen = seq_k;
             } else if constexpr (getLayout() == InputLayout::TND) {
-                GetSeqQlenKvlenByBidx(blockInfo.batchIdx, cuQSeqLen, cuKSeqLen);
+                if (blockInfo.batchIdx != previousBatch) {
+                    previousBatch = blockInfo.batchIdx;
+                    GetSeqQlenKvlenByBidx(previousBatch, cuQSeqLen, cuKSeqLen);
+                    packedQStart = previousBatch > 0 ? ((__gm__ int32_t*)cu_seq_qlen_addr)[previousBatch - 1] : 0;
+                }
             } else {
                 cuQSeqLen = seq_q;
                 cuKSeqLen = seq_k;
@@ -1971,12 +1981,11 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
             // offset
             int64_t globalSeqStart = 0;
             int64_t batchOffset = 0;
-            if constexpr (UniformUnmasked) {
+            if constexpr (UniformPrefixes) {
                 globalSeqStart = blockInfo.batchIdx * seq_q;
                 batchOffset = t1;
             } else if constexpr (getLayout() == InputLayout::TND) {
-                globalSeqStart =
-                    (blockInfo.batchIdx > 0) ? ((__gm__ int32_t*)cu_seq_qlen_addr)[blockInfo.batchIdx - 1] : 0;
+                globalSeqStart = packedQStart;
                 batchOffset = t1;
             } else {
                 globalSeqStart = blockInfo.batchIdx * nheads_k * g * seq_q;
@@ -1987,14 +1996,10 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
             lseOffset = globalSeqStart + headIdx + seqOffsetInBlock;
 
             sfmgOffset = 0;
-            if constexpr (UniformUnmasked) {
+            if constexpr (getLayout() == InputLayout::TND) {
                 sfmgOffset = globalSeqStart * nheads_k * g * 8;
             } else if (blockInfo.batchIdx > 0) {
-                if constexpr (getLayout() == InputLayout::TND) {
-                    sfmgOffset = ((__gm__ int32_t*)cu_seq_qlen_addr)[blockInfo.batchIdx - 1] * nheads_k * g * 8;
-                } else {
-                    sfmgOffset = seq_q * nheads_k * g * 8;
-                }
+                sfmgOffset = seq_q * nheads_k * g * 8;
             }
             sfmgOffset += ((blockInfo.nheadsKIdx * g + blockInfo.gIdx) * cuQSeqLen + blockInfo.SeqQIdx * S1_CUBESIZE +
                            curSeqQIdx * s1VecSize) *
@@ -2020,21 +2025,21 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
             ///////////////////////////////////////////////////////////////
             event_t mte2WaitMte3A = firstEvent;
             event_t mte2WaitMte3B = secondEvent;
-            if constexpr (!UniformUnmasked) {
+            if constexpr (!UniformPrefixes) {
                 mte2WaitMte3A = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_MTE2>());
                 mte2WaitMte3B = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_MTE2>());
             }
             SubGrapA(i, blockInfo, mte2WaitMte3A, maskConsumed);
-            SubGrapB<UniformUnmasked>(i, blockInfo, mte2WaitMte3B, maskConsumed);
+            SubGrapB<UniformPrefixes>(i, blockInfo, mte2WaitMte3B, maskConsumed);
             if (i + 1 == firstPair) {
                 AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(VECTOR_QUERY_PAIR_READY);
             }
-            if constexpr (!UniformUnmasked) {
+            if constexpr (!UniformPrefixes) {
                 GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(mte2WaitMte3A);
                 GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(mte2WaitMte3B);
             }
         }
-        if constexpr (UniformUnmasked) {
+        if constexpr (UniformPrefixes) {
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(firstEvent);
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(secondEvent);
         }
