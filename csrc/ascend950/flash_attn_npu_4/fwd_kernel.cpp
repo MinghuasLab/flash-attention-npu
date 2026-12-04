@@ -213,9 +213,11 @@ class FAIKernel950 {
         // is cu_seqlens_q[batch], i.e. fixed for the whole launch. Read that GM
         // scalar once here: doing it per task put a scalar GM load on the AIV
         // critical path of every QK/PV tile.
+#ifdef __DAV_VEC__
         if constexpr (qFormat == Format::TND) {
             lseHeadStrideTnd_ = static_cast<uint32_t>(gActualQseqlen.GetValue(batch_));
         }
+#endif
         qHeads_ = faiTilingData->numHeads;
         kvHeads_ = faiTilingData->kvHeads;
         embed_ = faiTilingData->embeddingSize;
@@ -312,12 +314,16 @@ class FAIKernel950 {
         int64_t oHeadStride = 0;
         int64_t kvHeadStrideK = 0;
         int64_t kvHeadStrideV = 0;
-        int64_t kvNumTokens;
-        if constexpr (kvFormat == Format::TND && kvcacheType == CacheMode::normalCache) {
-            kvNumTokens = gActualKvseqlen.GetValue(batch_);
-        } else {
-            kvNumTokens = gActualKvseqlen.GetValue(batch_ - 1);
+        int64_t kvNumTokens = 0;
+#ifdef __DAV_CUBE__
+        if constexpr (cacheLayout != CacheLayout::nd) {
+            if constexpr (kvFormat == Format::TND && kvcacheType == CacheMode::normalCache) {
+                kvNumTokens = gActualKvseqlen.GetValue(batch_);
+            } else {
+                kvNumTokens = gActualKvseqlen.GetValue(batch_ - 1);
+            }
         }
+#endif
         // int64_t kvNumTokens = gActualKvseqlen.GetValue(batch_ - 1); // used for TND_NZ
 
         if constexpr (qFormat == Format::BNSD) {
@@ -532,7 +538,52 @@ class FAIKernel950 {
             int64_t gmOffsetV = 0;
             int64_t gmOffsetO = 0;
             int64_t qSOffset = qSTileIdx * qBaseTile_;
+            uint32_t qSBlockSize = AscendC::Std::min(qBaseTile_, static_cast<uint32_t>(qSeqlen - qSOffset));
+            // Tasks owning several KV heads run one serial segment per KV head.
+            // All segments share the single Q tile loaded for the task; only the
+            // P rows and the O/LSE rows differ, so the epilogue still runs once
+            // per KV tile over every merged row.
+            uint32_t segmentCount = 1U;
+            uint32_t segmentHeads = qNBlockSize;
+            if constexpr (!IsDN) {
+                if (qNBlockSize > groupSize) {
+                    segmentCount = qNBlockSize / groupSize;
+                    segmentHeads = qNBlockSize / segmentCount;
+                }
+            }
+            const uint32_t segmentRows = qSBlockSize * segmentHeads;
+            uint32_t rowNum = qSBlockSize * qNBlockSize;
+#ifdef __DAV_CUBE__
             gmOffsetQ = qBOffset + qSOffset * strideQ + qNStartIdx * qHeadStride;
+            // Issue Q GM->L1 MTE2 as early as possible so its HBM latency overlaps
+            // with K/V offset setup, causal/SWA window bounds, and PvTaskDesc setup.
+            uint32_t qShapeCol = strideQ;
+            auto gmQLayoutTla = tla::MakeLayout<ElementQ, LayoutQ>(qBaseTile_, qShapeCol);
+            auto gmQLayoutTlaDN = tla::MakeLayout<ElementQ, LayoutQ>(qShapeCol, qBaseTile_);
+            auto gmQTensorTla = tla::MakeTensor(gQ[gmOffsetQ], gmQLayoutTla, Arch::PositionGM{});
+            auto gmQTensorTlaDN = tla::MakeTensor(gQ[gmOffsetQ], gmQLayoutTlaDN, Arch::PositionGM{});
+            const Gemm::Block::QueryL1Slot qSlot{taskSeq & (qL1BufNum_ - 1U)};
+            GemmCoord actualBlockShapeQ{rowNum, embed_, 0};
+            if constexpr (IsDN) {
+                blockMmadQK.loadQGM(gmQTensorTlaDN, actualBlockShapeQ, qSBlockSize, qNBlockSize, qHeadStride, qSlot);
+            } else if (segmentCount == 1U) {
+                blockMmadQK.template loadQGM<false>(gmQTensorTla, actualBlockShapeQ, qSBlockSize, qNBlockSize,
+                                                    qHeadStride, qSlot);
+            } else {
+                // One Q tile per KV head, each segment owning a 16-row padded
+                // L1 slice. The whole task's Q is issued here, once per task.
+                for (uint32_t seg = 0U; seg < segmentCount; ++seg) {
+                    auto gmSegmentQ = tla::MakeTensor(gQ[gmOffsetQ + seg * segmentHeads * qHeadStride],
+                                                      gmQLayoutTla, Arch::PositionGM{});
+                    GemmCoord segmentShape{segmentRows, embed_, 0};
+                    blockMmadQK.template loadQGM<true>(gmSegmentQ, segmentShape, qSBlockSize, segmentHeads,
+                                                       qHeadStride, qSlot,
+                                                       seg * RoundUp(segmentRows, 16U) * RoundUp(embed_, 16U),
+                                                       seg == 0U, seg + 1U == segmentCount);
+                }
+            }
+#endif
+#ifdef __DAV_VEC__
             gmOffsetO = oBOffset + qSOffset * strideO + qNStartIdx * oHeadStride;
             uint32_t lseHeadStride = static_cast<uint32_t>(faiTilingData->maxQSeqlen);
             uint64_t lseOffset = static_cast<uint64_t>(qBOffset / strideQ) * qHeads_ +
@@ -552,6 +603,7 @@ class FAIKernel950 {
                 lseOffset = static_cast<uint64_t>(qNStartIdx) * lseHeadStride +
                             static_cast<uint64_t>(qBOffset / strideQ + qSOffset);
             }
+#endif
             int64_t kvSOffset = 0;
             int64_t kHeadStrideL1 = 0;
             int64_t vHeadStrideL1 = 0;
@@ -573,28 +625,12 @@ class FAIKernel950 {
                 kHeadStrideL1 = static_cast<int64_t>(embed_) * kvNumTokens;
                 vHeadStrideL1 = static_cast<int64_t>(embedV_) * kvNumTokens;
             }
-            uint32_t qsBlockNum = (qSeqlen + qBaseTile_ - 1) / qBaseTile_;
-            uint32_t qSBlockSize = qSTileIdx == qsBlockNum - 1 ? qSeqlen - (qsBlockNum - 1) * qBaseTile_ : qBaseTile_;
-            // Tasks owning several KV heads run one serial segment per KV head.
-            // All segments share the single Q tile loaded for the task; only the
-            // P rows and the O/LSE rows differ, so the epilogue still runs once
-            // per KV tile over every merged row.
-            uint32_t segmentCount = 1U;
-            uint32_t segmentHeads = qNBlockSize;
-            if constexpr (!IsDN) {
-                if (qNBlockSize > groupSize) {
-                    segmentCount = qNBlockSize / groupSize;
-                    segmentHeads = qNBlockSize / segmentCount;
-                }
-            }
-            const uint32_t segmentRows = qSBlockSize * segmentHeads;
             const int64_t vHeadStride = vHeadStrideL1;
 #ifdef __DAV_VEC__
             // Always published (0 == no segmentation): the epilogue object is
             // reused across tasks, so a stale count would corrupt later tasks.
             epilogueOnlineSoftmax.SetSegmentRows(segmentCount > 1U ? segmentRows : 0U);
 #endif
-            uint32_t rowNum = qSBlockSize * qNBlockSize;
             uint32_t rowNumRound = 0;
             if constexpr (IsDN) {
                 rowNumRound = RoundUp(rowNum, 32U);
@@ -713,37 +749,13 @@ class FAIKernel950 {
             }
             const uint32_t kvSLoopCount = kvSplitEnd - kvSplitStart;
 #ifdef __DAV_CUBE__
-            uint32_t qShapeCol = strideQ;
+            if (kvSLoopCount == 0U) {
+                // Q load was hoisted before kvSLoopCount; release its slot free event
+                // so subsequent tasks or ReleaseSyncFlags never stall.
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(qSlot.FreeEvent());
+            }
             uint32_t kShapeCol = strideK;
             uint32_t vShapeCol = strideV;
-            auto gmQLayoutTla = tla::MakeLayout<ElementQ, LayoutQ>(qBaseTile_, qShapeCol);
-            auto gmQLayoutTlaDN = tla::MakeLayout<ElementQ, LayoutQ>(qShapeCol, qBaseTile_);
-            auto gmQTensorTla = tla::MakeTensor(gQ[gmOffsetQ], gmQLayoutTla, Arch::PositionGM{});
-            auto gmQTensorTlaDN = tla::MakeTensor(gQ[gmOffsetQ], gmQLayoutTlaDN, Arch::PositionGM{});
-
-            const Gemm::Block::QueryL1Slot qSlot{taskSeq & (qL1BufNum_ - 1U)};
-            GemmCoord actualBlockShapeQ{rowNum, embed_, 0};
-            if (kvSLoopCount != 0U) {
-                if constexpr (IsDN) {
-                    blockMmadQK.loadQGM(gmQTensorTlaDN, actualBlockShapeQ, qSBlockSize, qNBlockSize, qHeadStride,
-                                        qSlot);
-                } else if (segmentCount == 1U) {
-                    blockMmadQK.template loadQGM<false>(gmQTensorTla, actualBlockShapeQ, qSBlockSize, qNBlockSize,
-                                                        qHeadStride, qSlot);
-                } else {
-                    // One Q tile per KV head, each segment owning a 16-row padded
-                    // L1 slice. The whole task's Q is issued here, once per task.
-                    for (uint32_t seg = 0U; seg < segmentCount; ++seg) {
-                        auto gmSegmentQ = tla::MakeTensor(gQ[gmOffsetQ + seg * segmentHeads * qHeadStride],
-                                                          gmQLayoutTla, Arch::PositionGM{});
-                        GemmCoord segmentShape{segmentRows, embed_, 0};
-                        blockMmadQK.template loadQGM<true>(gmSegmentQ, segmentShape, qSBlockSize, segmentHeads,
-                                                           qHeadStride, qSlot,
-                                                           seg * RoundUp(segmentRows, 16U) * RoundUp(embed_, 16U),
-                                                           seg == 0U, seg + 1U == segmentCount);
-                    }
-                }
-            }
             uint32_t kShapeRow = 0;
             if constexpr (kvcacheType == CacheMode::pagedCache) {
                 kShapeRow = numBlocks_ * blockSize_;
