@@ -1992,6 +1992,57 @@ def test_v2_bnsd_flash_attn_with_kvcache(
     assert_fa_close(lse, lse_ref, lse_pt, name="v2_bnsd_kvcache_lse")
 
 
+@pytest.mark.parametrize("return_softmax_d", [False, True])
+def test_varlen_bwd_general_return_softmax_d(return_softmax_d):
+    from flash_attn_npu.flash_attn_npu_interface import (
+        _flash_attn_varlen_forward_impl,
+        flash_attn_npu,
+    )
+
+    length, heads, dim = 16, 2, 64
+    q, k, v, dout = [
+        torch.randn(length, heads, dim, dtype=torch.float16, device="npu") for _ in range(4)
+    ]
+    cu = make_cu_seqlens((length,)).npu()
+    scale = dim**-0.5
+    out, lse, _, _ = _flash_attn_varlen_forward_impl(
+        q, k, v, cu, cu, length, length, 0.0, scale, False
+    )
+
+    # Nondeterministic backward at D=64 uses the general fallback.
+    result = flash_attn_npu.varlen_bwd(
+        dout,
+        q,
+        k,
+        v,
+        out,
+        lse,
+        None,
+        None,
+        None,
+        cu,
+        cu,
+        None,
+        length,
+        length,
+        0.0,
+        scale,
+        False,
+        False,
+        -1,
+        -1,
+        0.0,
+        False,
+        None,
+        None,
+        return_softmax_d=return_softmax_d,
+    )
+    assert len(result) == (4 if return_softmax_d else 3)
+    assert [tensor.shape for tensor in result[:3]] == [q.shape, k.shape, v.shape]
+    if return_softmax_d:
+        assert result[3].shape == (1, heads, length)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_varlen_bwd_deterministic_gqa(dtype):
     lengths = (129, 1025)

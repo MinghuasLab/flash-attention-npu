@@ -1355,10 +1355,14 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     // The native deterministic TND kernel handles attention without dropout.
     const bool deterministicDropout = deterministic && has_dropout;
     if (is_local || deterministicDropout || requires_general_dropout || !supportedOptDim || unequalCausalPrefixes) {
-        return launch_fag_general(dout, q, k, v, out, softmax_lse, dq, dk, dv, seqlens_q, seqlens_k, max_seqlen_q,
-                                  max_seqlen_k, softmax_scale, softcap, local_is_causal, local_window_size_left,
-                                  local_window_size_right, deterministic, p_dropout, rng_state, alibi.ptr,
-                                  alibi.batchStride);
+        auto result = launch_fag_general(dout, q, k, v, out, softmax_lse, dq, dk, dv, seqlens_q, seqlens_k,
+                                         max_seqlen_q, max_seqlen_k, softmax_scale, softcap, local_is_causal,
+                                         local_window_size_left, local_window_size_right, deterministic, p_dropout,
+                                         rng_state, alibi.ptr, alibi.batchStride);
+        if (!return_softmax_d) {
+            result.resize(3);
+        }
+        return result;
     }
 
     auto makeResult = [&] {
