@@ -514,7 +514,14 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
     const uint32_t budget = fa950_task::MultiTileBudget(maxBudget, groupSize, multipleKvTiles);
     bool hasCrossHeadTasks = false;
     bool uniformTaskCount = true;
+    const uint32_t coreStartLimit =
+        metadataArgs->blockDim < MAX_CORE_START_NUM ? metadataArgs->blockDim : MAX_CORE_START_NUM;
+    uint32_t nextCore = 0U;
     for (uint32_t batchIndex = 0; batchIndex < metadataArgs->batch; ++batchIndex) {
+        const int32_t qTokenOffset =
+            metadataArgs->isVarlen != 0 ? cuSeqlensQ[batchIndex]
+                                        : static_cast<int32_t>(batchIndex * metadataArgs->maxQSeqlen);
+        const int32_t kTokenOffset = metadataArgs->isVarlenKv != 0 ? seqlensK[batchIndex] : 0;
         const uint32_t qSeqlen =
             metadataArgs->isVarlen ? (metadataArgs->hasSequsedQ != 0
                                           ? static_cast<uint32_t>(seqlensQ[batchIndex])
@@ -539,8 +546,14 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
         } else {
             uniformTaskCount &= batchTasks == firstBatchTaskNum;
         }
-        totalTaskNum += batchTasks;
+        const uint32_t nextTotalTaskNum = totalTaskNum + batchTasks;
+        while (nextCore < coreStartLimit && nextCore < nextTotalTaskNum) {
+            tilingData->coreStarts[nextCore++] = {batchIndex, totalTaskNum, qTokenOffset, kTokenOffset,
+                                                  static_cast<int32_t>(qSeqlen), static_cast<int32_t>(kvSeqlen)};
+        }
+        totalTaskNum = nextTotalTaskNum;
     }
+    tilingData->coreStartNum = nextCore;
     tilingData->maxQSeqlen = maxQSeqlen;
     tilingData->maxKvSeqlen = maxKvSeqlen;
     tilingData->uniformBatchTaskCount = uniformTaskCount ? firstBatchTaskNum : 0U;

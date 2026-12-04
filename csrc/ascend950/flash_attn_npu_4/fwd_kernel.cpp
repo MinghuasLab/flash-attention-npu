@@ -410,6 +410,49 @@ class FAIKernel950 {
                 taskBegin = static_cast<uint32_t>(fdBaseTaskStart);
                 taskEnd = static_cast<uint32_t>(fdBaseTaskEnd);
             }
+        } else if (coreIdx < faiTilingData->coreStartNum) {
+            const __gm__ CoreStartInfo& cs = faiTilingData->coreStarts[coreIdx];
+            curBatch = cs.startBatch;
+            preTotalTaskNum = cs.preTotalTaskNum;
+            qSeqlen = static_cast<int64_t>(cs.qSeqlen);
+            taskShape = fa950_task::DecodeShape(static_cast<uint32_t>(qSeqlen), groupSize, kvHeads_, qBaseTile_,
+                                                headGroupBudget, faiTilingData->batch, coreNum,
+                                                qFormat != Format::TND, faiTilingData->maxKvSeqlen <= kvBaseTile_);
+            curTotalTaskNum = preTotalTaskNum + taskShape.totalTasks;
+            int64_t qStart;
+            if constexpr (qFormat == Format::TND) {
+                qStart = static_cast<int64_t>(cs.qTokenOffset);
+            } else {
+                qStart = static_cast<int64_t>(curBatch) * faiTilingData->maxQSeqlen;
+            }
+            if constexpr (qFormat == Format::BNSD) {
+                qBOffset = static_cast<int64_t>(curBatch) * qHeads_ * qHeadStride;
+            } else {
+                qBOffset = qStart * strideQ;
+            }
+            oBOffset = qStart * strideO;
+            if constexpr (kvcacheType == CacheMode::normalCache) {
+                if constexpr (kvFormat == Format::BNSD) {
+                    kBOffset = static_cast<int64_t>(curBatch) * kvHeads_ * kvHeadStrideK;
+                    vBOffset = static_cast<int64_t>(curBatch) * kvHeads_ * kvHeadStrideV;
+                } else {
+                    int64_t kStart;
+                    if constexpr (kvFormat == Format::TND) {
+                        kStart = static_cast<int64_t>(cs.kTokenOffset);
+                    } else {
+                        kStart = static_cast<int64_t>(curBatch) * params.kvSeqlenAllocated;
+                    }
+                    kBOffset = kStart * strideK;
+                    vBOffset = kStart * strideV;
+                }
+            }
+            blockBOffset = static_cast<int64_t>(curBatch) * maxNumBlocksPerBatch_;
+            kvSeqlen = hasSeqUsedKv ? GetKvSeqLen(curBatch, gActualKvseqlen, gSeqUsedKv)
+                                    : static_cast<int64_t>(cs.kvSeqlen);
+            cachedBatch = curBatch;
+        } else {
+            qSeqlen = GetQSeqLen(curBatch, faiTilingData->maxQSeqlen, gActualQseqlen, gSeqUsedQ);
+            taskShape = buildTaskShape(static_cast<uint32_t>(qSeqlen));
         }
         // Cross-task pipelining state
         uint32_t tileIssued = 0U;

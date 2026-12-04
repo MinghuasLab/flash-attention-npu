@@ -36,9 +36,19 @@ struct splitNode {
 };
 
 constexpr uint32_t MAX_FD_ACTIVE_CORE_NUM = 32U;
+constexpr uint32_t MAX_CORE_START_NUM = 32U;
 constexpr uint32_t MAX_FD_COMBINE_TASK_NUM = 32U;
 
 constexpr uint32_t MAX_FD_PARTIAL_NUM = 128U;
+
+struct CoreStartInfo {
+    uint32_t startBatch;
+    uint32_t preTotalTaskNum;
+    int32_t qTokenOffset;
+    int32_t kTokenOffset;
+    int32_t qSeqlen;
+    int32_t kvSeqlen;
+};
 constexpr uint32_t FD_COMBINE_ROW_TILE = 8U;
 constexpr uint32_t FD_SOURCE_SUB_BLOCK_NUM = 2U;
 constexpr uint32_t MAX_FD_COMBINE_AIV_NUM = MAX_FD_ACTIVE_CORE_NUM * FD_SOURCE_SUB_BLOCK_NUM;
@@ -156,6 +166,11 @@ struct FAInferStaticTilingData {
     // Append combine-only metadata to preserve all main-attention field offsets.
     FdCombineTaskInfo fdCombineTaskInfo[MAX_FD_COMBINE_TASK_NUM];
     FdCombineCoreSchedule fdCombineCoreSchedules[MAX_FD_COMBINE_AIV_NUM];
+
+    // Per-core wave-0 start metadata for O(1) ragged/varlen startup without GM chase.
+    uint32_t coreStartNum = 0U;
+    uint32_t coreStartPad = 0U;
+    CoreStartInfo coreStarts[MAX_CORE_START_NUM];
 
     // Getter functions
     uint32_t get_numHeads() const
