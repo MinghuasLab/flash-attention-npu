@@ -463,7 +463,7 @@ class FAInferKernel {
             if (fusedTask && INPUT_LAYOUT != FaiKenel::inputLayout::TND) {
                 fusedShape = fa_fused::MakeTaskShape(maxQSeqlen, qHeads, kvHeads, batch, taskCoreNum, true);
             }
-            const uint64_t coreStartMode = fATilingData->padding1;
+            const uint32_t coreStartMode = fATilingData->coreStartValid;
             const bool useCoreStart =
                 (coreStartMode != 0U) && (coreIdx < MAX_CORE_START_NUM) && (coreIdx < totalTaskNum);
             if (useCoreStart) {
