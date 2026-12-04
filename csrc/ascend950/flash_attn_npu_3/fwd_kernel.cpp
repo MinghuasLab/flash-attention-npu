@@ -355,9 +355,7 @@ class FAIKernel950 {
         uint32_t cachedBatch = 0xFFFFFFFFU;
         // Used lengths drive task counts; physical (region) lengths drive offsets.
         int64_t qSeqlen = GetQSeqLen(curBatch, faiTilingData->maxQSeqlen, gActualQseqlen, gSeqUsedQ);
-        int64_t qPhysicalSeqlen = faiTilingData->maxQSeqlen;
         int64_t kvSeqlen = 0;
-        int64_t kvPhysicalSeqlen = gActualKvseqlen.GetValue(curBatch);
         uint32_t curTotalTaskNum = firstBatchTaskNum_;
         // Shared host/AICore decomposition: one geometry struct per batch, so
         // the task loop only decodes indexes instead of recomputing the tile
@@ -370,17 +368,6 @@ class FAIKernel950 {
         fa950_task::Shape taskShape =
             fa950_task::MakeShape(static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_, qBaseTile_, batchCount, coreNum,
                                   qFormat != Format::TND, false, FusedGroups, tinyKvFusion);
-        if constexpr (qFormat == Format::TND) {
-            qPhysicalSeqlen =
-                static_cast<int64_t>(gActualQseqlen.GetValue(curBatch + 1) - gActualQseqlen.GetValue(curBatch));
-        }
-        if constexpr (kvFormat == Format::TND && kvcacheType == CacheMode::normalCache) {
-            kvPhysicalSeqlen =
-                static_cast<int64_t>(gActualKvseqlen.GetValue(curBatch + 1) - gActualKvseqlen.GetValue(curBatch));
-        } else if constexpr (kvFormat == Format::BSND && kvcacheType == CacheMode::normalCache) {
-            // Dense BSND is [B, S_alloc, H, D]; S_alloc may exceed cache_seqlens.
-            kvPhysicalSeqlen = params.kvSeqlenAllocated;
-        }
         uint32_t taskBegin = coreIdx;
         uint32_t taskEnd = totalTaskNum_;
         uint32_t taskStep = coreNum;
@@ -410,57 +397,8 @@ class FAIKernel950 {
             while (taskIdx >= curTotalTaskNum) {
                 ++curBatch;
                 preTotalTaskNum = curTotalTaskNum;
-                // Batch strides are recomputed on every batch advance because packed
-                // TND regions have a per-batch physical seqlen. Dense BSND uses the
-                // allocated S (constant). BNSD planes are maxSeqlen sized so they
-                // are constant.
-                int64_t qBatchStride = 0;
-                if constexpr (qFormat == Format::BNSD) {
-                    qBatchStride = static_cast<int64_t>(qHeads_) * qHeadStride;
-                } else {
-                    qBatchStride = qPhysicalSeqlen * strideQ;
-                }
-                // O always follows BSND: one batch is qPhysicalSeqlen rows of
-                // strideO elements each.
-                int64_t oBatchStride = qPhysicalSeqlen * strideO;
-                int64_t kBatchStride = 0;
-                int64_t vBatchStride = 0;
-                if constexpr (kvFormat == Format::BNSD) {
-                    kBatchStride = static_cast<int64_t>(kvHeads_) * kvHeadStrideK;
-                    vBatchStride = static_cast<int64_t>(kvHeads_) * kvHeadStrideV;
-                } else {
-                    kBatchStride = kvPhysicalSeqlen * strideK;
-                    vBatchStride = kvPhysicalSeqlen * strideV;
-                }
-                qBOffset += qBatchStride;
-                if constexpr (kvcacheType == CacheMode::normalCache) {
-                    kBOffset += static_cast<uint64_t>(kBatchStride);
-                    vBOffset += static_cast<uint64_t>(vBatchStride);
-                } else {
-                    blockBOffset += static_cast<uint64_t>(maxNumBlocksPerBatch_);
-                }
-                oBOffset += oBatchStride;
-
                 const int64_t previousQSeqlen = qSeqlen;
                 qSeqlen = GetQSeqLen(curBatch, faiTilingData->maxQSeqlen, gActualQseqlen, gSeqUsedQ);
-                qPhysicalSeqlen = faiTilingData->maxQSeqlen;
-                kvPhysicalSeqlen = gActualKvseqlen.GetValue(curBatch);
-                if constexpr (qFormat == Format::TND) {
-                    qPhysicalSeqlen =
-                        static_cast<int64_t>(gActualQseqlen.GetValue(curBatch + 1) - gActualQseqlen.GetValue(curBatch));
-                }
-                if constexpr (kvFormat == Format::TND && kvcacheType == CacheMode::normalCache) {
-                    kvPhysicalSeqlen = static_cast<int64_t>(gActualKvseqlen.GetValue(curBatch + 1) -
-                                                            gActualKvseqlen.GetValue(curBatch));
-                } else if constexpr (kvFormat == Format::BSND && kvcacheType == CacheMode::normalCache) {
-                    kvPhysicalSeqlen = params.kvSeqlenAllocated;
-                }
-                // GetQSBlockTile is a constant independent of kvSeqlen so the kv
-                // length is resolved in the cachedBatch gate below, not here. If this
-                // function ever becomes kv dependent move the kv resolution back.
-                // All other task-shape inputs are constant for this launch, so
-                // equal actual lengths (including seqUsed) reuse the geometry
-                // instead of re-deriving the tile rules on every batch.
                 if (qSeqlen != previousQSeqlen) {
                     taskShape =
                         fa950_task::MakeShape(static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_, qBaseTile_, batchCount,
@@ -469,6 +407,36 @@ class FAIKernel950 {
                 curTotalTaskNum += taskShape.totalTasks;
             }
             if (curBatch != cachedBatch) {
+                // Compute all batch base offsets directly in O(1) once per batch
+                // instead of accumulating per-step physical strides inside while.
+                if constexpr (qFormat == Format::BNSD) {
+                    qBOffset = static_cast<int64_t>(curBatch) * static_cast<int64_t>(qHeads_) * qHeadStride;
+                    oBOffset = static_cast<int64_t>(curBatch) * static_cast<int64_t>(faiTilingData->maxQSeqlen) * strideO;
+                } else if constexpr (qFormat == Format::TND) {
+                    const int64_t qTokStart = static_cast<int64_t>(gActualQseqlen.GetValue(curBatch));
+                    qBOffset = qTokStart * strideQ;
+                    oBOffset = qTokStart * strideO;
+                } else {
+                    const int64_t qTokStart = static_cast<int64_t>(curBatch) * static_cast<int64_t>(faiTilingData->maxQSeqlen);
+                    qBOffset = qTokStart * strideQ;
+                    oBOffset = qTokStart * strideO;
+                }
+                if constexpr (kvcacheType == CacheMode::normalCache) {
+                    if constexpr (kvFormat == Format::BNSD) {
+                        kBOffset = static_cast<int64_t>(curBatch) * static_cast<int64_t>(kvHeads_) * kvHeadStrideK;
+                        vBOffset = static_cast<int64_t>(curBatch) * static_cast<int64_t>(kvHeads_) * kvHeadStrideV;
+                    } else if constexpr (kvFormat == Format::TND) {
+                        const int64_t kvTokStart = static_cast<int64_t>(gActualKvseqlen.GetValue(curBatch));
+                        kBOffset = kvTokStart * strideK;
+                        vBOffset = kvTokStart * strideV;
+                    } else {
+                        const int64_t kvTokStart = static_cast<int64_t>(curBatch) * params.kvSeqlenAllocated;
+                        kBOffset = kvTokStart * strideK;
+                        vBOffset = kvTokStart * strideV;
+                    }
+                } else {
+                    blockBOffset = static_cast<int64_t>(curBatch) * static_cast<int64_t>(maxNumBlocksPerBatch_);
+                }
                 kvSeqlen = GetKvSeqLen(curBatch, gActualKvseqlen, gSeqUsedKv);
                 cachedBatch = curBatch;
             }
