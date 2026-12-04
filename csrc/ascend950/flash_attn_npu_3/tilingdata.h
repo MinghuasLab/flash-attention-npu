@@ -83,6 +83,8 @@ struct CoreStartInfo {
     uint32_t preTotalTaskNum;
     uint32_t curTotalTaskNum;
     uint32_t qSeqlen;
+    uint32_t qTokenOffset;
+    uint32_t kvSeqlen;
 };
 
 struct FAInferTilingData {

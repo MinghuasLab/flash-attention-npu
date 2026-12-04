@@ -140,11 +140,17 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
     uint32_t nextCore = 0;
     const uint32_t maxTrackedCores =
         (metaArgs->blockDim < MAX_CORE_START_NUM) ? metaArgs->blockDim : MAX_CORE_START_NUM;
+    uint32_t qCumSum = 0;
     for (uint32_t batchIdx = 0; batchIdx < metaArgs->batch; ++batchIdx) {
         uint32_t qSeqlen = metaArgs->maxQSeqlen;
+        uint32_t qTokenOffset = qCumSum;
         if (seqlensQ != nullptr) {
+            if (metaArgs->qCumulative != 0U) {
+                qTokenOffset = static_cast<uint32_t>(seqlensQ[batchIdx]);
+            }
             qSeqlen = readLength(seqlensQ, batchIdx, metaArgs->qCumulative);
         }
+        qCumSum += qSeqlen;
         const uint32_t kvSeqlen = readLength(cacheSeqlens, batchIdx, metaArgs->kvCumulative);
         if (qSeqlen > maxQSeqlen) {
             maxQSeqlen = qSeqlen;
@@ -176,10 +182,13 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
             tilingData->coreStarts[nextCore].preTotalTaskNum = preTasks;
             tilingData->coreStarts[nextCore].curTotalTaskNum = totalTaskNum;
             tilingData->coreStarts[nextCore].qSeqlen = qSeqlen;
+            tilingData->coreStarts[nextCore].qTokenOffset = qTokenOffset;
+            tilingData->coreStarts[nextCore].kvSeqlen = kvSeqlen;
             ++nextCore;
         }
     }
     tilingData->coreStartValid = 1U;
+    tilingData->padding1 = 1U;
     tilingData->maxQSeqlen = maxQSeqlen;
     tilingData->maxKvSeqlen = maxKvSeqlen;
     tilingData->firstBatchTaskNum = firstBatchTaskNum;

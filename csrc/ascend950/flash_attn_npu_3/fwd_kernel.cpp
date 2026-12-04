@@ -387,8 +387,9 @@ class FAIKernel950 {
         int64_t qSeqlen = 0;
         int64_t kvSeqlen = 0;
         // Fast O(1) wave-0 batch jump using Host/AICPU precomputed per-core start state.
+        // Check padding1 (in cache line 0 alongside totalTaskNum) to avoid an extra cold GM miss.
         const bool useCoreStart =
-            (flashDecodeFlag_ == 0U) && (faiTilingData->coreStartValid != 0U) &&
+            (flashDecodeFlag_ == 0U) && (faiTilingData->padding1 != 0U) &&
             (coreIdx < MAX_CORE_START_NUM) && (taskBegin < taskEnd);
         if (useCoreStart) {
             const __gm__ CoreStartInfo& cs = faiTilingData->coreStarts[coreIdx];
@@ -396,6 +397,21 @@ class FAIKernel950 {
             preTotalTaskNum = cs.preTotalTaskNum;
             curTotalTaskNum = cs.curTotalTaskNum;
             qSeqlen = static_cast<int64_t>(cs.qSeqlen);
+            if (!hasSeqUsedQ && !hasSeqUsedKv) {
+                if constexpr (qFormat == Format::BNSD) {
+                    qBOffset = static_cast<int64_t>(curBatch) * static_cast<int64_t>(qHeads_) * qHeadStride;
+                    oBOffset = static_cast<int64_t>(curBatch) * static_cast<int64_t>(faiTilingData->maxQSeqlen) * strideO;
+                } else {
+                    const int64_t qTokStart = static_cast<int64_t>(cs.qTokenOffset);
+                    qBOffset = qTokStart * strideQ;
+                    oBOffset = qTokStart * strideO;
+                }
+                if constexpr (kvcacheType == CacheMode::pagedCache) {
+                    blockBOffset = static_cast<int64_t>(curBatch) * static_cast<int64_t>(maxNumBlocksPerBatch_);
+                    kvSeqlen = static_cast<int64_t>(cs.kvSeqlen);
+                    cachedBatch = curBatch;
+                }
+            }
         } else if (taskBegin < taskEnd) {
             qSeqlen = GetQSeqLen(curBatch, faiTilingData->maxQSeqlen, gActualQseqlen, gSeqUsedQ);
         }
