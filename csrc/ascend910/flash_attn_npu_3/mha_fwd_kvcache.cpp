@@ -528,7 +528,7 @@ class FAInferKernel {
             uint32_t prevKvSeqlenSumCur = 0;
             bool hasCachedTokens = false;
             const bool useCoreStart =
-                (fATilingData->padding1 != 0U) && (coreIdx < MAX_CORE_START_NUM) && (coreIdx < totalTaskNum);
+                (fATilingData->coreStartValid != 0U) && (coreIdx < MAX_CORE_START_NUM) && (coreIdx < totalTaskNum);
             if (useCoreStart) {
                 const __gm__ CoreStartInfo& cs = fATilingData->coreStarts[coreIdx];
                 curBatchTmp = cs.startBatch;
