@@ -4,31 +4,40 @@
 #include "catlass/arch/resource.hpp"
 
 namespace Catlass::Arch {
-// Only initialize Cube-only buffers on AIC; AIV never consumes them.
-template <AscendC::TPosition Position>
-struct ForwardCubeBuffer950 : LocalTensorBufferBase {
-    __aicore__ inline ForwardCubeBuffer950()
+// Stateless buffer view at hardware pool base 0: avoids allocating the ~1.3 KB
+// TPipe stack object, TBuf::InitBuffer stack descriptor writes, bufferHandle
+// stack-pointer escape, and TPipe::Destroy()'s cold-stack loop + BAR.ALL.
+template <AscendC::TPosition Position, uint32_t PoolBytes>
+struct StatelessTensorBuffer950 {
+    static constexpr AscendC::TPosition Pos = Position;
+
+    template <class Element = half>
+    __aicore__ inline AscendC::LocalTensor<Element> GetBufferByByte(const uint32_t offset) const
     {
-#ifdef __DAV_CUBE__
-        LocalTensorBuffer<Ascend950, Position> buffer;
-        tensor = buffer.template GetBufferByByte<uint8_t>(0);
+        AscendC::TBuffAddr addr{};
+        addr.dataLen = PoolBytes - offset;
+        addr.bufferAddr = offset;
+        addr.bufferHandle = nullptr;
+        addr.logicPos = static_cast<uint8_t>(Position);
+#if defined(ASCENDC_CPU_DEBUG) && ASCENDC_CPU_DEBUG == 1
+        addr.absAddr = AscendC::GetBaseAddrCpu(static_cast<int8_t>(Position)) + offset;
 #endif
+        AscendC::LocalTensor<Element> tensor;
+        tensor.SetAddr(addr);
+        return tensor;
     }
 };
 
 struct ForwardResource950 {
-    AscendC::TPipe pipe;
-    LocalTensorBuffer<Ascend950, AscendC::TPosition::A1> l1Buf;
-    LocalTensorBuffer<Ascend950, AscendC::TPosition::A2> l0ABuf;
-    LocalTensorBuffer<Ascend950, AscendC::TPosition::B2> l0BBuf;
-    LocalTensorBuffer<Ascend950, AscendC::TPosition::C2> btBuf;
-    ForwardCubeBuffer950<AscendC::TPosition::CO1> l0CBuf;
-    LocalTensorBuffer<Ascend950, AscendC::TPosition::VECCALC> ubBuf;
-    ForwardCubeBuffer950<AscendC::TPosition::C2PIPE2GM> fpBuf;
+    StatelessTensorBuffer950<AscendC::TPosition::A1, Ascend950::L1_SIZE> l1Buf;
+    StatelessTensorBuffer950<AscendC::TPosition::A2, Ascend950::L0A_SIZE> l0ABuf;
+    StatelessTensorBuffer950<AscendC::TPosition::B2, Ascend950::L0B_SIZE> l0BBuf;
+    StatelessTensorBuffer950<AscendC::TPosition::CO1, Ascend950::L0C_SIZE> l0CBuf;
+    StatelessTensorBuffer950<AscendC::TPosition::VECCALC, Ascend950::UB_SIZE> ubBuf;
 
     __aicore__ inline ForwardResource950()
     {
-        pipe.Destroy();
+        AscendC::InitSocState();
     }
 };
 } // namespace Catlass::Arch
