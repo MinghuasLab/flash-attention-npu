@@ -13,6 +13,7 @@
 #include "catlass/arch/arch.hpp"
 #include "catlass/arch/cross_core_sync.hpp"
 #include "catlass/arch/resource.hpp"
+#include "fwd_resource.hpp"
 #include "catlass/catlass.hpp"
 #include "catlass/epilogue/block/block_epilogue.hpp"
 #include "online_softmax.hpp"
@@ -83,37 +84,45 @@ class FAInferKernel {
     static constexpr uint32_t SCORE_SLOT_ELEMENTS = Q_TILE_CEIL * MAX_KV_STACK_LEN;
 
     struct DelayedPVTaskContext {
+        uint32_t rowNum;
+#ifdef __DAV_C220_CUBE__
         uint64_t gmOffsetV;
         uint64_t gmOffsetVNew;
+        uint64_t blockBOffset;
+        uint32_t kvSLoopNumTotal;
+        uint32_t noSkipKvS;
+#endif
+#ifdef __DAV_C220_VEC__
         uint64_t gmOffsetO;
         uint64_t gmOffsetLse;
         // Delayed rescale must retain the producing task's split destination.
         uint64_t gmOffsetLseFD;
         uint64_t gmOffsetOFD;
-        uint64_t blockBOffset;
-        uint32_t rowNum;
         uint32_t qSeqlen;
         uint32_t qSBlockSize;
         uint32_t qNBlockSize;
-        uint32_t kvSLoopNumTotal;
-        uint32_t noSkipKvS;
         int32_t invalidSuffixStartRow;
         int32_t invalidPrefixEndRow;
         int32_t qSBlockIdx;
         int32_t curQNBlockTile;
         bool isSplitKV;
         typename EpilogueRescaleO::TaskPlan rescaleTaskPlan;
+#endif
     };
     struct StackDescriptor {
-        uint64_t pvCacheOffset;
         uint32_t stackSeqTile;
-        uint32_t kvSIdx;
         uint32_t slot;
         uint32_t taskStateSlot;
+#ifdef __DAV_C220_CUBE__
+        uint64_t pvCacheOffset;
+        uint32_t kvSIdx;
         bool isAppendBlock;
         bool doCopyback;
+#endif
+#ifdef __DAV_C220_VEC__
         bool firstStack;
         bool lastStack;
+#endif
     };
 
     // Per-batch Q length: seqused_q when provided, else cu prefix diff.
@@ -515,10 +524,40 @@ class FAInferKernel {
             uint32_t curQSBlockNumCur = 0;
             uint32_t qSeqlenCur = 0;
             uint32_t kvSeqlenCur = 0;
-            // Resolve batch 0 Q length here since the firstBatchTaskNum seed skips the while advance for batch 0
-            qSeqlenCur = fATilingData->maxQSeqlen;
-            if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
-                qSeqlenCur = QSeqLenOf(0, gActualQseqlen, gSeqUsedQ);
+            uint32_t prevQSeqlenSumCur = 0;
+            uint32_t prevKvSeqlenSumCur = 0;
+            bool hasCachedTokens = false;
+            const bool useCoreStart =
+                (fATilingData->padding1 != 0U) && (coreIdx < MAX_CORE_START_NUM) && (coreIdx < totalTaskNum);
+            if (useCoreStart) {
+                const __gm__ CoreStartInfo& cs = fATilingData->coreStarts[coreIdx];
+                curBatchTmp = cs.startBatch;
+                preTotalTaskNumTmp = cs.preTotalTaskNum;
+                curTotalTaskNumTmp = cs.curTotalTaskNum;
+                qSeqlenCur = cs.qSeqlen;
+                if (!hasSeqUsedQ && !hasSeqUsedKv) {
+                    kvSeqlenCur = cs.kvSeqlen;
+                    prevQSeqlenSumCur =
+                        (INPUT_LAYOUT == FaiKenel::inputLayout::TND) ? cs.qTokenOffset : (curBatchTmp * maxQSeqlen);
+                    if constexpr (!PAGED_CACHE_FLAG) {
+                        prevKvSeqlenSumCur =
+                            (INPUT_LAYOUT == FaiKenel::inputLayout::TND && kvSeqlenAllocated == 0)
+                                ? cs.kvTokenOffset
+                                : static_cast<uint32_t>(static_cast<uint64_t>(curBatchTmp) * kvSeqlenAllocated);
+                    }
+                    uint32_t curQNBlockTileCur = GetQNBlockTile(qSeqlenCur, groupSize);
+                    uint32_t qNBlockNumPerGroupCur = CeilDiv(groupSize, curQNBlockTileCur);
+                    curQNBlockNumCur = qNBlockNumPerGroupCur * kvHeads;
+                    curQSBlockNumCur = CeilDiv(qSeqlenCur, 128);
+                    cachedBatch = curBatchTmp;
+                    hasCachedTokens = true;
+                }
+            } else if (coreIdx < totalTaskNum) {
+                // Resolve batch 0 Q length here since the firstBatchTaskNum seed skips the while advance for batch 0
+                qSeqlenCur = fATilingData->maxQSeqlen;
+                if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
+                    qSeqlenCur = QSeqLenOf(0, gActualQseqlen, gSeqUsedQ);
+                }
             }
             for (uint32_t taskIdx = coreIdx; taskIdx < totalTaskNum; taskIdx += uint32_t(coreNum)) {
                 while (taskIdx >= curTotalTaskNumTmp) {
@@ -543,8 +582,19 @@ class FAInferKernel {
                 if (curBatchTmp != cachedBatch) {
                     kvSeqlenCur = static_cast<uint32_t>(gActualKvseqlen.GetValue(curBatchTmp));
                     if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
+                        prevQSeqlenSumCur = static_cast<uint32_t>(gActualQseqlen.GetValue(curBatchTmp));
                         if constexpr (!PAGED_CACHE_FLAG) {
                             kvSeqlenCur = KvSeqLenOf(curBatchTmp, gActualKvseqlen, gSeqUsedKv);
+                            prevKvSeqlenSumCur =
+                                (kvSeqlenAllocated != 0)
+                                    ? static_cast<uint32_t>(static_cast<uint64_t>(curBatchTmp) * kvSeqlenAllocated)
+                                    : static_cast<uint32_t>(gActualKvseqlen.GetValue(curBatchTmp));
+                        }
+                    } else {
+                        prevQSeqlenSumCur = curBatchTmp * maxQSeqlen;
+                        if constexpr (!PAGED_CACHE_FLAG) {
+                            prevKvSeqlenSumCur =
+                                static_cast<uint32_t>(static_cast<uint64_t>(curBatchTmp) * kvSeqlenAllocated);
                         }
                     }
                     // Per batch KV length including the appended new KV, reused by every task
@@ -554,6 +604,7 @@ class FAInferKernel {
                     curQNBlockNumCur = qNBlockNumPerGroupCur * kvHeads;
                     curQSBlockNumCur = CeilDiv(qSeqlenCur, 128);
                     cachedBatch = curBatchTmp;
+                    hasCachedTokens = true;
                 }
 
                 uint32_t taskIdxCurBatch = taskIdx - preTotalTaskNumTmp;
@@ -570,7 +621,8 @@ class FAInferKernel {
                 const bool hasTaskWork =
                     runMainLoop(coreIdx, curBatchTmp, qSeqlenCur, kvSeqlenCur, qNBlockIdxCur, qSBlockIdxCur, false, 0,
                                 0, 0, 0, globalTensors, descriptors, taskContexts, currentTaskStateSlot,
-                                issuedStackCount, pipelineDrain, softmaxPingPongFlag);
+                                issuedStackCount, pipelineDrain, softmaxPingPongFlag, prevQSeqlenSumCur,
+                                prevKvSeqlenSumCur, hasCachedTokens);
                 taskStateSequence += static_cast<uint32_t>(hasTaskWork);
             }
         }
@@ -639,7 +691,9 @@ class FAInferKernel {
                                        GlobalTensorBundle& globalTensors, StackDescriptor (&descriptors)[STACK_SLOTS],
                                        DelayedPVTaskContext (&taskContexts)[STACK_SLOTS],
                                        const uint32_t& currentTaskStateSlot, uint32_t& issuedStackCount,
-                                       uint32_t pipelineDrain, uint32_t& softmaxPingPongFlag)
+                                       uint32_t pipelineDrain, uint32_t& softmaxPingPongFlag,
+                                       uint32_t cachedPrevQSeqlenSum = 0, uint32_t cachedPrevKvSeqlenSum = 0,
+                                       bool hasCachedTokens = false)
     {
         auto& gQ = globalTensors.gQ;
         auto& gK = globalTensors.gK;
@@ -663,65 +717,24 @@ class FAInferKernel {
         // Per batch KV length from the caller, already includes the appended new KV
         uint32_t kvSeqlen = kvSeqlenCur;
         uint32_t kvSeqlenOld = appendKVFlag ? (kvSeqlenCur - kvNewSeqlen) : kvSeqlenCur;
-        uint32_t prevQSeqlenSum = 0;
-        uint32_t prevKvSeqlenSum = 0;
+        uint32_t prevQSeqlenSum = cachedPrevQSeqlenSum;
+        uint32_t prevKvSeqlenSum = cachedPrevKvSeqlenSum;
 
-        if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
-            prevQSeqlenSum = static_cast<uint32_t>(gActualQseqlen.GetValue(BIdx));
-            if constexpr (!PAGED_CACHE_FLAG) {
-                prevKvSeqlenSum = (kvSeqlenAllocated != 0) ? static_cast<uint64_t>(BIdx) * kvSeqlenAllocated
-                                                           : static_cast<uint64_t>(gActualKvseqlen.GetValue(BIdx));
-            }
-        } else {
-            // BSND: Q/O/LSE per-batch storage step is maxQSeqlen.
-            prevQSeqlenSum = BIdx * maxQSeqlen;
-            if constexpr (!PAGED_CACHE_FLAG) {
-                // BSND K seqlens are not variable, just multiply by the batch index to get the offset.
-                prevKvSeqlenSum = static_cast<uint64_t>(BIdx) * kvSeqlenAllocated;
-            }
-        }
-
-        uint64_t qBOffset;
-        uint64_t oBOffset;
-        if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::BNSD) {
-            // BNSD: batch b starts at head 0 of token 0, i.e. (b*qHeads)*S_alloc*D.
-            // prevQSeqlenSum == b*maxQSeqlen, so the plain prevQSeqlenSum*strideQ
-            // form (BSND/TND) would be missing the qHeads factor here. O is not
-            // affected: it is written as contiguous BSND and uses the formula below.
-            qBOffset = static_cast<uint64_t>(BIdx) * qHeads * qHeadStride;
-        } else {
-            qBOffset = static_cast<uint64_t>(prevQSeqlenSum) * strideQ;
-        }
-        // O is always contiguous BSND: one batch is prevQSeqlenSum rows of strideO.
-        oBOffset = static_cast<uint64_t>(prevQSeqlenSum) * strideO;
-        uint64_t kBOffset = 0;
-        uint64_t vBOffset = 0;
-        uint64_t blockBOffset = 0;
-        if constexpr (!PAGED_CACHE_FLAG) {
-            if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::BNSD) {
-                kBOffset = static_cast<uint64_t>(BIdx) * kvHeads * kvHeadStrideK;
-                vBOffset = static_cast<uint64_t>(BIdx) * kvHeads * kvHeadStrideV;
+        if (!hasCachedTokens) {
+            if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
+                prevQSeqlenSum = static_cast<uint32_t>(gActualQseqlen.GetValue(BIdx));
+                if constexpr (!PAGED_CACHE_FLAG) {
+                    prevKvSeqlenSum = (kvSeqlenAllocated != 0) ? static_cast<uint64_t>(BIdx) * kvSeqlenAllocated
+                                                               : static_cast<uint64_t>(gActualKvseqlen.GetValue(BIdx));
+                }
             } else {
-                kBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideK;
-                vBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideV;
+                // BSND: Q/O/LSE per-batch storage step is maxQSeqlen.
+                prevQSeqlenSum = BIdx * maxQSeqlen;
+                if constexpr (!PAGED_CACHE_FLAG) {
+                    // BSND K seqlens are not variable, just multiply by the batch index to get the offset.
+                    prevKvSeqlenSum = static_cast<uint64_t>(BIdx) * kvSeqlenAllocated;
+                }
             }
-        } else {
-            blockBOffset = static_cast<uint64_t>(BIdx) * static_cast<uint64_t>(maxNumBlocksPerBatch);
-        }
-        // LSE output is head-major (BNS). The batch base and the per-head stride
-        // depend on layout:
-        //   TND  -> {num_heads, q.size(0)}: batch folded into global token,
-        //           head stride = totalQTokens (may exceed cu_seqlens_q[-1])
-        //   BSND -> {batch, num_heads, seqlen_q}: batch base = prevQSeqlenSum*qHeads, head stride = maxQSeqlen
-        //   BNSD -> same (B, num_heads, seqlen_q) storage as BSND.
-        uint64_t lseBOffset;
-        uint32_t lseHeadStride;
-        if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
-            lseBOffset = static_cast<uint64_t>(prevQSeqlenSum);
-            lseHeadStride = totalQTokens;
-        } else {
-            lseBOffset = static_cast<uint64_t>(prevQSeqlenSum) * qHeads;
-            lseHeadStride = maxQSeqlen;
         }
 
         uint32_t curQNBlockTile = GetQNBlockTile(qSeqlen, groupSize);
@@ -736,34 +749,6 @@ class FAInferKernel {
         uint32_t qNBlockIdxCurGroup = qNBlockIdx % qNBlockNumPerGroup;
         uint32_t kvNIdx = qNBlockIdx / qNBlockNumPerGroup;
         uint32_t qNStartIdx = kvNIdx * groupSize + qNBlockIdxCurGroup * curQNBlockTile;
-        uint32_t lseTokenOffset = qSBlockIdx * curQSBlockTile;
-
-        uint64_t gmOffsetQ = qBOffset + static_cast<uint64_t>(qSBlockIdx * curQSBlockTile) * strideQ +
-                             static_cast<uint64_t>(qNStartIdx) * qHeadStride;
-        // MLA absorbed: latent query shares Q's token/head indexing but its
-        // own pitch; BNSD batch base adds qHeads, BSND/TND use token stride.
-        uint64_t qvBOffset;
-        if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::BNSD) {
-            qvBOffset = static_cast<uint64_t>(BIdx) * qHeads * qvHeadStride;
-        } else {
-            qvBOffset = static_cast<uint64_t>(prevQSeqlenSum) * strideQv;
-        }
-        uint64_t gmOffsetQv = qvBOffset + static_cast<uint64_t>(qSBlockIdx * curQSBlockTile) * strideQv +
-                              static_cast<uint64_t>(qNStartIdx) * qvHeadStride;
-        uint64_t gmOffsetK = kBOffset + static_cast<uint64_t>(kvNIdx) * kvHeadStrideK;
-        uint64_t gmOffsetV = vBOffset + static_cast<uint64_t>(kvNIdx) * kvHeadStrideV;
-        // newkv are (b, s_new, h_k, d); batch b starts at b * kvNewSeqlen tokens.
-        uint64_t gmOffsetKNew =
-            appendKVFlag ? static_cast<uint64_t>(BIdx) * kvNewSeqlen * strideK + static_cast<uint64_t>(kvNIdx * embed)
-                         : 0;
-        uint64_t gmOffsetVNew =
-            appendKVFlag ? static_cast<uint64_t>(BIdx) * kvNewSeqlen * strideV + static_cast<uint64_t>(kvNIdx * embedV)
-                         : 0;
-        uint64_t gmOffsetO = oBOffset + static_cast<uint64_t>(qSBlockIdx * curQSBlockTile) * strideO +
-                             static_cast<uint64_t>(qNStartIdx) * oHeadStride;
-        // head-major: base + head*headStride + qToken
-        uint64_t gmOffsetLse =
-            lseBOffset + static_cast<uint64_t>(qNStartIdx) * lseHeadStride + static_cast<uint64_t>(lseTokenOffset);
 
         uint32_t qSBlockSize =
             (qSBlockIdx == (curQSBlockNum - 1U)) ? (qSeqlen - qSBlockIdx * curQSBlockTile) : curQSBlockTile;
@@ -771,6 +756,79 @@ class FAInferKernel {
                                    ? (groupSize - qNBlockIdxCurGroup * curQNBlockTile)
                                    : curQNBlockTile;
         uint32_t rowNum = qSBlockSize * qNBlockSize;
+
+#ifdef __DAV_C220_CUBE__
+        uint64_t qBOffset;
+        if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::BNSD) {
+            qBOffset = static_cast<uint64_t>(BIdx) * qHeads * qHeadStride;
+        } else {
+            qBOffset = static_cast<uint64_t>(prevQSeqlenSum) * strideQ;
+        }
+        uint64_t gmOffsetQ = qBOffset + static_cast<uint64_t>(qSBlockIdx * curQSBlockTile) * strideQ +
+                             static_cast<uint64_t>(qNStartIdx) * qHeadStride;
+        uint64_t kBOffset = 0;
+        uint64_t vBOffset = 0;
+        uint64_t blockBOffset = 0;
+        if constexpr (!PAGED_CACHE_FLAG) {
+            if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::BNSD) {
+                kBOffset = static_cast<uint64_t>(BIdx) * kvHeads * kvHeadStrideK;
+                vBOffset = static_cast<uint64_t>(BIdx) * kvHeads * kvHeadStrideV;
+            } else {
+                kBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideK;
+                vBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideV;
+            }
+        } else {
+            blockBOffset = static_cast<uint64_t>(BIdx) * static_cast<uint64_t>(maxNumBlocksPerBatch);
+        }
+        uint64_t gmOffsetK = kBOffset + static_cast<uint64_t>(kvNIdx) * kvHeadStrideK;
+        uint64_t gmOffsetV = vBOffset + static_cast<uint64_t>(kvNIdx) * kvHeadStrideV;
+        uint64_t gmOffsetKNew =
+            appendKVFlag ? static_cast<uint64_t>(BIdx) * kvNewSeqlen * strideK + static_cast<uint64_t>(kvNIdx * embed)
+                         : 0;
+        uint64_t gmOffsetVNew =
+            appendKVFlag ? static_cast<uint64_t>(BIdx) * kvNewSeqlen * strideV + static_cast<uint64_t>(kvNIdx * embedV)
+                         : 0;
+        // Issue Q GM->L1 MTE2 as early as possible so its HBM latency overlaps
+        // with SWA/causal window bounds and DelayedPVTaskContext setup.
+        LayoutQ layoutQTemp(rowNum, embedQK);
+        if (mlaAbsorbed) {
+            uint64_t qvBOffset;
+            if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::BNSD) {
+                qvBOffset = static_cast<uint64_t>(BIdx) * qHeads * qvHeadStride;
+            } else {
+                qvBOffset = static_cast<uint64_t>(prevQSeqlenSum) * strideQv;
+            }
+            uint64_t gmOffsetQv = qvBOffset + static_cast<uint64_t>(qSBlockIdx * curQSBlockTile) * strideQv +
+                                  static_cast<uint64_t>(qNStartIdx) * qvHeadStride;
+            blockMmadQK.SetMlaLatentDim(embedV);
+            blockMmadQK.SetMlaRopeQ(gQ[gmOffsetQ], static_cast<uint32_t>(qHeadStride),
+                                    static_cast<uint32_t>(strideQ));
+            blockMmadQK.SetMlaRopeK(gK[gmOffsetK], static_cast<uint32_t>(strideK), keyPageStride);
+            blockMmadQK.loadQGM(gQv[gmOffsetQv], layoutQTemp, rowNum, qNBlockSize,
+                                static_cast<uint32_t>(qvHeadStride), static_cast<uint32_t>(strideQv));
+        } else {
+            blockMmadQK.loadQGM(gQ[gmOffsetQ], layoutQTemp, rowNum, qNBlockSize, static_cast<uint32_t>(qHeadStride),
+                                static_cast<uint32_t>(strideQ));
+        }
+#endif
+#ifdef __DAV_C220_VEC__
+        uint64_t oBOffset = static_cast<uint64_t>(prevQSeqlenSum) * strideO;
+        uint64_t lseBOffset;
+        uint32_t lseHeadStride;
+        if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
+            lseBOffset = static_cast<uint64_t>(prevQSeqlenSum);
+            lseHeadStride = totalQTokens;
+        } else {
+            lseBOffset = static_cast<uint64_t>(prevQSeqlenSum) * qHeads;
+            lseHeadStride = maxQSeqlen;
+        }
+        uint32_t lseTokenOffset = qSBlockIdx * curQSBlockTile;
+        uint64_t gmOffsetO = oBOffset + static_cast<uint64_t>(qSBlockIdx * curQSBlockTile) * strideO +
+                             static_cast<uint64_t>(qNStartIdx) * oHeadStride;
+        // head-major: base + head*headStride + qToken
+        uint64_t gmOffsetLse =
+            lseBOffset + static_cast<uint64_t>(qNStartIdx) * lseHeadStride + static_cast<uint64_t>(lseTokenOffset);
+#endif
 
         uint32_t noSkipKvS = kvSeqlen;
         uint32_t kvSLoopNumTotal = 0;
@@ -885,6 +943,11 @@ class FAInferKernel {
         }
         const bool isEmptyTask = kvStart >= kvEnd;
         if (__builtin_expect(isEmptyTask, false)) {
+#ifdef __DAV_C220_CUBE__
+            // Q load was hoisted before isEmptyTask; release MTE1->MTE2 EVENT_ID3
+            // so subsequent tasks or kernel epilogue WaitFlag never stall.
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID3);
+#endif
 #ifdef __DAV_C220_VEC__
             if (!isSplitKV) {
                 // layoutOInit.shape(1) is the O token stride and also the source of
@@ -905,25 +968,11 @@ class FAInferKernel {
         }
 
 #ifdef __DAV_C220_CUBE__
-        LayoutQ layoutQTemp(rowNum, embedQK);
         LayoutK layoutKTemp(strideK, stackSeqTile);
         LayoutK layoutKLatent(strideV, stackSeqTile);
         LayoutV layoutVTemp(stackSeqTile, strideV);
         if (!isEmptyTask) {
             blockMmadQK.resetBlockStart(kvStart, pagedBlockSize);
-            if (mlaAbsorbed) {
-                // Absorbed decode: the rope query/K go in as the secondary
-                // sources and the latent ones through the primary operands.
-                blockMmadQK.SetMlaLatentDim(embedV);
-                blockMmadQK.SetMlaRopeQ(gQ[gmOffsetQ], static_cast<uint32_t>(qHeadStride),
-                                        static_cast<uint32_t>(strideQ));
-                blockMmadQK.SetMlaRopeK(gK[gmOffsetK], static_cast<uint32_t>(strideK), keyPageStride);
-                blockMmadQK.loadQGM(gQv[gmOffsetQv], layoutQTemp, rowNum, qNBlockSize,
-                                    static_cast<uint32_t>(qvHeadStride), static_cast<uint32_t>(strideQv));
-            } else {
-                blockMmadQK.loadQGM(gQ[gmOffsetQ], layoutQTemp, rowNum, qNBlockSize, static_cast<uint32_t>(qHeadStride),
-                                    static_cast<uint32_t>(strideQ));
-            }
         }
 #endif
 #ifdef __DAV_C220_VEC__
@@ -931,33 +980,32 @@ class FAInferKernel {
         typename EpilogueRescaleO::TaskPlan rescaleTaskPlan{};
 #endif
         if (!isEmptyTask) {
+            DelayedPVTaskContext& taskCtx = taskContexts[currentTaskStateSlot];
+            taskCtx.rowNum = rowNum;
+#ifdef __DAV_C220_CUBE__
+            taskCtx.gmOffsetV = gmOffsetV;
+            taskCtx.gmOffsetVNew = gmOffsetVNew;
+            taskCtx.blockBOffset = blockBOffset;
+            taskCtx.kvSLoopNumTotal = kvSLoopNumTotal;
+            taskCtx.noSkipKvS = noSkipKvS;
+#endif
 #ifdef __DAV_C220_VEC__
             softmaxTaskPlan = EpilogueOnlineSoftmax::MakeTaskPlan(rowNum, qSBlockSize, qNBlockSize);
             rescaleTaskPlan = EpilogueRescaleO::MakeTaskPlan(rowNum, qSBlockSize, qNBlockSize, embedRoundV);
+            taskCtx.gmOffsetO = gmOffsetO;
+            taskCtx.gmOffsetLse = gmOffsetLse;
+            taskCtx.gmOffsetLseFD = gmOffsetLseFD;
+            taskCtx.gmOffsetOFD = gmOffsetOFD;
+            taskCtx.qSeqlen = qSeqlen;
+            taskCtx.qSBlockSize = qSBlockSize;
+            taskCtx.qNBlockSize = qNBlockSize;
+            taskCtx.invalidSuffixStartRow = invalidSuffixStartRow;
+            taskCtx.invalidPrefixEndRow = invalidPrefixEndRow;
+            taskCtx.qSBlockIdx = static_cast<int32_t>(qSBlockIdx);
+            taskCtx.curQNBlockTile = static_cast<int32_t>(curQNBlockTile);
+            taskCtx.isSplitKV = isSplitKV;
+            taskCtx.rescaleTaskPlan = rescaleTaskPlan;
 #endif
-            taskContexts[currentTaskStateSlot] = DelayedPVTaskContext{gmOffsetV,
-                                                                      gmOffsetVNew,
-                                                                      gmOffsetO,
-                                                                      gmOffsetLse,
-                                                                      gmOffsetLseFD,
-                                                                      gmOffsetOFD,
-                                                                      blockBOffset,
-                                                                      rowNum,
-                                                                      qSeqlen,
-                                                                      qSBlockSize,
-                                                                      qNBlockSize,
-                                                                      kvSLoopNumTotal,
-                                                                      noSkipKvS,
-                                                                      invalidSuffixStartRow,
-                                                                      invalidPrefixEndRow,
-                                                                      static_cast<int32_t>(qSBlockIdx),
-                                                                      static_cast<int32_t>(curQNBlockTile),
-                                                                      isSplitKV
-#ifdef __DAV_C220_VEC__
-                                                                      ,
-                                                                      rescaleTaskPlan
-#endif
-            };
         }
         for (uint32_t kvSIdx = kvStart; kvSIdx < kvEnd + pipelineDrain; ++kvSIdx) {
             if (kvSIdx < kvEnd) {
@@ -966,27 +1014,31 @@ class FAInferKernel {
                 }
                 StackDescriptor& desc = descriptors[issuedStackCount % STACK_SLOTS];
                 const bool isAppendBlock = appendKVFlag && (kvSIdx >= kvStartOld);
-                const uint32_t copybackBlockIdx = (maskType == 1U) ? (curQSBlockNum - 1U) : (BIdx % curQSBlockNum);
-                const bool doCopyback = isAppendBlock && (qSBlockIdx == copybackBlockIdx);
                 const uint32_t kvSIdxLocal = isAppendBlock ? kvSIdx - kvStartOld : kvSIdx;
-                auto gQKSrc = isAppendBlock ? gKNew : gK;
-                const uint64_t qkSrcOffset = isAppendBlock ? gmOffsetKNew : gmOffsetK;
-                const uint64_t qkCacheOffset =
-                    doCopyback ? static_cast<uint64_t>(kvSeqlenOld) + kvSIdxLocal * kvStackLen : 0;
                 const uint32_t curStackTileMod = issuedStackCount % STACK_SLOTS;
                 // Bound split tails by the fixed QK/PV workspace capacity.
                 desc.stackSeqTile = AscendC::Std::min(
                     kvStackLen, GetStackSeqTile(isAppendBlock, kvSIdx, kvSIdxLocal, kvLoopNumTotalNew,
                                                 kvSLoopNumTotalOld, noSkipKvS, kvSeqlenOld, kvNewSeqlen, kvStackLen));
+                desc.slot = curStackTileMod;
+                desc.taskStateSlot = currentTaskStateSlot;
+#ifdef __DAV_C220_CUBE__
+                const uint32_t copybackBlockIdx = (maskType == 1U) ? (curQSBlockNum - 1U) : (BIdx % curQSBlockNum);
+                const bool doCopyback = isAppendBlock && (qSBlockIdx == copybackBlockIdx);
+                auto gQKSrc = isAppendBlock ? gKNew : gK;
+                const uint64_t qkSrcOffset = isAppendBlock ? gmOffsetKNew : gmOffsetK;
+                const uint64_t qkCacheOffset =
+                    doCopyback ? static_cast<uint64_t>(kvSeqlenOld) + kvSIdxLocal * kvStackLen : 0;
                 // Delayed PV retains this stack's source, cache destination and writeback owner.
                 desc.pvCacheOffset = qkCacheOffset;
                 desc.isAppendBlock = isAppendBlock;
                 desc.doCopyback = doCopyback;
                 desc.kvSIdx = kvSIdxLocal;
-                desc.slot = curStackTileMod;
-                desc.taskStateSlot = currentTaskStateSlot;
+#endif
+#ifdef __DAV_C220_VEC__
                 desc.firstStack = taskStackCount == 0;
                 desc.lastStack = kvSIdx + 1 >= kvEnd;
+#endif
                 uint64_t gmOffsetS = static_cast<uint64_t>(coreIdx * WORKSPACE_BLOCK_SIZE_DB * STACK_SLOTS +
                                                            curStackTileMod * WORKSPACE_BLOCK_SIZE_DB);
                 GemmCoord actualBlockShapeQK{rowNum, desc.stackSeqTile, embedQK};
@@ -1034,18 +1086,12 @@ class FAInferKernel {
                     // it is not promoted against uint32 kvSStartIdx/kvSEndIdx.
                     int64_t kvStartI = static_cast<int64_t>(kvSStartIdx);
                     int64_t kvEndI = static_cast<int64_t>(kvSEndIdx);
-                    bool doTriUPreMask =
-                        (maskType != 2 || notPreMask)
-                            ? false
-                            : (windowSizeLeftStartLen >= kvStartI && windowSizeLeftStartLen < kvEndI) ||
-                                  (windowSizeLeftEndLen > kvStartI && windowSizeLeftEndLen <= kvEndI) ||
-                                  (windowSizeLeftStartLen <= kvStartI && windowSizeLeftEndLen >= kvEndI);
-                    bool doTriUNextMask =
-                        (maskType != 2 || notNextMask)
-                            ? false
-                            : (windowSizeRightStartLen >= kvStartI && windowSizeRightStartLen < kvEndI) ||
-                                  (windowSizeRightEndLen > kvStartI && windowSizeRightEndLen <= kvEndI) ||
-                                  (windowSizeRightStartLen <= kvStartI && windowSizeRightEndLen >= kvEndI);
+                    const bool doTriUPreMask =
+                        (maskType == 2U) && !notPreMask && windowSizeLeftStartLen < kvEndI &&
+                        windowSizeLeftEndLen > kvStartI + 1;
+                    const bool doTriUNextMask =
+                        (maskType == 2U) && !notNextMask && windowSizeRightStartLen < kvEndI - 1 &&
+                        windowSizeRightEndLen > kvStartI;
                     bool doTriUMask = doTriUPreMask || doTriUNextMask;
                     int64_t leftS0 = static_cast<int64_t>(windowSizeLeftStartLen) - kvSStartIdx;
                     int64_t rightS0 = static_cast<int64_t>(windowSizeRightStartLen) - kvSStartIdx;
@@ -1195,7 +1241,7 @@ class FAInferKernel {
     uint32_t embedRoundV;
     uint32_t groupSize;
 
-    Arch::Resource<ArchTag> resource;
+    Arch::ForwardResource910<ArchTag> resource;
     Arch::CrossCoreFlag qkReady{QK_READY_ID};
     Arch::CrossCoreFlag softmaxReady{SOFTMAX_READY_ID};
     Arch::CrossCoreFlag pvReady{PV_READY_ID};
