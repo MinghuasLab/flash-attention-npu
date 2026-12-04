@@ -67,14 +67,14 @@ struct FAInferTilingData {
     uint32_t needCoreNum;
     int64_t windowSizeLeft = 0;
     int64_t windowSizeRight = 0;
+    uint64_t mm1OutSize;
+    uint64_t smOnlineOutSize;
+    uint64_t mm2OutSize;
 
     // --- Warm zone (adjacent to hot scalars): per-core O(1) wave-0 start state ---
     CoreStartInfo coreStarts[MAX_CORE_START_NUM];
 
     // --- Cold zone: host-only workspace sizes, FlashDecode schedules ---
-    uint64_t mm1OutSize;
-    uint64_t smOnlineOutSize;
-    uint64_t mm2OutSize;
     uint64_t UpdateSize;
     uint64_t workSpaceSize;
     uint64_t padding1;
