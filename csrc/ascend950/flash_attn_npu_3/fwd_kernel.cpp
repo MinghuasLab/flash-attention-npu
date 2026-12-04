@@ -171,8 +171,20 @@ class FAIKernel950 {
         }
     }
 
-    template <bool FusedGroups = false>
+    template <bool FusedGroups = false, bool AllowD512 = true, bool AllowFD = true>
     __aicore__ inline void operator()(FAIKernelParams const& params)
+    {
+        RunImpl<FusedGroups, AllowD512, AllowFD>(params);
+    }
+
+    template <bool FusedGroups, bool AllowD512, bool AllowFD>
+    __aicore__ __attribute__((noinline)) void RunCold(FAIKernelParams const& params)
+    {
+        RunImpl<FusedGroups, AllowD512, AllowFD>(params);
+    }
+
+    template <bool FusedGroups = false, bool AllowD512 = true, bool AllowFD = true>
+    __aicore__ inline void RunImpl(FAIKernelParams const& params)
     {
         __gm__ FAInferTilingData* faiTilingData = reinterpret_cast<__gm__ FAInferTilingData*>(params.tiling);
         AscendC::GlobalTensor<ElementQ> gQ;
@@ -239,10 +251,10 @@ class FAIKernel950 {
         pL1BufNum_ = faiTilingData->pL1BufNum;
         windowSizeLeft_ = faiTilingData->windowSizeLeft;
         windowSizeRight_ = faiTilingData->windowSizeRight;
-        flashDecodeFlag_ = faiTilingData->flashDecodeFlag;
-        fdCombineTaskNum_ = faiTilingData->fdCombineTaskNum;
-        fdRowCapacity_ = faiTilingData->fdRowCapacity;
-        fdLseSubStride_ = faiTilingData->fdLseSubStride;
+        flashDecodeFlag_ = AllowFD ? faiTilingData->flashDecodeFlag : 0U;
+        fdCombineTaskNum_ = AllowFD ? faiTilingData->fdCombineTaskNum : 0U;
+        fdRowCapacity_ = AllowFD ? faiTilingData->fdRowCapacity : 0U;
+        fdLseSubStride_ = AllowFD ? faiTilingData->fdLseSubStride : 0U;
 
         auto pvL1AddrStart_ = qkL1TileM_ * qkL1TileKLeft_ * qL1BufNum_ * sizeof(ElementQ) +
                               qkL1TileKRight_ * qkL1TileN_ * kL1BufNum_ * sizeof(ElementK);
@@ -344,7 +356,7 @@ class FAIKernel950 {
         // Exact D512 (Dq=Dk=Dv=512): single-slot Q/K/V L1, LO128/GO512 UB plan,
         // positional causal/SWA mask and four-piece PV delivery. Every branch
         // below keys on the tiling fields, which Host and AICPU write jointly.
-        const bool d512 = fa950_plan::IsD512(embed_, embedV_) && qBaseTile_ == Q_M_TILE_MAX;
+        const bool d512 = AllowD512 && fa950_plan::IsD512(embed_, embedV_) && qBaseTile_ == Q_M_TILE_MAX;
         int64_t qBOffset = 0;
         int64_t kBOffset = 0;
         int64_t vBOffset = 0;
@@ -357,14 +369,16 @@ class FAIKernel950 {
         int32_t fdBaseTaskEnd = -1;
         int32_t fdFirstKvTileStart = -1;
         int32_t fdLastKvTileEnd = -1;
-        if (flashDecodeFlag_ != 0U) {
-            fdBaseTaskStart = faiTilingData->fdDecodeSchedules[coreIdx].baseTaskStart;
-            fdBaseTaskEnd = faiTilingData->fdDecodeSchedules[coreIdx].baseTaskEnd;
-            fdFirstKvTileStart = faiTilingData->fdDecodeSchedules[coreIdx].firstKvTileStart;
-            fdLastKvTileEnd = faiTilingData->fdDecodeSchedules[coreIdx].lastKvTileEnd;
-            taskBegin = static_cast<uint32_t>(fdBaseTaskStart);
-            taskEnd = static_cast<uint32_t>(fdBaseTaskEnd);
-            taskStep = 1U;
+        if constexpr (AllowFD) {
+            if (AllowFD && flashDecodeFlag_ != 0U) {
+                fdBaseTaskStart = faiTilingData->fdDecodeSchedules[coreIdx].baseTaskStart;
+                fdBaseTaskEnd = faiTilingData->fdDecodeSchedules[coreIdx].baseTaskEnd;
+                fdFirstKvTileStart = faiTilingData->fdDecodeSchedules[coreIdx].firstKvTileStart;
+                fdLastKvTileEnd = faiTilingData->fdDecodeSchedules[coreIdx].lastKvTileEnd;
+                taskBegin = static_cast<uint32_t>(fdBaseTaskStart);
+                taskEnd = static_cast<uint32_t>(fdBaseTaskEnd);
+                taskStep = 1U;
+            }
         }
         uint32_t preTotalTaskNum = 0;
         uint32_t curBatch = 0;
@@ -462,7 +476,7 @@ class FAIKernel950 {
             uint32_t qNBlockSize;
             uint32_t qRowStart;
             uint32_t qRowsInTask;
-            if (flashDecodeFlag_ != 0U) {
+            if (AllowFD && flashDecodeFlag_ != 0U) {
                 // FD base blocks are enumerated by the classic host schedule.
                 uint32_t curQNBlockTile =
                     GetQNBlockTile(static_cast<uint32_t>(qSeqlen), groupSize, qBaseTile_ < Q_M_TILE_MAX);
@@ -641,7 +655,7 @@ class FAIKernel950 {
             if (!emptySpan) {
                 kvSplitStart = kvStart;
                 kvSplitEnd = kvSLoopNum;
-                if (flashDecodeFlag_ != 0U) {
+                if (AllowFD && flashDecodeFlag_ != 0U) {
                     if (taskIdx == static_cast<uint32_t>(fdBaseTaskStart)) {
                         kvSplitStart = static_cast<uint32_t>(fdFirstKvTileStart);
                     }
@@ -1037,8 +1051,8 @@ class FAIKernel950 {
                         (kvSTileRelIdxNow == 0), (kvSTileRelIdxNow == pvTask.kvSLoopCount - 1), pvReadyFlag, IsDN,
                         fmRowsPerHead, pvTask.qSBlockSize, pvTask.qNBlockSize, pvTask.lseHeadStride, pvTask.strideO,
                         pvTask.oHeadStride, swaDelStartRow, swaDelEndRow, swaQSeqlen, swaQSTileStart, gPartialO,
-                        gPartialLse, pvTask.writePartial && !IsDN, pvTask.partialId, fdRowCapacity_, fdLseSubStride_,
-                        1.0f, d512);
+                        gPartialLse, AllowFD && pvTask.writePartial && !IsDN, pvTask.partialId, fdRowCapacity_,
+                        fdLseSubStride_, 1.0f, d512);
 #endif
                     ++pvIssued;
                 }
@@ -1058,9 +1072,9 @@ class FAIKernel950 {
             }
         }
         ReleaseSyncFlags<4, 4, 4>();
-        if constexpr (!IsDN && qFormat == Format::TND && kvcacheType == CacheMode::pagedCache &&
+        if constexpr (AllowFD && !IsDN && qFormat == Format::TND && kvcacheType == CacheMode::pagedCache &&
                       maskCategory != MaskCategory::MASK_SWA) {
-            if (flashDecodeFlag_ != 0U) {
+            if (AllowFD && flashDecodeFlag_ != 0U) {
                 // All launched AIC/AIV blocks join after their partial DMAs
                 // complete. Reuse the main kernel's UB only after this barrier.
                 AscendC::PipeBarrier<PIPE_ALL>();
@@ -1356,9 +1370,18 @@ __schedmode__(1) CATLASS_GLOBAL
     // runs the DN variant, which has no KV segments. The AICPU metadata applies
     // the same rule, so the batch/task mapping stays in sync.
     if constexpr (maskCategory != MaskCategory::NO_MASK) {
-        faInfer.template operator()<true>(params);
+        const __gm__ FAInferTilingData* tilingData = reinterpret_cast<const __gm__ FAInferTilingData*>(tiling);
+        const bool simpleFastPath =
+            (tilingData->fusedCrossGroup == 0U) &&
+            !fa950_plan::IsD512(tilingData->embeddingSize, tilingData->embeddingSizeV) &&
+            (tilingData->flashDecodeFlag == 0U);
+        if (simpleFastPath) {
+            faInfer.template operator()<false, false, false>(params);
+        } else {
+            faInfer.template RunCold<true, true, true>(params);
+        }
     } else {
-        faInfer.template operator()<false>(params);
+        faInfer.template operator()<false, true, true>(params);
     }
 }
 
