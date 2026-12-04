@@ -137,6 +137,9 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
         }
     }
     const bool tinyKvFusion = preMaxKv <= BASE_KV_SIZE;
+    uint32_t nextCore = 0;
+    const uint32_t maxTrackedCores =
+        (metaArgs->blockDim < MAX_CORE_START_NUM) ? metaArgs->blockDim : MAX_CORE_START_NUM;
     for (uint32_t batchIdx = 0; batchIdx < metaArgs->batch; ++batchIdx) {
         uint32_t qSeqlen = metaArgs->maxQSeqlen;
         if (seqlensQ != nullptr) {
@@ -166,8 +169,17 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
         if (batchIdx == 0) {
             firstBatchTaskNum = curTaskNum;
         }
+        const uint32_t preTasks = totalTaskNum;
         totalTaskNum += curTaskNum;
+        while (nextCore < maxTrackedCores && nextCore < totalTaskNum) {
+            tilingData->coreStarts[nextCore].startBatch = batchIdx;
+            tilingData->coreStarts[nextCore].preTotalTaskNum = preTasks;
+            tilingData->coreStarts[nextCore].curTotalTaskNum = totalTaskNum;
+            tilingData->coreStarts[nextCore].qSeqlen = qSeqlen;
+            ++nextCore;
+        }
     }
+    tilingData->coreStartValid = 1U;
     tilingData->maxQSeqlen = maxQSeqlen;
     tilingData->maxKvSeqlen = maxKvSeqlen;
     tilingData->firstBatchTaskNum = firstBatchTaskNum;

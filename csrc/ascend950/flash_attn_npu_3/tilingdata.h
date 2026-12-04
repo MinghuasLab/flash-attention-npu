@@ -36,6 +36,7 @@ struct splitNode {
 };
 
 constexpr uint32_t MAX_FD_ACTIVE_CORE_NUM = 32U;
+constexpr uint32_t MAX_CORE_START_NUM = 64U;
 constexpr uint32_t MAX_FD_COMBINE_TASK_NUM = 32U;
 constexpr uint32_t FD_COMBINE_ROW_TILE = 8U;
 constexpr uint32_t FD_SOURCE_SUB_BLOCK_NUM = 2U;
@@ -75,6 +76,13 @@ struct FdCombineCoreSchedule {
     uint32_t sourceSubBlock;
     uint32_t sourceLocalRow;
     uint32_t rowCount;
+};
+
+struct CoreStartInfo {
+    uint32_t startBatch;
+    uint32_t preTotalTaskNum;
+    uint32_t curTotalTaskNum;
+    uint32_t qSeqlen;
 };
 
 struct FAInferTilingData {
@@ -159,6 +167,11 @@ struct FAInferTilingData {
     // Append combine-only metadata to preserve all main-attention field offsets.
     FdCombineTaskInfo fdCombineTaskInfo[MAX_FD_COMBINE_TASK_NUM];
     FdCombineCoreSchedule fdCombineCoreSchedules[MAX_FD_COMBINE_AIV_NUM];
+
+    // Per-core O(1) starting batch state for wave-0 launch (works for both fixed
+    // and ragged/varlen batches; valid when coreStartValid != 0).
+    uint32_t coreStartValid = 0U;
+    CoreStartInfo coreStarts[MAX_CORE_START_NUM];
 
     // Getter functions
     uint32_t get_numHeads() const

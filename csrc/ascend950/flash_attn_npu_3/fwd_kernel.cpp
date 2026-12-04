@@ -350,24 +350,6 @@ class FAIKernel950 {
         int64_t vBOffset = 0;
         int64_t oBOffset = 0;
         int64_t blockBOffset = 0;
-        uint32_t preTotalTaskNum = 0;
-        uint32_t curBatch = 0;
-        uint32_t cachedBatch = 0xFFFFFFFFU;
-        // Used lengths drive task counts; physical (region) lengths drive offsets.
-        int64_t qSeqlen = GetQSeqLen(curBatch, faiTilingData->maxQSeqlen, gActualQseqlen, gSeqUsedQ);
-        int64_t kvSeqlen = 0;
-        uint32_t curTotalTaskNum = firstBatchTaskNum_;
-        // Shared host/AICore decomposition: one geometry struct per batch, so
-        // the task loop only decodes indexes instead of recomputing the tile
-        // rules on every core and every task.
-        const uint32_t batchCount = faiTilingData->batch;
-        // Short-KV (single KV tile per task) MHA: merging distinct KV heads is
-        // what pays off there, so allow cross-group fusion even for group == 1.
-        // Must match host tiling / AICPU metadata exactly (task count contract).
-        const bool tinyKvFusion = faiTilingData->maxKvSeqlen <= kvBaseTile_;
-        fa950_task::Shape taskShape =
-            fa950_task::MakeShape(static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_, qBaseTile_, batchCount, coreNum,
-                                  qFormat != Format::TND, false, FusedGroups, tinyKvFusion);
         uint32_t taskBegin = coreIdx;
         uint32_t taskEnd = totalTaskNum_;
         uint32_t taskStep = coreNum;
@@ -383,6 +365,39 @@ class FAIKernel950 {
             taskBegin = static_cast<uint32_t>(fdBaseTaskStart);
             taskEnd = static_cast<uint32_t>(fdBaseTaskEnd);
             taskStep = 1U;
+        }
+        uint32_t preTotalTaskNum = 0;
+        uint32_t curBatch = 0;
+        uint32_t cachedBatch = 0xFFFFFFFFU;
+        uint32_t curTotalTaskNum = firstBatchTaskNum_;
+        int64_t qSeqlen = 0;
+        int64_t kvSeqlen = 0;
+        // Fast O(1) wave-0 batch jump using Host/AICPU precomputed per-core start state.
+        const bool useCoreStart =
+            (flashDecodeFlag_ == 0U) && (faiTilingData->coreStartValid != 0U) &&
+            (coreIdx < MAX_CORE_START_NUM) && (taskBegin < taskEnd);
+        if (useCoreStart) {
+            const __gm__ CoreStartInfo& cs = faiTilingData->coreStarts[coreIdx];
+            curBatch = cs.startBatch;
+            preTotalTaskNum = cs.preTotalTaskNum;
+            curTotalTaskNum = cs.curTotalTaskNum;
+            qSeqlen = static_cast<int64_t>(cs.qSeqlen);
+        } else if (taskBegin < taskEnd) {
+            qSeqlen = GetQSeqLen(curBatch, faiTilingData->maxQSeqlen, gActualQseqlen, gSeqUsedQ);
+        }
+        // Shared host/AICore decomposition: one geometry struct per batch, so
+        // the task loop only decodes indexes instead of recomputing the tile
+        // rules on every core and every task.
+        const uint32_t batchCount = faiTilingData->batch;
+        // Short-KV (single KV tile per task) MHA: merging distinct KV heads is
+        // what pays off there, so allow cross-group fusion even for group == 1.
+        // Must match host tiling / AICPU metadata exactly (task count contract).
+        const bool tinyKvFusion = faiTilingData->maxKvSeqlen <= kvBaseTile_;
+        fa950_task::Shape taskShape{};
+        if (taskBegin < taskEnd) {
+            taskShape = fa950_task::MakeShape(static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_, qBaseTile_,
+                                              batchCount, coreNum, qFormat != Format::TND, false, FusedGroups,
+                                              tinyKvFusion);
         }
         // Cross-task pipelining state
         uint32_t tileIssued = 0U;

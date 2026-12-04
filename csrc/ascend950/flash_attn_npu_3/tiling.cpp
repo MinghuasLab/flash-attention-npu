@@ -563,7 +563,10 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
 void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
 {
     uint32_t totalTaskNum = 0;
+    uint32_t nextCore = 0;
+    const uint32_t maxTrackedCores = (blockNum_ < MAX_CORE_START_NUM) ? blockNum_ : MAX_CORE_START_NUM;
     faTilingData.fusedCrossGroup = 0U;
+    faTilingData.coreStartValid = 0U;
     uint32_t groupSize = faInfo_.numHeads / faInfo_.kvHeads;
     for (int32_t batchIdx = 0; batchIdx < faInfo_.batch; batchIdx++) {
         uint32_t qSeqlen = *(faInfo_.qSeqlenList + batchIdx);
@@ -585,8 +588,17 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
         if (batchIdx == 0) {
             faTilingData.set_firstBatchTaskNum(curTaskNum);
         }
+        const uint32_t preTasks = totalTaskNum;
         totalTaskNum += curTaskNum;
+        while (nextCore < maxTrackedCores && nextCore < totalTaskNum) {
+            faTilingData.coreStarts[nextCore].startBatch = static_cast<uint32_t>(batchIdx);
+            faTilingData.coreStarts[nextCore].preTotalTaskNum = preTasks;
+            faTilingData.coreStarts[nextCore].curTotalTaskNum = totalTaskNum;
+            faTilingData.coreStarts[nextCore].qSeqlen = qSeqlen;
+            ++nextCore;
+        }
     }
+    faTilingData.coreStartValid = 1U;
     faTilingData.set_totalTaskNum(totalTaskNum);
 }
 BatchParams FAInferTiling::getBatchParams(uint32_t bIdx, uint32_t groupSize)
