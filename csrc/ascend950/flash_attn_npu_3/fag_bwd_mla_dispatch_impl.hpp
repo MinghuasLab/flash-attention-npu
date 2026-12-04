@@ -28,6 +28,12 @@ void LaunchMlaLayout(const LaunchArgs& a)
 template <typename DType>
 void LaunchMla(const LaunchArgs& a)
 {
+    if (a.detMlaColumns) {
+        FlashAttentionV3BwdMla950<DType, Layout::TND, true, false, true><<<a.launchBlockDim, nullptr, a.aclStream>>>(
+            a.dout, a.q, a.k, a.v, a.out, a.mask, a.softmaxLse, a.cuSeqQ, a.cuSeqKv, a.seqUsedQ, a.seqUsedKv, a.dq,
+            a.dk, a.dv, a.workspace, a.tiling);
+        return;
+    }
     switch (static_cast<Layout>(a.layoutCode)) {
     case Layout::TND:
         return detail::LaunchMlaLayout<DType, Layout::TND>(a);

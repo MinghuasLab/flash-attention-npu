@@ -29,7 +29,7 @@ void LaunchMla(const LaunchArgs& args);
 template <typename DType>
 void LaunchForLayout(const LaunchArgs& args, bool isMla, bool deterministic, bool singleVec)
 {
-    if (isMla) {
+    if (isMla && (!deterministic || args.detMlaColumns)) {
         return LaunchMla<DType>(args);
     }
     switch (static_cast<Layout>(args.layoutCode)) {

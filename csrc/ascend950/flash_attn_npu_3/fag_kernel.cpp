@@ -3581,7 +3581,7 @@ class FlashAttentionScoreGrad950 {
 
 template <typename DataType, FAGTiling950::Layout INPUT_LAYOUT, bool IS_CAUSAL, bool IS_DETERMINISTIC, bool IS_SOFTCAP,
 #ifndef FAG_COLUMN_SCHEDULE_KERNEL
-          bool SINGLE_VEC = false, bool PlannedKernel = false>
+          bool SINGLE_VEC = false, bool PlannedKernel = false, bool HeadOwned = false>
 #else
           bool SINGLE_VEC, bool PlannedKernel, bool ColumnSchedule, unsigned HeadDim = 0, unsigned ColumnGroup = 0,
           bool WideDenseSwizzle = false, unsigned PairGroups = 0>
@@ -3623,10 +3623,15 @@ __schedmode__(1) CATLASS_GLOBAL
     using DispatchPolicySubMul = Catlass::Epilogue::EpilogueAscend950FAGSubMul<INPUT_LAYOUT, IS_SOFTCAP>;
     using EpilogueSubMul = Catlass::Epilogue::Block::BlockEpilogue<DispatchPolicySubMul, DataType, DataType, float,
                                                                    FAGTiling950::FAGTilingData>;
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
+    static_assert(!HeadOwned || (IS_DETERMINISTIC && INPUT_LAYOUT == FAGTiling950::Layout::TND && !IS_SOFTCAP &&
+                                 (PlannedKernel != SINGLE_VEC)));
+#endif
     using FAGKernel950 =
         FlashAttentionScoreGrad950<DataType, BlockMmadSdP, BlockMmaddQKV, EpilogueScaledMaskSoftmax, EpilogueSubMul,
 #ifndef FAG_COLUMN_SCHEDULE_KERNEL
-                                   INPUT_LAYOUT, IS_CAUSAL, IS_DETERMINISTIC, IS_SOFTCAP, SINGLE_VEC, PlannedKernel>;
+                                   INPUT_LAYOUT, IS_CAUSAL, IS_DETERMINISTIC && !HeadOwned, IS_SOFTCAP, SINGLE_VEC,
+                                   PlannedKernel>;
 #else
                                    INPUT_LAYOUT, IS_CAUSAL, IS_DETERMINISTIC, IS_SOFTCAP, SINGLE_VEC, PlannedKernel,
                                    HeadDim, ColumnGroup, WideDenseSwizzle, PairGroups>;

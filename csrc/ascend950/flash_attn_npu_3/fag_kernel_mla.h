@@ -67,8 +67,11 @@ static_assert(CROSS_CORE_SYNC_MODE == 4 && V0_V1_FLAG_ID_OFFSET == 16,
  */
 
 template <typename DataType, class BlockMmadSdP_, class BlockMmaddQKV_, class EpilogueScaledMaskSoftmax_,
-          class EpilogueSubMul_, FAGTiling950::Layout INPUT_LAYOUT, bool IS_ATTEN_MASK, bool IS_SOFTCAP>
+          class EpilogueSubMul_, FAGTiling950::Layout INPUT_LAYOUT, bool IS_ATTEN_MASK, bool IS_SOFTCAP,
+          bool DetColumns = false>
 class FlashAttentionScoreGradMla950 {
+    static_assert(!DetColumns || (INPUT_LAYOUT == FAGTiling950::Layout::TND && IS_ATTEN_MASK && !IS_SOFTCAP));
+
   public:
     using BlockMmadSdP = BlockMmadSdP_;
     using BlockMmaddQKV = BlockMmaddQKV_;
@@ -212,7 +215,8 @@ class FlashAttentionScoreGradMla950 {
         epilogueSoftmaxGradFront_.Init(resource, params.dout, params.out, params.workspace, params.tiling);
         epiloguePost_.Init(resource, params.dq, params.dk, params.dv, params.workspace, params.tiling);
         const uint32_t vectorCoreNum = coreNum_ * subBlockNum;
-        epiloguePre_(vectorBlockIdx, vectorCoreNum, vWaitMte3Ping);
+        if constexpr (!DetColumns)
+            epiloguePre_(vectorBlockIdx, vectorCoreNum, vWaitMte3Ping);
         epilogueSoftmaxGradFront_(vectorBlockIdx, vectorCoreNum, mte3WaitMte2Ping, mte3WaitMte2Pong, vWaitMte2Ping,
                                   vWaitMte2Pong, vWaitMte3Ping, vWaitMte3Pong);
 #endif
@@ -220,8 +224,13 @@ class FlashAttentionScoreGradMla950 {
         RunTasks(coreIdx, subBlockIdx);
         AscendC::SyncAll<false>();
 #ifdef __DAV_VEC__
-        epiloguePost_(vectorBlockIdx, vectorCoreNum, mte3WaitMte2Ping, mte3WaitMte2Pong, vWaitMte2Ping, vWaitMte2Pong,
-                      vWaitMte3Ping, vWaitMte3Pong);
+        if constexpr (DetColumns) {
+            ReducePartials<true>(params.dq, dqWorkspaceGm_, qHeadNum_, 192, vectorBlockIdx, vectorCoreNum);
+            ReducePartials<false>(params.dk, dkWorkspaceGm_, kvHeadNum_, 192, vectorBlockIdx, vectorCoreNum);
+            ReducePartials<false>(params.dv, dvWorkspaceGm_, kvHeadNum_, 128, vectorBlockIdx, vectorCoreNum);
+        } else
+            epiloguePost_(vectorBlockIdx, vectorCoreNum, mte3WaitMte2Ping, mte3WaitMte2Pong, vWaitMte2Ping,
+                          vWaitMte2Pong, vWaitMte3Ping, vWaitMte3Pong);
 #endif
     }
 
@@ -490,8 +499,82 @@ class FlashAttentionScoreGradMla950 {
     }
 
     CATLASS_DEVICE
+    // A query head has two causal KV columns, costing two Q tiles and one Q
+    // tile respectively. Give the shorter lanes first choice of the light
+    // columns. A lane finishes its entire column before reusing the dK/dV slot.
+    bool DecodeDetColumn(uint32_t lane, uint32_t ordinal, uint32_t row, FAGBlockInfo& block)
+    {
+        const uint32_t heads = batchNum_ * qHeadNum_;
+        const uint32_t extra = heads % coreNum_;
+        const uint32_t heavy = heads / coreNum_ + (lane < extra);
+        uint32_t head = lane + ordinal * coreNum_, col = 0;
+        if (ordinal >= heavy) {
+            col = 1;
+            ordinal -= heavy;
+            const uint32_t shortLanes = coreNum_ - extra;
+            const uint32_t fill = extra ? Min(heads, 2 * shortLanes) : 0;
+            const uint32_t fillIndex = lane >= extra ? lane - extra : heads;
+            const uint32_t fillCount = fillIndex < fill ? 1 + (fill - 1 - fillIndex) / shortLanes : 0;
+            head =
+                ordinal < fillCount ? fillIndex + ordinal * shortLanes : fill + lane + (ordinal - fillCount) * coreNum_;
+            if (head >= heads)
+                return false;
+        }
+        const uint32_t b = head / qHeadNum_, h = head % qHeadNum_;
+        const uint32_t s1 = col + row;
+        FillBlockInfoFrom(b, h / 2, h % 2, s1, col, b * 256, b * 256, 256, 256, block);
+        block.loadKv = block.initDkv = row == 0;
+        block.flushDkv = s1 == 1;
+        return true;
+    }
+
+#ifdef __DAV_VEC__
+    template <bool Dq>
+    CATLASS_DEVICE void ReducePartials(GM_ADDR dest, AscendC::GlobalTensor<float>& src, uint32_t heads, uint32_t dim,
+                                       uint32_t lane, uint32_t lanes)
+    {
+        // One output chunk lies entirely within a 128-token band for both
+        // supported head layouts. The first Q band has no second KV column.
+        constexpr uint32_t chunk = 4096;
+        const uint32_t band = 128 * heads * dim;
+        const uint32_t plane = batchNum_ * 2 * band;
+        AscendC::GlobalTensor<DataType> dst;
+        dst.SetGlobalBuffer(reinterpret_cast<__gm__ DataType*>(dest));
+        auto x = resource.ubBuf.template GetBufferByByte<float>(0);
+        auto y = resource.ubBuf.template GetBufferByByte<float>(chunk * sizeof(float));
+        auto out = resource.ubBuf.template GetBufferByByte<DataType>(2 * chunk * sizeof(float));
+        for (uint32_t offset = lane * chunk; offset < plane; offset += lanes * chunk) {
+            const bool both = !Dq || ((offset / band) & 1U);
+            AscendC::DataCopy(x, src[offset], chunk);
+            if (both)
+                AscendC::DataCopy(y, src[plane + offset], chunk);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(vWaitMte2Ping);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(vWaitMte2Ping);
+            if (both) {
+                AscendC::Add(x, x, y, chunk);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            if (Dq || dim == 192) {
+                AscendC::Muls(x, x, scaleValue_, chunk);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            AscendC::Cast(out, x, AscendC::RoundMode::CAST_RINT, chunk);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vWaitMte3Ping);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vWaitMte3Ping);
+            AscendC::DataCopy(dst[offset], out, chunk);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(mte3WaitMte2Ping);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(mte3WaitMte2Ping);
+        }
+    }
+#endif
+
+    CATLASS_DEVICE
     bool FindFirstCoreTask(uint32_t coreIdx, FAGBlockInfo& block, uint64_t& kvGroupId)
     {
+        if constexpr (DetColumns) {
+            kvGroupId = 0;
+            return DecodeDetColumn(coreIdx, 0, 0, block);
+        }
         if constexpr (!IS_ATTEN_MASK) {
             // CANN dense scheduling: each core owns interleaved chunks of
             // continuousBlockNum_ tasks rather than one contiguous range.
@@ -572,6 +655,10 @@ class FlashAttentionScoreGradMla950 {
     bool FindNextCoreTask(uint32_t coreIdx, const FAGBlockInfo& cur, uint64_t curKvGroupId, FAGBlockInfo& next,
                           uint64_t& nextKvGroupId)
     {
+        if constexpr (DetColumns) {
+            nextKvGroupId = curKvGroupId + (cur.flushDkv ? 1 : 0);
+            return DecodeDetColumn(coreIdx, nextKvGroupId, cur.flushDkv ? 0 : 1, next);
+        }
         if constexpr (!IS_ATTEN_MASK) {
             const uint64_t inner = cur.blockId % continuousBlockNum_;
             nextKvGroupId = (inner + 1 < continuousBlockNum_)
@@ -928,7 +1015,10 @@ class FlashAttentionScoreGradMla950 {
         AscendC::CrossCoreWaitFlag<CROSS_CORE_SYNC_MODE, PIPE_MTE1>(SLOT_P_READY[pdsSlot]);
         AscendC::CrossCoreWaitFlag<CROSS_CORE_SYNC_MODE, PIPE_MTE1>(SLOT_P_READY[pdsSlot] + V0_V1_FLAG_ID_OFFSET);
 
-        auto dv = MakeGmTensor(dvWorkspaceGm_, block.vOffset, block.s2Extend, vHeadDim_, kvHeadNum_ * vHeadDim_);
+        auto dv = MakeGmTensor(dvWorkspaceGm_,
+                               block.vOffset +
+                                   (DetColumns ? block.groupIdx * batchNum_ * 256ULL * kvHeadNum_ * vHeadDim_ : 0),
+                               block.s2Extend, vHeadDim_, kvHeadNum_ * vHeadDim_);
 
         // MLA dv=128 fits in the dedicated DV L0C slot; accumulate until flush.
         mm345.ComputeDv(l1PTensor[pdsSlot], dv, Catlass::GemmCoord(block.s1Extend, vHeadDim_, block.s2Extend),
@@ -944,16 +1034,23 @@ class FlashAttentionScoreGradMla950 {
         AscendC::CrossCoreWaitFlag<CROSS_CORE_SYNC_MODE, PIPE_MTE1>(SLOT_DS_READY[pdsSlot]);
         AscendC::CrossCoreWaitFlag<CROSS_CORE_SYNC_MODE, PIPE_MTE1>(SLOT_DS_READY[pdsSlot] + V0_V1_FLAG_ID_OFFSET);
 
-        auto dq = MakeGmTensor(dqWorkspaceGm_, block.qOffset, block.s1Extend, qkHeadDim_, qHeadNum_ * qkHeadDim_);
-        auto dk = MakeGmTensor(dkWorkspaceGm_, block.kOffset, block.s2Extend, qkHeadDim_, kvHeadNum_ * qkHeadDim_);
+        auto dq = MakeGmTensor(dqWorkspaceGm_,
+                               block.qOffset +
+                                   (DetColumns ? block.s2BlockIdx * batchNum_ * 256ULL * qHeadNum_ * qkHeadDim_ : 0),
+                               block.s1Extend, qkHeadDim_, qHeadNum_ * qkHeadDim_);
+        auto dk = MakeGmTensor(dkWorkspaceGm_,
+                               block.kOffset +
+                                   (DetColumns ? block.groupIdx * batchNum_ * 256ULL * kvHeadNum_ * qkHeadDim_ : 0),
+                               block.s2Extend, qkHeadDim_, kvHeadNum_ * qkHeadDim_);
 
         // MLA qk=192: dQ is written once; dK accumulates in the
         // dedicated DK L0C slot and flushes at the group end.
         mm345.SelectResidentKSlot(previousKSlot_);
-        mm345.ComputeDqDk(
-            l1dSTensor[pdsSlot], dq, dk, Catlass::GemmCoord(block.s1Extend, qkHeadDim_, block.s2Extend), block.taskId,
-            /*enAtomicDq=*/true, block.initDkv, block.flushDkv,
-            /*enAtomicDk=*/true, releaseKT, returnL1 ? SLOT_DS_FREE[pdsSlot] : BlockMmaddQKV::L1_FREE_FLAG_INVALID);
+        mm345.ComputeDqDk(l1dSTensor[pdsSlot], dq, dk, Catlass::GemmCoord(block.s1Extend, qkHeadDim_, block.s2Extend),
+                          block.taskId,
+                          /*enAtomicDq=*/!DetColumns, block.initDkv, block.flushDkv,
+                          /*enAtomicDk=*/!DetColumns, releaseKT,
+                          returnL1 ? SLOT_DS_FREE[pdsSlot] : BlockMmaddQKV::L1_FREE_FLAG_INVALID);
     }
 
     template <class GlobalTensor>

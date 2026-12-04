@@ -346,7 +346,8 @@ void PlanLegacyVarlenColumns(const FAGInfo& info, FAGTilingData& tiling)
 void PlanColumnTasks(const FAGInfo& info, FAGTilingData& tiling, bool staggerBatches)
 {
     const bool causal = info.maskType == MaskType::CAUSAL;
-    if (info.layout != Layout::TND || (!causal && info.maskType != MaskType::NO_MASK) || info.deterministic ||
+    if (info.layout != Layout::TND || (!causal && info.maskType != MaskType::NO_MASK) ||
+        (info.deterministic && info.detSchedule != static_cast<uint32_t>(DetSchedule::HEAD_OWNED)) ||
         info.softcapValue != 0 || info.hasUsedLengths || info.actualSeqQ == nullptr || info.actualSeqKv == nullptr ||
         info.qkHeadDim != 128 || info.vHeadDim != 128 || tiling.qTile != 128 || tiling.kvTile != 128 ||
         tiling.usedCoreNum == 0 || tiling.usedCoreNum > LEGACY_VARLEN_CORES || info.kvHeadNum > 8U) {
@@ -511,6 +512,11 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
     tiling.d512Partial = 0;
     tiling.qTile = 128;
     tiling.kvTile = 128;
+    if (info.deterministic && info.layout == Layout::TND && info.batch == 1 && info.qkHeadDim == 192 &&
+        info.vHeadDim == 128 && info.qHeadNum == 2 * info.kvHeadNum && info.qSeqlen == 256 && info.kvSeqlen == 256 &&
+        info.maskType == MaskType::CAUSAL && !info.hasUsedLengths && info.totalQ == 256 && info.totalKv == 256) {
+        tiling.kvTile = 64;
+    }
     tiling.shortBiDir = 0;
     tiling.shortBiDirUniform = 0;
     tiling.shortQ = 0;
@@ -533,8 +539,9 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
         tiling.d512Partial = 1;
     }
 
-    // shortQ/shortBiDir only on the non-det full-residency path (not d512Partial).
-    if (!info.deterministic && tiling.d512Partial == 0) {
+    // Head ownership fixes all three reduction orders without inter-core rounds.
+    const bool orderedRounds = info.deterministic && info.detSchedule != static_cast<uint32_t>(DetSchedule::HEAD_OWNED);
+    if (!orderedRounds && tiling.d512Partial == 0) {
         uint64_t maxS1 = info.qSeqlen;
         uint64_t maxS2 = info.kvSeqlen;
         bool uniformS1 = true;
@@ -610,7 +617,7 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
     if (CheckLegacyUb(tiling, singleVec) != 0) {
         return -1;
     }
-    if (!info.deterministic && !singleVec) {
+    if (!orderedRounds && !singleVec) {
         // Match CANN dense interleaving granularity (fusion arch35 mid-seq).
         // shortQ/shortBiDir keep DEFAULT_CONTINUOUS_BLOCK_NUM; MLA D192/Dv128
         // and plain D<=128 both benefit from coarser core-strided waves.
@@ -620,17 +627,17 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
     }
 
     tiling.usedCoreNum = info.aicNum; // TODO: 是否需要和实际task取min
-    if (!info.deterministic && !singleVec) {
+    if (!orderedRounds && !singleVec) {
         PlanLegacyVarlenColumns(info, tiling);
         PlanColumnTasks(info, tiling, optimizeGqaColumns);
     }
 
     // Deterministic knobs are only meaningful when the deterministic path is
     // enabled; keep them zeroed otherwise so the legacy layout is untouched.
-    tiling.dqPostAbsorb = info.deterministic ? info.dqPostAbsorb : 0;
-    tiling.dqVecNum = info.deterministic ? info.dqVecNum : 0;
-    tiling.dkVecNum = info.deterministic ? info.dkVecNum : 0;
-    tiling.dvVecNum = info.deterministic ? info.dvVecNum : 0;
+    tiling.dqPostAbsorb = orderedRounds ? info.dqPostAbsorb : 0;
+    tiling.dqVecNum = orderedRounds ? info.dqVecNum : 0;
+    tiling.dkVecNum = orderedRounds ? info.dkVecNum : 0;
+    tiling.dvVecNum = orderedRounds ? info.dvVecNum : 0;
     tiling.earlyDkvCast = 0;
     tiling.skipDkvClear = 0;
     tiling.detCastChunkRows = 0;
@@ -638,7 +645,7 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
     const uint64_t dAlign = RoundUpU64(info.qkHeadDim, FP32_ROW_ALIGN);
     const uint64_t dvAlign = RoundUpU64(info.vHeadDim, FP32_ROW_ALIGN);
 
-    if (!info.deterministic) {
+    if (!orderedRounds) {
         // Short-Q schedules avoid a separate dK/dV post pass. On the
         // regular schedule, require four full KV tiles per AIC to amortize
         // the strided Fixpipe stores.
@@ -850,10 +857,16 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
             fullPacked && wideMha && uniformTnd && info.maskType == MaskType::NO_MASK && info.aicNum <= 32 &&
             (info.qSeqlen == 4096 || (shortUniformMha && heads < 4ULL * info.aicNum) ||
              (info.qSeqlen == 1024 && heads == 32 && info.aicNum == 28 && info.kvHeadNum <= 16));
+        const bool shortMlaGqa = fullPacked && info.qkHeadDim == 192 && info.vHeadDim == 128 && info.qSeqlen == 256 &&
+                                 tiling.groupSize == 2 && info.batch <= 16 && info.kvHeadNum <= 16 &&
+                                 heads >= info.aicNum && heads <= TND_SWIZZLE_PREFIX_NUM &&
+                                 info.aicNum <= LEGACY_VARLEN_CORES && info.maskType == MaskType::CAUSAL &&
+                                 info.kvHeadNum % 2 == 0;
+        paddedTnd |= shortMlaGqa;
         if (info.layout == Layout::TND && !paddedTnd && !uniformWideDense && !shortPackedHeads && !shortDenseCohorts &&
             !shortUniformGqa) {
             // TND schedule metadata uses fixed-size per-batch prefix arrays.
-            if (info.batch + 1 > TND_SWIZZLE_PREFIX_NUM || info.actualSeqQ == nullptr || info.actualSeqKv == nullptr) {
+            if (info.batch >= TND_DENSE_PREFIX_NUM || info.actualSeqQ == nullptr || info.actualSeqKv == nullptr) {
                 fprintf(stderr, "FAG950 det bn2s2 tnd: unsupported TND shape (B=%llu)\n",
                         (unsigned long long)info.batch);
                 return -1;
@@ -867,7 +880,7 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
             // which is the only correct choice under right-down alignment.
             // Grouped passes use the even-head segment of the causal decoder.
             const bool groupedCausal = gqa && info.kvHeadNum % 2 == 0 && info.aicNum % 2 == 0;
-            if (info.maskType == MaskType::CAUSAL && (!gqa || groupedCausal)) {
+            if (info.maskType == MaskType::CAUSAL && (!gqa || (groupedCausal && tiling.qTile == tiling.kvTile))) {
                 bool allSquare = true;
                 uint64_t denseTiles = 0;
                 uint64_t maxQTiles = 0;
@@ -957,7 +970,7 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
                 (gqa || !fag_det_host::TndDenseSafe(static_cast<int64_t>(info.batch), info.actualSeqQ, info.actualSeqKv,
                                                     static_cast<int64_t>(info.kvHeadNum),
                                                     static_cast<int64_t>(info.aicNum), tiling.qTile, tiling.kvTile));
-            int64_t prefix[TND_SWIZZLE_PREFIX_NUM] = {0};
+            int64_t* prefix = tiling.tndPrefix;
             int64_t maxRound = 0;
             const uint64_t roundsPerColumn = columnGqa ? tilesPerColumn * tiling.groupSize : 0;
             if (columnGqa) {
@@ -990,9 +1003,6 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
             if (maxRound <= 0) {
                 fprintf(stderr, "FAG950 det bn2s2 tnd: empty schedule\n");
                 return -1;
-            }
-            for (uint32_t b = 0; b <= info.batch && b < TND_SWIZZLE_PREFIX_NUM; ++b) {
-                tiling.tndPrefix[b] = prefix[b];
             }
             tiling.detKind = columnGqa ? fag_det_host::KIND_TND_GQA_COLUMN
                                        : (flat ? fag_det_host::KIND_TND_GQA_DENSE : fag_det_host::KIND_TND_DENSE);
@@ -1261,8 +1271,8 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
         // Store each lane's triangular columns, their start rounds and first dQ writers.
         const bool causalHeads = g == 1 ? (m >= 4 && bh == 32) : bh * m <= 2 * TND_SWIZZLE_PREFIX_NUM;
         if (causal && squareGqa && causalHeads && !info.hasUsedLengths &&
-            (info.layout == Layout::BSND || paddedTnd || shortUniformGqa) && info.qkHeadDim == 128 &&
-            info.vHeadDim == 128 && info.batch <= 16 && info.kvHeadNum <= 16 && m <= 32 && k <= LEGACY_VARLEN_CORES &&
+            (info.layout == Layout::BSND || paddedTnd || shortUniformGqa) && (d128 || shortMlaGqa) &&
+            info.batch <= 16 && info.kvHeadNum <= 16 && m <= 32 && k <= LEGACY_VARLEN_CORES &&
             k + 1 <= TND_SWIZZLE_PREFIX_NUM) {
             std::vector<int> lengths;
             for (uint32_t b = 0; b < info.batch; ++b) {

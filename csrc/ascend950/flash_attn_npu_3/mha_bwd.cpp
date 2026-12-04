@@ -210,7 +210,7 @@ template <typename DType>
 void LaunchFagBackward(const fag_bwd::LaunchArgs& a, uint32_t columnPlanKind, bool d512Partial, bool isMla,
                        bool deterministic, bool singleVec)
 {
-    if (columnPlanKind != 0U) {
+    if (columnPlanKind != 0U && !a.headOwned) {
         return fag_bwd::LaunchPlanned<DType>(a, columnPlanKind == 4U);
     }
     if (d512Partial) {
@@ -280,8 +280,8 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
     const int64_t v_head_dim = v_sizes.back();
 
     const bool is_mla = (qk_head_dim == 192 && v_head_dim == 128);
-    TORCH_CHECK(!is_mla || !deterministic,
-                "Ascend950 v3 bwd: deterministic backward is not supported for Q/K=192 and V=128");
+    TORCH_CHECK(!is_mla || !deterministic || is_varlen,
+                "Ascend950 v3 bwd: deterministic backward for Q/K=192 and V=128 requires TND");
 
     TORCH_CHECK(batch_size > 0, "Ascend950 v3 bwd: batch size must be positive");
     if (seqused_q_.has_value()) {
@@ -685,8 +685,7 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
             // Causal TND reuses the dense schedule with the causal mask applied
             // in the epilogue (masked blocks contribute exact zeros), same as
             // the rectangular BSND causal path.
-            if (deterministic && tndAllNonEmpty &&
-                batch_size + 1 <= static_cast<int64_t>(FAGTiling950::TND_SWIZZLE_PREFIX_NUM)) {
+            if (deterministic && tndAllNonEmpty && batch_size < FAGTiling950::TND_DENSE_PREFIX_NUM) {
                 fag_info.detSchedule = static_cast<uint32_t>(FAGTiling950::DetSchedule::BN2S2);
             }
         }
@@ -701,7 +700,8 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
             is_varlen &&
             FAGTiling950::CanWriteDkvDirect(fag_info, actual_seq_q, kv_packed_end, k, v, dk, dv,
                                             {&q, &out, &dout, &softmax_lse, &dq, &*cu_seqlens_q_, &*cu_seqlens_k_});
-        const int64_t tiling_status = FAGTiling950::GetFAGTilingParam(fag_info, fag_tiling_data, can_write_dkv_direct);
+        const int64_t tiling_status = FAGTiling950::GetBackwardTiling(fag_info, fag_tiling_data, can_write_dkv_direct,
+                                                                      q.scalar_type() == at::kBFloat16);
         TORCH_CHECK(tiling_status == 0, "Ascend950 v3 bwd: arch35 GetFAGTilingParam failed");
         fag_tiling_data.wideDvDirect =
             fag_tiling_data.wideDvDirect != 0 ||
@@ -752,7 +752,8 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
         fag_tiling_data.inputStrides = make_input_strides();
         // Deterministic backward requires the BN2S2 schedule.
         if (deterministic) {
-            TORCH_CHECK(fag_tiling_data.detSchedule == static_cast<uint32_t>(FAGTiling950::DetSchedule::BN2S2),
+            TORCH_CHECK(FAGTiling950::HeadOwned(fag_tiling_data) ||
+                            fag_tiling_data.detSchedule == static_cast<uint32_t>(FAGTiling950::DetSchedule::BN2S2),
                         "Ascend950 v3 bwd: deterministic backward requires the BN2S2 "
                         "schedule for this shape");
         }
@@ -778,7 +779,7 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
                 "Ascend950 v3 bwd: invalid workspace size from tiling");
     TORCH_CHECK(workspace_size % sizeof(float) == 0 && (use_aicpu || host_tiling->deltaOffset % sizeof(float) == 0),
                 "Ascend950 v3 bwd: FP32 workspace offsets must be aligned");
-    if (deterministic) {
+    if (deterministic && !FAGTiling950::HeadOwned(*host_tiling)) {
         const auto& fag_tiling_data = *host_tiling;
         if (fag_tiling_data.detSchedule == static_cast<uint32_t>(FAGTiling950::DetSchedule::BN2S2)) {
             if (fag_tiling_data.detPrivDkv != 0) {

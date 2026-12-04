@@ -101,17 +101,23 @@ inline bool UseDetColumns(const FAGTilingData& t)
            (t.wideDvResident && t.qSeqlen <= 512);
 }
 
-inline bool CanUseTinyBsnd(const FAGInfo& info, const at::Tensor& q, const at::Tensor& lse,
-                           std::initializer_list<const at::Tensor*> reads,
-                           std::initializer_list<const at::Tensor*> writes)
+inline bool CanUseTinyCausal(const FAGInfo& info, const FAGTilingData& t, const at::Tensor& q, const at::Tensor& lse,
+                             std::initializer_list<const at::Tensor*> reads,
+                             std::initializer_list<const at::Tensor*> writes)
 {
-    if (!info.deterministic || info.layout != Layout::BSND || info.maskType != MaskType::CAUSAL ||
-        info.softcapValue > 0 || info.qSeqlen != 3 || info.kvSeqlen != 3 || info.batch < 64 ||
-        info.qHeadNum != info.kvHeadNum || info.qkHeadDim != 128 || info.vHeadDim != 128 ||
-        q.scalar_type() != at::kBFloat16 || !lse.is_contiguous() || lse.scalar_type() != at::kFloat || lse.dim() != 3 ||
-        lse.size(0) != q.size(0) || lse.size(1) != q.size(2) || lse.size(2) != 3) {
+    if (!info.deterministic || info.maskType != MaskType::CAUSAL || info.softcapValue > 0 || info.qSeqlen != 3 ||
+        info.kvSeqlen != 3 || info.batch < 64 || info.qHeadNum != info.kvHeadNum || info.qkHeadDim != 128 ||
+        info.vHeadDim != 128 || q.scalar_type() != at::kBFloat16 || !lse.is_contiguous() ||
+        lse.scalar_type() != at::kFloat) {
         return false;
     }
+    const bool bsnd = info.layout == Layout::BSND && lse.dim() == 3 && lse.size(0) == q.size(0) &&
+                      lse.size(1) == q.size(2) && lse.size(2) == 3;
+    const bool tnd = info.layout == Layout::TND && t.shortBiDirUniform && info.totalQ == 3 * info.batch &&
+                     info.totalKv == info.totalQ && lse.dim() == 2 && lse.size(0) == q.size(1) &&
+                     lse.size(1) == q.size(0);
+    if (!bsnd && !tnd)
+        return false;
     const auto dense = [&](const at::Tensor* t) {
         return t->is_contiguous() && t->sizes() == q.sizes() && t->dtype() == q.dtype();
     };
@@ -156,14 +162,71 @@ inline bool CanStoreDetColumns(const FAGTilingData& tiling, const at::Tensor& k,
                         [&](const at::Tensor* r) { return dk.is_alias_of(*r) || dv.is_alias_of(*r); });
 }
 
+inline bool MayOwnTndHeads(const FAGInfo& info)
+{
+    return info.layout == Layout::TND && info.deterministic && !info.hasUsedLengths && info.batch > 128 &&
+           info.batch <= 512 && info.qHeadNum == info.kvHeadNum && info.qkHeadDim == 128 && info.vHeadDim == 128 &&
+           info.softcapValue == 0 && info.maskType != MaskType::BAND && info.qSeqlen <= 384;
+}
+
+inline bool HeadOwned(const FAGTilingData& t)
+{
+    return t.detSchedule == static_cast<uint32_t>(DetSchedule::HEAD_OWNED);
+}
+
+inline int64_t GetBackwardTiling(const FAGInfo& info, FAGTilingData& t, bool direct, bool bf16)
+{
+    if (bf16 && direct && MayOwnTndHeads(info) && info.actualSeqQ && info.actualSeqKv) {
+        // Build the private-workspace plan. Accept it only when every contribution to
+        // a (batch, head) stays on one core, in the same traversal order on each launch.
+        FAGInfo privatePlan = info;
+        privatePlan.detSchedule = static_cast<uint32_t>(DetSchedule::HEAD_OWNED);
+        if (GetFAGTilingParam(privatePlan, t, direct) == 0 && (t.columnPlanKind == 3 || t.shortQ || t.shortBiDir)) {
+            return 0;
+        }
+    }
+    const auto status = GetFAGTilingParam(info, t, direct);
+    if (status == 0 && info.deterministic && info.qkHeadDim == 192 && info.vHeadDim == 128) {
+        // The generic BN2S2 kernel handles independent QK and V dimensions.
+        // Reject any other schedule before dispatching deterministic MLA.
+        TORCH_CHECK(info.layout == Layout::TND && t.detSchedule == static_cast<uint32_t>(DetSchedule::BN2S2) &&
+                        (t.detKind == fag_det_host::KIND_TND_GQA_DENSE || t.detKind == fag_det_host::KIND_TND_DENSE ||
+                         t.detKind == fag_det_host::KIND_TND_CAUSAL || t.detKind == fag_det_host::KIND_GQA_CAUSAL ||
+                         t.detKind == fag_det_host::KIND_BALANCED_COLUMN),
+                    "Unsupported A5 deterministic MLA backward schedule: ", t.detKind);
+    }
+    if (status == 0 && info.deterministic && info.layout == Layout::TND && info.qkHeadDim == 192 &&
+        info.vHeadDim == 128 && info.qHeadNum == 16 && info.kvHeadNum == 8 && info.batch <= 4 &&
+        info.maskType == MaskType::CAUSAL && !info.hasUsedLengths && info.softcapValue == 0 && info.qSeqlen == 256 &&
+        info.kvSeqlen == 256 && info.actualSeqQ && info.actualSeqKv &&
+        std::all_of(info.actualSeqQ, info.actualSeqQ + info.batch, [](auto s) { return s == 256; }) &&
+        std::all_of(info.actualSeqKv, info.actualSeqKv + info.batch, [](auto s) { return s == 256; })) {
+        t.detKind = fag_det_host::KIND_MLA_COLUMNS;
+        t.qTile = t.kvTile = 128;
+        t.usedCoreNum = info.aicNum;
+        t.detPrivDkv = 0;
+        // Each dQ plane belongs to one KV column. The two dK/dV planes
+        // belong to the two query groups sharing a KV head.
+        const uint64_t qBytes = info.totalQ * info.qHeadNum * 192 * sizeof(float);
+        const uint64_t kBytes = info.totalKv * info.kvHeadNum * 192 * sizeof(float);
+        const uint64_t vBytes = info.totalKv * info.kvHeadNum * 128 * sizeof(float);
+        t.dqOffset = GM_ALIGNMENT;
+        t.dkOffset = t.dqOffset + 2 * qBytes;
+        t.dvOffset = t.dkOffset + 2 * kBytes;
+        t.deltaOffset = t.dvOffset + 2 * vBytes;
+        t.workspaceSize = t.deltaOffset + info.totalQ * info.qHeadNum * 8;
+    }
+    return status;
+}
+
 // A direct Fixpipe store must initialize every element of both outputs.
 // Dense and right-aligned causal TND visit every KV column for nonempty Q.
 // A band, a used-length cap, or an unused packed tail can leave holes.
 inline bool AllowsDirectDkvSchedule(const FAGInfo& info)
 {
-    return info.layout == Layout::TND && !info.deterministic && info.maskType != MaskType::BAND &&
-           info.softcapValue <= 0.0f && !info.hasUsedLengths && info.qkHeadDim <= 128 && info.vHeadDim <= 128 &&
-           info.qkHeadDim % 16 == 0 && info.vHeadDim % 16 == 0;
+    return info.layout == Layout::TND && (!info.deterministic || MayOwnTndHeads(info)) &&
+           info.maskType != MaskType::BAND && info.softcapValue <= 0.0f && !info.hasUsedLengths &&
+           info.qkHeadDim <= 128 && info.vHeadDim <= 128 && info.qkHeadDim % 16 == 0 && info.vHeadDim % 16 == 0;
 }
 
 inline bool MayWriteDkvDirect(const FAGInfo& info, const at::Tensor& k, const at::Tensor& v, const at::Tensor& dk,
@@ -194,6 +257,11 @@ inline void ConfigureDetStores(FAGTilingData& t, const FAGInfo& info, bool softc
                                const at::Tensor& lse, const at::Tensor& dq, const at::Tensor& dk, const at::Tensor& dv,
                                const at::Tensor* cuQ, const at::Tensor* cuKv)
 {
+    if (HeadOwned(t)) {
+        t.tinyVector = CanUseTinyCausal(info, t, q, lse, {&q, &k, &v, &out, &dout}, {&dq, &dk, &dv}) &&
+                       (!cuQ || !dq.is_alias_of(*cuQ)) && (!cuKv || !dq.is_alias_of(*cuKv));
+        return;
+    }
     if (!info.deterministic)
         return;
     const bool uniformHead =
@@ -211,12 +279,18 @@ inline void ConfigureDetStores(FAGTilingData& t, const FAGInfo& info, bool softc
     if (!softcap && (t.groupSize == 4 || t.detDenseFirst == 2) && t.detKind == fag_det_host::KIND_BALANCED_COLUMN &&
         CanCastDetDkInUb(t))
         t.dkCastInUb = 1;
-    t.tinyVector = CanUseTinyBsnd(info, q, lse, {&q, &k, &v, &out, &dout}, {&dq, &dk, &dv});
+    t.tinyVector = CanUseTinyCausal(info, t, q, lse, {&q, &k, &v, &out, &dout}, {&dq, &dk, &dv});
 }
 
 inline void ConfigureDetColumns(FagD512PartialLaunchArgs& args, const FAGTilingData& t, bool singleVec,
                                 const at::Tensor& q)
 {
+    args.detMlaColumns = t.detKind == fag_det_host::KIND_MLA_COLUMNS;
+    if (args.detMlaColumns)
+        return;
+    args.headOwned = HeadOwned(t);
+    if (args.headOwned)
+        return;
     const bool bf16 = q.scalar_type() == at::kBFloat16;
     const bool full = bf16 && !singleVec && !args.isSoftcap;
     const bool uniform = full && !args.seqUsedQ && !args.seqUsedKv;

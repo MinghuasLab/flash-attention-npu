@@ -18,7 +18,8 @@
 #include "fag_mmad_mla_dqkv.hpp"
 #include "fag_kernel_mla.h"
 
-template <typename DataType, FAGTiling950::Layout INPUT_LAYOUT, bool IS_CAUSAL, bool IS_SOFTCAP>
+template <typename DataType, FAGTiling950::Layout INPUT_LAYOUT, bool IS_CAUSAL, bool IS_SOFTCAP,
+          bool DetColumns = false>
 CATLASS_DEVICE void RunMlaBackward950(FAGKernelParams const& params)
 {
 #ifdef __DAV_CUBE__
@@ -53,12 +54,13 @@ CATLASS_DEVICE void RunMlaBackward950(FAGKernelParams const& params)
                                                                    FAGTiling950::FAGTilingData>;
     using FAGMlaKernel950 =
         FlashAttentionScoreGradMla950<DataType, BlockMmadSdP, BlockMmaddQKV, EpilogueScaledMaskSoftmax, EpilogueSubMul,
-                                      INPUT_LAYOUT, IS_CAUSAL, IS_SOFTCAP>;
+                                      INPUT_LAYOUT, IS_CAUSAL, IS_SOFTCAP, DetColumns>;
     FAGMlaKernel950 fag;
     fag(params);
 }
 
-template <typename DataType, FAGTiling950::Layout INPUT_LAYOUT, bool IS_CAUSAL, bool IS_SOFTCAP>
+template <typename DataType, FAGTiling950::Layout INPUT_LAYOUT, bool IS_CAUSAL, bool IS_SOFTCAP,
+          bool DetColumns = false>
 CATLASS_GLOBAL void FlashAttentionV3BwdMla950(GM_ADDR dout, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR out, GM_ADDR mask,
                                               GM_ADDR softmax_lse, GM_ADDR cu_seqlens_q, GM_ADDR cu_seqlens_k,
                                               GM_ADDR seqUsedQ, GM_ADDR seqUsedKv, GM_ADDR dq, GM_ADDR dk, GM_ADDR dv,
@@ -66,5 +68,5 @@ CATLASS_GLOBAL void FlashAttentionV3BwdMla950(GM_ADDR dout, GM_ADDR q, GM_ADDR k
 {
     FAGKernelParams params{dout,         q,        k,         v,  out, mask, softmax_lse, cu_seqlens_q,
                            cu_seqlens_k, seqUsedQ, seqUsedKv, dq, dk,  dv,   workspace,   tiling};
-    RunMlaBackward950<DataType, INPUT_LAYOUT, IS_CAUSAL, IS_SOFTCAP>(params);
+    RunMlaBackward950<DataType, INPUT_LAYOUT, IS_CAUSAL, IS_SOFTCAP, DetColumns>(params);
 }
