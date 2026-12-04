@@ -589,7 +589,7 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
         int32_t kTokenOffset = 0;
         int32_t kvSeqlen = 0;
         if (faInfo_.kvSeqlenList != nullptr) {
-            if (faInfo_.layout == FwdLayout::TND && !faInfo_.isPaged) {
+            if (faInfo_.layout == FwdLayout::TND && !faInfo_.pagedCacheFlag) {
                 kTokenOffset = static_cast<int32_t>(faInfo_.kvSeqlenList[batchIdx]);
                 kvSeqlen = static_cast<int32_t>(faInfo_.kvSeqlenList[batchIdx + 1] - faInfo_.kvSeqlenList[batchIdx]);
             } else {
