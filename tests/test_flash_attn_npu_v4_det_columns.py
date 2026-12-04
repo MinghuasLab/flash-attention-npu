@@ -8,5 +8,7 @@ from tests.common.det_columns import check_det_column_gradients, column_cases
 
 @pytest.mark.golden_api("_flash_attn_backward")
 @column_cases
-def test_det_column_gradients(layout, lengths, hq, hkv, dim, causal, dtype):
-    check_det_column_gradients(flash_attn_npu_4, layout, lengths, hq, hkv, dim, causal, dtype)
+def test_det_column_gradients(layout, lengths, hq, hkv, dim, causal, dtype, kv_lengths):
+    check_det_column_gradients(
+        flash_attn_npu_4, layout, lengths, hq, hkv, dim, causal, dtype, kv_lengths
+    )

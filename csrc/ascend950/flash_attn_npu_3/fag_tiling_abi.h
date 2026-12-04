@@ -47,6 +47,7 @@ enum class MaskType : uint32_t {
 enum class DetSchedule : uint32_t {
     LEGACY = 0,
     BN2S2 = 1,
+    HEAD_OWNED = 2,
 };
 
 struct FAGInfo {

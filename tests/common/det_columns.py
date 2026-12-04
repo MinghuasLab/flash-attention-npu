@@ -11,9 +11,9 @@ from tests.fa_small_op_golden import golden_tnd_bwd_from_fwd
 
 
 column_cases = pytest.mark.parametrize(
-    "layout,lengths,hq,hkv,dim,causal,dtype",
+    "layout,lengths,hq,hkv,dim,causal,dtype,kv_lengths",
     [
-        pytest.param(layout, lengths, hq, hkv, dim, causal, dtype, id=f"{layout}-{name}")
+        pytest.param(layout, lengths, hq, hkv, dim, causal, dtype, None, id=f"{layout}-{name}")
         for name, layouts, lengths, hq, hkv, dim, causal, dtype in [
             ("head-dense", ("bsnd", "tnd"), (512,) * 7, 16, 16, 128, False, torch.bfloat16),
             ("head-causal", ("bsnd", "tnd"), (512,) * 7, 16, 16, 128, True, torch.bfloat16),
@@ -29,26 +29,37 @@ column_cases = pytest.mark.parametrize(
             ("wide-swizzle", ("bsnd", "tnd"), (4096,), 1, 1, 256, False, torch.bfloat16),
             ("wide-fp16", ("bsnd", "tnd"), (4096,), 1, 1, 256, False, torch.float16),
             ("batch-512", ("tnd",), (2, 3) * 256, 2, 2, 128, True, torch.bfloat16),
+            ("three-token-head", ("tnd",), (3,) * 129, 4, 4, 128, True, torch.bfloat16),
+            ("ragged-head", ("tnd",), (129, 143) * 65, 2, 2, 128, False, torch.bfloat16),
             ("mla", ("tnd",), (128, 256), 4, 2, (192, 128), True, torch.float16),
+            ("mla-single-batch", ("tnd",), (256,), 16, 8, (192, 128), True, torch.bfloat16),
+            ("mla-columns", ("tnd",), (256,) * 4, 16, 8, (192, 128), True, torch.float16),
             ("small-fp16", ("tnd",), (512,), 4, 4, 128, False, torch.float16),
         ]
         for layout in layouts
+    ]
+    + [
+        pytest.param(
+            "tnd", (3,) * 129, 2, 2, 128, False, torch.bfloat16, (129,) * 129, id="tnd-short-cross"
+        )
     ],
 )
 
 
-def check_det_column_gradients(backend, layout, lengths, hq, hkv, dim, causal, dtype):
+def check_det_column_gradients(backend, layout, lengths, hq, hkv, dim, causal, dtype, kv_lengths):
     gen = torch.Generator().manual_seed(42)
     cu = list(accumulate(lengths, initial=0))
+    kv_lengths = lengths if kv_lengths is None else kv_lengths
+    cu_k = list(accumulate(kv_lengths, initial=0))
     qk_dim, v_dim = dim if isinstance(dim, tuple) else (dim, dim)
     scale = qk_dim**-0.5
 
-    def inputs(heads, width):
-        return (torch.rand((cu[-1], heads, width), generator=gen) * 2 - 1).to(dtype)
+    def inputs(tokens, heads, width):
+        return (torch.rand((tokens, heads, width), generator=gen) * 2 - 1).to(dtype)
 
-    q, k = inputs(hq, qk_dim), inputs(hkv, qk_dim)
-    v, dout = inputs(hkv, v_dim), inputs(hq, v_dim)
-    out, lse = backend.torch_ref_fwd_tnd(q, k, v, cu, cu, scale, causal, -1, -1)
+    q, k = inputs(cu[-1], hq, qk_dim), inputs(cu_k[-1], hkv, qk_dim)
+    v, dout = inputs(cu_k[-1], hkv, v_dim), inputs(cu[-1], hq, v_dim)
+    out, lse = backend.torch_ref_fwd_tnd(q, k, v, cu, cu_k, scale, causal, -1, -1)
     expected = golden_tnd_bwd_from_fwd(
         q,
         k,
@@ -59,7 +70,7 @@ def check_det_column_gradients(backend, layout, lengths, hq, hkv, dim, causal, d
         hq,
         hkv,
         lengths,
-        lengths,
+        kv_lengths,
         scale,
         0.0,
         0.0,
@@ -71,14 +82,14 @@ def check_det_column_gradients(backend, layout, lengths, hq, hkv, dim, causal, d
     tensors = [x.npu() for x in (q, k, v, dout, out)]
     if layout != "bsnd":
         # A conservative KV bound selects the packed GQA column planner.
-        max_kv = max(lengths) + (128 if layout == "tnd-max-kv" else 0)
+        max_kv = max(kv_lengths) + (128 if layout == "tnd-max-kv" else 0)
         offsets = torch.tensor(cu, dtype=torch.int32, device="npu")
         run = partial(
             backend.run_bwd_varlen,
             *tensors,
             lse.npu(),
             offsets,
-            offsets,
+            torch.tensor(cu_k, dtype=torch.int32, device="npu"),
             max(lengths),
             max_kv,
             scale,
