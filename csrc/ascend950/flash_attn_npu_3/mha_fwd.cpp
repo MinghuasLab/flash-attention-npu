@@ -544,7 +544,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         !flashDecodeEnabled && (!is_causal) && (!is_local) && (head_size_q <= 256) && (head_size_v <= 256);
 
     const float softmax_scale = softmax_scale_.value_or(1.0f / std::sqrt(static_cast<float>(head_size_q)));
-    const float scale_value = is_softcap ? softmax_scale / softcap : softmax_scale;
+    const float scale_value = is_softcap ? 2.0f * softmax_scale / softcap : softmax_scale;
     const FwdLaunchArgs fwdArgs{
         is_bf16,
         fmt,

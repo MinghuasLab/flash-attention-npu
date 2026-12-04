@@ -96,7 +96,7 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
         constexpr uint32_t LP_UB_TENSOR_OFFSET = 4 * UB_UINT8_BLOCK_SIZE;
 
         constexpr uint32_t TV_UB_TENSOR_OFFSET = 10 * UB_UINT8_BLOCK_SIZE;
-        constexpr uint32_t SOFTCAP_UB_TENSOR_OFFSET = 10 * UB_UINT8_BLOCK_SIZE + 8 * UB_UINT8_VECTOR_SIZE;
+        constexpr uint32_t SOFTCAP_TMP_UB_OFFSET = 6 * UB_UINT8_BLOCK_SIZE;
         constexpr uint32_t LM_UB_TENSOR_OFFSET = 10 * UB_UINT8_BLOCK_SIZE + 8 * UB_UINT8_VECTOR_SIZE;
         constexpr uint32_t HM_UB_TENSOR_OFFSET = 10 * UB_UINT8_BLOCK_SIZE + 9 * UB_UINT8_VECTOR_SIZE;
         constexpr uint32_t LL_UB_TENSOR_OFFSET =
@@ -113,7 +113,8 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
 
         lsUbTensor = resource.ubBuf.template GetBufferByByte<float>(LS_UB_TENSOR_OFFSET);
         lpUbTensor = resource.ubBuf.template GetBufferByByte<ElementOutput>(LP_UB_TENSOR_OFFSET);
-        softcapUbTensor = resource.ubBuf.template GetBufferByByte<float>(SOFTCAP_UB_TENSOR_OFFSET);
+        softcapTmpUbTensor = resource.ubBuf.template GetBufferByByte<float>(SOFTCAP_TMP_UB_OFFSET);
+        softcapTmpUbTensor.SetSize(MAX_UB_S_ELEM_NUM);
         lmUbTensor = resource.ubBuf.template GetBufferByByte<float>(LM_UB_TENSOR_OFFSET);
         hmUbTensor = resource.ubBuf.template GetBufferByByte<float>(HM_UB_TENSOR_OFFSET);
         gmUbTensor = resource.ubBuf.template GetBufferByByte<float>(GM_UB_TENSOR_OFFSET);
@@ -373,30 +374,16 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
     {
         uint32_t repeatTimes = CeilDiv(rowNumCurLoop * columnNumRound, FLOAT_VECTOR_SIZE);
         AscendC::UnaryRepeatParams repeatParams(1, 1, 8, 8);
-
-        // Clip the input to avoid overflow
-        AscendC::Maxs<float, false>(lsUbTensor[sUbOffset], lsUbTensor[sUbOffset], -8.8f, (uint64_t)0, repeatTimes,
-                                    repeatParams);
-        AscendC::PipeBarrier<PIPE_V>();
-
-        // (2 * softcap) / (1 + exp(-2x)) - softcap
-        AscendC::Muls<float, false>(lsUbTensor[sUbOffset], lsUbTensor[sUbOffset], -2.0f, (uint64_t)0, repeatTimes,
-                                    repeatParams);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Exp<float, false>(lsUbTensor[sUbOffset], lsUbTensor[sUbOffset], (uint64_t)0, repeatTimes,
-                                   repeatParams);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Adds<float, false>(lsUbTensor[sUbOffset], lsUbTensor[sUbOffset], 1.0f, (uint64_t)0, repeatTimes,
-                                    repeatParams);
-
-        AscendC::Duplicate<float, false>(softcapUbTensor, 2 * softcapValue, (uint64_t)0, 1, 1, 8);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Div<float, false>(lsUbTensor[sUbOffset], softcapUbTensor, lsUbTensor[sUbOffset], (uint64_t)0,
-                                   repeatTimes, AscendC::BinaryRepeatParams(1, 1, 1, 8, 0, 8));
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Adds<float, false>(lsUbTensor[sUbOffset], lsUbTensor[sUbOffset], -softcapValue, (uint64_t)0,
-                                    repeatTimes, repeatParams);
-        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::BinaryRepeatParams binaryParams(1, 1, 1, 8, 8, 8);
+        auto x = lsUbTensor[sUbOffset];
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
+        AscendC::Mins<float, false>(x, x, 17.6f, (uint64_t)0, repeatTimes, repeatParams);
+        AscendC::Exp<float, false>(x, x, (uint64_t)0, repeatTimes, repeatParams);
+        AscendC::Adds<float, false>(softcapTmpUbTensor, x, -1.0f, (uint64_t)0, repeatTimes, repeatParams);
+        AscendC::Adds<float, false>(x, x, 1.0f, (uint64_t)0, repeatTimes, repeatParams);
+        AscendC::Div<float, false>(x, softcapTmpUbTensor, x, (uint64_t)0, repeatTimes, binaryParams);
+        AscendC::Muls<float, false>(x, x, softcapValue, (uint64_t)0, repeatTimes, repeatParams);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
     }
 
     __aicore__ inline void CalcLocalRowMax(uint32_t sUbOffset, uint32_t rowNumCurLoopRound, uint32_t columnNum,
@@ -844,7 +831,7 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
     AscendC::LocalTensor<float> llUbTensor;
     AscendC::LocalTensor<float> tvUbTensor;
     AscendC::LocalTensor<float> glUbTensor;
-    AscendC::LocalTensor<float> softcapUbTensor;
+    AscendC::LocalTensor<float> softcapTmpUbTensor;
 };
 
 } // namespace Catlass::Epilogue::Block
