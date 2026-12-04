@@ -2044,8 +2044,10 @@ def test_varlen_bwd_general_return_softmax_d(return_softmax_d):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_varlen_bwd_deterministic_gqa(dtype):
-    lengths = (129, 1025)
+@pytest.mark.parametrize(
+    "lengths", [(129, 1025), (4096,) * 4], ids=["ragged", "uniform-partitioned"]
+)
+def test_varlen_bwd_deterministic_gqa(dtype, lengths):
     cu = make_cu_seqlens(lengths).npu()
     q_shape = (sum(lengths), 8, 128)
     kv_shape = (sum(lengths), 2, 128)
@@ -2077,3 +2079,111 @@ def test_varlen_bwd_deterministic_gqa(dtype):
             assert torch.equal(
                 a.contiguous().view(torch.int16), b.contiguous().view(torch.int16)
             ), name
+
+
+@pytest.mark.parametrize("causal", [False, True])
+def test_varlen_tiny_deterministic_uses_saved_state(causal):
+    from flash_attn_npu.flash_attn_npu_interface import (
+        _flash_attn_varlen_forward_impl,
+        flash_attn_npu,
+    )
+
+    batch, rows, heads, dim = 2, 3, 16, 128
+    shape = (batch * rows, heads, dim)
+    q, k, v, dout = make_attention_inputs(
+        shape,
+        shape,
+        shape,
+        shape,
+        torch.bfloat16,
+        generator=torch.Generator().manual_seed(173),
+        device="npu",
+    )
+    cu = make_cu_seqlens((rows,) * batch).npu()
+    scale = dim**-0.5
+    out, lse, _, _ = _flash_attn_varlen_forward_impl(
+        q, k, v, cu, cu, rows, rows, 0.0, scale, causal
+    )
+    # Offsetting the saved state makes an independent softmax recomputation observable.
+    saved_lse = lse + 0.25
+    saved_out = out + 0.125
+
+    def backward():
+        return flash_attn_npu.varlen_bwd(
+            dout,
+            q,
+            k,
+            v,
+            saved_out,
+            saved_lse,
+            None,
+            None,
+            None,
+            cu,
+            cu,
+            None,
+            rows,
+            rows,
+            0.0,
+            scale,
+            False,
+            causal,
+            -1,
+            -1,
+            0.0,
+            True,
+            None,
+            None,
+            return_softmax_d=False,
+        )
+
+    def unpack(tensor):
+        return tensor.detach().cpu().float().reshape(batch, rows, heads, dim).transpose(1, 2)
+
+    q_cpu, k_cpu, v_cpu, dout_cpu, out_cpu = map(unpack, (q, k, v, dout, saved_out))
+    scores = (q_cpu @ k_cpu.transpose(-1, -2)) * scale
+    if causal:
+        scores = scores.masked_fill(torch.ones(rows, rows, dtype=torch.bool).triu(1), -torch.inf)
+    prob = (
+        scores - saved_lse.detach().cpu().reshape(heads, batch, rows).transpose(0, 1).unsqueeze(-1)
+    ).exp()
+    ds = prob * (
+        dout_cpu @ v_cpu.transpose(-1, -2) - (dout_cpu * out_cpu).sum(dim=-1, keepdim=True)
+    )
+    if causal:
+        # TinyDet handles the first causal row with the exact single-key derivative.
+        prob[..., 0, 0] = 1
+        ds[..., 0, :] = 0
+    reference = (
+        ds @ k_cpu * scale,
+        ds.transpose(-1, -2) @ q_cpu * scale,
+        prob.transpose(-1, -2) @ dout_cpu,
+    )
+    first, second = backward(), backward()
+    for actual, repeated, expected in zip(first, second, reference):
+        assert torch.equal(actual.view(torch.int16), repeated.view(torch.int16))
+        torch.testing.assert_close(unpack(actual), expected, rtol=0.02, atol=0.003)
+
+
+@pytest.mark.parametrize(
+    ("k_shape", "v_shape", "expected"),
+    [
+        ((4, 2, 128), (4, 2, 128), "eager"),
+        ((4, 256), (4, 2, 128), "fallback"),
+        ((4, 2, 128), (4, 256), "fallback"),
+        ((4, 2, 64), (4, 2, 64), "fallback"),
+        ((4, 2, 128), (4, 2, 64), "fallback"),
+        ((4, 3, 128), (4, 3, 128), "fallback"),
+        ((4, 0, 128), (4, 0, 128), "fallback"),
+        ((4, 2, 128), (3, 2, 128), "fallback"),
+    ],
+)
+def test_eager_packed_attention_requires_compatible_shapes(monkeypatch, k_shape, v_shape, expected):
+    from flash_attn_npu import flash_attn_npu_interface as api
+
+    monkeypatch.setattr(api.flash_attn_npu, "_eager_packed_attention", lambda *args: "eager")
+    monkeypatch.setattr(api.FlashAttnVarlenFunc, "apply", lambda *args: "fallback")
+    q = torch.empty(4, 4, 128, requires_grad=True)
+    k, v = torch.empty(k_shape), torch.empty(v_shape)
+    cu = make_cu_seqlens((4,))
+    assert api.flash_attn_varlen_func(q, k, v, cu, cu, 4, 4, deterministic=True) == expected

@@ -1379,13 +1379,15 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
         return makeResult();
     }
 
-    const bool useTinyDet = deterministic && is_bf16 && headdim == 128 && uniformEqualPrefixes && max_seqlen_q <= 4 &&
-                            nheads == nheads_k && nheads % 8 == 0 && softcap <= 0.0f && !has_alibi &&
-                            q.is_contiguous() && k.is_contiguous() && v.is_contiguous() && dout.is_contiguous() &&
-                            dq.is_contiguous() && dk.is_contiguous() && dv.is_contiguous();
+    const bool useTinyDet =
+        deterministic && is_bf16 && headdim == 128 && uniformEqualPrefixes && max_seqlen_q <= 4 && nheads == nheads_k &&
+        nheads % 8 == 0 && softcap <= 0.0f && !has_alibi && q.is_contiguous() && k.is_contiguous() &&
+        v.is_contiguous() && dout.is_contiguous() && out.is_contiguous() && dq.is_contiguous() && dk.is_contiguous() &&
+        dv.is_contiguous() && out.dtype() == q.dtype() && out.device() == q.device() &&
+        softmax_lse.device() == q.device() && softmax_lse.scalar_type() == at::kFloat && softmax_lse.is_contiguous() &&
+        softmax_lse.dim() == 2 && softmax_lse.size(0) == nheads && softmax_lse.size(1) == qsizes[0];
     if (useTinyDet) {
         const auto blocks = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAiv();
-        const float scale = softmax_scale > 0.0f ? softmax_scale : 1.0f / std::sqrt(128.0f);
         const auto batch = static_cast<uint32_t>(bwdBatch);
         const auto rows = static_cast<uint32_t>(max_seqlen_q);
         auto launch = [=]() -> int {
@@ -1393,15 +1395,17 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
             auto kPtr = static_cast<uint8_t*>(k.data_ptr());
             auto vPtr = static_cast<uint8_t*>(v.data_ptr());
             auto doutPtr = static_cast<uint8_t*>(dout.data_ptr());
+            auto outPtr = static_cast<uint8_t*>(out.data_ptr());
+            auto lsePtr = static_cast<uint8_t*>(softmax_lse.data_ptr());
             auto dqPtr = static_cast<uint8_t*>(dq.data_ptr());
             auto dkPtr = static_cast<uint8_t*>(dk.data_ptr());
             auto dvPtr = static_cast<uint8_t*>(dv.data_ptr());
             if (local_is_causal) {
-                FAG::FAGVarlenTinyDet<true><<<blocks, nullptr, aclStream>>>(qPtr, kPtr, vPtr, doutPtr, dqPtr, dkPtr,
-                                                                            dvPtr, rows, nheads, batch, scale);
+                FAG::FAGVarlenTinyDet<true><<<blocks, nullptr, aclStream>>>(
+                    qPtr, kPtr, vPtr, doutPtr, outPtr, lsePtr, dqPtr, dkPtr, dvPtr, rows, nheads, batch, softmax_scale);
             } else {
-                FAG::FAGVarlenTinyDet<false><<<blocks, nullptr, aclStream>>>(qPtr, kPtr, vPtr, doutPtr, dqPtr, dkPtr,
-                                                                             dvPtr, rows, nheads, batch, scale);
+                FAG::FAGVarlenTinyDet<false><<<blocks, nullptr, aclStream>>>(
+                    qPtr, kPtr, vPtr, doutPtr, outPtr, lsePtr, dqPtr, dkPtr, dvPtr, rows, nheads, batch, softmax_scale);
             }
             return 0;
         };

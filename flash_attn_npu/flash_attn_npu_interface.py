@@ -1668,8 +1668,12 @@ def flash_attn_varlen_func(
         and all(type(x) is torch.Tensor for x in tensors)
         and not torch.overrides.has_torch_function(tensors)
         and (q.requires_grad or k.requires_grad or v.requires_grad)
-        and q.dim() == 3
+        and q.dim() == k.dim() == v.dim() == 3
+        and k.shape == v.shape
+        and q.shape[-1] == k.shape[-1]
         and q.shape[-1] in (64, 128, 192, 256)
+        and min(q.shape[1], k.shape[1]) > 0
+        and q.shape[1] % k.shape[1] == 0
         and all(x.is_contiguous() for x in (q, k, v))
     ):
         _validate_varlen_query(q, cu_seqlens_q)

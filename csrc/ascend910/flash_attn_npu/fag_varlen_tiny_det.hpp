@@ -34,19 +34,22 @@ __aicore__ inline void TinyHeadAccumulate(const AscendC::LocalTensor<float>& out
 }
 
 template <bool Causal>
-__global__ __vector__ void FAGVarlenTinyDet(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR dout, GM_ADDR dqOut, GM_ADDR dkOut,
-                                            GM_ADDR dvOut, uint32_t rows, uint32_t heads, uint32_t batch, float scale)
+__global__ __vector__ void FAGVarlenTinyDet(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR dout, GM_ADDR out,
+                                            GM_ADDR softmaxLse, GM_ADDR dqOut, GM_ADDR dkOut, GM_ADDR dvOut,
+                                            uint32_t rows, uint32_t heads, uint32_t batch, float scale)
 {
     using namespace AscendC;
     constexpr uint32_t HeadBlock = 8;
     constexpr uint32_t HeadDim = 128;
     constexpr uint32_t Width = HeadBlock * HeadDim;
     constexpr uint32_t MaxRows = 4;
-    constexpr uint32_t InputCount = 4;
+    constexpr uint32_t InputCount = 5;
+    constexpr uint32_t LseStride = 32 / sizeof(float);
     constexpr uint32_t OutputCount = 3;
     constexpr uint32_t RawBytes = InputCount * MaxRows * Width * sizeof(bfloat16_t);
     constexpr uint32_t ValueBytes = (InputCount + OutputCount) * MaxRows * Width * sizeof(float);
-    constexpr uint32_t ScratchCount = Width + Width / 2 + 64 + 2 * MaxRows * HeadBlock + 4 * HeadBlock;
+    constexpr uint32_t ScratchCount =
+        Width + Width / 2 + 64 + 2 * MaxRows * HeadBlock + 4 * HeadBlock + HeadBlock * LseStride;
     static_assert(RawBytes + ValueBytes + ScratchCount * sizeof(float) <= 192 * 1024);
 
     TPipe pipe;
@@ -60,19 +63,23 @@ __global__ __vector__ void FAGVarlenTinyDet(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_
     auto broadcast = scratch[Width + Width / 2];
     auto scores = broadcast[64];
     auto dp = scores[MaxRows * HeadBlock];
-    auto peak = dp[MaxRows * HeadBlock];
-    auto denominator = peak[HeadBlock];
-    auto delta = denominator[HeadBlock];
+    auto delta = dp[MaxRows * HeadBlock];
     auto ds = delta[HeadBlock];
+    auto rowLse = ds[HeadBlock];
+    auto lseOffsets = rowLse[HeadBlock].ReinterpretCast<uint32_t>();
+    auto packedLse = rowLse[2 * HeadBlock];
 
-    GlobalTensor<bfloat16_t> in[InputCount], out[OutputCount];
+    GlobalTensor<float> lse;
+    lse.SetGlobalBuffer((__gm__ float*)softmaxLse);
+    GlobalTensor<bfloat16_t> in[InputCount], gradients[OutputCount];
     in[0].SetGlobalBuffer((__gm__ bfloat16_t*)q);
     in[1].SetGlobalBuffer((__gm__ bfloat16_t*)k);
     in[2].SetGlobalBuffer((__gm__ bfloat16_t*)v);
     in[3].SetGlobalBuffer((__gm__ bfloat16_t*)dout);
-    out[0].SetGlobalBuffer((__gm__ bfloat16_t*)dqOut);
-    out[1].SetGlobalBuffer((__gm__ bfloat16_t*)dkOut);
-    out[2].SetGlobalBuffer((__gm__ bfloat16_t*)dvOut);
+    in[4].SetGlobalBuffer((__gm__ bfloat16_t*)out);
+    gradients[0].SetGlobalBuffer((__gm__ bfloat16_t*)dqOut);
+    gradients[1].SetGlobalBuffer((__gm__ bfloat16_t*)dkOut);
+    gradients[2].SetGlobalBuffer((__gm__ bfloat16_t*)dvOut);
 
     const int64_t headBlocks = heads / HeadBlock;
     const int64_t stride = heads * HeadDim;
@@ -81,8 +88,24 @@ __global__ __vector__ void FAGVarlenTinyDet(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_
     const event_t storeEvent = static_cast<event_t>(pipe.FetchEventID(HardEvent::V_MTE3));
     const event_t reuseEvent = static_cast<event_t>(pipe.FetchEventID(HardEvent::MTE3_MTE2));
 
+    const uint32_t totalTokens = batch * rows;
+    const uint32_t lseRowBytes = rows * sizeof(float);
+    const uint32_t lseHeadGap = (totalTokens - rows) * sizeof(float);
+    const DataCopyExtParams lseCopy{HeadBlock, lseRowBytes, lseHeadGap, 0, 0};
+    for (uint32_t h = 0; h < HeadBlock; ++h) {
+        lseOffsets.SetValue(h, h * LseStride * sizeof(float));
+    }
+    const auto offsetEvent = static_cast<event_t>(pipe.FetchEventID(HardEvent::S_V));
+    SetFlag<HardEvent::S_V>(offsetEvent);
+    WaitFlag<HardEvent::S_V>(offsetEvent);
+
     for (int64_t block = GetBlockIdx(); block < batch * headBlocks; block += GetBlockNum()) {
-        const int64_t gmBase = (block / headBlocks) * rows * stride + (block % headBlocks) * Width;
+        const int64_t tokenBase = (block / headBlocks) * rows;
+        const int64_t firstHead = (block % headBlocks) * HeadBlock;
+        const int64_t gmBase = tokenBase * stride + firstHead * HeadDim;
+        // Forward stores LSE in NT order. Each head's slice occupies one aligned UB block.
+        DataCopyPad(packedLse, lse[firstHead * totalTokens + tokenBase], lseCopy,
+                    DataCopyPadExtParams<float>{false, 0, 0, 0});
         for (uint32_t tensor = 0; tensor < InputCount; ++tensor) {
             for (uint32_t row = 0; row < rows; ++row) {
                 DataCopy(raw[tensor * elements + row * Width], in[tensor][gmBase + row * stride], Width);
@@ -107,39 +130,17 @@ __global__ __vector__ void FAGVarlenTinyDet(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_
                 PipeBarrier<PIPE_V>();
                 continue;
             }
-            for (uint32_t kj = 0; kj < keyCount; ++kj) {
-                auto score = scores[kj * HeadBlock];
-                TinyHeadDot(score, query, values[elements + kj * Width], product, halves);
-                TinyHeadDot(dp[kj * HeadBlock], dy, values[2 * elements + kj * Width], product, halves);
-                Muls(score, score, scale, HeadBlock);
-                PipeBarrier<PIPE_V>();
-                if (kj == 0) {
-                    Adds(peak, score, 0.0f, HeadBlock);
-                } else {
-                    Max(peak, peak, score, HeadBlock);
-                }
-                PipeBarrier<PIPE_V>();
-            }
-            Duplicate(denominator, 0.0f, HeadBlock);
-            PipeBarrier<PIPE_V>();
+            Gather(rowLse, packedLse, lseOffsets, qi * sizeof(float), HeadBlock);
+            TinyHeadDot(delta, dy, values[4 * elements + qi * Width], product, halves);
             for (uint32_t kj = 0; kj < keyCount; ++kj) {
                 auto prob = scores[kj * HeadBlock];
-                Sub(prob, prob, peak, HeadBlock);
+                TinyHeadDot(prob, query, values[elements + kj * Width], product, halves);
+                TinyHeadDot(dp[kj * HeadBlock], dy, values[2 * elements + kj * Width], product, halves);
+                Muls(prob, prob, scale, HeadBlock);
+                PipeBarrier<PIPE_V>();
+                Sub(prob, prob, rowLse, HeadBlock);
                 PipeBarrier<PIPE_V>();
                 Exp(prob, prob, HeadBlock);
-                PipeBarrier<PIPE_V>();
-                Add(denominator, denominator, prob, HeadBlock);
-                PipeBarrier<PIPE_V>();
-            }
-            Duplicate(delta, 0.0f, HeadBlock);
-            PipeBarrier<PIPE_V>();
-            for (uint32_t kj = 0; kj < keyCount; ++kj) {
-                auto prob = scores[kj * HeadBlock];
-                Div(prob, prob, denominator, HeadBlock);
-                PipeBarrier<PIPE_V>();
-                Mul(ds, dp[kj * HeadBlock], prob, HeadBlock);
-                PipeBarrier<PIPE_V>();
-                Add(delta, delta, ds, HeadBlock);
                 PipeBarrier<PIPE_V>();
             }
             for (uint32_t kj = 0; kj < keyCount; ++kj) {
@@ -162,7 +163,7 @@ __global__ __vector__ void FAGVarlenTinyDet(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_
         WaitFlag<HardEvent::V_MTE3>(storeEvent);
         for (uint32_t tensor = 0; tensor < OutputCount; ++tensor) {
             for (uint32_t row = 0; row < rows; ++row) {
-                DataCopy(out[tensor][gmBase + row * stride], raw[tensor * elements + row * Width], Width);
+                DataCopy(gradients[tensor][gmBase + row * stride], raw[tensor * elements + row * Width], Width);
             }
         }
         SetFlag<HardEvent::MTE3_MTE2>(reuseEvent);
