@@ -853,7 +853,7 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
         if (info.layout == Layout::TND && !paddedTnd && !uniformWideDense && !shortPackedHeads && !shortDenseCohorts &&
             !shortUniformGqa) {
             // TND schedule metadata uses fixed-size per-batch prefix arrays.
-            if (info.batch + 1 > TND_SWIZZLE_PREFIX_NUM || info.actualSeqQ == nullptr || info.actualSeqKv == nullptr) {
+            if (info.batch >= TND_DENSE_PREFIX_NUM || info.actualSeqQ == nullptr || info.actualSeqKv == nullptr) {
                 fprintf(stderr, "FAG950 det bn2s2 tnd: unsupported TND shape (B=%llu)\n",
                         (unsigned long long)info.batch);
                 return -1;
@@ -957,7 +957,7 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
                 (gqa || !fag_det_host::TndDenseSafe(static_cast<int64_t>(info.batch), info.actualSeqQ, info.actualSeqKv,
                                                     static_cast<int64_t>(info.kvHeadNum),
                                                     static_cast<int64_t>(info.aicNum), tiling.qTile, tiling.kvTile));
-            int64_t prefix[TND_SWIZZLE_PREFIX_NUM] = {0};
+            int64_t* prefix = tiling.tndPrefix;
             int64_t maxRound = 0;
             const uint64_t roundsPerColumn = columnGqa ? tilesPerColumn * tiling.groupSize : 0;
             if (columnGqa) {
@@ -990,9 +990,6 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
             if (maxRound <= 0) {
                 fprintf(stderr, "FAG950 det bn2s2 tnd: empty schedule\n");
                 return -1;
-            }
-            for (uint32_t b = 0; b <= info.batch && b < TND_SWIZZLE_PREFIX_NUM; ++b) {
-                tiling.tndPrefix[b] = prefix[b];
             }
             tiling.detKind = columnGqa ? fag_det_host::KIND_TND_GQA_COLUMN
                                        : (flat ? fag_det_host::KIND_TND_GQA_DENSE : fag_det_host::KIND_TND_DENSE);

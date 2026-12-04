@@ -280,8 +280,8 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
     const int64_t v_head_dim = v_sizes.back();
 
     const bool is_mla = (qk_head_dim == 192 && v_head_dim == 128);
-    TORCH_CHECK(!is_mla || !deterministic,
-                "Ascend950 v3 bwd: deterministic backward is not supported for Q/K=192 and V=128");
+    TORCH_CHECK(!is_mla || !deterministic || is_varlen,
+                "Ascend950 v3 bwd: deterministic backward for Q/K=192 and V=128 requires TND");
 
     TORCH_CHECK(batch_size > 0, "Ascend950 v3 bwd: batch size must be positive");
     if (seqused_q_.has_value()) {
@@ -686,7 +686,7 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
             // in the epilogue (masked blocks contribute exact zeros), same as
             // the rectangular BSND causal path.
             if (deterministic && tndAllNonEmpty &&
-                batch_size + 1 <= static_cast<int64_t>(FAGTiling950::TND_SWIZZLE_PREFIX_NUM)) {
+                batch_size < FAGTiling950::TND_DENSE_PREFIX_NUM) {
                 fag_info.detSchedule = static_cast<uint32_t>(FAGTiling950::DetSchedule::BN2S2);
             }
         }

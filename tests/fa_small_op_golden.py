@@ -338,7 +338,7 @@ def golden_tnd_bwd_from_fwd(
             dxi, qi, ki_new, vi_new, softmax_res_i, drop_mask, scale, softcap, dropout_p
         )
         dki = sum_gqa_grad(dki, nheads, nheads_k, 1, sk, headdim)
-        dvi = sum_gqa_grad(dvi, nheads, nheads_k, 1, sk, headdim)
+        dvi = sum_gqa_grad(dvi, nheads, nheads_k, 1, sk, v.shape[-1])
 
         dq_golden[cu_q[i] : cu_q[i + 1]] = (
             dqi.permute(0, 2, 1, 3).reshape(sq, nheads, headdim).to(compute_dtype)
@@ -347,7 +347,7 @@ def golden_tnd_bwd_from_fwd(
             dki.permute(0, 2, 1, 3).reshape(sk, nheads_k, headdim).to(k.dtype)
         )
         dv_golden[cu_k[i] : cu_k[i + 1]] = (
-            dvi.permute(0, 2, 1, 3).reshape(sk, nheads_k, headdim).to(v.dtype)
+            dvi.permute(0, 2, 1, 3).reshape(sk, nheads_k, v.shape[-1]).to(v.dtype)
         )
 
     return dq_golden, dk_golden, dv_golden

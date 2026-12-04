@@ -28,6 +28,8 @@ column_cases = pytest.mark.parametrize(
             ("short-pair-causal", ("tnd",), (512,), 32, 8, 128, True, torch.bfloat16),
             ("wide-swizzle", ("bsnd", "tnd"), (4096,), 1, 1, 256, False, torch.bfloat16),
             ("wide-fp16", ("bsnd", "tnd"), (4096,), 1, 1, 256, False, torch.float16),
+            ("batch-512", ("tnd",), (2, 3) * 256, 2, 2, 128, True, torch.bfloat16),
+            ("mla", ("tnd",), (128, 256), 4, 2, (192, 128), True, torch.float16),
             ("small-fp16", ("tnd",), (512,), 4, 4, 128, False, torch.float16),
         ]
         for layout in layouts
@@ -38,12 +40,14 @@ column_cases = pytest.mark.parametrize(
 def check_det_column_gradients(backend, layout, lengths, hq, hkv, dim, causal, dtype):
     gen = torch.Generator().manual_seed(42)
     cu = list(accumulate(lengths, initial=0))
-    scale = dim**-0.5
+    qk_dim, v_dim = dim if isinstance(dim, tuple) else (dim, dim)
+    scale = qk_dim**-0.5
 
-    def inputs(heads):
-        return (torch.rand((cu[-1], heads, dim), generator=gen) * 2 - 1).to(dtype)
+    def inputs(heads, width):
+        return (torch.rand((cu[-1], heads, width), generator=gen) * 2 - 1).to(dtype)
 
-    q, k, v, dout = (inputs(heads) for heads in (hq, hkv, hkv, hq))
+    q, k = inputs(hq, qk_dim), inputs(hkv, qk_dim)
+    v, dout = inputs(hkv, v_dim), inputs(hq, v_dim)
     out, lse = backend.torch_ref_fwd_tnd(q, k, v, cu, cu, scale, causal, -1, -1)
     expected = golden_tnd_bwd_from_fwd(
         q,

@@ -574,8 +574,8 @@ def _flash_attn_backward(
 
     qk_head_dim, v_head_dim = q.shape[-1], v.shape[-1]
     qk_bucket, v_bucket = _backward_head_dims(qk_head_dim, v_head_dim)
-    if (qk_bucket, v_bucket) == (192, 128) and deterministic:
-        raise ValueError("flash_attn_npu_v4 950 MLA backward does not support deterministic=True")
+    if (qk_bucket, v_bucket) == (192, 128) and deterministic and cu_seqlens_q is None:
+        raise ValueError("flash_attn_npu_v4 950 MLA backward with deterministic=True requires TND")
     pad_heads = (qk_bucket, v_bucket) != (qk_head_dim, v_head_dim)
     if pad_heads:
         if softmax_scale is None:
