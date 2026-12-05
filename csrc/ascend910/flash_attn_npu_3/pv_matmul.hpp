@@ -13,6 +13,7 @@
 #ifndef CATLASS_GEMM_BLOCK_MMAD_PV_HPP_T
 #define CATLASS_GEMM_BLOCK_MMAD_PV_HPP_T
 
+#include "../fwd_resource.hpp"
 #include "catlass/catlass.hpp"
 #include "catlass/arch/resource.hpp"
 #include "catlass/coord.hpp"
@@ -94,39 +95,66 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         pageStride = stride;
     }
 
+    template <AscendC::TPosition Position, uint32_t PoolBytes, class Element>
+    __aicore__ static inline AscendC::LocalTensor<Element> MakeBufTensor(const uint32_t offset)
+    {
+        return Arch::StatelessTensorBuffer910<Position, PoolBytes>{}.template GetBufferByByte<Element>(offset);
+    }
+
+    __aicore__ inline AscendC::LocalTensor<ElementA> GetL1ATensor(uint32_t bufId, uint32_t elemOffset = 0U) const
+    {
+        return MakeBufTensor<AscendC::TPosition::A1, ArchTag::L1_SIZE, ElementA>(
+            l1ABaseByteOffset + l1ABufStrideBytes * bufId + elemOffset * sizeof(ElementA));
+    }
+    __aicore__ inline AscendC::LocalTensor<ElementB> GetL1BTensor(uint32_t bufId, uint32_t elemOffset = 0U) const
+    {
+        return MakeBufTensor<AscendC::TPosition::A1, ArchTag::L1_SIZE, ElementB>(
+            l1BBaseByteOffset + l1BBufStrideBytes * bufId + elemOffset * sizeof(ElementB));
+    }
+    __aicore__ inline AscendC::LocalTensor<ElementB> GetNdCopyTensor(uint32_t elemOffset = 0U) const
+    {
+        return MakeBufTensor<AscendC::TPosition::A1, ArchTag::L1_SIZE, ElementB>(
+            ndCopyBufByteOffset + elemOffset * sizeof(ElementB));
+    }
+    __aicore__ inline AscendC::LocalTensor<ElementA> GetL0ATensor(uint32_t bufId) const
+    {
+        return MakeBufTensor<AscendC::TPosition::A2, ArchTag::L0A_SIZE, ElementA>(L0A_PINGPONG_BUF_SIZE * bufId);
+    }
+    __aicore__ inline AscendC::LocalTensor<ElementB> GetL0BTensor(uint32_t bufId) const
+    {
+        return MakeBufTensor<AscendC::TPosition::B2, ArchTag::L0B_SIZE, ElementB>(L0B_PINGPONG_BUF_SIZE * bufId);
+    }
+    __aicore__ inline AscendC::LocalTensor<ElementAccumulator> GetL0CTensor(uint32_t bufId) const
+    {
+        return MakeBufTensor<AscendC::TPosition::CO1, ArchTag::L0C_SIZE, ElementAccumulator>(
+            L0C_PINGPONG_BUF_SIZE * bufId);
+    }
+
     template <class Resource>
     __aicore__ inline void init(Resource& resource, uint32_t nDyn, uint32_t kDyn,
                                 uint32_t KVStackLen = 512, uint32_t l1BufAddrStart = 0, uint32_t vStages = 1U,
                                 uint32_t vSegLen = 0U, uint32_t vSliceWidth = 0U, uint32_t ndCopyBufAddr = 0U)
     {
+        (void)resource;
         maxKVStackLen = KVStackLen;
-        // Allocate L1 memory space
         const uint32_t vPitch = (vSegLen != 0U && vSliceWidth != 0U) ? vSegLen * vSliceWidth * sizeof(ElementB) : 0U;
-        for (uint32_t i = 0; i < STAGES; ++i) {
-            l1BTensor[i] = resource.l1Buf.template GetBufferByByte<ElementB>(
-                l1BufAddrStart + L1TileShape::M * kDyn * sizeof(ElementA) * STAGES + vPitch * i);
-        }
-        for (uint32_t i = 0; i < STAGES; i++) {
-            l1ATensor[i] = resource.l1Buf.template GetBufferByByte<ElementA>(l1BufAddrStart + L1TileShape::M * kDyn *
-                                                                                                  sizeof(ElementA) * i);
-            l0ATensor[i] = resource.l0ABuf.template GetBufferByByte<ElementA>(L0A_PINGPONG_BUF_SIZE * i);
-            l0BTensor[i] = resource.l0BBuf.template GetBufferByByte<ElementB>(L0B_PINGPONG_BUF_SIZE * i);
-            l0CTensor[i] = resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(L0C_PINGPONG_BUF_SIZE * i);
-        }
+        l1ABaseByteOffset = l1BufAddrStart;
+        l1ABufStrideBytes = L1TileShape::M * kDyn * sizeof(ElementA);
+        l1BBaseByteOffset = l1BufAddrStart + l1ABufStrideBytes * STAGES;
+        l1BBufStrideBytes = vPitch;
+        ndCopyBufByteOffset = ndCopyBufAddr;
         l1NDynamic = nDyn;
         l1KDynamic = kDyn;
         l1VStages = (vStages == 0U) ? 1U : vStages;
         l1VSegLen = (vSegLen == 0U) ? KVStackLen : vSegLen;
         l1VSliceWidth = vSliceWidth;
-        if (ndCopyBufAddr != 0U) {
-            ndCopyTensor = resource.l1Buf.template GetBufferByByte<ElementB>(ndCopyBufAddr);
-        }
     }
 
     template <class Resource>
     __aicore__ inline void initCompactDecode(Resource& resource, uint32_t pRows, uint32_t stackLen,
                                              uint32_t pBufAddr, uint32_t vBufAddr)
     {
+        (void)resource;
         (void)pRows;
         compactDecodePV = true;
         maxKVStackLen = stackLen;
@@ -135,18 +163,10 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         l1VStages = STAGES;
         l1VSegLen = l1KDynamic;
         l1VSliceWidth = L1TileShape::N;
-
-        l1ATensor[0] = resource.l1Buf.template GetBufferByByte<ElementA>(pBufAddr);
-        l1ATensor[1] = l1ATensor[0];
-        for (uint32_t i = 0; i < STAGES; ++i) {
-            l1BTensor[i] = resource.l1Buf.template GetBufferByByte<ElementB>(vBufAddr + i * l1VSegLen * l1VSliceWidth *
-                                                                                            sizeof(ElementB));
-        }
-        for (uint32_t i = 0; i < STAGES; i++) {
-            l0ATensor[i] = resource.l0ABuf.template GetBufferByByte<ElementA>(L0A_PINGPONG_BUF_SIZE * i);
-            l0BTensor[i] = resource.l0BBuf.template GetBufferByByte<ElementB>(L0B_PINGPONG_BUF_SIZE * i);
-            l0CTensor[i] = resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(L0C_PINGPONG_BUF_SIZE * i);
-        }
+        l1ABaseByteOffset = pBufAddr;
+        l1ABufStrideBytes = 0U;
+        l1BBaseByteOffset = vBufAddr;
+        l1BBufStrideBytes = l1VSegLen * l1VSliceWidth * sizeof(ElementB);
     }
 
     __aicore__ inline void resetBlockStart(uint32_t kvStart, uint32_t pagedBlockSize)
@@ -241,7 +261,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                 getBlockShape(actualShape, stackSeqTile);
                 getKVOffset(gBOffset, nIdx, strideKV);
                 auto layoutBTile = layoutB.GetTileLayout(MakeCoord(actualShape.k(), actualShape.n()));
-                copyGmToL1B(l1BTensor[0], gB[gBOffset], layoutBInL1, layoutBTile);
+                copyGmToL1B(GetL1BTensor(0), gB[gBOffset], layoutBInL1, layoutBTile);
             } else {
                 uint32_t curBlockIdx = 0;
                 uint32_t blockStart = blockSize - blockStartOffset;
@@ -257,7 +277,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                     auto layoutBTile = layoutB.GetTileLayout(MakeCoord(actualShape.k(), actualShape.n()));
                     uint32_t curBlockSize = (curBlockIdx > 0) ? ((curBlockIdx - 1) * blockSize + blockStart) : 0;
                     MatrixCoord l1BTileCoord{curBlockSize, 0};
-                    auto l1BTile = l1BTensor[0][layoutBInL1.GetOffset(l1BTileCoord)];
+                    auto l1BTile = GetL1BTensor(0, layoutBInL1.GetOffset(l1BTileCoord));
                     copyGmToL1B(l1BTile, gB[gBOffset], layoutBInL1, layoutBTile);
                     updateBlockOffset(nowLen, curBlockIdx, blockSize);
                 }
@@ -266,7 +286,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
             getBlockShape(actualShape, stackSeqTile);
             getKVOffset(gBOffset, nIdx, strideKV);
             auto layoutBTile = layoutB.GetTileLayout(MakeCoord(actualShape.k(), actualShape.n()));
-            copyGmToL1B(l1BTensor[0], gB[gBOffset], layoutBInL1, layoutBTile);
+            copyGmToL1B(GetL1BTensor(0), gB[gBOffset], layoutBInL1, layoutBTile);
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
@@ -295,7 +315,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                     if (firstSegment && nL1Idx == 0U && mL1Idx == 0U && kL1Idx == 0U) {
                         Arch::CrossCoreWaitFlag(softmaxFlag);
                     }
-                    copyGmToL1A(l1ATensor[l1PPingPongFlag], gmTileA, layoutAInL1, layoutTileA);
+                    copyGmToL1A(GetL1ATensor(l1PPingPongFlag), gmTileA, layoutAInL1, layoutTileA);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1PPingPongFlag);
 
                     uint32_t kL0Loop = CeilDiv(kL1Actual, L0TileShape::K);
@@ -304,7 +324,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                             (kL0Idx < kL0Loop - 1U) ? L0TileShape::K : (kL1Actual - kL0Idx * L0TileShape::K);
                         LayoutAInL0 layoutAInL0 = LayoutAInL0::template MakeLayout<ElementA>(mL1Actual, kL0Actual);
                         MatrixCoord l1ATileCoord{0, kL0Idx * L0TileShape::K};
-                        auto l1ATile = l1ATensor[l1PPingPongFlag][layoutAInL1.GetOffset(l1ATileCoord)];
+                        auto l1ATile = GetL1ATensor(l1PPingPongFlag, layoutAInL1.GetOffset(l1ATileCoord));
 
                         l0ABPingPongFlag = pingPongState->l0ABPingPongFlag;
                         pingPongState->l0ABPingPongFlag = 1 - pingPongState->l0ABPingPongFlag;
@@ -313,7 +333,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                         if (kL0Idx == 0U) {
                             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1PPingPongFlag);
                         }
-                        copyL1ToL0A(l0ATensor[l0ABPingPongFlag], l1ATile, layoutAInL0, layoutAInL1);
+                        copyL1ToL0A(GetL0ATensor(l0ABPingPongFlag), l1ATile, layoutAInL0, layoutAInL1);
                         if (kL0Idx == kL0Loop - 1U) {
                             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1PPingPongFlag);
                         }
@@ -321,16 +341,16 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                         LayoutBInL0 layoutBInL0 = LayoutBInL0::template MakeLayout<ElementB>(kL0Actual, nL1Actual);
                         MatrixCoord l1BTileCoord{kL1Idx * l1KDynamic + kL0Idx * L0TileShape::K,
                                                  L0TileShape::N * nL1Idx};
-                        auto l1BTile = l1BTensor[0][layoutBInL1.GetOffset(l1BTileCoord)];
+                        auto l1BTile = GetL1BTensor(0, layoutBInL1.GetOffset(l1BTileCoord));
 
                         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag + 2U);
-                        copyL1ToL0B(l0BTensor[l0ABPingPongFlag], l1BTile, layoutBInL0, layoutBInL1);
+                        copyL1ToL0B(GetL0BTensor(l0ABPingPongFlag), l1BTile, layoutBInL0, layoutBInL1);
 
                         AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
                         AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
                         bool initMmad = (kL1Idx == 0U) && (kL0Idx == 0U);
                         uint32_t mL0Align = (mL1Actual + BLOCK_SIZE - 1U) / BLOCK_SIZE * BLOCK_SIZE;
-                        tileMmad(l0CTensor[l0CPingPongFlag], l0ATensor[l0ABPingPongFlag], l0BTensor[l0ABPingPongFlag],
+                        tileMmad(GetL0CTensor(l0CPingPongFlag), GetL0ATensor(l0ABPingPongFlag), GetL0BTensor(l0ABPingPongFlag),
                                  mL0Align, nL1Actual, kL0Actual, initMmad);
                         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag);
                         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag + 2U);
@@ -341,7 +361,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                 MatrixCoord gmCTileCoord{mL1Idx * L0TileShape::M, L0TileShape::N * nL1Idx};
                 LayoutC layoutCTile = layoutC.GetTileLayout(MakeCoord(mL1Actual, nL1Actual));
                 auto layoutInL0C = LayoutCInL0::MakeLayoutInL0C(MakeCoord(mL1Actual, nL1Actual));
-                copyL0CToGm(gC[layoutC.GetOffset(gmCTileCoord)], l0CTensor[l0CPingPongFlag], layoutCTile, layoutInL0C);
+                copyL0CToGm(gC[layoutC.GetOffset(gmCTileCoord)], GetL0CTensor(l0CPingPongFlag), layoutCTile, layoutInL0C);
                 AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CPingPongFlag);
             }
         }
@@ -350,12 +370,12 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
             AscendC::PipeBarrier<PIPE_ALL>();
             AscendC::DataCopyParams ndLoadParams(stackSeqTile, embed / BLOCK_SIZE,
                                                  strideKV / BLOCK_SIZE - embed / BLOCK_SIZE, 0);
-            AscendC::DataCopy(l1BTensor[0], gB[gBOffset], ndLoadParams);
+            AscendC::DataCopy(GetL1BTensor(0), gB[gBOffset], ndLoadParams);
             AscendC::PipeBarrier<PIPE_ALL>();
             if (appendCachePageSize == 0U) {
                 AscendC::DataCopyParams ndStoreParams(stackSeqTile, embed / BLOCK_SIZE, 0,
                                                       strideKV / BLOCK_SIZE - embed / BLOCK_SIZE);
-                AscendC::DataCopy(appendGBCache[appendCacheRowBase * strideKV], l1BTensor[0], ndStoreParams);
+                AscendC::DataCopy(appendGBCache[appendCacheRowBase * strideKV], GetL1BTensor(0), ndStoreParams);
             } else {
                 uint32_t segSrc = 0;
                 while (segSrc < stackSeqTile) {
@@ -367,8 +387,8 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                     AscendC::DataCopyParams ndStoreParams(segLen, embed / BLOCK_SIZE, 0,
                                                           strideKV / BLOCK_SIZE - embed / BLOCK_SIZE);
                     AscendC::DataCopy(appendGBCache[static_cast<uint64_t>(pageId) * pageStride +
-                                                    static_cast<uint64_t>(pageOff) * strideKV],
-                                      l1BTensor[0][segSrc * embed], ndStoreParams);
+                                                           static_cast<uint64_t>(pageOff) * strideKV],
+                                      GetL1BTensor(0, segSrc * embed), ndStoreParams);
                     segSrc += segLen;
                 }
             }
@@ -400,7 +420,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                                              static_cast<uint64_t>(pageOff) * strideKV + nSliceIdx * l1VSliceWidth;
                     auto layoutBTile = layoutB.GetTileLayout(MakeCoord(segLen, nSliceLen));
                     MatrixCoord l1BTileCoord{dstRow, 0};
-                    auto l1BTile = l1BTensor[stage][layoutBInL1.GetOffset(l1BTileCoord)];
+                    auto l1BTile = GetL1BTensor(stage, layoutBInL1.GetOffset(l1BTileCoord));
                     copyGmToL1B(l1BTile, gB[gOffset], layoutBInL1, layoutBTile);
                     dstRow += segLen;
                     ++pageIdx;
@@ -412,7 +432,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         const uint32_t gOffset =
             nIdx * maxKVStackLen * strideKV + kChunkIdx * l1KDynamic * strideKV + nSliceIdx * l1VSliceWidth;
         auto layoutBTile = layoutB.GetTileLayout(MakeCoord(kChunkLen, nSliceLen));
-        copyGmToL1B(l1BTensor[stage], gB[gOffset], layoutBInL1, layoutBTile);
+        copyGmToL1B(GetL1BTensor(stage), gB[gOffset], layoutBInL1, layoutBTile);
     }
 
     __aicore__ inline void writebackVHeadDimSlice(AscendC::GlobalTensor<ElementB> gB, uint32_t nIdx, uint32_t kChunkIdx,
@@ -426,14 +446,14 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         const uint32_t srcCol = nSliceIdx * l1VSliceWidth;
         AscendC::DataCopyParams ndLoadParams(kChunkLen, nSliceLen / BLOCK_SIZE,
                                              strideKV / BLOCK_SIZE - nSliceLen / BLOCK_SIZE, 0);
-        AscendC::DataCopy(ndCopyTensor, gB[srcRow * strideKV + srcCol], ndLoadParams);
+        AscendC::DataCopy(GetNdCopyTensor(), gB[srcRow * strideKV + srcCol], ndLoadParams);
         AscendC::PipeBarrier<PIPE_ALL>();
 
         const uint64_t cacheRow = appendCacheRowBase + kChunkIdx * l1KDynamic;
         if (appendCachePageSize == 0U) {
             AscendC::DataCopyParams ndStoreParams(kChunkLen, nSliceLen / BLOCK_SIZE, 0,
                                                   strideKV / BLOCK_SIZE - nSliceLen / BLOCK_SIZE);
-            AscendC::DataCopy(appendGBCache[cacheRow * strideKV + srcCol], ndCopyTensor, ndStoreParams);
+            AscendC::DataCopy(appendGBCache[cacheRow * strideKV + srcCol], GetNdCopyTensor(), ndStoreParams);
         } else {
             uint32_t segSrc = 0U;
             while (segSrc < kChunkLen) {
@@ -445,8 +465,8 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                 AscendC::DataCopyParams ndStoreParams(segLen, nSliceLen / BLOCK_SIZE, 0,
                                                       strideKV / BLOCK_SIZE - nSliceLen / BLOCK_SIZE);
                 AscendC::DataCopy(appendGBCache[static_cast<uint64_t>(pageId) * pageStride +
-                                                static_cast<uint64_t>(pageOff) * strideKV + srcCol],
-                                  ndCopyTensor[segSrc * nSliceLen], ndStoreParams);
+                                                       static_cast<uint64_t>(pageOff) * strideKV + srcCol],
+                                  GetNdCopyTensor(segSrc * nSliceLen), ndStoreParams);
                 segSrc += segLen;
             }
         }
@@ -481,7 +501,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(4U);
             const LayoutAInL1 layoutPInL1 = LayoutAInL1::template MakeLayout<ElementA>(rowNum, stackSeqTile);
             auto layoutPTile = layoutA.GetTileLayout(MakeCoord(rowNum, stackSeqTile));
-            copyGmToL1A(l1ATensor[0], gA, layoutPInL1, layoutPTile);
+            copyGmToL1A(GetL1ATensor(0), gA, layoutPInL1, layoutPTile);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(4U);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(4U);
 
@@ -512,19 +532,19 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
 
                             LayoutAInL0 layoutAInL0 = LayoutAInL0::template MakeLayout<ElementA>(mL1Actual, kL0Actual);
                             MatrixCoord l1ATileCoord{0, kL1Idx * l1KDynamic + kL0Idx * L0TileShape::K};
-                            auto l1ATile = l1ATensor[0][layoutPInL1.GetOffset(l1ATileCoord)];
+                            auto l1ATile = GetL1ATensor(0, layoutPInL1.GetOffset(l1ATileCoord));
                             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag);
-                            copyL1ToL0A(l0ATensor[l0ABPingPongFlag], l1ATile, layoutAInL0, layoutPInL1);
+                            copyL1ToL0A(GetL0ATensor(l0ABPingPongFlag), l1ATile, layoutAInL0, layoutPInL1);
 
                             LayoutBInL1 layoutBInL1 = LayoutBInL1::template MakeLayout<ElementB>(kL1Actual, nL1Actual);
                             LayoutBInL0 layoutBInL0 = LayoutBInL0::template MakeLayout<ElementB>(kL0Actual, nL1Actual);
                             MatrixCoord l1BTileCoord{kL0Idx * L0TileShape::K, 0};
-                            auto l1BTile = l1BTensor[vStage][layoutBInL1.GetOffset(l1BTileCoord)];
+                            auto l1BTile = GetL1BTensor(vStage, layoutBInL1.GetOffset(l1BTileCoord));
                             if (kL0Idx == 0U) {
                                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(5U + vStage);
                             }
                             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag + 2U);
-                            copyL1ToL0B(l0BTensor[l0ABPingPongFlag], l1BTile, layoutBInL0, layoutBInL1);
+                            copyL1ToL0B(GetL0BTensor(l0ABPingPongFlag), l1BTile, layoutBInL0, layoutBInL1);
                             if (kL0Idx == kL0Loop - 1U) {
                                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(5U + vStage);
                             }
@@ -533,8 +553,8 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                             AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
                             const bool initMmad = (kL1Idx == 0U) && (kL0Idx == 0U);
                             const uint32_t mL0Align = (mL1Actual + BLOCK_SIZE - 1U) / BLOCK_SIZE * BLOCK_SIZE;
-                            tileMmad(l0CTensor[l0CPingPongFlag], l0ATensor[l0ABPingPongFlag],
-                                     l0BTensor[l0ABPingPongFlag], mL0Align, nL1Actual, kL0Actual, initMmad);
+                            tileMmad(GetL0CTensor(l0CPingPongFlag), GetL0ATensor(l0ABPingPongFlag),
+                                     GetL0BTensor(l0ABPingPongFlag), mL0Align, nL1Actual, kL0Actual, initMmad);
                             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag);
                             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag + 2U);
                         }
@@ -545,7 +565,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                     MatrixCoord gmCTileCoord{mL1Idx * L0TileShape::M, nL1Idx * L0TileShape::N};
                     LayoutC layoutCTile = layoutC.GetTileLayout(MakeCoord(mL1Actual, nL1Actual));
                     auto layoutInL0C = LayoutCInL0::MakeLayoutInL0C(MakeCoord(mL1Actual, nL1Actual));
-                    copyL0CToGm(gC[layoutC.GetOffset(gmCTileCoord)], l0CTensor[l0CPingPongFlag], layoutCTile,
+                    copyL0CToGm(gC[layoutC.GetOffset(gmCTileCoord)], GetL0CTensor(l0CPingPongFlag), layoutCTile,
                                 layoutInL0C);
                     AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CPingPongFlag);
                 }
@@ -585,7 +605,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                     MatrixCoord gmATileCoord{mL1Idx * L1TileShape::M, kL1Idx * l1KDynamic};
                     auto gmTileA = gA[layoutA.GetOffset(gmATileCoord)];
                     auto layoutTileA = layoutA.GetTileLayout(MakeCoord(mL1Actual, kL1Actual));
-                    copyGmToL1A(l1ATensor[l1PPingPongFlag], gmTileA, layoutAInL1, layoutTileA);
+                    copyGmToL1A(GetL1ATensor(l1PPingPongFlag), gmTileA, layoutAInL1, layoutTileA);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1PPingPongFlag);
 
                     AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(5U + vStage);
@@ -602,12 +622,12 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
 
                         LayoutAInL0 layoutAInL0 = LayoutAInL0::template MakeLayout<ElementA>(mL1Actual, kL0Actual);
                         MatrixCoord l1ATileCoord{0, kL0Idx * L0TileShape::K};
-                        auto l1ATile = l1ATensor[l1PPingPongFlag][layoutAInL1.GetOffset(l1ATileCoord)];
+                        auto l1ATile = GetL1ATensor(l1PPingPongFlag, layoutAInL1.GetOffset(l1ATileCoord));
                         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag);
                         if (kL0Idx == 0U) {
                             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1PPingPongFlag);
                         }
-                        copyL1ToL0A(l0ATensor[l0ABPingPongFlag], l1ATile, layoutAInL0, layoutAInL1);
+                        copyL1ToL0A(GetL0ATensor(l0ABPingPongFlag), l1ATile, layoutAInL0, layoutAInL1);
                         if (kL0Idx == kL0Loop - 1U) {
                             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1PPingPongFlag);
                         }
@@ -615,12 +635,12 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                         LayoutBInL1 layoutBInL1 = LayoutBInL1::template MakeLayout<ElementB>(kL1Actual, nL1Actual);
                         LayoutBInL0 layoutBInL0 = LayoutBInL0::template MakeLayout<ElementB>(kL0Actual, nL1Actual);
                         MatrixCoord l1BTileCoord{kL0Idx * L0TileShape::K, 0};
-                        auto l1BTile = l1BTensor[vStage][layoutBInL1.GetOffset(l1BTileCoord)];
+                        auto l1BTile = GetL1BTensor(vStage, layoutBInL1.GetOffset(l1BTileCoord));
                         if (kL0Idx == 0U) {
                             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(5U + vStage);
                         }
                         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag + 2U);
-                        copyL1ToL0B(l0BTensor[l0ABPingPongFlag], l1BTile, layoutBInL0, layoutBInL1);
+                        copyL1ToL0B(GetL0BTensor(l0ABPingPongFlag), l1BTile, layoutBInL0, layoutBInL1);
                         if (kL0Idx == kL0Loop - 1U) {
                             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(5U + vStage);
                         }
@@ -628,7 +648,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                         AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
                         AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
                         const uint32_t mL0Align = RoundUp(mL1Actual, BLOCK_SIZE);
-                        tileMmad(l0CTensor[l0CPingPongFlag], l0ATensor[l0ABPingPongFlag], l0BTensor[l0ABPingPongFlag],
+                        tileMmad(GetL0CTensor(l0CPingPongFlag), GetL0ATensor(l0ABPingPongFlag), GetL0BTensor(l0ABPingPongFlag),
                                  mL0Align, nL1Actual, kL0Actual, (kL1Idx == 0U && kL0Idx == 0U));
                         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag);
                         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag + 2U);
@@ -643,19 +663,18 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                 MatrixCoord gmCTileCoord{mL1Idx * L1TileShape::M, nL1Idx * L0TileShape::N};
                 LayoutC layoutCTile = layoutC.GetTileLayout(MakeCoord(mL1Actual, nL1Actual));
                 auto layoutInL0C = LayoutCInL0::MakeLayoutInL0C(MakeCoord(mL1Actual, nL1Actual));
-                copyL0CToGm(gC[layoutC.GetOffset(gmCTileCoord)], l0CTensor[l0CPingPongFlag], layoutCTile, layoutInL0C);
+                copyL0CToGm(gC[layoutC.GetOffset(gmCTileCoord)], GetL0CTensor(l0CPingPongFlag), layoutCTile, layoutInL0C);
                 AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CPingPongFlag);
             }
         }
     }
 
   protected:
-    AscendC::LocalTensor<ElementA> l1ATensor[STAGES];
-    AscendC::LocalTensor<ElementB> l1BTensor[STAGES];
-    AscendC::LocalTensor<ElementB> ndCopyTensor;
-    AscendC::LocalTensor<ElementA> l0ATensor[STAGES];
-    AscendC::LocalTensor<ElementB> l0BTensor[STAGES];
-    AscendC::LocalTensor<ElementAccumulator> l0CTensor[STAGES];
+    uint32_t l1ABaseByteOffset = 0;
+    uint32_t l1ABufStrideBytes = 0;
+    uint32_t l1BBaseByteOffset = 0;
+    uint32_t l1BBufStrideBytes = 0;
+    uint32_t ndCopyBufByteOffset = 0;
 
     TileMmad tileMmad;
     CopyGmToL1A copyGmToL1A;
