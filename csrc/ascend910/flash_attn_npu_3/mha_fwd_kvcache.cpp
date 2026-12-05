@@ -125,26 +125,6 @@ class FAInferKernel {
 #endif
     };
 
-    // Per-batch Q length: seqused_q when provided, else cu prefix diff.
-    __aicore__ inline uint32_t QSeqLenOf(uint32_t bIdx, AscendC::GlobalTensor<int32_t>& gCuSeq,
-                                         AscendC::GlobalTensor<int32_t>& gSeqUsed) const
-    {
-        if (hasSeqUsedQ) {
-            return static_cast<uint32_t>(gSeqUsed.GetValue(bIdx));
-        }
-        return static_cast<uint32_t>(gCuSeq.GetValue(bIdx + 1) - gCuSeq.GetValue(bIdx));
-    }
-
-    // Per-batch KV length: seqused_k when provided, else cu prefix diff.
-    __aicore__ inline uint32_t KvSeqLenOf(uint32_t bIdx, AscendC::GlobalTensor<int32_t>& gCuSeq,
-                                          AscendC::GlobalTensor<int32_t>& gSeqUsed) const
-    {
-        if (hasSeqUsedKv) {
-            return static_cast<uint32_t>(gSeqUsed.GetValue(bIdx));
-        }
-        return static_cast<uint32_t>(gCuSeq.GetValue(bIdx + 1) - gCuSeq.GetValue(bIdx));
-    }
-
     struct GlobalTensorBundle {
         AscendC::GlobalTensor<ElementQ>& gQ;
         AscendC::GlobalTensor<ElementK>& gK;
@@ -166,6 +146,45 @@ class FAInferKernel {
         AscendC::GlobalTensor<ElementK>& gVNew;
         AscendC::GlobalTensor<ElementQ>& gQv;
     };
+
+    struct BatchInfo {
+        uint32_t qSeqlen;
+        uint32_t kvSeqlenOld;
+        uint64_t qTokenOffset;
+        uint64_t kvTokenOffset;
+    };
+
+    __aicore__ inline void ReadQBatchInfo(uint32_t bIdx, GlobalTensorBundle& tensors, BatchInfo& batchInfo) const
+    {
+        if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
+            batchInfo.qTokenOffset = static_cast<uint32_t>(tensors.gActualQseqlen.GetValue(bIdx));
+            batchInfo.qSeqlen = hasSeqUsedQ ? static_cast<uint32_t>(tensors.gSeqUsedQ.GetValue(bIdx))
+                                               : static_cast<uint32_t>(tensors.gActualQseqlen.GetValue(bIdx + 1)) -
+                                                     static_cast<uint32_t>(batchInfo.qTokenOffset);
+        } else {
+            batchInfo.qTokenOffset = static_cast<uint64_t>(bIdx) * maxQSeqlen;
+            batchInfo.qSeqlen = maxQSeqlen;
+        }
+    }
+
+    __aicore__ inline void ReadKvBatchInfo(uint32_t bIdx, GlobalTensorBundle& tensors, BatchInfo& batchInfo) const
+    {
+        batchInfo.kvTokenOffset = 0;
+        if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND && !PAGED_CACHE_FLAG) {
+            const uint32_t kvPrefix = static_cast<uint32_t>(tensors.gActualKvseqlen.GetValue(bIdx));
+            batchInfo.kvSeqlenOld = hasSeqUsedKv ? static_cast<uint32_t>(tensors.gSeqUsedKv.GetValue(bIdx))
+                                                  : static_cast<uint32_t>(tensors.gActualKvseqlen.GetValue(bIdx + 1)) -
+                                                        kvPrefix;
+            batchInfo.kvTokenOffset = kvSeqlenAllocated != 0 ? static_cast<uint64_t>(bIdx) * kvSeqlenAllocated
+                                                             : kvPrefix;
+        } else {
+            batchInfo.kvSeqlenOld = static_cast<uint32_t>(tensors.gActualKvseqlen.GetValue(bIdx));
+            if constexpr (!PAGED_CACHE_FLAG && INPUT_LAYOUT != FaiKenel::inputLayout::BNSD) {
+                batchInfo.kvTokenOffset = static_cast<uint64_t>(bIdx) * kvSeqlenAllocated;
+            }
+        }
+    }
+
 
     __aicore__ inline FAInferKernel() {}
 
@@ -450,16 +469,11 @@ class FAInferKernel {
                 uint64_t gmOffsetOFD = fATilingData->coreInfo[coreIdx].firstSplitKVTaskOOffset;
 
                 for (uint32_t BIdx = startBIdx; BIdx <= endBIdx; BIdx++) {
-                    uint32_t qSeqlenCur = fATilingData->maxQSeqlen;
-                    uint32_t kvSeqlenCur = static_cast<uint32_t>(gActualKvseqlen.GetValue(BIdx));
-                    if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
-                        qSeqlenCur = QSeqLenOf(BIdx, gActualQseqlen, gSeqUsedQ);
-                        if constexpr (!PAGED_CACHE_FLAG) {
-                            kvSeqlenCur = KvSeqLenOf(BIdx, gActualKvseqlen, gSeqUsedKv);
-                        }
-                    }
-                    // Per batch KV length including the appended new KV, reused by every task
-                    kvSeqlenCur += (kvNewSeqlen != 0U ? kvNewSeqlen : 0U);
+                    BatchInfo batchInfo;
+                    ReadQBatchInfo(BIdx, globalTensors, batchInfo);
+                    ReadKvBatchInfo(BIdx, globalTensors, batchInfo);
+                    const uint32_t qSeqlenCur = batchInfo.qSeqlen;
+                    const uint32_t kvSeqlenCur = batchInfo.kvSeqlenOld + kvNewSeqlen;
 
                     uint32_t curQNBlockTileTmp = GetQNBlockTile(qSeqlenCur, groupSize);
                     uint32_t qNBlockNumPerGroupTmp = CeilDiv(groupSize, curQNBlockTileTmp);
@@ -496,7 +510,7 @@ class FAInferKernel {
 
                             const uint32_t currentTaskStateSlot = taskStateSequence % STACK_SLOTS;
                             const bool hasTaskWork =
-                                runMainLoop(coreIdx, BIdx, qSeqlenCur, kvSeqlenCur, (uint32_t)n1Idx, (uint32_t)s1Idx,
+                                runMainLoop(coreIdx, BIdx, batchInfo, (uint32_t)n1Idx, (uint32_t)s1Idx,
                                             isSplitKV, stS2IdxNow, enS2IdxNow, gmOffsetLseFD, gmOffsetOFD,
                                             globalTensors, descriptors, taskContexts, currentTaskStateSlot,
                                             issuedStackCount, pipelineDrain, softmaxPingPongFlag);
@@ -524,21 +538,12 @@ class FAInferKernel {
             uint32_t curTotalTaskNumTmp = firstBatchTaskNum;
             uint32_t cachedBatch = 0xFFFFFFFFU;
             uint32_t curQNBlockNumCur = 0;
-            uint32_t curQSBlockNumCur = 0;
-            uint32_t qSeqlenCur = 0;
-            uint32_t kvSeqlenCur = 0;
-            // Resolve batch 0 Q length here since the firstBatchTaskNum seed skips the while advance for batch 0
-            qSeqlenCur = fATilingData->maxQSeqlen;
-            if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
-                qSeqlenCur = QSeqLenOf(0, gActualQseqlen, gSeqUsedQ);
-            }
+            BatchInfo batchInfo;
+            ReadQBatchInfo(curBatchTmp, globalTensors, batchInfo);
             fa_fused::TaskShape fusedShape{};
             if (fusedTask) {
                 if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
-                    // TND has one Q length per batch, so no geometry is published in
-                    // the tiling: build batch 0's shape here, the cachedBatch gate
-                    // below rebuilds it whenever the task cursor enters a new batch.
-                    fusedShape = fa_fused::MakeTaskShape(qSeqlenCur, qHeads, kvHeads, batch, taskCoreNum, false);
+                    fusedShape = fa_fused::MakeTaskShape(batchInfo.qSeqlen, qHeads, kvHeads, batch, taskCoreNum, false);
                 } else {
                     // Geometry precomputed by Host/AICPU and carried in the tiling:
                     // the core only loads 8 scalars instead of running HeadTile /
@@ -560,55 +565,29 @@ class FAInferKernel {
                 while (taskIdx >= curTotalTaskNumTmp) {
                     ++curBatchTmp;
                     preTotalTaskNumTmp = curTotalTaskNumTmp;
-                    qSeqlenCur = fATilingData->maxQSeqlen;
-                    if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
-                        qSeqlenCur = QSeqLenOf(curBatchTmp, gActualQseqlen, gSeqUsedQ);
-                    }
+                    ReadQBatchInfo(curBatchTmp, globalTensors, batchInfo);
 
                     if (fusedTask) {
                         if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
-                            // Same rule the Host/AICPU used for firstBatchTaskNum: the
-                            // task count of a batch follows from its own Q length.
-                            curTotalTaskNumTmp +=
-                                fa_fused::MakeTaskShape(qSeqlenCur, qHeads, kvHeads, batch, taskCoreNum, false)
-                                    .totalTasks;
-                        } else {
-                            curTotalTaskNumTmp += fusedShape.totalTasks;
+                            fusedShape = fa_fused::MakeTaskShape(
+                                batchInfo.qSeqlen, qHeads, kvHeads, batch, taskCoreNum, false);
                         }
+                        curTotalTaskNumTmp += fusedShape.totalTasks;
                     } else {
-                        // GetQSBlockTile is a constant independent of kvSeqlen so the kv
-                        // length is resolved in the cachedBatch gate below, not here. If this
-                        // function ever becomes kv dependent move the kv resolution back.
-                        uint32_t curQNBlockTileTmp = GetQNBlockTile(qSeqlenCur, groupSize);
+                        uint32_t curQNBlockTileTmp = GetQNBlockTile(batchInfo.qSeqlen, groupSize);
                         uint32_t qNBlockNumPerGroupTmp = CeilDiv(groupSize, curQNBlockTileTmp);
                         uint32_t curQNBlockNumTmp = qNBlockNumPerGroupTmp * kvHeads;
-                        uint32_t curQSBlockTileTmp = GetQSBlockTile(kvSeqlenCur);
-                        uint32_t curQSBlockNumTmp = CeilDiv(qSeqlenCur, curQSBlockTileTmp);
+                        uint32_t curQSBlockNumTmp = CeilDiv(batchInfo.qSeqlen, Q_TILE_CEIL);
                         curTotalTaskNumTmp += curQNBlockNumTmp * curQSBlockNumTmp;
                     }
                 }
 
                 if (curBatchTmp != cachedBatch) {
-                    kvSeqlenCur = static_cast<uint32_t>(gActualKvseqlen.GetValue(curBatchTmp));
-                    if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
-                        if constexpr (!PAGED_CACHE_FLAG) {
-                            kvSeqlenCur = KvSeqLenOf(curBatchTmp, gActualKvseqlen, gSeqUsedKv);
-                        }
-                    }
-                    // Per batch KV length including the appended new KV, reused by every task
-                    kvSeqlenCur += (kvNewSeqlen != 0U ? kvNewSeqlen : 0U);
-                    if (fusedTask) {
-                        if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
-                            // The published geometry only ever covers a fixed Q length,
-                            // so TND needs this batch's shape before mapping its tasks.
-                            fusedShape =
-                                fa_fused::MakeTaskShape(qSeqlenCur, qHeads, kvHeads, batch, taskCoreNum, false);
-                        }
-                    } else {
-                        uint32_t curQNBlockTileCur = GetQNBlockTile(qSeqlenCur, groupSize);
+                    ReadKvBatchInfo(curBatchTmp, globalTensors, batchInfo);
+                    if (!fusedTask) {
+                        uint32_t curQNBlockTileCur = GetQNBlockTile(batchInfo.qSeqlen, groupSize);
                         uint32_t qNBlockNumPerGroupCur = CeilDiv(groupSize, curQNBlockTileCur);
                         curQNBlockNumCur = qNBlockNumPerGroupCur * kvHeads;
-                        curQSBlockNumCur = CeilDiv(qSeqlenCur, Q_TILE_CEIL);
                     }
                     cachedBatch = curBatchTmp;
                 }
@@ -640,7 +619,7 @@ class FAInferKernel {
 
                 const uint32_t currentTaskStateSlot = taskStateSequence % STACK_SLOTS;
                 const bool hasTaskWork =
-                    runMainLoop(coreIdx, curBatchTmp, qSeqlenCur, kvSeqlenCur, qNBlockIdxCur, qSBlockIdxCur, false, 0,
+                    runMainLoop(coreIdx, curBatchTmp, batchInfo, qNBlockIdxCur, qSBlockIdxCur, false, 0,
                                 0, 0, 0, globalTensors, descriptors, taskContexts, currentTaskStateSlot,
                                 issuedStackCount, pipelineDrain, softmaxPingPongFlag, fusedHeadTile);
                 taskStateSequence += static_cast<uint32_t>(hasTaskWork);
@@ -716,7 +695,7 @@ class FAInferKernel {
         qNBlockSize = AscendC::Std::min(headTile, groupSize - subIdx * headTile);
     }
 
-    __aicore__ inline bool runMainLoop(uint32_t coreIdx, uint32_t BIdx, uint32_t qSeqlen, uint32_t kvSeqlenCur,
+    __aicore__ inline bool runMainLoop(uint32_t coreIdx, uint32_t BIdx, const BatchInfo& batchInfo,
                                        uint32_t qNBlockIdx, uint32_t qSBlockIdx, bool isSplitKV, int32_t stS2IdxNow,
                                        int32_t enS2IdxNow, uint64_t gmOffsetLseFD, uint64_t gmOffsetOFD,
                                        GlobalTensorBundle& globalTensors, StackDescriptor (&descriptors)[STACK_SLOTS],
@@ -729,8 +708,6 @@ class FAInferKernel {
         auto& gK = globalTensors.gK;
         auto& gV = globalTensors.gV;
         auto& gBlockTable = globalTensors.gBlockTable;
-        auto& gActualQseqlen = globalTensors.gActualQseqlen;
-        auto& gActualKvseqlen = globalTensors.gActualKvseqlen;
         auto& gO = globalTensors.gO;
         auto& gLse = globalTensors.gLse;
         auto& gLseFD = globalTensors.gLseFD;
@@ -743,27 +720,12 @@ class FAInferKernel {
         auto& gVNew = globalTensors.gVNew;
         auto& gQv = globalTensors.gQv;
 
-        const bool appendKVFlag = (kvNewSeqlen != 0U);
-        // Per batch KV length from the caller, already includes the appended new KV
-        uint32_t kvSeqlen = kvSeqlenCur;
-        uint32_t kvSeqlenOld = appendKVFlag ? (kvSeqlenCur - kvNewSeqlen) : kvSeqlenCur;
-        uint32_t prevQSeqlenSum = 0;
-        uint32_t prevKvSeqlenSum = 0;
-
-        if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
-            prevQSeqlenSum = static_cast<uint32_t>(gActualQseqlen.GetValue(BIdx));
-            if constexpr (!PAGED_CACHE_FLAG) {
-                prevKvSeqlenSum = (kvSeqlenAllocated != 0) ? static_cast<uint64_t>(BIdx) * kvSeqlenAllocated
-                                                           : static_cast<uint64_t>(gActualKvseqlen.GetValue(BIdx));
-            }
-        } else {
-            // BSND: Q/O/LSE per-batch storage step is maxQSeqlen.
-            prevQSeqlenSum = BIdx * maxQSeqlen;
-            if constexpr (!PAGED_CACHE_FLAG) {
-                // BSND K seqlens are not variable, just multiply by the batch index to get the offset.
-                prevKvSeqlenSum = static_cast<uint64_t>(BIdx) * kvSeqlenAllocated;
-            }
-        }
+        const bool appendKVFlag = kvNewSeqlen != 0U;
+        const uint32_t qSeqlen = batchInfo.qSeqlen;
+        const uint32_t kvSeqlenOld = batchInfo.kvSeqlenOld;
+        const uint32_t kvSeqlen = kvSeqlenOld + kvNewSeqlen;
+        const uint64_t prevQSeqlenSum = batchInfo.qTokenOffset;
+        const uint64_t prevKvSeqlenSum = batchInfo.kvTokenOffset;
 
         uint64_t oBOffset;
 #ifdef __DAV_C220_CUBE__
