@@ -110,6 +110,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV2(void *args)
     uint32_t totalTaskNum = 0;
     uint32_t firstBatchTaskNum = 0;
     uint32_t nextCore = 0;
+    uint32_t kvCumSum = 0;
     const uint32_t maxTrackedCores =
         (metaArgs->blockDim < MAX_CORE_START_NUM) ? metaArgs->blockDim : MAX_CORE_START_NUM;
     for (uint32_t batchIdx = 0; batchIdx < metaArgs->batch; ++batchIdx) {
@@ -120,7 +121,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV2(void *args)
             qSeqlen = static_cast<uint32_t>(cuSeqlensQ[batchIdx + 1] - cuSeqlensQ[batchIdx]);
         }
         uint32_t kvSeqlen = maxKvSeqlen;
-        uint32_t kvTokenOffset = 0;
+        uint32_t kvTokenOffset = kvCumSum;
         if (seqlensK != nullptr) {
             if (metaArgs->isVarlenKv != 0) {
                 kvTokenOffset = static_cast<uint32_t>(seqlensK[batchIdx]);
@@ -129,6 +130,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV2(void *args)
                 kvSeqlen = static_cast<uint32_t>(seqlensK[batchIdx]);
             }
         }
+        kvCumSum += kvSeqlen;
         const uint32_t curQNBlockTile = GetQNBlockTile(qSeqlen, groupSize);
         const uint32_t qNBlockNumPerGroup = CeilDiv(groupSize, curQNBlockTile);
         const uint32_t curQNBlockNum = qNBlockNumPerGroup * metaArgs->numHeadsK;
@@ -154,8 +156,10 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV2(void *args)
             ++nextCore;
         }
     }
-    tilingData->coreStartValid = 2U;
-    tilingData->padding1 = 2U;
+    const uint32_t coreStartMode =
+        (metaArgs->isVarlen != 0 && metaArgs->isVarlenKv == 0 && metaArgs->pagedKV == 0) ? 1U : 2U;
+    tilingData->coreStartValid = coreStartMode;
+    tilingData->padding1 = coreStartMode;
     tilingData->firstBatchTaskNum = firstBatchTaskNum;
     tilingData->totalTaskNum = totalTaskNum;
 

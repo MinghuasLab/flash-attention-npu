@@ -1123,49 +1123,66 @@ class _SplitNode(ctypes.Structure):
     ]
 
 
+class _CoreStartInfo(ctypes.Structure):
+    _fields_ = [
+        ("startBatch", ctypes.c_uint32),
+        ("preTotalTaskNum", ctypes.c_uint32),
+        ("curTotalTaskNum", ctypes.c_uint32),
+        ("qSeqlen", ctypes.c_uint32),
+        ("qTokenOffset", ctypes.c_uint32),
+        ("kvSeqlen", ctypes.c_uint32),
+        ("kvTokenOffset", ctypes.c_uint32),
+    ]
+
+
 class _FAInferTilingData(ctypes.Structure):
     """Mirror of csrc/ascend910/flash_attn_npu/tilingdata.h for flag checks."""
 
     _fields_ = [
+        # --- Hot zone: startup scalars read by every core ---
         ("numHeads", ctypes.c_uint32),
+        ("kvHeads", ctypes.c_uint32),
         ("embeddingSize", ctypes.c_uint32),
         ("embeddingSizeV", ctypes.c_uint32),
-        ("numBlocks", ctypes.c_uint32),
-        ("blockSize", ctypes.c_uint32),
+        ("batch", ctypes.c_uint32),
         ("maxQSeqlen", ctypes.c_uint32),
         ("maxKvSeqlen", ctypes.c_uint32),
-        ("kvHeads", ctypes.c_uint32),
-        ("batch", ctypes.c_uint32),
-        ("maxNumBlocksPerBatch", ctypes.c_uint32),
         ("firstBatchTaskNum", ctypes.c_uint32),
         ("totalTaskNum", ctypes.c_uint32),
+        ("blockSize", ctypes.c_uint32),
+        ("numBlocks", ctypes.c_uint32),
+        ("maxNumBlocksPerBatch", ctypes.c_uint32),
         ("maskType", ctypes.c_uint32),
-        ("mm1OutSize", ctypes.c_uint64),
-        ("smOnlineOutSize", ctypes.c_uint64),
-        ("mm2OutSize", ctypes.c_uint64),
-        ("UpdateSize", ctypes.c_uint64),
-        ("workSpaceSize", ctypes.c_uint64),
+        ("coreStartValid", ctypes.c_uint32),
+        ("fusedTask", ctypes.c_uint32),
+        ("flashDecodeFlag", ctypes.c_uint32),
+        ("kvNewSeqlen", ctypes.c_uint32),
+        ("kvCacheSeqlen", ctypes.c_uint32),
         ("scaleValue", ctypes.c_float),
         ("softcapValue", ctypes.c_float),
         ("dropoutValue", ctypes.c_float),
+        ("needCoreNum", ctypes.c_uint32),
         ("alibiSlopesBatchStride", ctypes.c_int64),
-        ("padding1", ctypes.c_uint64),
-        ("padding2", ctypes.c_uint64),
-        ("fusedTask", ctypes.c_uint32),
         ("windowSizeLeft", ctypes.c_int64),
         ("windowSizeRight", ctypes.c_int64),
+        ("pDevice", ctypes.c_uint64),
+        ("dropMaskDevice", ctypes.c_uint64),
+        ("mm1OutSize", ctypes.c_uint64),
+        ("smOnlineOutSize", ctypes.c_uint64),
+        ("mm2OutSize", ctypes.c_uint64),
+        # --- Warm zone ---
+        ("coreStarts", _CoreStartInfo * 64),
+        # --- Cold zone ---
+        ("UpdateSize", ctypes.c_uint64),
+        ("workSpaceSize", ctypes.c_uint64),
+        ("padding1", ctypes.c_uint64),
+        ("padding2", ctypes.c_uint64),
         ("splitLseTotalSize", ctypes.c_uint64),
         ("splitOTotalSize", ctypes.c_uint64),
         ("totalSplitNodeNum", ctypes.c_uint32),
-        ("needCoreNum", ctypes.c_uint32),
-        ("flashDecodeFlag", ctypes.c_uint32),
         ("numSplits", ctypes.c_uint32),
-        ("kvNewSeqlen", ctypes.c_uint32),
-        ("kvCacheSeqlen", ctypes.c_uint32),
         ("coreInfo", _CoreNode * 25),
         ("splitInfo", _SplitNode * 25),
-        ("pDevice", ctypes.c_uint64),
-        ("dropMaskDevice", ctypes.c_uint64),
     ]
 
 
