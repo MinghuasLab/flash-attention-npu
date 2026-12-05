@@ -128,6 +128,89 @@ class BlockEpilogue<EpilogueAtlasA2FAGPre, ElementVecDtype, TilingData> {
     }
 };
 
+// FAGv2 uses its own workspace layout and fixed-order gradient reduction.
+template <class ElementVecDtype>
+class BlockEpilogue<EpilogueAtlasA2FAGPre, ElementVecDtype, FAGv2TilingData> {
+  public:
+    using TilingData = FAGv2TilingData;
+    using DispatchPolicy = EpilogueAtlasA2FAGPre;
+    using ArchTag = typename DispatchPolicy::ArchTag;
+
+    AscendC::TPipe* pipe;
+    AscendC::GlobalTensor<float> dqWorkSpaceGm, dkWorkSpaceGm, dvWorkSpaceGm;
+
+    uint32_t cBlockIdx;
+    uint64_t qPreBlockFactor;
+    uint32_t qPreBlockTotal;
+    uint32_t qPreBlockTail;
+    uint64_t kvPreBlockFactor;
+    uint32_t kvPreBlockTotal;
+    uint32_t kvPreBlockTail;
+
+    bool initDq;
+    bool initDkv;
+    int64_t initdqSize;
+    int64_t dqOffset;
+    int64_t initdkSize;
+    int64_t dkvOffset;
+
+    CATLASS_DEVICE
+    BlockEpilogue(Arch::Resource<ArchTag>& resource, AscendC::TPipe* pipe_in, __gm__ uint8_t* dq, __gm__ uint8_t* dk,
+                  __gm__ uint8_t* dv, __gm__ uint8_t* drop_mask, __gm__ uint8_t* workspace, __gm__ uint8_t* tiling_in)
+    {
+        cBlockIdx = AscendC::GetBlockIdx();
+        pipe = pipe_in;
+        (void)drop_mask;
+
+        __gm__ TilingData* tilingData = reinterpret_cast<__gm__ TilingData*>(tiling_in);
+        int64_t dqWorkSpaceOffset = tilingData->dqWorkSpaceOffset;
+        int64_t dkWorkSpaceOffset = tilingData->dkWorkSpaceOffset;
+        int64_t dvWorkSpaceOffset = tilingData->dvWorkSpaceOffset;
+        int64_t qSize = tilingData->qSize;
+        int64_t kvSize = tilingData->kvSize * tilingData->kvPartitions;
+        uint32_t coreNum = tilingData->coreNum;
+        const bool headwiseDq = tilingData->causalCutCount != 0 && tilingData->qkHeadDim == 128;
+        initDq = !tilingData->writeFirstDq || (tilingData->balanceFull && !headwiseDq);
+        initDkv = !tilingData->writeFirstDkv;
+
+        // compute tiling params
+        qPreBlockFactor = (qSize == 0 ? 8 : (qSize + 8 * coreNum - 1) / (8 * coreNum) * 8);
+        qPreBlockTotal = (qSize + qPreBlockFactor - 1) / qPreBlockFactor;
+        int64_t qPreTailNumTmp = qSize % qPreBlockFactor;
+        qPreBlockTail = qPreTailNumTmp == 0 ? qPreBlockFactor : qPreTailNumTmp;
+
+        kvPreBlockFactor = (kvSize == 0 ? 8 : (kvSize + 8 * coreNum - 1) / (8 * coreNum) * 8);
+        kvPreBlockTotal = (kvSize + kvPreBlockFactor - 1) / kvPreBlockFactor;
+        int64_t kvPreTailNumTmp = kvSize % kvPreBlockFactor;
+        kvPreBlockTail = kvPreTailNumTmp == 0 ? kvPreBlockFactor : kvPreTailNumTmp;
+
+        dqWorkSpaceGm.SetGlobalBuffer((__gm__ float*)workspace + dqWorkSpaceOffset / sizeof(float));
+        dkWorkSpaceGm.SetGlobalBuffer((__gm__ float*)workspace + dkWorkSpaceOffset / sizeof(float));
+        dvWorkSpaceGm.SetGlobalBuffer((__gm__ float*)workspace + dvWorkSpaceOffset / sizeof(float));
+
+        initdqSize = cBlockIdx == qPreBlockTotal - 1 ? qPreBlockTail : qPreBlockFactor;
+        dqOffset = ((int64_t)cBlockIdx) * qPreBlockFactor + (tilingData->balanceFull ? qSize : 0);
+        initdkSize = cBlockIdx == kvPreBlockTotal - 1 ? kvPreBlockTail : kvPreBlockFactor;
+        dkvOffset = ((int64_t)cBlockIdx) * kvPreBlockFactor;
+    }
+
+    CATLASS_DEVICE
+    ~BlockEpilogue() {}
+
+    CATLASS_DEVICE
+    void operator()()
+    {
+        if (g_coreType == AscendC::AIV && initDq && cBlockIdx < qPreBlockTotal) {
+            AscendC::InitOutput<float>(dqWorkSpaceGm[dqOffset], initdqSize, 0);
+        }
+
+        if (g_coreType == AscendC::AIV && initDkv && cBlockIdx < kvPreBlockTotal) {
+            AscendC::InitOutput<float>(dkWorkSpaceGm[dkvOffset], initdkSize, 0);
+            AscendC::InitOutput<float>(dvWorkSpaceGm[dkvOffset], initdkSize, 0);
+        }
+    }
+};
+
 } // namespace Catlass::Epilogue::Block
 
 #endif // CATLASS_EPILOGUE_BLOCK_BLOCK_EPILOGUE_FAG_PRE_HPP

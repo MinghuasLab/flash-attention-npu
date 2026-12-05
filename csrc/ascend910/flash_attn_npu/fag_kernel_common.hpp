@@ -105,6 +105,8 @@ struct FAGTilingData {
     bool shortTndTaskSchedule = false;
 };
 
+constexpr uint32_t FAGV2_MAX_PARTITION_CUBES = 64;
+
 struct FAGv2TilingData {
     int64_t pWorkSpaceOffset;
     int64_t dsWorkSpaceOffset;
@@ -127,8 +129,21 @@ struct FAGv2TilingData {
     int64_t sfmgPreBeginAddr;
     int64_t mm1WorkSpaceOffset;
     int64_t mm2WorkSpaceOffset;
+    bool deterministic;
+    bool writeFirstDq;
+    bool writeFirstDkv;
+    bool directDkv;
+    bool directDq;
+    uint32_t kvPartitions;
+    bool balanceFull;
+    uint32_t causalCutCount;
+    uint64_t causalCuts[FAGV2_MAX_PARTITION_CUBES + 1];
+    uint32_t dqSecondPlaneStart[FAGV2_MAX_PARTITION_CUBES * 2];
     SoftMaxTiling softmaxTilingData;
     SoftMaxTiling softmaxGradTilingData;
+    int64_t dropMaskMaxQ;
+    int64_t dropMaskRowBytes;
+    float dropoutScale;
 };
 
 struct DBParams {

@@ -40,7 +40,7 @@ namespace FAG {
 
 template <class BlockMmadFAGCube1_, class BlockMmadFAGCube2_, class BlockMmadFAGCube3_, class EpilogueFAGPre_,
           class EpilogueFAGSfmg_, class EpilogueFAGOp_, class EpilogueFAGPost_, MaskType maskType = MaskType::NO_MASK,
-          InputLayout inputLayout = InputLayout::TND>
+          InputLayout inputLayout = InputLayout::TND, uint32_t FixedHeadDim = 0>
 class FAGKernel {
   public:
     using BlockMmadFAGCube1 = BlockMmadFAGCube1_;
@@ -102,9 +102,6 @@ class FAGKernel {
         GM_ADDR workspace;
         GM_ADDR tiling_data;
         GM_ADDR ptrDump;
-        int64_t dropMaskMaxQ;
-        int64_t dropMaskRowBytes;
-        float dropoutScale;
 
         // Methods
         CATLASS_DEVICE
@@ -115,14 +112,12 @@ class FAGKernel {
                GM_ADDR pse_shift_, GM_ADDR drop_mask_, GM_ADDR padding_mask_, GM_ADDR atten_mask_, GM_ADDR row_lse_,
                GM_ADDR row_in_, GM_ADDR out_, GM_ADDR prefix_, GM_ADDR cu_seq_qlen_, GM_ADDR cu_seq_kvlen_,
                GM_ADDR q_start_idx_, GM_ADDR kv_start_idx_, GM_ADDR dq_, GM_ADDR dk_, GM_ADDR dv_,
-               GM_ADDR alibi_slopes_, GM_ADDR workspace_, GM_ADDR tiling_data_, GM_ADDR ptrDump_, int64_t dropMaskMaxQ_,
-               int64_t dropMaskRowBytes_, float dropoutScale_)
+               GM_ADDR alibi_slopes_, GM_ADDR workspace_, GM_ADDR tiling_data_, GM_ADDR ptrDump_)
             : q(q_), k(k_), v(v_), dout(dout_), q_right(q_right_), k_right(k_right_), pse_shift(pse_shift_),
               drop_mask(drop_mask_), padding_mask(padding_mask_), atten_mask(atten_mask_), row_lse(row_lse_),
               row_in(row_in_), out(out_), prefix(prefix_), cu_seq_qlen(cu_seq_qlen_), cu_seq_kvlen(cu_seq_kvlen_),
               q_start_idx(q_start_idx_), kv_start_idx(kv_start_idx_), dq(dq_), dk(dk_), dv(dv_),
-              alibi_slopes(alibi_slopes_), workspace(workspace_), tiling_data(tiling_data_), ptrDump(ptrDump_),
-              dropMaskMaxQ(dropMaskMaxQ_), dropMaskRowBytes(dropMaskRowBytes_), dropoutScale(dropoutScale_)
+              alibi_slopes(alibi_slopes_), workspace(workspace_), tiling_data(tiling_data_), ptrDump(ptrDump_)
         {}
     };
 
@@ -137,10 +132,10 @@ class FAGKernel {
         __gm__ FAGv2TilingData* tilingData = reinterpret_cast<__gm__ FAGv2TilingData*>(params.tiling_data);
 
         int64_t batch = tilingData->batch;
-        int64_t g = tilingData->g;
-        int64_t nheads_k = tilingData->kvHeadNum;
+        const int64_t g = FixedHeadDim == 128 ? 4 : tilingData->g;
+        const int64_t nheads_k = FixedHeadDim == 128 ? 2 : tilingData->kvHeadNum;
         int64_t nheads = nheads_k * g;
-        int64_t headdim = tilingData->qkHeadDim;
+        const int64_t headdim = FixedHeadDim == 0 ? tilingData->qkHeadDim : FixedHeadDim;
         int64_t dqWorkSpaceOffset = tilingData->dqWorkSpaceOffset;
         int64_t dkWorkSpaceOffset = tilingData->dkWorkSpaceOffset;
         int64_t dvWorkSpaceOffset = tilingData->dvWorkSpaceOffset;
@@ -169,9 +164,24 @@ class FAGKernel {
             seq_k_len = tilingData->t2 / batch;
         }
 
+        const bool columnOwnership = inputLayout == InputLayout::TND && maskType == MaskType::NO_MASK &&
+                                     tilingData->deterministic && !tilingData->balanceFull &&
+                                     tilingData->writeFirstDq && tilingData->writeFirstDkv && g == 1 &&
+                                     (headdim == 128 || headdim == 256) && tilingData->qSeqlen >= 4096 &&
+                                     batch * nheads >= (headdim == 256 ? mixCoreNum : 2 * mixCoreNum);
+        const bool partitionColumns = tilingData->balanceFull && tilingData->qSeqlen >= 4096 &&
+                                      ((maskType == MaskType::MASK_CAUSAL && headdim == 128 && g > 1) ||
+                                       (maskType == MaskType::NO_MASK && headdim == 256));
+        const bool earlyPair = tilingData->balanceFull && maskType == MaskType::MASK_CAUSAL && headdim == 128 &&
+                               g > 1 && tilingData->qSeqlen >= 4096;
         CubeAddr<maskType, inputLayout> cubeAddr;
         cubeAddr.init(batch, nheads, g, headdim, GetBlockIdx(), seq_q_len, seq_k_len, actucal_seq_q_addr,
-                      actucal_seq_k_addr, mixCoreNum);
+                      actucal_seq_k_addr, mixCoreNum, tilingData->deterministic, tilingData->kvPartitions > 1,
+                      tilingData->balanceFull, tilingData->directDq,
+                      tilingData->deterministic && tilingData->qSeqlen >= 1024 &&
+                          (headdim > 128 || (g == 1 && tilingData->qSeqlen >= 2048)),
+                      columnOwnership, partitionColumns,
+                      tilingData->causalCutCount == mixCoreNum + 1 ? tilingData->causalCuts : nullptr);
 
         uint32_t pingpongFlagL1A = 0;
         uint32_t pingpongFlagL1B = 0;
@@ -179,22 +189,83 @@ class FAGKernel {
         uint32_t pingpongFlagL0B = 0;
         uint32_t pingpongFlagC = 0;
 
-        BlockMmadFAGCube1 blockMmadFAGCube1(resource, nheads, nheads_k, headdim);
-        BlockMmadFAGCube2 blockMmadFAGCube2(resource, nheads, nheads_k, headdim);
-        BlockMmadFAGCube3 blockMmadFAGCube3(resource, nheads, nheads_k, headdim);
+        const bool keyCacheMode = columnOwnership || (partitionColumns && headdim == 256) ||
+                                  (tilingData->deterministic && headdim == 128 && tilingData->qSeqlen >= 2048 &&
+                                   batch * nheads < 2 * mixCoreNum);
+        // Cache dS tiles in L1 between dQ and dK. Wide tasks also reuse this region
+        // to retain P for the second dV head slice.
+        uint32_t scoreCacheCount = 0;
+        if (tilingData->deterministic && tilingData->qSeqlen >= 2048) {
+            if (headdim == 256 && maskType == MaskType::NO_MASK && !columnOwnership && !partitionColumns &&
+                tilingData->writeFirstDq && tilingData->writeFirstDkv && tilingData->qSeqlen % 512 == 0 &&
+                (tilingData->t2 / batch) % 512 == 0) {
+                scoreCacheCount = 10;
+            } else if (headdim == 128 && g > 1 && keyCacheMode && !partitionColumns) {
+                scoreCacheCount = 4;
+            }
+        }
+        bool savedKey[2] = {};
+        uint64_t retainedRight[2] = {};
+        uint32_t retainedKLengths[2] = {};
+        const bool sharedKeyPanels = (columnOwnership || partitionColumns) && headdim == 256;
+        const bool retainNarrowKeys =
+            maskType == MaskType::NO_MASK && tilingData->balanceFull && headdim == 128 && scoreCacheCount == 4;
+        BlockMmadFAGCube1 blockMmadFAGCube1(resource, nheads, nheads_k, headdim, keyCacheMode);
+        BlockMmadFAGCube2 blockMmadFAGCube2(resource, nheads, nheads_k, headdim, tilingData->writeFirstDq,
+                                            tilingData->balanceFull ? tilingData->qSize : 0, keyCacheMode,
+                                            scoreCacheCount);
+        BlockMmadFAGCube3 blockMmadFAGCube3(resource, nheads, nheads_k, headdim, tilingData->kvPartitions,
+                                            tilingData->kvSize, tilingData->writeFirstDkv, keyCacheMode,
+                                            scoreCacheCount);
 
         while (running) {
             cubeAddrInfo[taskId % 2].taskId = taskId;
             cube3AddrInfo[taskId % 2].taskId = taskId;
             cubeAddr.addr_mapping(&cubeAddrInfo[taskId % 2], &cube3AddrInfo[taskId % 2]);
             if (cubeAddrInfo[taskId % 2].blockLength > 0) {
+                const auto& shape = cube3AddrInfo[taskId % 2];
+                savedKey[taskId % 2] = keyCacheMode && shape.blockLength == 1 &&
+                                       (shape.addrInfo[0].ky == 256 || shape.addrInfo[0].ky == 512) &&
+                                       shape.addrInfo[0].kx % 128 == 0;
+                const uint32_t slot = taskId % 2;
+                bool retainKeys = false;
+                if (sharedKeyPanels && savedKey[slot]) {
+                    const auto right = shape.addrInfo[0].right;
+                    const auto columns = shape.addrInfo[0].kx;
+                    retainKeys = right == retainedRight[0] && columns == retainedKLengths[0];
+                    // Keep the shared L1 bank intact until the previous task finishes dQ.
+                    const bool previousOwnsBank = taskId > 0 && savedKey[(taskId - 1) % 2];
+                    savedKey[slot] = retainKeys || !previousOwnsBank;
+                    if (savedKey[slot]) {
+                        retainedRight[0] = right;
+                        retainedKLengths[0] = columns;
+                    }
+                } else if (!sharedKeyPanels && (columnOwnership || partitionColumns || retainNarrowKeys)) {
+                    const bool keyBankSurvives = !retainNarrowKeys || shape.addrInfo[0].ky <= 2 * BASE_BLOCK_LENGTH;
+                    if (savedKey[slot] && keyBankSurvives) {
+                        const auto right = shape.addrInfo[0].right;
+                        const auto columns = shape.addrInfo[0].kx;
+                        retainKeys = right == retainedRight[slot] && columns == retainedKLengths[slot];
+                        retainedRight[slot] = right;
+                        retainedKLengths[slot] = columns;
+                    } else {
+                        retainedKLengths[slot] = 0;
+                    }
+                }
                 SetFlag();
                 blockMmadFAGCube1(cubeAddrInfo[taskId % 2], (__gm__ ElementA1*)(params.q),
                                   (__gm__ ElementB1*)(params.k), (__gm__ float*)(params.workspace + mm2WorkspaceOffset),
-                                  pingpongFlagL1A, pingpongFlagL0A, pingpongFlagL1B, pingpongFlagL0B, pingpongFlagC);
-                blockMmadFAGCube1(cubeAddrInfo[taskId % 2], (__gm__ ElementA1*)(params.dout),
-                                  (__gm__ ElementB1*)(params.v), (__gm__ float*)(params.workspace + mm1WorkspaceOffset),
-                                  pingpongFlagL1A, pingpongFlagL0A, pingpongFlagL1B, pingpongFlagL0B, pingpongFlagC);
+                                  pingpongFlagL1A, pingpongFlagL0A, pingpongFlagL1B, pingpongFlagL0B, pingpongFlagC,
+                                  savedKey[taskId % 2], false, retainKeys);
+                const bool cacheValues = headdim == 128 && savedKey[slot] && g > 1 && tilingData->qSeqlen >= 4096 &&
+                                         cubeAddrInfo[slot].blockLength > 1;
+                // Reuse the tail scratch for the fourth V panel when the full rectangle fits in L1.
+                const bool retainFourthValuePanel =
+                    cacheValues && partitionColumns && shape.addrInfo[0].kx <= 4 * BASE_BLOCK_LENGTH;
+                blockMmadFAGCube1(cubeAddrInfo[slot], (__gm__ ElementA1*)(params.dout), (__gm__ ElementB1*)(params.v),
+                                  (__gm__ float*)(params.workspace + mm1WorkspaceOffset), pingpongFlagL1A,
+                                  pingpongFlagL0A, pingpongFlagL1B, pingpongFlagL0B, pingpongFlagC, false, cacheValues,
+                                  false, retainFourthValuePanel);
                 WaitFlag();
                 AscendC::CrossCoreSetFlag<2, PIPE_FIX>(CUBE2VEC);
             }
@@ -204,20 +275,24 @@ class FAGKernel {
                 // Cube3(dk)+Cube3(dv) back-to-back (basic order: dk then dv).
                 SetFlag();
                 // Cube2 uses cubeAddrInfo; Cube3 uses cube3AddrInfo (ROW packing / dual list).
-                blockMmadFAGCube2(cubeAddrInfo[(taskId - 1) % 2],
-                                  (__gm__ ElementA2*)(params.workspace + dsWorkSpaceOffset),
-                                  (__gm__ ElementB2*)(params.k), (__gm__ float*)(params.workspace + dqWorkSpaceOffset),
-                                  pingpongFlagL1A, pingpongFlagL0A, pingpongFlagL1B, pingpongFlagL0B);
+                blockMmadFAGCube2(
+                    cubeAddrInfo[(taskId - 1) % 2], (__gm__ ElementA2*)(params.workspace + dsWorkSpaceOffset),
+                    (__gm__ ElementB2*)(params.k), (__gm__ float*)(params.workspace + dqWorkSpaceOffset),
+                    pingpongFlagL1A, pingpongFlagL0A, pingpongFlagL1B, pingpongFlagL0B,
+                    tilingData->directDq ? reinterpret_cast<__gm__ ElementA2*>(params.dq) : nullptr,
+                    savedKey[(taskId - 1) % 2], earlyPair && cubeAddrInfo[(taskId - 1) % 2].blockLength == 2);
                 WaitFlag();
                 SetFlag();
-                blockMmadFAGCube3(cube3AddrInfo[(taskId - 1) % 2],
-                                  (__gm__ ElementA3*)(params.workspace + dsWorkSpaceOffset),
-                                  (__gm__ ElementB3*)(params.q), (__gm__ float*)(params.workspace + dkWorkSpaceOffset),
-                                  pingpongFlagL1A, pingpongFlagL0A, pingpongFlagL1B, pingpongFlagL0B, pingpongFlagC);
+                blockMmadFAGCube3(
+                    cube3AddrInfo[(taskId - 1) % 2], (__gm__ ElementA3*)(params.workspace + dsWorkSpaceOffset),
+                    (__gm__ ElementB3*)(params.q), (__gm__ float*)(params.workspace + dkWorkSpaceOffset),
+                    pingpongFlagL1A, pingpongFlagL0A, pingpongFlagL1B, pingpongFlagL0B, pingpongFlagC,
+                    tilingData->directDkv ? reinterpret_cast<__gm__ ElementA3*>(params.dk) : nullptr, true);
                 blockMmadFAGCube3(
                     cube3AddrInfo[(taskId - 1) % 2], (__gm__ ElementA3*)(params.workspace + pWorkSpaceOffset),
                     (__gm__ ElementB3*)(params.dout), (__gm__ float*)(params.workspace + dvWorkSpaceOffset),
-                    pingpongFlagL1A, pingpongFlagL0A, pingpongFlagL1B, pingpongFlagL0B, pingpongFlagC);
+                    pingpongFlagL1A, pingpongFlagL0A, pingpongFlagL1B, pingpongFlagL0B, pingpongFlagC,
+                    tilingData->directDkv ? reinterpret_cast<__gm__ ElementA3*>(params.dv) : nullptr);
                 WaitFlag();
             }
             if (cubeAddrInfo[taskId % 2].blockLength == 0) {
@@ -233,10 +308,10 @@ class FAGKernel {
         __gm__ FAGv2TilingData* tilingData = reinterpret_cast<__gm__ FAGv2TilingData*>(params.tiling_data);
 
         int64_t batch = tilingData->batch;
-        int64_t g = tilingData->g;
-        int64_t nheads_k = tilingData->kvHeadNum;
+        const int64_t g = FixedHeadDim == 128 ? 4 : tilingData->g;
+        const int64_t nheads_k = FixedHeadDim == 128 ? 2 : tilingData->kvHeadNum;
         int64_t nheads = nheads_k * g;
-        int64_t headdim = tilingData->qkHeadDim;
+        const int64_t headdim = FixedHeadDim == 0 ? tilingData->qkHeadDim : FixedHeadDim;
         uint32_t coreNum = tilingData->coreNum;
         int64_t mixCoreNum = (coreNum + 1) / 2;
 
@@ -254,11 +329,13 @@ class FAGKernel {
         }
 
         struct VecAddrInfo vecAddrInfo;
-        AscendC::TPipe pipePre;
-        EpilogueFAGPre epilogueFagPre(resource, &pipePre, params.dq, params.dk, params.dv, nullptr, params.workspace,
-                                      params.tiling_data);
-        epilogueFagPre();
-        pipePre.Destroy();
+        if (!tilingData->writeFirstDq || !tilingData->writeFirstDkv || tilingData->balanceFull) {
+            AscendC::TPipe pipePre;
+            EpilogueFAGPre epilogueFagPre(resource, &pipePre, params.dq, params.dk, params.dv, nullptr,
+                                          params.workspace, params.tiling_data);
+            epilogueFagPre();
+            pipePre.Destroy();
+        }
 
         // vec SoftmaxGrad
         AscendC::TPipe pipeSoftmaxGrad;
@@ -273,12 +350,26 @@ class FAGKernel {
         AscendC::TPipe pipeVec;
         EpilogueFAGOp epilogueFagOp(resource, &pipeVec, params.row_lse, params.atten_mask, actucal_seq_q_addr,
                                     actucal_seq_k_addr, params.alibi_slopes, params.workspace, batch,
-                                    params.tiling_data, params.drop_mask, params.dropMaskMaxQ, params.dropMaskRowBytes,
-                                    params.dropoutScale);
+                                    params.tiling_data, params.drop_mask);
 
+        const bool columnOwnership = inputLayout == InputLayout::TND && maskType == MaskType::NO_MASK &&
+                                     tilingData->deterministic && !tilingData->balanceFull &&
+                                     tilingData->writeFirstDq && tilingData->writeFirstDkv && g == 1 &&
+                                     (headdim == 128 || headdim == 256) && tilingData->qSeqlen >= 4096 &&
+                                     batch * nheads >= (headdim == 256 ? mixCoreNum : 2 * mixCoreNum);
+        const bool partitionColumns = tilingData->balanceFull && tilingData->qSeqlen >= 4096 &&
+                                      ((maskType == MaskType::MASK_CAUSAL && headdim == 128 && g > 1) ||
+                                       (maskType == MaskType::NO_MASK && headdim == 256));
+        const bool earlyPair = tilingData->balanceFull && maskType == MaskType::MASK_CAUSAL && headdim == 128 &&
+                               g > 1 && tilingData->qSeqlen >= 4096;
         VectorAddr<maskType, inputLayout> vector_addr;
         vector_addr.init(batch, nheads, g, headdim, GetBlockIdx() / 2, seq_q_len, seq_k_len, actucal_seq_q_addr,
-                         actucal_seq_k_addr, mixCoreNum);
+                         actucal_seq_k_addr, mixCoreNum, tilingData->deterministic, tilingData->kvPartitions > 1,
+                         tilingData->balanceFull, tilingData->directDq,
+                         tilingData->deterministic && tilingData->qSeqlen >= 1024 &&
+                             (headdim > 128 || (g == 1 && tilingData->qSeqlen >= 2048)),
+                         columnOwnership, partitionColumns,
+                         tilingData->causalCutCount == mixCoreNum + 1 ? tilingData->causalCuts : nullptr);
         int32_t taskId = 0;
         bool running = true;
         while (running) {
@@ -286,7 +377,9 @@ class FAGKernel {
             if (vecAddrInfo.blockLength > 0) {
                 AscendC::WaitEvent(CUBE2VEC);
                 vecAddrInfo.taskId = taskId;
-                epilogueFagOp(vecAddrInfo);
+                const uint32_t firstPair =
+                    earlyPair && vecAddrInfo.firstQueryPair < vecAddrInfo.blockLength ? vecAddrInfo.firstQueryPair : 0;
+                epilogueFagOp.template operator()<FixedHeadDim == 128>(vecAddrInfo, firstPair);
                 AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(VEC2CUBE);
             }
             if (vecAddrInfo.blockLength == 0) {
@@ -344,14 +437,13 @@ class FAGKernel {
 };
 
 template <typename InputDtype = half, MaskType maskType = MaskType::NO_MASK, InputLayout inputLayout = InputLayout::TND,
-          bool HAS_SOFTCAP = false, bool HAS_ALIBI = false, bool HAS_DROPOUT = false>
+          bool HAS_SOFTCAP = false, bool HAS_ALIBI = false, uint32_t FixedHeadDim = 0, bool HAS_DROPOUT = false>
 __global__ __aicore__ void FAGVarlenOpt(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR dout,
                                         GM_ADDR q_right, GM_ADDR k_right, GM_ADDR pse_shift, GM_ADDR drop_mask,
                                         GM_ADDR padding_mask, GM_ADDR atten_mask, GM_ADDR row_lse, GM_ADDR row_in,
                                         GM_ADDR out, GM_ADDR prefix, GM_ADDR cu_seq_qlen, GM_ADDR cu_seq_kvlen,
                                         GM_ADDR q_start_idx, GM_ADDR kv_start_idx, GM_ADDR dq, GM_ADDR dk, GM_ADDR dv,
-                                        GM_ADDR alibi_slopes, GM_ADDR workspace, GM_ADDR tiling_data, GM_ADDR ptrDump,
-                                        int64_t dropMaskMaxQ, int64_t dropMaskRowBytes, float dropoutScale)
+                                        GM_ADDR alibi_slopes, GM_ADDR workspace, GM_ADDR tiling_data, GM_ADDR ptrDump)
 {
     // Set FFTS address
     AscendC::SetSyncBaseAddr(fftsAddr);
@@ -440,35 +532,11 @@ __global__ __aicore__ void FAGVarlenOpt(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k,
 
     // Kernel level
     using FAGKernel = FAGKernel<BlockMmadFAGCube1, BlockMmadFAGCube2, BlockMmadFAGCube3, EpilogueFAGPre,
-                                EpilogueFAGSfmg, EpilogueFAGOp, EpilogueFAGPost, maskType, inputLayout>;
-    typename FAGKernel::Params params{q,
-                                      k,
-                                      v,
-                                      dout,
-                                      q_right,
-                                      k_right,
-                                      pse_shift,
-                                      drop_mask,
-                                      padding_mask,
-                                      atten_mask,
-                                      row_lse,
-                                      row_in,
-                                      out,
-                                      prefix,
-                                      cu_seq_qlen,
-                                      cu_seq_kvlen,
-                                      q_start_idx,
-                                      kv_start_idx,
-                                      dq,
-                                      dk,
-                                      dv,
-                                      alibi_slopes,
-                                      workspace,
-                                      tiling_data,
-                                      ptrDump,
-                                      dropMaskMaxQ,
-                                      dropMaskRowBytes,
-                                      dropoutScale};
+                                EpilogueFAGSfmg, EpilogueFAGOp, EpilogueFAGPost, maskType, inputLayout, FixedHeadDim>;
+    typename FAGKernel::Params params{
+        q,          k,       v,      dout,         q_right,   k_right,     pse_shift,    drop_mask,   padding_mask,
+        atten_mask, row_lse, row_in, out,          prefix,    cu_seq_qlen, cu_seq_kvlen, q_start_idx, kv_start_idx,
+        dq,         dk,      dv,     alibi_slopes, workspace, tiling_data, ptrDump};
 
     // call kernel
     FAGKernel fag;

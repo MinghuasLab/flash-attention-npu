@@ -1029,6 +1029,38 @@ class FlashAttnFunc(torch.autograd.Function):
         return dq, dk, dv, None, None, None, None, None, None, None, None, None
 
 
+def _eager_packed_backward_fallback(
+    dout, q, k, v, out, lse, cu_q, cu_k, max_q, max_k, scale, causal
+):
+    # Reenter the registered operator when autograd or a dispatch mode needs to observe backward.
+    dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+    _wrapped_flash_attn_varlen_backward(
+        dout,
+        q,
+        k,
+        v,
+        out,
+        lse,
+        dq,
+        dk,
+        dv,
+        cu_q,
+        cu_k,
+        max_q,
+        max_k,
+        0.0,
+        scale,
+        causal,
+        -1,
+        -1,
+        0.0,
+        None,
+        True,
+        None,
+    )
+    return dq, dk, dv
+
+
 class FlashAttnVarlenFunc(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -1617,6 +1649,45 @@ def flash_attn_varlen_func(
     #         softcap=softcap, alibi_slopes=alibi_slopes, block_table=block_table,
     #     )
     #     return (out, lse, mask) if return_attn_probs else out
+
+    tensors = (q, k, v, cu_seqlens_q, cu_seqlens_k)
+    if (
+        deterministic
+        and dropout_p == 0.0
+        and window_size == (-1, -1)
+        and softcap == 0.0
+        and alibi_slopes is None
+        and block_table is None
+        and not return_attn_probs
+        and torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and not torch.jit.is_tracing()
+        and not torch._C._are_functorch_transforms_active()
+        and not is_in_torch_dispatch_mode()
+        and all(type(x) is torch.Tensor for x in tensors)
+        and not torch.overrides.has_torch_function(tensors)
+        and (q.requires_grad or k.requires_grad or v.requires_grad)
+        and q.dim() == k.dim() == v.dim() == 3
+        and k.shape == v.shape
+        and q.shape[-1] == k.shape[-1]
+        and q.shape[-1] in (64, 128, 192, 256)
+        and min(q.shape[1], k.shape[1]) > 0
+        and q.shape[1] % k.shape[1] == 0
+        and all(x.is_contiguous() for x in (q, k, v))
+    ):
+        _validate_varlen_query(q, cu_seqlens_q)
+        scale = q.shape[-1] ** (-0.5) if softmax_scale is None else softmax_scale
+        return flash_attn_npu._eager_packed_attention(
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            scale,
+            causal,
+        )
 
     return FlashAttnVarlenFunc.apply(
         q,
