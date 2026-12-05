@@ -30,50 +30,27 @@ struct splitNode {
 };
 
 struct FAInferTilingData {
+    // Scalars read at forward kernel startup, including #449 fixed-layout geometry.
     uint32_t numHeads;
     uint32_t embeddingSize;
     uint32_t embeddingSizeV;
-    uint32_t numBlocks;
-    uint32_t blockSize;
-    uint32_t maxQSeqlen;
-    uint32_t maxKvSeqlen;
     uint32_t kvHeads;
     uint32_t batch;
-    uint32_t maxNumBlocksPerBatch;
+    uint32_t maxQSeqlen;
+    uint32_t maxKvSeqlen;
     uint32_t firstBatchTaskNum;
     uint32_t totalTaskNum;
     uint32_t maskType;
-    uint64_t mm1OutSize;
-    uint64_t smOnlineOutSize;
-    uint64_t mm2OutSize;
-    uint64_t UpdateSize;
-    uint64_t workSpaceSize;
+    uint32_t blockSize;
+    uint32_t maxNumBlocksPerBatch;
+    uint32_t flashDecodeFlag;
+    uint32_t needCoreNum;
+    uint32_t kvNewSeqlen;
+    uint32_t kvCacheSeqlen;
     float scaleValue;
     float softcapValue;
     float dropoutValue;
-    int64_t alibiSlopesBatchStride;
-    uint64_t padding1;
-    uint64_t padding2;
-    uint32_t fusedTask; // Non-paged grouped-head scheduling; occupies the former padding3 slot.
-    int64_t windowSizeLeft = 0;
-    int64_t windowSizeRight = 0;
-    uint64_t splitLseTotalSize;
-    uint64_t splitOTotalSize;
-    uint32_t totalSplitNodeNum;
-    uint32_t needCoreNum;
-    uint32_t flashDecodeFlag;
-    uint32_t numSplits;
-    uint32_t kvNewSeqlen;
-    uint32_t kvCacheSeqlen;
-    coreNode coreInfo[25];
-    splitNode splitInfo[25];
-    __gm__ uint8_t* pDevice = nullptr;
-    __gm__ uint8_t* dropMaskDevice = nullptr;
-    // fuseTask geometry for the fixed-layout (BSND/BNSD) path, computed once on
-    // the Host (or AICPU) so the AICore only reads it instead of re-running
-    // HeadTile/MakeTaskShape (gcd + divides) in every core. All zero means
-    // "not precomputed" and the kernel falls back to computing it locally
-    // (varlen/TND per-batch shapes still need the device-side version).
+    uint32_t fusedTask;
     uint32_t fusedNormQBlocks;
     uint32_t fusedNormHeadTile;
     uint32_t fusedNormHeadBlocks;
@@ -82,7 +59,30 @@ struct FAInferTilingData {
     uint32_t fusedTailHeadTile;
     uint32_t fusedTailHeadBlocks;
     uint32_t fusedTotalTasks;
+    uint64_t mm1OutSize;
+    uint64_t smOnlineOutSize;
+    uint64_t mm2OutSize;
+    int64_t alibiSlopesBatchStride;
+    int64_t windowSizeLeft = 0;
+    int64_t windowSizeRight = 0;
+    __gm__ uint8_t* pDevice = nullptr;
+    __gm__ uint8_t* dropMaskDevice = nullptr;
+
+    // Initial task ranges; inactive cores and schedules without starts leave entries zeroed.
     fa_forward::CoreStart coreStarts[fa_forward::MAX_CORE_STARTS];
+
+    // Workspace bookkeeping and split/decode state.
+    uint32_t numBlocks;
+    uint64_t UpdateSize;
+    uint64_t workSpaceSize;
+    uint64_t padding1;
+    uint64_t padding2;
+    uint64_t splitLseTotalSize;
+    uint64_t splitOTotalSize;
+    uint32_t totalSplitNodeNum;
+    uint32_t numSplits;
+    coreNode coreInfo[25];
+    splitNode splitInfo[25];
 
     uint32_t get_numHeads() const
     {

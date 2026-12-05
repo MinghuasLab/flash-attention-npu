@@ -31,35 +31,19 @@ struct splitNode {
 
 // Read-only scheduling data shared by all calls using the same metadata.
 struct FAInferStaticTilingData {
+    // Scalars read at forward kernel startup, including #449 fixed-layout geometry.
     uint32_t numHeads;
     uint32_t embeddingSize;
     uint32_t embeddingSizeV;
-    uint32_t maxQSeqlen;
-    uint32_t maxKvSeqlen;
     uint32_t kvHeads;
     uint32_t batch;
+    uint32_t maxQSeqlen;
+    uint32_t maxKvSeqlen;
     uint32_t firstBatchTaskNum;
     uint32_t totalTaskNum;
-    uint64_t mm1OutSize;
-    uint64_t smOnlineOutSize;
-    uint64_t mm2OutSize;
-    uint64_t UpdateSize;
-    uint64_t workSpaceSize;
-    uint64_t padding1;
-    uint64_t padding2;
-    // fuseTask reuses the former padding3 slot, so the struct size is unchanged.
-    uint32_t fusedTask;
-    // P0 (G2): per-batch KV-split budget sunk by the host for the absorbed-MLA
-    // decode gemv kernel; tasks re-derived on device; 2336-byte ABI unchanged.
-    uint32_t nsplitPerBatch;
-    uint64_t splitLseTotalSize;
-    uint64_t splitOTotalSize;
-    uint32_t totalSplitNodeNum;
-    uint32_t needCoreNum;
     uint32_t flashDecodeFlag;
-    uint32_t numSplits;
-    coreNode coreInfo[25];
-    splitNode splitInfo[25];
+    uint32_t needCoreNum;
+    uint32_t fusedTask;
     uint32_t fusedNormQBlocks;
     uint32_t fusedNormHeadTile;
     uint32_t fusedNormHeadBlocks;
@@ -68,7 +52,26 @@ struct FAInferStaticTilingData {
     uint32_t fusedTailHeadTile;
     uint32_t fusedTailHeadBlocks;
     uint32_t fusedTotalTasks;
+    uint64_t mm1OutSize;
+    uint64_t smOnlineOutSize;
+    uint64_t mm2OutSize;
+
+    // Initial task ranges; inactive cores and schedules without starts leave entries zeroed.
     fa_forward::CoreStart coreStarts[fa_forward::MAX_CORE_STARTS];
+
+    // Workspace bookkeeping and split/decode state.
+    uint64_t UpdateSize;
+    uint64_t workSpaceSize;
+    uint64_t padding1;
+    uint64_t padding2;
+    // decode gemv kernel;
+    uint32_t nsplitPerBatch;
+    uint64_t splitLseTotalSize;
+    uint64_t splitOTotalSize;
+    uint32_t totalSplitNodeNum;
+    uint32_t numSplits;
+    coreNode coreInfo[25];
+    splitNode splitInfo[25];
 
     uint32_t get_numHeads() const
     {

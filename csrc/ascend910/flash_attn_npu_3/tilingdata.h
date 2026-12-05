@@ -32,49 +32,24 @@ struct splitNode {
 };
 
 struct FAInferTilingData {
+    // Scalars read at forward kernel startup, including #449 fixed-layout geometry.
     uint32_t numHeads;
     uint32_t embeddingSize;
     uint32_t embeddingSizeV;
-    uint32_t numBlocks;
-    uint32_t blockSize;
-    uint32_t maxQSeqlen;
-    uint32_t maxKvSeqlen;
     uint32_t kvHeads;
     uint32_t batch;
-    uint32_t maxNumBlocksPerBatch;
+    uint32_t maxQSeqlen;
+    uint32_t maxKvSeqlen;
     uint32_t firstBatchTaskNum;
     uint32_t totalTaskNum;
     uint32_t maskType;
-    uint64_t mm1OutSize;
-    uint64_t smOnlineOutSize;
-    uint64_t mm2OutSize;
-    uint64_t UpdateSize;
-    uint64_t workSpaceSize;
-    uint64_t padding1;
-    uint64_t padding2;
-    // P0 (G2)：吸收式 MLA decode gemv 每 batch KV 切分预算，由宿主下沉；2376 字节 ABI 不变。
-    // kernel 据此在设备侧重算 (batch, split) task 表，使 task 数不再受 coreInfo[25] 截断。
-    uint32_t nsplitPerBatch;
-    // fuseTask 开关；紧随 nsplitPerBatch 填入 int64 对齐前的 4 字节空洞，结构体大小不变。
-    uint32_t fusedTask;
-    int64_t windowSizeLeft = 0;
-    int64_t windowSizeRight = 0;
-    uint64_t splitLseTotalSize;
-    uint64_t splitOTotalSize;
-    uint32_t totalSplitNodeNum;
-    uint32_t needCoreNum;
+    uint32_t blockSize;
+    uint32_t maxNumBlocksPerBatch;
     uint32_t flashDecodeFlag;
-    uint32_t numSplits;
-
+    uint32_t needCoreNum;
     uint32_t kvNewSeqlen;
     uint32_t kvCacheSeqlen;
-    coreNode coreInfo[25];
-    splitNode splitInfo[25];
-    // fuseTask geometry, computed once on the Host (or AICPU) so the AICore only
-    // reads it instead of re-running HeadTile/MakeTaskShape (gcd + divides) in
-    // every core. Only the fixed-layout (BSND/BNSD) path can publish it; TND
-    // (varlen q / seqused_q) leaves it zero and the kernel derives one shape per
-    // batch from that batch's Q length.
+    uint32_t fusedTask;
     uint32_t fusedNormQBlocks;
     uint32_t fusedNormHeadTile;
     uint32_t fusedNormHeadBlocks;
@@ -83,7 +58,29 @@ struct FAInferTilingData {
     uint32_t fusedTailHeadTile;
     uint32_t fusedTailHeadBlocks;
     uint32_t fusedTotalTasks;
+    uint64_t mm1OutSize;
+    uint64_t smOnlineOutSize;
+    uint64_t mm2OutSize;
+    int64_t windowSizeLeft = 0;
+    int64_t windowSizeRight = 0;
+
+    // Initial task ranges; inactive cores and schedules without starts leave entries zeroed.
     fa_forward::CoreStart coreStarts[fa_forward::MAX_CORE_STARTS];
+
+    // Workspace bookkeeping and split/decode state.
+    uint32_t numBlocks;
+    uint64_t UpdateSize;
+    uint64_t workSpaceSize;
+    uint64_t padding1;
+    uint64_t padding2;
+    uint32_t nsplitPerBatch;
+    uint64_t splitLseTotalSize;
+    uint64_t splitOTotalSize;
+    uint32_t totalSplitNodeNum;
+    uint32_t numSplits;
+    coreNode coreInfo[25];
+    splitNode splitInfo[25];
+    // every core. Only the fixed-layout (BSND/BNSD) path can publish it;
 
     uint32_t get_numHeads() const
     {
