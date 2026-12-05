@@ -209,6 +209,7 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
     // Nd2Nz source row distance (srcDValue). srcNdStride is the distance
     // between successive token groups (= the Q token stride): qHeads * embed
     // for BSND / TND, embed for BNSD.
+    template <bool WAIT_FOR_Q = true>
     __aicore__ inline void loadQGM(AscendC::GlobalTensor<ElementA> gA, LayoutA layoutA, uint32_t rowNum,
                                    uint32_t& singleGroupHeads, uint32_t srcNdStride, uint32_t qL1Offset = 0,
                                    bool firstSegment = true, bool lastSegment = true)
@@ -255,7 +256,9 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
         }
         if (lastSegment) {
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
+            if constexpr (WAIT_FOR_Q) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
+            }
         }
     }
 

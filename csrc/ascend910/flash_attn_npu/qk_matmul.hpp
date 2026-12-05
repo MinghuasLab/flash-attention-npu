@@ -146,6 +146,7 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
     // qTokenStride: GM distance between adjacent Q tokens within a head plane
     //   (BSND/TND: qHeads * embed, BNSD: embed) -- the ND matrix stride; the
     //   ND matrices of the copy are the tokens.
+    template <bool WAIT_FOR_Q = true>
     __aicore__ inline void loadQGM(AscendC::GlobalTensor<ElementA> gA, LayoutA layoutA, uint32_t rowNum,
                                    uint32_t& singleGroupHeads, int64_t qHeadStride, uint32_t qTokenStride,
                                    uint32_t qL1Offset = 0, bool firstSegment = true, bool lastSegment = true)
@@ -183,7 +184,9 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
         }
         if (lastSegment) {
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
+            if constexpr (WAIT_FOR_Q) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
+            }
         }
     }
 

@@ -792,6 +792,20 @@ class FAInferKernel {
         uint32_t segRows = qSBlockSize * segN;
         uint32_t segL1Stride = RoundUp(segRows, FaiKenel::BLOCK_SIZE) * embedRound;
 
+#ifdef __DAV_C220_CUBE__
+        // Issue Q before the scalar window calculations; consume the MTE2 event before QK.
+        const bool preloadedQ = rowNum != 0U;
+        if (preloadedQ) {
+            for (uint32_t seg = 0; seg < segNum; ++seg) {
+                LayoutQ layoutSegmentQ(segRows, embed);
+                blockMmadQK.template loadQGM<false>(
+                    gQ[gmOffsetQ + static_cast<uint64_t>(seg * segN) * qHeadStride], layoutSegmentQ,
+                    segRows, segN, static_cast<int64_t>(qHeadStride), static_cast<uint32_t>(strideQ),
+                    seg * segL1Stride, seg == 0, seg + 1 == segNum);
+            }
+        }
+#endif
+
         uint32_t noSkipKvS = kvSeqlen;
         uint32_t kvSLoopNumTotal = 0;
         uint32_t kvStart = 0;
@@ -904,6 +918,12 @@ class FAInferKernel {
 
         const bool isEmptyTask = kvStart >= kvEnd;
         if (__builtin_expect(isEmptyTask, false)) {
+#ifdef __DAV_C220_CUBE__
+            if (preloadedQ) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID3);
+            }
+#endif
 #ifdef __DAV_C220_VEC__
             if (!isSplitKV) {
                 // layoutOInit.shape(1) is the O token stride (the dst row gap source):
@@ -935,11 +955,8 @@ class FAInferKernel {
         LayoutV layoutVTemp(stackSeqTile, strideV);
         if (!isEmptyTask) {
             blockMmadQK.resetBlockStart(kvStart, pagedBlockSize);
-            for (uint32_t seg = 0; seg < segNum; ++seg) {
-                LayoutQ layoutSegmentQ(segRows, embed);
-                blockMmadQK.loadQGM(gQ[gmOffsetQ + static_cast<uint64_t>(seg * segN) * qHeadStride], layoutSegmentQ,
-                                    segRows, segN, static_cast<int64_t>(qHeadStride), static_cast<uint32_t>(strideQ),
-                                    seg * segL1Stride, seg == 0, seg + 1 == segNum);
+            if (preloadedQ) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
             }
         }
 #endif
