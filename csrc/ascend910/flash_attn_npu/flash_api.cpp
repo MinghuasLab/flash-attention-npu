@@ -472,6 +472,7 @@ std::vector<at::Tensor> mha_fwd_kvcache(
         const bool fusedTask = !paged_KV && !appendKV;
         tiling_cpu_ptr->set_fusedTask(fusedTask ? 1U : 0U);
         uint32_t totalTaskNum = 0;
+        uint32_t nextCore = 0;
         uint32_t groupSize = num_heads / num_heads_k;
         // Fixed layout: every batch sees the same Q length, so the grouped task
         // geometry is computed once on Host and handed to the kernel.
@@ -497,7 +498,10 @@ std::vector<at::Tensor> mha_fwd_kvcache(
             if (batchIdx == 0) {
                 tiling_cpu_ptr->set_firstBatchTaskNum(curTaskNum);
             }
+            const uint32_t beginTask = totalTaskNum;
             totalTaskNum += curTaskNum;
+            fa_forward::RecordCoreStarts(tiling_cpu_ptr->coreStarts, blockDim, nextCore,
+                                         batchIdx, beginTask, totalTaskNum);
         }
         tiling_cpu_ptr->set_totalTaskNum(totalTaskNum);
 
@@ -832,6 +836,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
         const bool fusedTask = true;
         tiling_cpu_ptr->set_fusedTask(1U);
         uint32_t totalTaskNum = 0;
+        uint32_t nextCore = 0;
         uint32_t groupSize = num_heads / num_heads_k;
         uint32_t firstBatchTaskNum = 0;
         // Fixed layout: one geometry for every batch, precomputed on Host.
@@ -856,7 +861,10 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
                 tiling_cpu_ptr->set_firstBatchTaskNum(curTaskNum);
                 firstBatchTaskNum = curTaskNum;
             }
+            const uint32_t beginTask = totalTaskNum;
             totalTaskNum += curTaskNum;
+            fa_forward::RecordCoreStarts(tiling_cpu_ptr->coreStarts, blockDim, nextCore,
+                                         batchIdx, beginTask, totalTaskNum);
         }
         tiling_cpu_ptr->set_totalTaskNum(totalTaskNum);
         tiling_gpu_tensor = tiling_cpu_tensor.to(at::Device(at::kPrivateUse1));
@@ -1134,7 +1142,14 @@ std::vector<at::Tensor> mha_varlen_fwd(
             const uint32_t tasksPerBatch =
                 fa_fused::MakeTaskShape(max_seqlen_q, num_heads, num_heads_k, batch_size, blockDim, false).totalTasks;
             tiling_cpu_ptr->set_firstBatchTaskNum(tasksPerBatch);
-            tiling_cpu_ptr->set_totalTaskNum(tasksPerBatch * batch_size);
+            const uint32_t totalTasks = tasksPerBatch * batch_size;
+            tiling_cpu_ptr->set_totalTaskNum(totalTasks);
+            for (uint32_t core = 0; core < blockDim && core < fa_forward::MAX_CORE_STARTS &&
+                                    core < totalTasks; ++core) {
+                const uint32_t startBatch = core / tasksPerBatch;
+                const uint32_t beginTask = startBatch * tasksPerBatch;
+                tiling_cpu_ptr->coreStarts[core] = {startBatch, beginTask, beginTask + tasksPerBatch};
+            }
         } else {
             // Always read current Q lengths: pointer identity or unchanged tensor
             // shape does not guarantee that the sequence lengths are unchanged.
@@ -1147,6 +1162,7 @@ std::vector<at::Tensor> mha_varlen_fwd(
                 cu_seqlens_k_cpu = cu_seqlens_k_cpu_tensor.data_ptr<int32_t>();
             }
             uint32_t totalTaskNum = 0;
+            uint32_t nextCore = 0;
             const uint32_t groupSize = num_heads / num_heads_k;
             for (int32_t batchIdx = 0; batchIdx < batch_size; batchIdx++) {
                 const uint32_t qSeqlen =
@@ -1168,7 +1184,10 @@ std::vector<at::Tensor> mha_varlen_fwd(
                 if (batchIdx == 0) {
                     tiling_cpu_ptr->set_firstBatchTaskNum(curTaskNum);
                 }
+                const uint32_t beginTask = totalTaskNum;
                 totalTaskNum += curTaskNum;
+                fa_forward::RecordCoreStarts(tiling_cpu_ptr->coreStarts, blockDim, nextCore,
+                                             batchIdx, beginTask, totalTaskNum);
             }
             tiling_cpu_ptr->set_totalTaskNum(totalTaskNum);
         }

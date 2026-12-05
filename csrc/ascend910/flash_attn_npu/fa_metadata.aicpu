@@ -108,6 +108,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV2(void *args)
     const bool fusedTask = metaArgs->pagedKV == 0U;
     tilingData->fusedTask = fusedTask ? 1U : 0U;
     uint32_t totalTaskNum = 0;
+    uint32_t nextCore = 0;
     uint32_t firstBatchTaskNum = 0;
     // Fixed layout (non-varlen): every batch shares one Q length, so the grouped
     // task geometry is computed once here and published in the tiling for the
@@ -142,7 +143,10 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV2(void *args)
         if (batchIdx == 0) {
             firstBatchTaskNum = curTaskNum;
         }
+        const uint32_t beginTask = totalTaskNum;
         totalTaskNum += curTaskNum;
+        fa_forward::RecordCoreStarts(tilingData->coreStarts, metaArgs->blockDim, nextCore,
+                                     batchIdx, beginTask, totalTaskNum);
     }
     tilingData->firstBatchTaskNum = firstBatchTaskNum;
     tilingData->totalTaskNum = totalTaskNum;

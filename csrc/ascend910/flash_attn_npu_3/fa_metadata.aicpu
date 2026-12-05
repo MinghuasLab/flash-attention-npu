@@ -111,6 +111,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV3(void *args)
         tilingData->fusedTotalTasks = fusedShape.totalTasks;
     }
     uint32_t totalTaskNum = 0;
+    uint32_t nextCore = 0;
     uint32_t firstBatchTaskNum = 0;
     uint32_t maxQ = 0;
     uint32_t minQ = 0xFFFFFFFFu;
@@ -135,7 +136,10 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV3(void *args)
         if (batchIdx == 0) {
             firstBatchTaskNum = curTaskNum;
         }
+        const uint32_t beginTask = totalTaskNum;
         totalTaskNum += curTaskNum;
+        fa_forward::RecordCoreStarts(tilingData->coreStarts, metaArgs->blockDim, nextCore,
+                                     batchIdx, beginTask, totalTaskNum);
         if (qSeqlen > maxQ) {
             maxQ = qSeqlen;
         }

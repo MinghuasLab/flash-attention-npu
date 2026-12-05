@@ -77,6 +77,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV4(void *args)
 
     const uint32_t groupSize = (metaArgs->numHeadsK == 0) ? 1u : (metaArgs->numHeads / metaArgs->numHeadsK);
     uint32_t totalTaskNum = 0;
+    uint32_t nextCore = 0;
     uint32_t firstBatchTaskNum = 0;
     for (uint32_t batchIdx = 0; batchIdx < metaArgs->batch; ++batchIdx) {
         uint32_t qSeqlen = metaArgs->maxQSeqlen;
@@ -92,7 +93,10 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV4(void *args)
         if (batchIdx == 0) {
             firstBatchTaskNum = curTaskNum;
         }
+        const uint32_t beginTask = totalTaskNum;
         totalTaskNum += curTaskNum;
+        fa_forward::RecordCoreStarts(tilingData->coreStarts, metaArgs->blockDim, nextCore,
+                                     batchIdx, beginTask, totalTaskNum);
     }
     tilingData->firstBatchTaskNum = firstBatchTaskNum;
     tilingData->totalTaskNum = totalTaskNum;

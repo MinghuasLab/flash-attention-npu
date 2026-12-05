@@ -513,6 +513,7 @@ std::vector<at::Tensor> mha_fwd(
         tiling_cpu_ptr->set_maxKvSeqlen(static_cast<uint32_t>(max_kv_seqlen));
 
         uint32_t totalTaskNum = 0;
+        uint32_t nextCore = 0;
         uint32_t groupSize = num_heads / num_heads_k;
         const bool fusedTask = !paged_KV;
         fa_fused::TaskShape fusedShape{};
@@ -546,7 +547,10 @@ std::vector<at::Tensor> mha_fwd(
             if (batchIdx == 0) {
                 tiling_cpu_ptr->set_firstBatchTaskNum(curTaskNum);
             }
+            const uint32_t beginTask = totalTaskNum;
             totalTaskNum += curTaskNum;
+            fa_forward::RecordCoreStarts(tiling_cpu_ptr->coreStarts, blockDim, nextCore,
+                                         batchIdx, beginTask, totalTaskNum);
         }
         tiling_cpu_ptr->set_totalTaskNum(totalTaskNum);
 

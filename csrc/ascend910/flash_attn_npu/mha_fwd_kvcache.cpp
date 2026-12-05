@@ -482,6 +482,15 @@ class FAInferKernel {
             uint32_t curBatchTmp = 0;
             uint32_t preTotalTaskNumTmp = 0;
             uint32_t curTotalTaskNumTmp = firstBatchTaskNum;
+            if (coreIdx >= firstBatchTaskNum && coreIdx < totalTaskNum &&
+                coreIdx < fa_forward::MAX_CORE_STARTS) {
+                const auto& start = fATilingData->coreStarts[coreIdx];
+                if (start.endTask > coreIdx) {
+                    curBatchTmp = start.batch;
+                    preTotalTaskNumTmp = start.beginTask;
+                    curTotalTaskNumTmp = start.endTask;
+                }
+            }
             uint32_t cachedBatch = 0xFFFFFFFFU;
             uint32_t curQNBlockNumCur = 0;
             BatchInfo batchInfo;

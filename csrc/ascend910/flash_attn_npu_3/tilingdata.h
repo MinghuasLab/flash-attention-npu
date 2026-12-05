@@ -5,6 +5,8 @@
 
 #include <cstdint>
 
+#include "../fwd_core_start.h"
+
 struct coreNode {
     int startBIdx;
     int startN1Idx;
@@ -81,6 +83,7 @@ struct FAInferTilingData {
     uint32_t fusedTailHeadTile;
     uint32_t fusedTailHeadBlocks;
     uint32_t fusedTotalTasks;
+    fa_forward::CoreStart coreStarts[fa_forward::MAX_CORE_STARTS];
 
     uint32_t get_numHeads() const
     {

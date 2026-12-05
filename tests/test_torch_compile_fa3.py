@@ -22,7 +22,7 @@ def test_fa3_910_kvcache_metadata_copy_torch_compile(causal):
     lengths = torch.tensor([128], dtype=torch.int32, device=query.device)
     cu_q = torch.tensor([0, 16], dtype=torch.int32, device=query.device)
     pages = torch.tensor([[0]], dtype=torch.int32, device=query.device)
-    metadata_buffer = torch.empty(2408, dtype=torch.uint8, device=query.device)
+    metadata_buffer = torch.empty(3176, dtype=torch.uint8, device=query.device)
 
     def fn(q, k, v, cache_lengths, metadata):
         fresh = api.get_scheduler_metadata(
@@ -71,11 +71,11 @@ def test_fa3_910_scheduler_metadata_torch_compile_correctness():
     run_metadata_compile_test(
         api,
         expected_sizes={
-            "NO_MASK": 2408,
-            "CAUSAL": 2408,
-            "LOCAL_LEFT": 2408,
-            "LOCAL_RIGHT": 2408,
-            "FULL_WINDOW_COLLAPSE": 2408,
+            "NO_MASK": 3176,
+            "CAUSAL": 3176,
+            "LOCAL_LEFT": 3176,
+            "LOCAL_RIGHT": 3176,
+            "FULL_WINDOW_COLLAPSE": 3176,
         },
         tiling_only_metadata=True,
     )

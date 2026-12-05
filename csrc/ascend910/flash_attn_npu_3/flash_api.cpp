@@ -552,6 +552,7 @@ std::vector<at::Tensor> mha_fwd(
         }
 
         uint32_t totalTaskNum = 0;
+        uint32_t nextCore = 0;
         uint32_t groupSize = num_heads / num_heads_k;
         // fuseTask: grouped head tiles (a task may span KV groups, and an MHA tail
         // can pack several heads) need one geometry per batch. The fixed-layout
@@ -590,7 +591,10 @@ std::vector<at::Tensor> mha_fwd(
             if (batchIdx == 0) {
                 tiling_cpu_ptr->set_firstBatchTaskNum(curTaskNum);
             }
+            const uint32_t beginTask = totalTaskNum;
             totalTaskNum += curTaskNum;
+            fa_forward::RecordCoreStarts(tiling_cpu_ptr->coreStarts, blockDim, nextCore,
+                                         batchIdx, beginTask, totalTaskNum);
         }
         tiling_cpu_ptr->set_totalTaskNum(totalTaskNum);
 
