@@ -1,0 +1,90 @@
+api: pytorch
+api_type: flash_v3
+version: v3
+name: flash_attn_npu_3.flash_attn_with_kvcache
+generate: flash_v3_cases
+dtype_numbers: 400
+extra_numbers: 0
+backward: false
+standard:
+  acc: flash_v3_dual
+  perf: not_key
+inputs:
+- name: q
+  type: tensor
+  required: true
+  dtypes:
+    values:
+    - fp16
+    - bf16
+  ranges:
+    valid:
+      values:
+      - - -1.0
+        - 1.0
+    invalid:
+      values: []
+  shapes:
+    dim_numbers:
+      values:
+      - 1
+    dim_values:
+      values:
+      - 1
+    max_length: 16777216
+- name: k
+  type: tensor
+  required: true
+  dtypes:
+    values:
+    - fp16
+    - bf16
+  ranges:
+    valid:
+      values:
+      - - -1.0
+        - 1.0
+    invalid:
+      values: []
+  shapes:
+    dim_numbers:
+      values:
+      - 1
+    dim_values:
+      values:
+      - 1
+    max_length: 16777216
+- name: v
+  type: tensor
+  required: true
+  dtypes:
+    values:
+    - fp16
+    - bf16
+  ranges:
+    valid:
+      values:
+      - - -1.0
+        - 1.0
+    invalid:
+      values: []
+  shapes:
+    dim_numbers:
+      values:
+      - 1
+    dim_values:
+      values:
+      - 1
+    max_length: 16777216
+- name: case_spec
+  type: attr
+  required: true
+  dtypes:
+    values:
+    - string
+  ranges:
+    valid:
+      values:
+      - manifest
+    invalid:
+      values: []

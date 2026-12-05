@@ -1,0 +1,36 @@
+# Python and local environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.cache/
+.venv/
+venv/
+*.egg-info/
+.env
+
+# ATK execution artifacts (generated case JSON/CSV under result/ are retained)
+runs/
+atk_output/
+logs/
+*.log
+smoke_results.json
+smoke_v3.py
+*.pt
+*.pth
+*.npy
+*.npz
+*.xlsx
+*.atk-original.json
+
+# Compilation / profiling / editor artifacts
+build/
+dist/
+*.so
+*.o
+*.a
+PROF_*/
+mindstudio_sanitizer_log/
+.vscode/
+.idea/
+*.swp
+.DS_Store

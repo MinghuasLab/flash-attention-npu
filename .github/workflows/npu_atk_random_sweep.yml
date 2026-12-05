@@ -58,14 +58,6 @@ jobs:
       - name: Initialize required CATLASS submodule
         run: bash "$CI_HELPERS_DIR/ci/init_submodules.sh" "$CI_HELPERS_DIR"
 
-      - name: Clone ATK harness
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$ATK_WORKSPACE"
-          git clone --depth 1 https://gitcode.com/QieShi09/ATK-FOR-FA910v3.git "$ATK_WORKSPACE/harness"
-          git -C "$ATK_WORKSPACE/harness" rev-parse HEAD
-
       - name: Run ATK sweep
         id: sweep
         shell: bash
@@ -80,8 +72,10 @@ jobs:
           unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 || true
           test -x /usr/local/bin/npu-smi
           docker image inspect "$CI_DOCKER_IMAGE" >/dev/null
-          # Reuse the runner checkout. The container does not clone GitHub.
-          entry_args=("$ATK_FLAVOR" --repo /ws/operator)
+          test -f "$CI_HELPERS_DIR/atk/ci.sh"
+          mkdir -p "$ATK_WORKSPACE"
+          # The harness is atk/ in this checkout. Results go outside the tree.
+          entry_args=("$ATK_FLAVOR" --repo /ws/operator --out /ws/atk-out --seed-log /ws/atk-out/seed_history.log)
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             entry_args+=(--count "$ATK_COUNT" --ref "$ATK_REF")
             if [ -n "$ATK_SEED" ]; then
@@ -103,8 +97,8 @@ jobs:
             -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
             -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
             -v "$CI_HELPERS_DIR:/ws/operator" \
-            -v "$ATK_WORKSPACE/harness:/ws/harness" \
-            -w /ws/harness \
+            -v "$ATK_WORKSPACE:/ws/atk-out" \
+            -w /ws/operator/atk \
             "$CI_DOCKER_IMAGE" \
             bash -lc 'set -euo pipefail;
               unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy || true;
@@ -118,8 +112,7 @@ jobs:
                 exit 1;
               fi;
               git config --global --add safe.directory /ws/operator;
-              git config --global --add safe.directory /ws/harness;
-              bash /ws/harness/ci.sh "$@"' \
+              bash /ws/operator/atk/ci.sh "$@"' \
             bash "${entry_args[@]}"
 
       - name: Make ATK results readable
@@ -127,13 +120,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -d "$ATK_WORKSPACE/harness" ] && docker image inspect "$CI_DOCKER_IMAGE" >/dev/null 2>&1; then
-            docker run --rm -v "$ATK_WORKSPACE/harness:/ws/harness" "$CI_DOCKER_IMAGE" \
-              bash -c 'for run_dir in /ws/harness/*/runs; do
-                [ -d "$run_dir" ] || continue
-                find "$run_dir" -type d -name repo -prune -o -type d -exec chmod a+rx {} +
-                find "$run_dir" -type d -name repo -prune -o -type f -exec chmod a+r {} +
-              done'
+          if [ -d "$ATK_WORKSPACE" ] && docker image inspect "$CI_DOCKER_IMAGE" >/dev/null 2>&1; then
+            docker run --rm -v "$ATK_WORKSPACE:/ws/atk-out" "$CI_DOCKER_IMAGE" \
+              bash -c 'find /ws/atk-out -type d -exec chmod a+rx {} +
+                       find /ws/atk-out -type f -exec chmod a+r {} +'
           fi
 
       - name: Upload ATK results
@@ -141,9 +131,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: atk-random-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ env.ATK_WORKSPACE }}/harness/**/runs/
-            !${{ env.ATK_WORKSPACE }}/harness/**/runs/**/repo/**
+          path: ${{ env.ATK_WORKSPACE }}
           retention-days: 90
           if-no-files-found: ${{ steps.sweep.outcome == 'success' && 'error' || 'warn' }}
 
@@ -156,6 +144,7 @@ jobs:
             bash "$CI_HELPERS_DIR/ci/cleanup_ci_containers.sh"
           fi
           if [ -d "$ATK_WORKSPACE" ]; then
-            docker run --rm -v "$ATK_WORKSPACE:/ws" "$CI_DOCKER_IMAGE" rm -rf /ws/harness
+            docker run --rm -v "$ATK_WORKSPACE:/ws" "$CI_DOCKER_IMAGE" \
+              bash -c 'find /ws -mindepth 1 -delete'
             rmdir "$ATK_WORKSPACE"
           fi
