@@ -102,12 +102,20 @@ AUDIT="$HARNESS_ROOT/host_only_audit_20261029"
 cat "$OUT/build_info.json"
 
 # --- snapshot frozen manifests + ATK case JSONs, restore on exit ---
+# A random sweep regenerates both. Snapshot only files that are already present.
 FROZEN="$OUT/manifests_frozen"; mkdir -p "$FROZEN"
-cp "$AUDIT"/manifests/{fixed,varlen,kvcache}.json "$FROZEN/"
-for api in fixed varlen kvcache; do cp "$AUDIT/result/$api/json/all_${api}.json" "$FROZEN/"; done
+for api in fixed varlen kvcache; do
+  [ -f "$AUDIT/manifests/${api}.json" ] && cp "$AUDIT/manifests/${api}.json" "$FROZEN/"
+  [ -f "$AUDIT/result/${api}/json/all_${api}.json" ] && cp "$AUDIT/result/${api}/json/all_${api}.json" "$FROZEN/"
+done
 restore_frozen() {
-  cp "$FROZEN"/{fixed,varlen,kvcache}.json "$AUDIT/manifests/"
-  for api in fixed varlen kvcache; do cp "$FROZEN/all_${api}.json" "$AUDIT/result/$api/json/"; done
+  for api in fixed varlen kvcache; do
+    [ -f "$FROZEN/${api}.json" ] && cp "$FROZEN/${api}.json" "$AUDIT/manifests/"
+    if [ -f "$FROZEN/all_${api}.json" ]; then
+      mkdir -p "$AUDIT/result/${api}/json"
+      cp "$FROZEN/all_${api}.json" "$AUDIT/result/${api}/json/"
+    fi
+  done
 }
 trap restore_frozen EXIT
 
