@@ -14,6 +14,7 @@
 #include "device_triu_mask.h"
 #include "fag_dkv_cast_host.hpp"
 #include "fag_tiling.cpp"
+#include "fag_mla_tiling.hpp"
 #include "fag_bwd_dispatch.hpp"
 #include "fag_bwd_d512_partial_host.hpp"
 #include "tiling/platform/platform_ascendc.h"
@@ -338,7 +339,8 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
                     "Ascend950 v3 bwd: cu_seqlens must have dtype int32");
         TORCH_CHECK(cu_q_tensor.device() == q.device() && cu_k_tensor.device() == q.device(),
                     "Ascend950 v3 bwd: cu_seqlens must be on the query NPU device");
-        use_aicpu = aicpu_mode != 0 && !deterministic && batch_size <= fag_aicpu::MAX_BATCH &&
+        // AICPU returns the common tiling ABI; MLA requires the Host plan extension.
+        use_aicpu = aicpu_mode != 0 && !is_mla && !deterministic && batch_size <= fag_aicpu::MAX_BATCH &&
                     IsFagProbePrefix(cu_q_tensor) && IsFagProbePrefix(cu_k_tensor) &&
                     (!seqused_q_ || IsFagProbePrefix(*seqused_q_)) && (!seqused_k_ || IsFagProbePrefix(*seqused_k_));
         TORCH_CHECK(aicpu_mode != 2 || use_aicpu, "Required AICPU FAG tiling is unavailable for this TND input");
@@ -395,10 +397,6 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
         TORCH_CHECK(q.size(0) == k.size(0) && q.sizes().slice(0, 3) == out.sizes().slice(0, 3) &&
                         out.sizes() == dout.sizes(),
                     "mha_bwd: invalid BNSD batch or out/dout shape");
-        TORCH_CHECK(dq.sizes() == q.sizes() && dk.sizes() == k.sizes() && dv.sizes() == v.sizes(),
-                    "mha_bwd: dq/dk/dv must match q/k/v shapes");
-        TORCH_CHECK(dq.dtype() == q.dtype() && dk.dtype() == q.dtype() && dv.dtype() == q.dtype(),
-                    "mha_bwd: dq/dk/dv must match q dtype");
         TORCH_CHECK(softmax_lse.dim() == 3 && softmax_lse.size(0) == batch_size && softmax_lse.size(1) == num_heads &&
                         softmax_lse.size(2) == q_seqlen && softmax_lse.scalar_type() == at::kFloat &&
                         softmax_lse.device() == q.device(),
@@ -414,10 +412,11 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
                     "mha_bwd: inputs require contiguous D and the same device");
     }
     if (!defer_gradients) {
-        for (const auto& tensor : {dq, dk, dv}) {
-            TORCH_CHECK(tensor.is_contiguous() && tensor.device() == q.device(),
-                        "mha_bwd: gradients must be contiguous BSND/TND on q device");
-        }
+        FAGTiling950::CheckBackwardGradientOutputs(
+            q, k, v, dq, dk, dv,
+            {&q, &k, &v, &dout, &out, &softmax_lse, is_varlen ? &*cu_seqlens_q_ : nullptr,
+             is_varlen ? &*cu_seqlens_k_ : nullptr, seqused_q_ ? &*seqused_q_ : nullptr,
+             seqused_k_ ? &*seqused_k_ : nullptr});
     }
 
     FAGTiling950::FAGInfo fag_info{};
@@ -497,6 +496,7 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
                                tensor_strides(dout), tensor_strides(out), 1};
     };
     std::optional<FAGTiling950::FAGTilingData> host_tiling;
+    FAGTiling950::MlaTilingData mla_tiling_data{};
     int32_t aicpu_state = 0;
     uint64_t aicpu_workspace = 0;
     at::Tensor tiling_device;
@@ -697,12 +697,28 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
                     "schedule for this shape");
 
         const bool can_write_dkv_direct =
-            is_varlen &&
+            !is_mla && is_varlen &&
             FAGTiling950::CanWriteDkvDirect(fag_info, actual_seq_q, kv_packed_end, k, v, dk, dv,
                                             {&q, &out, &dout, &softmax_lse, &dq, &*cu_seqlens_q_, &*cu_seqlens_k_});
         const int64_t tiling_status = FAGTiling950::GetBackwardTiling(fag_info, fag_tiling_data, can_write_dkv_direct,
                                                                       q.scalar_type() == at::kBFloat16);
         TORCH_CHECK(tiling_status == 0, "Ascend950 v3 bwd: arch35 GetFAGTilingParam failed");
+        if (is_mla && !deterministic) {
+            if (is_varlen) {
+                // The common tiler requires nonempty regions; MLA coverage also needs
+                // the original lengths after trailing empty batches were trimmed.
+                fag_info.actualSeqQ = actual_seq_q.data();
+                fag_info.actualSeqKv = actual_seq_kv.data();
+            }
+            const FAGTiling950::MlaSequenceInfo sequences{fag_info.batch, is_varlen ? actual_seq_q.data() : nullptr,
+                                                          is_varlen ? actual_seq_kv.data() : nullptr, used_q, used_kv};
+            uint64_t l2Bytes = 0;
+            if (FAGTiling950::MlaNeedsL2Size(fag_info, sequences, fag_tiling_data)) {
+                platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreMemSize(
+                    platform_ascendc::CoreMemType::L2, l2Bytes);
+            }
+            mla_tiling_data.plan = FAGTiling950::BuildMlaPlan(fag_info, sequences, fag_tiling_data, l2Bytes);
+        }
         fag_tiling_data.wideDvDirect =
             fag_tiling_data.wideDvDirect != 0 ||
             (can_write_dkv_direct && fag_tiling_data.columnPlanKind == 2U && fag_tiling_data.earlyDkvCast == 0 &&
@@ -763,9 +779,14 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
     bool raw_tiling_copy = false;
     if (host_tiling) {
         const auto& fag_tiling_data = *host_tiling;
-        tiling_cpu = at::empty({static_cast<int64_t>(sizeof(FAGTiling950::FAGTilingData))},
-                               at::device(at::kCPU).dtype(at::kByte).pinned_memory(true));
-        std::memcpy(tiling_cpu.data_ptr<uint8_t>(), &fag_tiling_data, sizeof(fag_tiling_data));
+        if (is_mla) {
+            mla_tiling_data.common = fag_tiling_data;
+        }
+        const void* data =
+            is_mla ? static_cast<const void*>(&mla_tiling_data) : static_cast<const void*>(&fag_tiling_data);
+        const int64_t bytes = is_mla ? sizeof(mla_tiling_data) : sizeof(fag_tiling_data);
+        tiling_cpu = at::empty({bytes}, at::device(at::kCPU).dtype(at::kByte).pinned_memory(true));
+        std::memcpy(tiling_cpu.data_ptr<uint8_t>(), data, bytes);
         raw_tiling_copy = is_varlen && record_pinned_host(tiling_cpu);
         tiling_device = raw_tiling_copy ? at::empty(tiling_cpu.sizes(), q.options().dtype(at::kByte))
                                         : tiling_cpu.to(q.device(), at::kByte, /*non_blocking=*/true);
@@ -886,13 +907,18 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
     // shortQ/shortBiDir use the single-vector handshake.
     const bool launch_single_vec = use_aicpu ? (aicpu_state & fag_aicpu::PLAN_SINGLE_VEC) != 0
                                              : (host_tiling->shortQ != 0 || host_tiling->shortBiDir != 0);
-    const uint32_t column_plan_kind = use_aicpu ? aicpu_state & fag_aicpu::PLAN_KIND_MASK : host_tiling->columnPlanKind;
+    const uint32_t column_plan_kind =
+        is_mla ? 0U : (use_aicpu ? aicpu_state & fag_aicpu::PLAN_KIND_MASK : host_tiling->columnPlanKind);
     const bool d512_partial = use_aicpu ? (aicpu_state & fag_aicpu::PLAN_D512) != 0 : host_tiling->d512Partial != 0;
 
     auto launch_args = fag_d512::MakeD512PartialArgs(stream, launch_cores, dout, q, k, v, out, mask, softmax_lse, cu_q,
                                                      cu_k, seq_used_q, seq_used_k, dq, dk, dv, workspace, tiling_device,
                                                      q.dtype() == at::kBFloat16, static_cast<uint32_t>(fag_info.layout),
                                                      has_attn_mask, has_softcap);
+    if (is_mla) {
+        launch_args.mlaEnableDenseOpt = mla_tiling_data.plan.enableDenseOpt != 0;
+        launch_args.mlaEnableTilePost = mla_tiling_data.plan.enableTilePost != 0;
+    }
     if (deterministic && host_tiling) {
         FAGTiling950::ConfigureDetColumns(launch_args, *host_tiling, launch_single_vec, q);
     }

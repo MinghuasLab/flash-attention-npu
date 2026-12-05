@@ -619,9 +619,9 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
     }
     if (!orderedRounds && !singleVec) {
         // Match CANN dense interleaving granularity (fusion arch35 mid-seq).
-        // shortQ/shortBiDir keep DEFAULT_CONTINUOUS_BLOCK_NUM; MLA D192/Dv128
-        // and plain D<=128 both benefit from coarser core-strided waves.
-        if ((info.qkHeadDim == 192 && info.vHeadDim == 128) || (info.qkHeadDim <= 128 && info.vHeadDim <= 128)) {
+        // shortQ/shortBiDir keep DEFAULT_CONTINUOUS_BLOCK_NUM.
+        // MLA chunk policy is owned by BuildMlaPlan.
+        if (info.qkHeadDim <= 128 && info.vHeadDim <= 128) {
             tiling.continuousBlockNum = info.qSeqlen < 16384 ? 6 : (info.qSeqlen / 16384) * 8;
         }
     }

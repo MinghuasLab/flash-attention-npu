@@ -152,6 +152,11 @@ struct BlockMmadTla<MmadAscend950FagMladQKV<L1A_STAGES_, L1B_STAGES_>, L1TileSha
     CATLASS_DEVICE
     ~BlockMmadTla() {}
 
+    CATLASS_DEVICE void SetGradientScale(float scale)
+    {
+        gradientScale_ = scale;
+    }
+
     CATLASS_DEVICE
     void SelectResidentKSlot(uint32_t slot)
     {
@@ -409,6 +414,15 @@ struct BlockMmadTla<MmadAscend950FagMladQKV<L1A_STAGES_, L1B_STAGES_>, L1TileSha
         CopyL0CToDst copyL0CToDst;
         (void)l0cSlot;
 
+        if constexpr (!std::is_same_v<typename TensorGm::Element, float>) {
+            if (l0cSlot != SLOT_DV) {
+                using CopyScaled = Gemm::Tile::CopyL0CToGmTla<ArchTag, decltype(tensorL0C), decltype(tensorGmTile),
+                                                              Gemm::Tile::ScaleGranularity::PER_TENSOR, false>;
+                CopyScaled copyScaled({gradientScale_});
+                copyScaled(tensorGmTile, tensorL0C, 0b11);
+                return;
+            }
+        }
         if (enAtomic) {
             AscendC::SetAtomicType<float>();
             copyL0CToDst(tensorGmTile, tensorL0C, 0b11);
@@ -418,6 +432,7 @@ struct BlockMmadTla<MmadAscend950FagMladQKV<L1A_STAGES_, L1B_STAGES_>, L1TileSha
         }
     }
 
+    float gradientScale_ = 1.0F;
     uint32_t residentKSlot_ = 0;
     AscendC::LocalTensor<ElementB> l1K;
     AscendC::LocalTensor<ElementB> l1KSlots[2];
