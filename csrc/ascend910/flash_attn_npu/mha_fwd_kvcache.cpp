@@ -80,41 +80,51 @@ class FAInferKernel {
     using EpilogueInitOut = Epilogue::Block::BlockEpilogue<InitOutDispatchPolicy, OTypeInit, LseTypeInit>;
 
     static constexpr uint32_t STACK_SLOTS = PRE_LAUNCH + 1;
-    static constexpr uint32_t MAX_STACK_BLOCKS = MAX_KV_STACK_LEN / 128;
     static constexpr uint32_t SCORE_SLOT_ELEMENTS = Q_TILE_CEIL * MAX_KV_STACK_LEN;
 
-    struct StackDescriptor {
+    struct DelayedPVTaskContext {
+        uint32_t rowNum;
+        uint32_t qSBlockSize;
+        uint32_t qNBlockSize;
+#ifdef __DAV_C220_CUBE__
         uint64_t gmOffsetV;
-        uint64_t gmOffsetVSrc;
-        uint64_t pvCacheOffset;
-        bool isAppendBlock;
-        bool doCopyback;
+        uint64_t gmOffsetVNew;
+        uint64_t blockBOffset;
+        uint32_t kvSLoopNumTotal;
+        uint32_t noSkipKvS;
+#endif
+#ifdef __DAV_C220_VEC__
         uint64_t gmOffsetO;
         uint64_t gmOffsetLse;
         // Delayed rescale must retain the producing task's split destination.
         uint64_t gmOffsetLseFD;
         uint64_t gmOffsetOFD;
-        bool isSplitKV;
-        uint64_t blockBOffset;
-        uint32_t rowNum;
-        uint32_t stackSeqTile;
         uint32_t qSeqlen;
-        uint32_t qSBlockSize;
-        uint32_t qNBlockSize;
-        uint32_t kvSIdx;
-        uint32_t kvSLoopNumTotal;
-        uint32_t noSkipKvS;
-        uint32_t slot;
-        uint32_t taskStateSlot;
-        uint32_t selectedKvCount;
-        uint32_t fineSegmentBits;
-        uint32_t selectedKvIndices[MAX_STACK_BLOCKS];
-        bool firstStack;
-        bool lastStack;
         int32_t invalidSuffixStartRow;
         int32_t invalidPrefixEndRow;
         int32_t qSBlockIdx;
         int32_t curQNBlockTile;
+        bool isSplitKV;
+#endif
+    };
+
+    // Tile state lives in the pipeline ring. Invariant offsets belong to the producing Q task.
+    static_assert(STACK_SLOTS <= 256 && MAX_KV_STACK_LEN <= UINT16_MAX);
+    struct StackDescriptor {
+#ifdef __DAV_C220_CUBE__
+        uint64_t pvCacheOffset;
+        uint32_t kvSIdx;
+#endif
+        uint16_t stackSeqTile;
+        uint8_t taskStateSlot;
+#ifdef __DAV_C220_CUBE__
+        bool isAppendBlock;
+        bool doCopyback;
+#endif
+#ifdef __DAV_C220_VEC__
+        bool firstStack;
+        bool lastStack;
+#endif
     };
 
     struct GlobalTensorBundle {
@@ -345,6 +355,7 @@ class FAInferKernel {
         }
 
         StackDescriptor descriptors[STACK_SLOTS];
+        DelayedPVTaskContext taskContexts[STACK_SLOTS];
         uint32_t issuedStackCount = 0;
         uint32_t taskStateSequence = 0;
 
@@ -417,8 +428,8 @@ class FAInferKernel {
                             const uint32_t currentTaskStateSlot = taskStateSequence % STACK_SLOTS;
                             const bool hasTaskWork =
                                 runMainLoop(coreIdx, BIdx, (uint32_t)n1Idx, (uint32_t)s1Idx, isSplitKV, stS2IdxNow,
-                                            enS2IdxNow, gmOffsetLseFD, gmOffsetOFD, globalTensors, descriptors,
-                                            currentTaskStateSlot, issuedStackCount, pipelineDrain, softmaxPingPongFlag);
+                                            enS2IdxNow, gmOffsetLseFD, gmOffsetOFD, globalTensors, descriptors, taskContexts, currentTaskStateSlot,
+                                            issuedStackCount, pipelineDrain, softmaxPingPongFlag);
                             taskStateSequence += static_cast<uint32_t>(hasTaskWork);
 
                             if (isSplitKV) {
@@ -542,8 +553,8 @@ class FAInferKernel {
 
                 const uint32_t currentTaskStateSlot = taskStateSequence % STACK_SLOTS;
                 const bool hasTaskWork = runMainLoop(
-                    coreIdx, curBatchTmp, qNBlockIdxCur, qSBlockIdxCur, false, 0, 0, 0, 0, globalTensors, descriptors,
-                    currentTaskStateSlot, issuedStackCount, pipelineDrain, softmaxPingPongFlag, fusedHeadTile);
+                    coreIdx, curBatchTmp, qNBlockIdxCur, qSBlockIdxCur, false, 0, 0, 0, 0, globalTensors, descriptors, taskContexts, currentTaskStateSlot,
+                    issuedStackCount, pipelineDrain, softmaxPingPongFlag, fusedHeadTile);
                 taskStateSequence += static_cast<uint32_t>(hasTaskWork);
             }
         }
@@ -607,6 +618,7 @@ class FAInferKernel {
                                        bool isSplitKV, int32_t stS2IdxNow, int32_t enS2IdxNow, uint64_t gmOffsetLseFD,
                                        uint64_t gmOffsetOFD, GlobalTensorBundle& globalTensors,
                                        StackDescriptor (&descriptors)[STACK_SLOTS],
+                                       DelayedPVTaskContext (&taskContexts)[STACK_SLOTS],
                                        const uint32_t& currentTaskStateSlot, uint32_t& issuedStackCount,
                                        uint32_t pipelineDrain, uint32_t& softmaxPingPongFlag,
                                        uint32_t fusedHeadTile = 0)
@@ -931,49 +943,58 @@ class FAInferKernel {
             }
         }
 #endif
+        if (!isEmptyTask) {
+            DelayedPVTaskContext& taskCtx = taskContexts[currentTaskStateSlot];
+            taskCtx.rowNum = rowNum;
+            taskCtx.qSBlockSize = qSBlockSize;
+            taskCtx.qNBlockSize = qNBlockSize;
+#ifdef __DAV_C220_CUBE__
+            taskCtx.gmOffsetV = gmOffsetV;
+            taskCtx.gmOffsetVNew = gmOffsetVNew;
+            taskCtx.blockBOffset = blockBOffset;
+            taskCtx.kvSLoopNumTotal = kvSLoopNumTotal;
+            taskCtx.noSkipKvS = noSkipKvS;
+#endif
+#ifdef __DAV_C220_VEC__
+            taskCtx.gmOffsetO = gmOffsetO;
+            taskCtx.gmOffsetLse = gmOffsetLse;
+            taskCtx.gmOffsetLseFD = gmOffsetLseFD;
+            taskCtx.gmOffsetOFD = gmOffsetOFD;
+            taskCtx.qSeqlen = qSeqlen;
+            taskCtx.invalidSuffixStartRow = invalidSuffixStartRow;
+            taskCtx.invalidPrefixEndRow = invalidPrefixEndRow;
+            taskCtx.qSBlockIdx = static_cast<int32_t>(qSBlockIdx);
+            taskCtx.curQNBlockTile = static_cast<int32_t>(curQNBlockTile);
+            taskCtx.isSplitKV = isSplitKV;
+#endif
+        }
         for (uint32_t kvSIdx = kvStart; kvSIdx < kvEnd + pipelineDrain; kvSIdx++) {
             if (kvSIdx < kvEnd) {
                 const bool isAppendBlock = appendKVFlag && (kvSIdx >= kvStartOld);
-                const bool doCopyback = isAppendBlock && (qSBlockIdx == (BIdx % curQSBlockNum));
                 const uint32_t kvSIdxLocal = isAppendBlock ? kvSIdx - kvStartOld : kvSIdx;
-                auto gQKSrc = isAppendBlock ? gKNew : gK;
-                const uint64_t qkSrcOffset = isAppendBlock ? gmOffsetKNew : gmOffsetK;
-                const uint64_t qkCacheOffset =
-                    doCopyback ? static_cast<uint64_t>(kvSeqlenOld) + kvSIdxLocal * MAX_KV_STACK_LEN : 0;
                 const uint32_t curStackTileMod = issuedStackCount % STACK_SLOTS;
                 StackDescriptor& desc = descriptors[curStackTileMod];
                 // Bound split tails by the fixed QK/PV workspace capacity.
                 desc.stackSeqTile = AscendC::Std::min(
                     MAX_KV_STACK_LEN, GetStackSeqTile(isAppendBlock, kvSIdx, kvSIdxLocal, kvLoopNumTotalNew,
                                                       kvSLoopNumTotalOld, noSkipKvS, kvSeqlenOld, kvNewSeqlen));
-
-                desc.gmOffsetV = gmOffsetV;
+                desc.taskStateSlot = currentTaskStateSlot;
+#ifdef __DAV_C220_CUBE__
+                const bool doCopyback = isAppendBlock && (qSBlockIdx == (BIdx % curQSBlockNum));
+                auto gQKSrc = isAppendBlock ? gKNew : gK;
+                const uint64_t qkSrcOffset = isAppendBlock ? gmOffsetKNew : gmOffsetK;
+                const uint64_t qkCacheOffset =
+                    doCopyback ? static_cast<uint64_t>(kvSeqlenOld) + kvSIdxLocal * MAX_KV_STACK_LEN : 0;
                 // Delayed PV retains this stack's source, cache destination and writeback owner.
-                desc.gmOffsetVSrc = isAppendBlock ? gmOffsetVNew : gmOffsetV;
                 desc.pvCacheOffset = qkCacheOffset;
                 desc.isAppendBlock = isAppendBlock;
                 desc.doCopyback = doCopyback;
-                desc.gmOffsetO = gmOffsetO;
-                desc.gmOffsetLse = gmOffsetLse;
-                desc.gmOffsetLseFD = gmOffsetLseFD;
-                desc.gmOffsetOFD = gmOffsetOFD;
-                desc.isSplitKV = isSplitKV;
-                desc.blockBOffset = blockBOffset;
-                desc.rowNum = rowNum;
-                desc.qSeqlen = qSeqlen;
-                desc.qSBlockSize = qSBlockSize;
-                desc.qNBlockSize = qNBlockSize;
                 desc.kvSIdx = kvSIdxLocal;
-                desc.kvSLoopNumTotal = kvSLoopNumTotal;
-                desc.noSkipKvS = noSkipKvS;
-                desc.slot = curStackTileMod;
-                desc.taskStateSlot = currentTaskStateSlot;
+#endif
+#ifdef __DAV_C220_VEC__
                 desc.firstStack = taskStackCount == 0;
                 desc.lastStack = kvSIdx + 1 >= kvEnd;
-                desc.invalidSuffixStartRow = invalidSuffixStartRow;
-                desc.invalidPrefixEndRow = invalidPrefixEndRow;
-                desc.qSBlockIdx = qSBlockIdx;
-                desc.curQNBlockTile = curQNBlockTile;
+#endif
                 uint64_t gmOffsetS = static_cast<uint64_t>(coreIdx * WORKSPACE_BLOCK_SIZE_DB * STACK_SLOTS +
                                                            curStackTileMod * WORKSPACE_BLOCK_SIZE_DB);
                 GemmCoord actualBlockShapeQK{rowNum, desc.stackSeqTile, embed};
@@ -1127,49 +1148,52 @@ class FAInferKernel {
 #endif
             }
             if (issuedStackCount >= PRE_LAUNCH) {
-                StackDescriptor& pvDesc = descriptors[(issuedStackCount - PRE_LAUNCH) % STACK_SLOTS];
+                const uint32_t pvSlot = (issuedStackCount - PRE_LAUNCH) % STACK_SLOTS;
+                StackDescriptor& pvDesc = descriptors[pvSlot];
+                DelayedPVTaskContext& task = taskContexts[pvDesc.taskStateSlot];
                 uint64_t gmOffsetOTmp = static_cast<uint64_t>(coreIdx * WORKSPACE_BLOCK_SIZE_DB * STACK_SLOTS +
-                                                              pvDesc.slot * WORKSPACE_BLOCK_SIZE_DB);
-                GemmCoord actualBlockShapePV{pvDesc.rowNum, embedV, pvDesc.stackSeqTile};
-                LayoutOTmp layoutOTmp(pvDesc.rowNum, embedV, embedRoundV);
+                                                              pvSlot * WORKSPACE_BLOCK_SIZE_DB);
+                GemmCoord actualBlockShapePV{task.rowNum, embedV, pvDesc.stackSeqTile};
+                LayoutOTmp layoutOTmp(task.rowNum, embedV, embedRoundV);
 #ifdef __DAV_C220_CUBE__
                 auto gPVSrc = pvDesc.isAppendBlock ? gVNew : gV;
-                LayoutP layoutPTemp(pvDesc.rowNum, pvDesc.stackSeqTile, stackSeqTilePad);
+                const uint64_t gmOffsetVSrc = pvDesc.isAppendBlock ? task.gmOffsetVNew : task.gmOffsetV;
+                LayoutP layoutPTemp(task.rowNum, pvDesc.stackSeqTile, stackSeqTilePad);
                 uint64_t gmOffsetP =
-                    coreIdx * WORKSPACE_BLOCK_SIZE_DB * STACK_SLOTS + pvDesc.slot * WORKSPACE_BLOCK_SIZE_DB;
+                    coreIdx * WORKSPACE_BLOCK_SIZE_DB * STACK_SLOTS + pvSlot * WORKSPACE_BLOCK_SIZE_DB;
                 if constexpr (PAGED_CACHE_FLAG) {
                     // Delayed PV derives its page cursor from its own stack, not the current QK task.
                     blockMmadPV.resetBlockStart(pvDesc.kvSIdx, pagedBlockSize);
-                    blockMmadPV(gP[gmOffsetP], gPVSrc[pvDesc.gmOffsetVSrc], gOTmp[gmOffsetOTmp],
-                                pvDesc.isAppendBlock ? gBlockTable : gBlockTable[pvDesc.blockBOffset], layoutPTemp,
-                                layoutVTemp, layoutOTmp, actualBlockShapePV, pvDesc.kvSIdx, pvDesc.kvSLoopNumTotal,
-                                pagedBlockSize, pvDesc.noSkipKvS, strideV, blockStackNum, softmaxReady,
-                                pvDesc.doCopyback, gV[pvDesc.gmOffsetV], pvDesc.pvCacheOffset, gBlockTable,
-                                pvDesc.isAppendBlock ? pagedBlockSize : 0U, static_cast<uint32_t>(pvDesc.blockBOffset));
+                    blockMmadPV(gP[gmOffsetP], gPVSrc[gmOffsetVSrc], gOTmp[gmOffsetOTmp],
+                                pvDesc.isAppendBlock ? gBlockTable : gBlockTable[task.blockBOffset], layoutPTemp,
+                                layoutVTemp, layoutOTmp, actualBlockShapePV, pvDesc.kvSIdx, task.kvSLoopNumTotal,
+                                pagedBlockSize, task.noSkipKvS, strideV, blockStackNum, softmaxReady,
+                                pvDesc.doCopyback, gV[task.gmOffsetV], pvDesc.pvCacheOffset, gBlockTable,
+                                pvDesc.isAppendBlock ? pagedBlockSize : 0U, static_cast<uint32_t>(task.blockBOffset));
                 } else {
                     // Delayed PV derives segment geometry from its own task.
-                    uint32_t pvSegN = AscendC::Std::min(pvDesc.qNBlockSize, groupSize);
-                    uint32_t pvSegNum = CeilDiv(pvDesc.qNBlockSize, pvSegN);
-                    uint32_t pvSegRows = pvDesc.qSBlockSize * pvSegN;
+                    uint32_t pvSegN = AscendC::Std::min(task.qNBlockSize, groupSize);
+                    uint32_t pvSegNum = CeilDiv(task.qNBlockSize, pvSegN);
+                    uint32_t pvSegRows = task.qSBlockSize * pvSegN;
                     LayoutP layoutSegmentP(pvSegRows, pvDesc.stackSeqTile, stackSeqTilePad);
                     LayoutOTmp layoutSegmentO(pvSegRows, embedV, embedRoundV);
                     GemmCoord segmentShapePV{pvSegRows, embedV, pvDesc.stackSeqTile};
                     for (uint32_t seg = 0; seg < pvSegNum; ++seg) {
                         uint64_t vHeadOffset = static_cast<uint64_t>(seg) * kvHeadStrideV;
                         blockMmadPV(gP[gmOffsetP + seg * pvSegRows * stackSeqTilePad],
-                                    gPVSrc[pvDesc.gmOffsetVSrc + vHeadOffset],
+                                    gPVSrc[gmOffsetVSrc + vHeadOffset],
                                     gOTmp[gmOffsetOTmp + seg * pvSegRows * embedRoundV], gBlockTable, layoutSegmentP,
-                                    layoutVTemp, layoutSegmentO, segmentShapePV, pvDesc.kvSIdx, pvDesc.kvSLoopNumTotal,
-                                    pagedBlockSize, pvDesc.noSkipKvS, strideV, blockStackNum, softmaxReady,
-                                    pvDesc.doCopyback, gV[pvDesc.gmOffsetV + vHeadOffset], pvDesc.pvCacheOffset,
+                                    layoutVTemp, layoutSegmentO, segmentShapePV, pvDesc.kvSIdx, task.kvSLoopNumTotal,
+                                    pagedBlockSize, task.noSkipKvS, strideV, blockStackNum, softmaxReady,
+                                    pvDesc.doCopyback, gV[task.gmOffsetV + vHeadOffset], pvDesc.pvCacheOffset,
                                     AscendC::GlobalTensor<int32_t>(), 0, 0, seg == 0);
                     }
                 }
                 Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(pvReady);
 #endif
 #ifdef __DAV_C220_VEC__
-                LayoutO layoutO(pvDesc.qSeqlen, qHeads * embedV);
-                LayoutUpdate layoutUpdate(pvDesc.rowNum, embed, embedRound);
+                LayoutO layoutO(task.qSeqlen, qHeads * embedV);
+                LayoutUpdate layoutUpdate(task.rowNum, embed, embedRound);
                 // Head-major LSE: (num_heads, headStride). stride(0)=headStride is
                 // maxQSeqlen (BSND) or totalQTokens (TND) — the correct per-layout head
                 // stride, so rescale_o.hpp's gLse[qNIdx * layoutLse.stride(0)] lands right.
@@ -1177,27 +1201,27 @@ class FAInferKernel {
                 uint64_t gmOffsetUpdate = (uint64_t)(coreIdx * WORKSPACE_BLOCK_SIZE_DB);
 
                 if constexpr (FLASH_DECODE_FLAG) {
-                    LayoutLse layoutgmLse(pvDesc.qSBlockSize, pvDesc.qNBlockSize);
-                    LayoutLse layoutgmLo(pvDesc.qSBlockSize, embed * pvDesc.qNBlockSize);
+                    LayoutLse layoutgmLse(task.qSBlockSize, task.qNBlockSize);
+                    LayoutLse layoutgmLo(task.qSBlockSize, embed * task.qNBlockSize);
                     typename EpilogueRescaleO::SplitKVParams splitParams;
-                    splitParams.isSplitkv = pvDesc.isSplitKV;
-                    splitParams.gCombineLse = gLseFD[pvDesc.gmOffsetLseFD];
-                    splitParams.gCombineo = gOFD[pvDesc.gmOffsetOFD];
+                    splitParams.isSplitkv = task.isSplitKV;
+                    splitParams.gCombineLse = gLseFD[task.gmOffsetLseFD];
+                    splitParams.gCombineo = gOFD[task.gmOffsetOFD];
                     splitParams.layoutgmLse = &layoutgmLse;
                     splitParams.layoutgmLo = &layoutgmLo;
 
-                    epilogueRescaleO(gO[pvDesc.gmOffsetO], gOTmp[gmOffsetOTmp], gOUpdate[gmOffsetUpdate],
-                                     gLse[pvDesc.gmOffsetLse], layoutO, layoutOTmp, layoutUpdate, layoutLse,
-                                     actualBlockShapePV, pvReady, pvDesc.qSBlockSize, pvDesc.qNBlockSize, oHeadStride,
-                                     pvDesc.firstStack, pvDesc.lastStack, pvDesc.slot, pvDesc.taskStateSlot,
+                    epilogueRescaleO(gO[task.gmOffsetO], gOTmp[gmOffsetOTmp], gOUpdate[gmOffsetUpdate],
+                                     gLse[task.gmOffsetLse], layoutO, layoutOTmp, layoutUpdate, layoutLse,
+                                     actualBlockShapePV, pvReady, task.qSBlockSize, task.qNBlockSize, oHeadStride,
+                                     pvDesc.firstStack, pvDesc.lastStack, pvSlot, pvDesc.taskStateSlot,
                                      splitParams);
                 } else {
                     epilogueRescaleO(
-                        gO[pvDesc.gmOffsetO], gOTmp[gmOffsetOTmp], gOUpdate[gmOffsetUpdate], gLse[pvDesc.gmOffsetLse],
-                        layoutO, layoutOTmp, layoutUpdate, layoutLse, actualBlockShapePV, pvReady, pvDesc.qSBlockSize,
-                        pvDesc.qNBlockSize, oHeadStride, pvDesc.firstStack, pvDesc.lastStack, pvDesc.slot,
-                        pvDesc.taskStateSlot, typename EpilogueRescaleO::SplitKVParams(), pvDesc.invalidSuffixStartRow,
-                        pvDesc.invalidPrefixEndRow, pvDesc.qSeqlen, pvDesc.qSBlockIdx, pvDesc.curQNBlockTile);
+                        gO[task.gmOffsetO], gOTmp[gmOffsetOTmp], gOUpdate[gmOffsetUpdate], gLse[task.gmOffsetLse],
+                        layoutO, layoutOTmp, layoutUpdate, layoutLse, actualBlockShapePV, pvReady, task.qSBlockSize,
+                        task.qNBlockSize, oHeadStride, pvDesc.firstStack, pvDesc.lastStack, pvSlot,
+                        pvDesc.taskStateSlot, typename EpilogueRescaleO::SplitKVParams(), task.invalidSuffixStartRow,
+                        task.invalidPrefixEndRow, task.qSeqlen, task.qSBlockIdx, task.curQNBlockTile);
                 }
 #endif
             }
