@@ -573,11 +573,28 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
         fa950_task::MultiTileBudget(maxBudget, groupSize, faInfo_.maxKvSeqlen > faTilingData.kvBaseTile);
     bool hasCrossHeadTasks = false;
     bool uniformTaskCount = true;
+    const uint32_t coreStartLimit =
+        faInfo_.kvSeqlenList != nullptr
+            ? (blockNum_ < MAX_CORE_START_NUM ? static_cast<uint32_t>(blockNum_) : MAX_CORE_START_NUM)
+            : 0U;
+    uint32_t nextCore = 0U;
     for (int32_t batchIdx = 0; batchIdx < faInfo_.batch; batchIdx++) {
         uint32_t qSeqlen = *(faInfo_.qSeqlenList + batchIdx);
+        int32_t qTokenOffset = static_cast<int32_t>(batchIdx * faInfo_.maxQSeqlen);
         if (faInfo_.layout == FwdLayout::TND) {
             uint64_t prevQSeqlenSum = *(faInfo_.qSeqlenList + batchIdx);
+            qTokenOffset = static_cast<int32_t>(prevQSeqlenSum);
             qSeqlen = *(faInfo_.qSeqlenList + batchIdx + 1) - prevQSeqlenSum;
+        }
+        int32_t kTokenOffset = 0;
+        int32_t kvSeqlen = 0;
+        if (faInfo_.kvSeqlenList != nullptr) {
+            if (faInfo_.layout == FwdLayout::TND && !faInfo_.pagedCacheFlag) {
+                kTokenOffset = static_cast<int32_t>(faInfo_.kvSeqlenList[batchIdx]);
+                kvSeqlen = static_cast<int32_t>(faInfo_.kvSeqlenList[batchIdx + 1] - faInfo_.kvSeqlenList[batchIdx]);
+            } else {
+                kvSeqlen = static_cast<int32_t>(faInfo_.kvSeqlenList[batchIdx]);
+            }
         }
         const auto taskShape =
             fa950_task::MakeShape(qSeqlen, groupSize, faInfo_.kvHeads, faTilingData.qBaseTile, budget);
@@ -593,8 +610,14 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
         } else {
             uniformTaskCount &= batchTasks == faTilingData.firstBatchTaskNum;
         }
-        totalTaskNum += batchTasks;
+        const uint32_t nextTotalTaskNum = totalTaskNum + batchTasks;
+        while (nextCore < coreStartLimit && nextCore < nextTotalTaskNum) {
+            faTilingData.coreStarts[nextCore++] = {static_cast<uint32_t>(batchIdx), totalTaskNum, qTokenOffset,
+                                                   kTokenOffset, static_cast<int32_t>(qSeqlen), kvSeqlen};
+        }
+        totalTaskNum = nextTotalTaskNum;
     }
+    faTilingData.coreStartNum = nextCore;
     faTilingData.uniformBatchTaskCount = uniformTaskCount ? faTilingData.firstBatchTaskNum : 0U;
     faTilingData.headGroupBudget = 2U + (hasCrossHeadTasks ? budget : (budget != 0U));
     faTilingData.set_totalTaskNum(totalTaskNum);

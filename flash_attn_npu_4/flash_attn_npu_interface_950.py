@@ -114,7 +114,7 @@ def _detect_layout(q, k, v, page_table, cu_seqlens_k):
 # this in sync with fa_metadata::MetadataBytes(false) in
 # csrc/ascend950/flash_attn_npu_4/fa_metadata_args.h.  Unlike the FA3
 # metadata, its size does not depend on the input sequence lengths or mask.
-_SCHEDULER_METADATA_TILING_BYTES = 5216
+_SCHEDULER_METADATA_TILING_BYTES = 5968
 
 
 def _paged_kv_inner_layout(x):
