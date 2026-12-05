@@ -456,9 +456,7 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
                 // heads and final fragment. Reuse the existing segmentation.
                 const uint32_t qBlockStart = qSBlockIdx * VECTOR_SIZE;
                 const uint32_t rowStart = qBlockStart + rowOffsetCurLoop;
-                const uint32_t subBlockStart =
-                    qNThisSubBlock == 0U ? rowStart
-                                         : (rowStart >= qSeqlen ? rowStart - rowStart / qSeqlen * qSeqlen : rowStart);
+                uint32_t subBlockStart = (qNThisSubBlock == 0U) ? rowStart : qBlockStart + proTokenIdx;
                 uint32_t tokenStart =
                     qNThisSubBlock == 0U ? rowStart : (proTokenNum != 0U ? subBlockStart : qBlockStart);
                 uint32_t clearRows =

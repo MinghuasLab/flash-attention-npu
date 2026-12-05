@@ -65,11 +65,6 @@ def _assert_950_flashdecode_metadata(tiling):
     assert tiling_words[597].item() > tiling_words[596].item() > 0
 
 
-def _expected_dense_metadata_calls():
-    """The Ascend910 dense path precomputes metadata; Ascend950 host-tiles it."""
-    return 0 if "Ascend950" in _device_name else 1
-
-
 @pytest.mark.golden_api("flash_attn_func")
 @pytest.mark.skipif("Ascend950" not in _device_name, reason="Ascend950-only D512 dense FlashDecode")
 @pytest.mark.parametrize(
@@ -958,7 +953,8 @@ def test_flash_attn_func_metadata_bsnd(
         num_splits=1,
         return_lse=True,
     )
-    assert len(metadata_spy) == _expected_dense_metadata_calls()
+    # Dense forward uses host tiling by default on both devices.
+    assert len(metadata_spy) == 0
 
     key_cpu = key.detach().cpu()
     value_cpu = value.detach().cpu()
@@ -1030,7 +1026,35 @@ def test_flash_attn_varlen_func_metadata_tnd(
         window_size=WINDOW_SIZE,
         num_splits=1,
     )
-    assert len(metadata_spy) == 1
+    # Ascend910 defaults to metadata-free; Ascend950 builds metadata by default.
+    expected_default_calls = 1 if "Ascend950" in _device_name else 0
+    assert len(metadata_spy) == expected_default_calls
+
+    # Explicitly enabling metadata adds one request on either device.
+    output_meta = flash_attn_varlen_func(
+        query,
+        key,
+        value,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        seqused_q=seqused_q,
+        seqused_k=seqused_k,
+        max_seqlen_q=q_seqlen,
+        max_seqlen_k=kv_seqlen,
+        softmax_scale=scale,
+        causal=is_causal,
+        window_size=WINDOW_SIZE,
+        num_splits=1,
+        disable_scheduler_metadata=False,
+    )
+    assert len(metadata_spy) == expected_default_calls + 1
+    # Unused Q/KV tails are undefined in both paths; compare only used prefixes.
+    for batch_idx in range(batch_size):
+        q_start = q_offsets[batch_idx]
+        used_q = used_q_lengths[batch_idx]
+        torch.testing.assert_close(
+            output_meta[q_start : q_start + used_q], output_npu[q_start : q_start + used_q]
+        )
 
     if add_unused_qkv:
         output_eager = flash_attn_varlen_func(
@@ -1049,7 +1073,7 @@ def test_flash_attn_varlen_func_metadata_tnd(
             num_splits=1,
             disable_scheduler_metadata=True,
         )
-        assert len(metadata_spy) == 1
+        assert len(metadata_spy) == expected_default_calls + 1
 
     # Physical offsets come from allocated lengths; compare only used prefixes.
     for batch_idx in range(batch_size):
@@ -1355,7 +1379,8 @@ def test_flash_attn_func_metadata_swa(
         num_splits=1,
         return_lse=True,
     )
-    assert len(metadata_spy) == _expected_dense_metadata_calls()
+    # Dense forward uses host tiling by default on both devices.
+    assert len(metadata_spy) == 0
 
     key_cpu = key.detach().cpu()
     value_cpu = value.detach().cpu()
@@ -1415,7 +1440,8 @@ def test_flash_attn_func_metadata_softcap_scale(
         num_splits=1,
         return_lse=True,
     )
-    assert len(metadata_spy) == _expected_dense_metadata_calls()
+    # Dense forward uses host tiling by default on both devices.
+    assert len(metadata_spy) == 0
 
     key_cpu = key.detach().cpu()
     value_cpu = value.detach().cpu()
@@ -1477,7 +1503,9 @@ def test_flash_attn_varlen_func_metadata_swa(
         window_size=window_size,
         num_splits=1,
     )
-    assert len(metadata_spy) == 1
+    # Ascend910 defaults to metadata-free; Ascend950 builds metadata by default.
+    expected_default_calls = 1 if "Ascend950" in _device_name else 0
+    assert len(metadata_spy) == expected_default_calls
 
     key_cpu = key.detach().cpu()
     value_cpu = value.detach().cpu()
