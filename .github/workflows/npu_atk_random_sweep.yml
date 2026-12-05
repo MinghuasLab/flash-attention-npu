@@ -117,16 +117,6 @@ jobs:
                 echo "CANN set_env.sh not found" >&2;
                 exit 1;
               fi;
-              py="$(command -v python3 || command -v python)";
-              pydir="$(dirname "$py")";
-              if [ ! -x "$pydir/atk" ]; then
-                if ! command -v atk >/dev/null 2>&1; then
-                  wheel="$(find /ws/harness -path "*/wheels/atk-*.whl" -print -quit)";
-                  [ -n "$wheel" ] || { echo "atk wheel not found under /ws/harness" >&2; exit 2; };
-                  "$py" -m pip install --quiet "$wheel";
-                fi;
-                ln -sfn "$(command -v atk)" "$pydir/atk";
-              fi;
               git config --global --add safe.directory /ws/operator;
               git config --global --add safe.directory /ws/harness;
               bash /ws/harness/ci.sh "$@"' \
