@@ -55,6 +55,7 @@ __aicore__ inline void SubBiasToScoreRow(AscendC::LocalTensor<float> &scoreUb, u
     AscendC::PipeBarrier<PIPE_V>();
 }
 
+template <bool USE_TPIPE_EVENTS = true>
 __aicore__ inline void ApplyAlibi(
     AscendC::LocalTensor<float> &scoreUb, uint32_t scoreOffset,
     uint32_t rowStride, uint32_t columnNum,
@@ -68,8 +69,12 @@ __aicore__ inline void ApplyAlibi(
         return;
     }
 
-    AscendC::TEventID eventIdSToV = GetTPipePtr()->FetchEventID(AscendC::HardEvent::S_V);
-    AscendC::TEventID eventIdVToS = GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_S);
+    AscendC::TEventID eventIdSToV = EVENT_ID0;
+    AscendC::TEventID eventIdVToS = EVENT_ID0;
+    if constexpr (USE_TPIPE_EVENTS) {
+        eventIdSToV = GetTPipePtr()->FetchEventID(AscendC::HardEvent::S_V);
+        eventIdVToS = GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_S);
+    }
 
     for (uint32_t ri = 0; ri < rowNumCurLoop; ++ri) {
         int64_t absRow = absRowStart + static_cast<int64_t>(ri);
@@ -80,8 +85,10 @@ __aicore__ inline void ApplyAlibi(
         SubBiasToScoreRow(scoreUb, scoreOffset + ri * rowStride, workUb, columnNum);
     }
 
-    GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::S_V>(eventIdSToV);
-    GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_S>(eventIdVToS);
+    if constexpr (USE_TPIPE_EVENTS) {
+        GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::S_V>(eventIdSToV);
+        GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_S>(eventIdVToS);
+    }
 }
 
 #endif

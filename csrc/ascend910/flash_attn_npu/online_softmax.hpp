@@ -81,8 +81,9 @@ public:
     __aicore__ inline
     ~BlockEpilogue() {}
 
+    template <class Resource>
     __aicore__ inline
-    void init(Arch::Resource<ArchTag> &resource, float scaleValue_, float softcapValue_,
+    void init(Resource &resource, float scaleValue_, float softcapValue_,
         AscendC::GlobalTensor<ElementOutput> gPret_, uint64_t stridePret_, AscendC::GlobalTensor<ElementMask> gDrop_,
         uint64_t strideDrop_, uint32_t maxKvSeqlen_, AscendC::GlobalTensor<float> alibiSlopesGm_)
     {
@@ -1119,7 +1120,7 @@ public:
                     ApplySoftcap((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
                 }
                 if constexpr (HAS_ALIBI_) {
-                    ApplyAlibi(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
+                    ApplyAlibi<false>(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
                         static_cast<int64_t>(rowOffsetThisSubBlock + rowOffsetCurLoop), rowNumCurLoop, qSBlockSize,
                         qSBlockBaseIdx, qNBlockBaseIdx, qKSeqDiff,
                         alibiSlopesGm, slopesBatchOffset, alibiWorkUb,
@@ -1307,7 +1308,7 @@ public:
                     ApplySoftcap((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
                 }
                 if constexpr (HAS_ALIBI_) {
-                    ApplyAlibi(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
+                    ApplyAlibi<false>(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
                         static_cast<int64_t>(rowOffsetThisSubBlock + rowOffsetCurLoop), rowNumCurLoop, qSBlockSize,
                         qSBlockBaseIdx, qNBlockBaseIdx, qKSeqDiff,
                         alibiSlopesGm, slopesBatchOffset, alibiWorkUb,
@@ -1508,7 +1509,7 @@ public:
                         ApplySoftcap((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
                     }
                     if constexpr (HAS_ALIBI_) {
-                        ApplyAlibi(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
+                        ApplyAlibi<false>(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
                             static_cast<int64_t>(rowOffsetThisSubBlock + rowOffsetCurLoop), rowNumCurLoop, qSBlockSize,
                         qSBlockBaseIdx, qNBlockBaseIdx, qKSeqDiff,
                             alibiSlopesGm, slopesBatchOffset, alibiWorkUb,
@@ -1544,7 +1545,7 @@ public:
                         ApplySoftcap((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
                     }
                     if constexpr (HAS_ALIBI_) {
-                        ApplyAlibi(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
+                        ApplyAlibi<false>(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
                             static_cast<int64_t>(rowOffsetThisSubBlock + rowOffsetCurLoop), rowNumCurLoop, qSBlockSize,
                         qSBlockBaseIdx, qNBlockBaseIdx, qKSeqDiff,
                             alibiSlopesGm, slopesBatchOffset, alibiWorkUb,
@@ -1560,7 +1561,7 @@ public:
                         ApplySoftcap((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
                     }
                     if constexpr (HAS_ALIBI_) {
-                        ApplyAlibi(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
+                        ApplyAlibi<false>(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
                             static_cast<int64_t>(rowOffsetThisSubBlock + rowOffsetCurLoop), rowNumCurLoop, qSBlockSize,
                         qSBlockBaseIdx, qNBlockBaseIdx, qKSeqDiff,
                             alibiSlopesGm, slopesBatchOffset, alibiWorkUb,

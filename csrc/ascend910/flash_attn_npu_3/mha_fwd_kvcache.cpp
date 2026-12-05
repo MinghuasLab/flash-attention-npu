@@ -30,6 +30,7 @@
 
 #include "kernel_common.hpp"
 #include "kernel_operator.h"
+#include "../fwd_resource.hpp"
 #include "tilingdata.h"
 using namespace Catlass;
 using namespace KernelCommon;
@@ -675,9 +676,6 @@ class FAInferKernel {
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
-        if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_SWA) {
-            epilogueOnlineSoftmax.ReleaseArithMaskEvents();
-        }
 #endif
         AscendC::PipeBarrier<PIPE_ALL>();
 
@@ -1403,7 +1401,7 @@ class FAInferKernel {
     bool fusedTask = false;
     uint32_t taskCoreNum = 0;
 
-    Arch::Resource<ArchTag> resource;
+    Arch::ForwardResource910<ArchTag> resource;
     Arch::CrossCoreFlag qkReady{QK_READY_ID};
     Arch::CrossCoreFlag softmaxReady{SOFTMAX_READY_ID};
     Arch::CrossCoreFlag pvReady{PV_READY_ID};

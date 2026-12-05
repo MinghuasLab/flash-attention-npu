@@ -65,7 +65,8 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
 
     __aicore__ inline ~BlockEpilogue() {}
 
-    __aicore__ inline void init(Arch::Resource<ArchTag>& resource, float scaleValue_, float softcapValue_,
+    template <class Resource>
+    __aicore__ inline void init(Resource& resource, float scaleValue_, float softcapValue_,
                                 float rescaleThreshold_ = 4.0f)
     {
         // Allocate UB space

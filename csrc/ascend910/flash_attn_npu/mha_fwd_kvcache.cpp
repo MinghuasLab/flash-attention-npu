@@ -30,6 +30,7 @@
 
 #include "kernel_common.hpp"
 #include "kernel_operator.h"
+#include "../fwd_resource.hpp"
 #include "tilingdata.h"
 using namespace Catlass;
 using namespace KernelCommon;
@@ -1256,7 +1257,7 @@ class FAInferKernel {
     bool fusedTask;
     uint32_t taskCoreNum;
 
-    Arch::Resource<ArchTag> resource;
+    Arch::ForwardResource910<ArchTag> resource;
     Arch::CrossCoreFlag qkReady{QK_READY_ID};
     Arch::CrossCoreFlag softmaxReady{SOFTMAX_READY_ID};
     Arch::CrossCoreFlag pvReady{PV_READY_ID};
