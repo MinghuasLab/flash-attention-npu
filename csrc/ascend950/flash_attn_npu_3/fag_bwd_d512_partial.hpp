@@ -48,6 +48,9 @@ struct FagD512PartialLaunchArgs {
     bool wideDenseSwizzle = false;
     bool shortPair{false};
     bool shortFoldGqa{false};
+    // MLA template capabilities come from the same Host plan copied to device.
+    bool mlaEnableDenseOpt{true};
+    bool mlaEnableTilePost{true};
 };
 
 // This struct is the only type crossing the host/partial-TU boundary.  Being

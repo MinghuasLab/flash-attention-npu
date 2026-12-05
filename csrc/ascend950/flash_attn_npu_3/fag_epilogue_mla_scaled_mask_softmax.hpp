@@ -79,6 +79,7 @@ class BlockEpilogue<EpilogueAscend950FAGMlaScaledMaskSoftmax<INPUT_LAYOUT_, IS_A
         // Any MTE2 landing in UB here needs its own MTE2->V barrier: the LSE
         // copy below is skipped once the metadata was prefetched.
         bool pendingMte2 = false;
+        bool applyMask = IS_ATTEN_MASK;
         if constexpr (IS_ATTEN_MASK) {
             if (tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::CAUSAL)) {
                 const int64_t diagOffset =
@@ -110,11 +111,9 @@ class BlockEpilogue<EpilogueAscend950FAGMlaScaledMaskSoftmax<INPUT_LAYOUT_, IS_A
                         pendingMte2 = true;
                     }
                 } else {
-                    // This AIV slice lies completely below the causal diagonal.
-                    // Clear the reusable ping/pong mask slot so a previous masked
-                    // tile cannot leak into the current unmasked tile.
-                    AscendC::Duplicate(attenMaskUbTensor, static_cast<uint8_t>(0),
-                                       static_cast<uint32_t>(s1RealSize) * S2_ROW_STRIDE);
+                    // This slice is fully visible. The unmasked VF still
+                    // excludes padded columns without reading the mask slot.
+                    applyMask = false;
                 }
             } else if (tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::BAND)) {
                 ProcessBandMask(block, attenMaskGm, attenMaskUbTensor, ubPTensor, mte2ToVEvent, vToMte2Event,
@@ -139,12 +138,18 @@ class BlockEpilogue<EpilogueAscend950FAGMlaScaledMaskSoftmax<INPUT_LAYOUT_, IS_A
         }
 
         // 3. scale + optional softcap + mask + exp(S-LSE) + Cast + Nd2Nz
-        MulsMaskSimpleSoftmax<IS_ATTEN_MASK, IS_SOFTCAP>(
-            reinterpret_cast<__ubuf__ ElementP*>(ubPTensor.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ ElementS*>(ubMm1Tensor.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint8_t*>(attenMaskUbTensor.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(lseUbTensor.GetPhyAddr()), static_cast<uint16_t>(s1RealSize),
-            block.s2Extend, scaleValue, softcapValue);
+        auto p = reinterpret_cast<__ubuf__ ElementP*>(ubPTensor.GetPhyAddr());
+        auto scores = reinterpret_cast<__ubuf__ ElementS*>(ubMm1Tensor.GetPhyAddr());
+        auto mask = reinterpret_cast<__ubuf__ uint8_t*>(attenMaskUbTensor.GetPhyAddr());
+        auto lse = reinterpret_cast<__ubuf__ float*>(lseUbTensor.GetPhyAddr());
+        const auto rows = static_cast<uint16_t>(s1RealSize);
+        if (applyMask) {
+            MulsMaskSimpleSoftmax<IS_ATTEN_MASK, IS_SOFTCAP>(p, scores, mask, lse, rows, block.s2Extend, scaleValue,
+                                                             softcapValue);
+        } else {
+            MulsMaskSimpleSoftmax<false, IS_SOFTCAP>(p, scores, mask, lse, rows, block.s2Extend, scaleValue,
+                                                     softcapValue);
+        }
         if constexpr (IS_SOFTCAP) {
             AscendC::PipeBarrier<PIPE_V>();
         }

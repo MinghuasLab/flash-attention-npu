@@ -15,10 +15,20 @@ void LaunchMlaLayout(const LaunchArgs& a)
 {
     WithBool(a.isCausal, [&](auto masked) {
         WithBool(a.isSoftcap, [&](auto softcap) {
-            FlashAttentionV3BwdMla950<DType, L, decltype(masked)::value, decltype(softcap)::value>
-                <<<a.launchBlockDim, nullptr, a.aclStream>>>(a.dout, a.q, a.k, a.v, a.out, a.mask, a.softmaxLse,
-                                                             a.cuSeqQ, a.cuSeqKv, a.seqUsedQ, a.seqUsedKv, a.dq, a.dk,
-                                                             a.dv, a.workspace, a.tiling);
+            const auto launch = [&](auto dense, auto post) {
+                FlashAttentionV3BwdMla950<DType, L, decltype(masked)::value, decltype(softcap)::value,
+                                          decltype(dense)::value, decltype(post)::value>
+                    <<<a.launchBlockDim, nullptr, a.aclStream>>>(a.dout, a.q, a.k, a.v, a.out, a.mask, a.softmaxLse,
+                                                                 a.cuSeqQ, a.cuSeqKv, a.seqUsedQ, a.seqUsedKv, a.dq,
+                                                                 a.dk, a.dv, a.workspace, a.tiling);
+            };
+            if (!a.mlaEnableTilePost) {
+                launch(std::false_type{}, std::false_type{});
+            } else if (!a.mlaEnableDenseOpt) {
+                launch(std::false_type{}, std::true_type{});
+            } else {
+                launch(std::true_type{}, std::true_type{});
+            }
         });
     });
 }
@@ -29,9 +39,10 @@ template <typename DType>
 void LaunchMla(const LaunchArgs& a)
 {
     if (a.detMlaColumns) {
-        FlashAttentionV3BwdMla950<DType, Layout::TND, true, false, true><<<a.launchBlockDim, nullptr, a.aclStream>>>(
-            a.dout, a.q, a.k, a.v, a.out, a.mask, a.softmaxLse, a.cuSeqQ, a.cuSeqKv, a.seqUsedQ, a.seqUsedKv, a.dq,
-            a.dk, a.dv, a.workspace, a.tiling);
+        FlashAttentionV3BwdMla950<DType, Layout::TND, true, false, false, false, true>
+            <<<a.launchBlockDim, nullptr, a.aclStream>>>(a.dout, a.q, a.k, a.v, a.out, a.mask, a.softmaxLse, a.cuSeqQ,
+                                                         a.cuSeqKv, a.seqUsedQ, a.seqUsedKv, a.dq, a.dk, a.dv,
+                                                         a.workspace, a.tiling);
         return;
     }
     switch (static_cast<Layout>(a.layoutCode)) {

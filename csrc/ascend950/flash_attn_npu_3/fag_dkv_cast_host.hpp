@@ -229,6 +229,25 @@ inline bool AllowsDirectDkvSchedule(const FAGInfo& info)
            info.qkHeadDim <= 128 && info.vHeadDim <= 128 && info.qkHeadDim % 16 == 0 && info.vHeadDim % 16 == 0;
 }
 
+inline void CheckBackwardGradientOutputs(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+                                         const at::Tensor& dq, const at::Tensor& dk, const at::Tensor& dv,
+                                         std::initializer_list<const at::Tensor*> inputs)
+{
+    TORCH_CHECK(dq.sizes() == q.sizes() && dk.sizes() == k.sizes() && dv.sizes() == v.sizes(),
+                "mha_bwd: dq/dk/dv must match q/k/v shapes");
+    TORCH_CHECK(dq.dtype() == q.dtype() && dk.dtype() == q.dtype() && dv.dtype() == q.dtype(),
+                "mha_bwd: dq/dk/dv must match q dtype");
+    TORCH_CHECK(!dq.is_alias_of(dk) && !dq.is_alias_of(dv) && !dk.is_alias_of(dv),
+                "mha_bwd: dq/dk/dv must not share storage with each other");
+    for (const auto* grad : {&dq, &dk, &dv}) {
+        TORCH_CHECK(grad->is_contiguous() && grad->device() == q.device(),
+                    "mha_bwd: gradients must be contiguous and on the q device");
+        TORCH_CHECK(std::none_of(inputs.begin(), inputs.end(),
+                                 [&](const at::Tensor* input) { return input && grad->is_alias_of(*input); }),
+                    "mha_bwd: dq/dk/dv must not share storage with backward inputs");
+    }
+}
+
 inline bool MayWriteDkvDirect(const FAGInfo& info, const at::Tensor& k, const at::Tensor& v, const at::Tensor& dk,
                               const at::Tensor& dv, std::initializer_list<const at::Tensor*> otherTensors)
 {

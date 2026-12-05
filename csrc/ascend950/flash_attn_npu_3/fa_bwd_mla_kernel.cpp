@@ -9,7 +9,7 @@
  *   - L0C three-slot layout: 128x192 (QK/dY·V/dQ), 128x192 (dK), 128x128 (dV)
  *   - L1: Q 3x128x192, K 2x128x192, dY 3x128x128, V 1x128x128, dS 2x128x128, P 2x128x128
  *
- * The kernel body reuses the proven FlashAttentionScoreGrad950 class; the
+ * The kernel body uses the dedicated FlashAttentionScoreGradMla950 class; the
  * entry here is independent so the MLA tile/memory policy can diverge from the
  * generic v3 FAG kernel without touching the legacy path.
  */
@@ -19,7 +19,7 @@
 #include "fag_kernel_mla.h"
 
 template <typename DataType, FAGTiling950::Layout INPUT_LAYOUT, bool IS_CAUSAL, bool IS_SOFTCAP,
-          bool DetColumns = false>
+          bool ENABLE_DENSE_OPT = true, bool ENABLE_TILE_POST = true, bool DetColumns = false>
 CATLASS_DEVICE void RunMlaBackward950(FAGKernelParams const& params)
 {
 #ifdef __DAV_CUBE__
@@ -54,13 +54,14 @@ CATLASS_DEVICE void RunMlaBackward950(FAGKernelParams const& params)
                                                                    FAGTiling950::FAGTilingData>;
     using FAGMlaKernel950 =
         FlashAttentionScoreGradMla950<DataType, BlockMmadSdP, BlockMmaddQKV, EpilogueScaledMaskSoftmax, EpilogueSubMul,
-                                      INPUT_LAYOUT, IS_CAUSAL, IS_SOFTCAP, DetColumns>;
+                                      INPUT_LAYOUT, IS_CAUSAL, IS_SOFTCAP, ENABLE_DENSE_OPT, ENABLE_TILE_POST,
+                                      DetColumns>;
     FAGMlaKernel950 fag;
     fag(params);
 }
 
 template <typename DataType, FAGTiling950::Layout INPUT_LAYOUT, bool IS_CAUSAL, bool IS_SOFTCAP,
-          bool DetColumns = false>
+          bool ENABLE_DENSE_OPT = true, bool ENABLE_TILE_POST = true, bool DetColumns = false>
 CATLASS_GLOBAL void FlashAttentionV3BwdMla950(GM_ADDR dout, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR out, GM_ADDR mask,
                                               GM_ADDR softmax_lse, GM_ADDR cu_seqlens_q, GM_ADDR cu_seqlens_k,
                                               GM_ADDR seqUsedQ, GM_ADDR seqUsedKv, GM_ADDR dq, GM_ADDR dk, GM_ADDR dv,
@@ -68,5 +69,6 @@ CATLASS_GLOBAL void FlashAttentionV3BwdMla950(GM_ADDR dout, GM_ADDR q, GM_ADDR k
 {
     FAGKernelParams params{dout,         q,        k,         v,  out, mask, softmax_lse, cu_seqlens_q,
                            cu_seqlens_k, seqUsedQ, seqUsedKv, dq, dk,  dv,   workspace,   tiling};
-    RunMlaBackward950<DataType, INPUT_LAYOUT, IS_CAUSAL, IS_SOFTCAP, DetColumns>(params);
+    RunMlaBackward950<DataType, INPUT_LAYOUT, IS_CAUSAL, IS_SOFTCAP, ENABLE_DENSE_OPT, ENABLE_TILE_POST, DetColumns>(
+        params);
 }
