@@ -96,7 +96,8 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV4(void *args)
         const uint32_t beginTask = totalTaskNum;
         totalTaskNum += curTaskNum;
         fa_forward::RecordCoreStarts(tilingData->coreStarts, metaArgs->blockDim, nextCore,
-                                     batchIdx, beginTask, totalTaskNum);
+                                     batchIdx, beginTask, totalTaskNum, qSeqlen,
+                                     fa_forward::BatchStart{fa_forward::UNKNOWN_TOKEN_OFFSET});
     }
     tilingData->firstBatchTaskNum = firstBatchTaskNum;
     tilingData->totalTaskNum = totalTaskNum;

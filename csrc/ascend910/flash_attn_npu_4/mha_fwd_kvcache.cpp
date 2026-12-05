@@ -518,19 +518,29 @@ class FAInferKernel {
             uint32_t curBatchTmp = 0;
             uint32_t preTotalTaskNumTmp = 0;
             uint32_t curTotalTaskNumTmp = firstBatchTaskNum;
-            if (coreIdx >= firstBatchTaskNum && coreIdx < totalTaskNum &&
-                coreIdx < fa_forward::MAX_CORE_STARTS) {
+            BatchInfo batchInfo;
+            fa_forward::BatchStart offsets{fa_forward::UNKNOWN_TOKEN_OFFSET};
+            if (coreIdx < totalTaskNum && coreIdx < fa_forward::MAX_CORE_STARTS) {
                 const auto& start = fATilingData->coreStarts[coreIdx];
                 if (start.endTask > coreIdx) {
                     curBatchTmp = start.batch;
                     preTotalTaskNumTmp = start.beginTask;
                     curTotalTaskNumTmp = start.endTask;
+                    batchInfo.qSeqlen = start.qSeqlen;
+                    offsets.qTokenOffset = start.offsets.qTokenOffset;
+                    if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND && !PAGED_CACHE_FLAG) {
+                        offsets.kvTokenOffset = start.offsets.kvTokenOffset;
+                        offsets.kvSeqlen = start.offsets.kvSeqlen;
+                    }
                 }
             }
             uint32_t cachedBatch = 0xFFFFFFFFU;
             uint32_t curQNBlockNumCur = 0;
-            BatchInfo batchInfo;
-            ReadQBatchInfo(curBatchTmp, globalTensors, batchInfo);
+            if (offsets.qTokenOffset == fa_forward::UNKNOWN_TOKEN_OFFSET) {
+                ReadQBatchInfo(curBatchTmp, globalTensors, batchInfo);
+            } else {
+                batchInfo.qTokenOffset = offsets.qTokenOffset;
+            }
             fa_fused::TaskShape fusedShape{};
             if (fusedTask) {
                 if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
@@ -554,6 +564,7 @@ class FAInferKernel {
                     ++curBatchTmp;
                     preTotalTaskNumTmp = curTotalTaskNumTmp;
                     ReadQBatchInfo(curBatchTmp, globalTensors, batchInfo);
+                    offsets.kvTokenOffset = fa_forward::UNKNOWN_TOKEN_OFFSET;
 
                     if (fusedTask) {
                         if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
@@ -571,7 +582,16 @@ class FAInferKernel {
                 }
 
                 if (curBatchTmp != cachedBatch) {
-                    ReadKvBatchInfo(curBatchTmp, globalTensors, batchInfo);
+                    if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND && !PAGED_CACHE_FLAG) {
+                        if (offsets.kvTokenOffset != fa_forward::UNKNOWN_TOKEN_OFFSET && kvNewSeqlen == 0U) {
+                            batchInfo.kvTokenOffset = offsets.kvTokenOffset;
+                            batchInfo.kvSeqlenOld = offsets.kvSeqlen;
+                        } else {
+                            ReadKvBatchInfo(curBatchTmp, globalTensors, batchInfo);
+                        }
+                    } else {
+                        ReadKvBatchInfo(curBatchTmp, globalTensors, batchInfo);
+                    }
                     if (!fusedTask) {
                         uint32_t curQNBlockTileCur = GetQNBlockTile(batchInfo.qSeqlen, groupSize);
                         curQNBlockNumCur = CeilDiv(groupSize, curQNBlockTileCur) * kvHeads;

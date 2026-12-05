@@ -319,7 +319,7 @@ def _flash_attn_forward(
 # Real metadata contract:
 #
 #   all mask types:
-#       shape = (3136,)
+#       shape = (4160,)
 #
 #   dtype  = torch.uint8
 #   device = NPU
@@ -329,7 +329,7 @@ def _flash_attn_forward(
 # get_scheduler_metadata() implementation.
 # ----------------------------------------------------------------------
 
-_SCHEDULER_METADATA_TILING_BYTES = 3136
+_SCHEDULER_METADATA_TILING_BYTES = 4160
 
 
 @torch.library.custom_op(

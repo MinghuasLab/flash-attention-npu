@@ -504,12 +504,13 @@ std::vector<at::Tensor> mha_fwd(
         int32_t* seqlens_k_cpu = static_cast<int32_t*>(seqlenk_cpu_tensor.data_ptr());
         int32_t* seqlens_q_cpu = nullptr;
         at::Tensor seqlens_q_cpu_tensor;
+        at::Tensor cu_q_cpu;
         if (seqused_q_.has_value()) {
             // Host tiling follows the *used* lengths, matching the AICPU path.
             seqlens_q_cpu_tensor = seqused_q_->to(at::Device(at::kCPU)).contiguous();
             seqlens_q_cpu = static_cast<int32_t*>(seqlens_q_cpu_tensor.data_ptr());
         } else if (is_varlen_q) {
-            at::Tensor cu_q_cpu = cu_seqlens_q.to(at::Device(at::kCPU));
+            cu_q_cpu = cu_seqlens_q.to(at::Device(at::kCPU));
             seqlens_q_cpu_tensor = at::empty({batch_size}, cu_q_cpu.options());
             const int32_t* cu = static_cast<const int32_t*>(cu_q_cpu.data_ptr());
             int32_t* dst = static_cast<int32_t*>(seqlens_q_cpu_tensor.data_ptr());
@@ -562,6 +563,8 @@ std::vector<at::Tensor> mha_fwd(
         // batch with the varlen variant of MakeTaskShape (same rule V2 uses).
         const bool fusedTask = !paged_KV && !appendKV;
         const bool perBatchShape = fusedTask && is_varlen_q;
+        const bool sharedPackedPrefix =
+            is_varlen_q && is_varlen_kv && k.dim() == 3 && cu_seqlens_q.is_same(cu_seqlens_k);
         fa_fused::TaskShape fusedShape{};
         if (fusedTask && !perBatchShape) {
             fusedShape = fa_fused::MakeTaskShape(seqlen_q, num_heads, num_heads_k, batch_size, blockDim, true);
@@ -593,8 +596,16 @@ std::vector<at::Tensor> mha_fwd(
             }
             const uint32_t beginTask = totalTaskNum;
             totalTaskNum += curTaskNum;
+            const uint32_t qTokenOffset = cu_q_cpu.defined()
+                ? static_cast<uint32_t>(cu_q_cpu.data_ptr<int32_t>()[batchIdx])
+                : fa_forward::UNKNOWN_TOKEN_OFFSET;
+            fa_forward::BatchStart offsets{qTokenOffset};
+            if (sharedPackedPrefix && qTokenOffset != fa_forward::UNKNOWN_TOKEN_OFFSET) {
+                offsets.kvTokenOffset = qTokenOffset;
+                offsets.kvSeqlen = static_cast<uint32_t>(seqlens_k_cpu[batchIdx]);
+            }
             fa_forward::RecordCoreStarts(tiling_cpu_ptr->coreStarts, blockDim, nextCore,
-                                         batchIdx, beginTask, totalTaskNum);
+                                         batchIdx, beginTask, totalTaskNum, static_cast<uint32_t>(qSeqlen), offsets);
         }
         tiling_cpu_ptr->set_totalTaskNum(totalTaskNum);
 

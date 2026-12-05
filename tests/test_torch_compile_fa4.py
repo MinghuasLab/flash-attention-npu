@@ -17,11 +17,11 @@ def test_fa4_910_scheduler_metadata_torch_compile_correctness():
     run_metadata_compile_test(
         api,
         expected_sizes={
-            "NO_MASK": 3136,
-            "CAUSAL": 3136,
-            "LOCAL_LEFT": 3136,
-            "LOCAL_RIGHT": 3136,
-            "FULL_WINDOW_COLLAPSE": 3136,
+            "NO_MASK": 4160,
+            "CAUSAL": 4160,
+            "LOCAL_LEFT": 4160,
+            "LOCAL_RIGHT": 4160,
+            "FULL_WINDOW_COLLAPSE": 4160,
         },
         tiling_only_metadata=True,
     )
