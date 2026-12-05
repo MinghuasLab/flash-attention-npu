@@ -342,16 +342,23 @@ public:
             //     dm 每行 <=1,==1 表示该行 correction 是空操作(本 KV 块没有抬高该行的
             //     running max —— 无论是精确未变,还是被 online_softmax 的逐行阈值冻结)。
             //     若本 (tile,row-loop) 内所有行的 dm 都为 1,则 go*dm 恒等于 go,可以跳过
-            //     下面的 Brcb+Mul,直接做 go=lo+go。ReduceMin -> PipeBarrier<PIPE_V> ->
-            //     GetValue 是本仓库既有的向量归约转标量读回惯用法(与逐行 argmax 场景一致)。
-            AscendC::ReduceMin(
-                tvUbTensor,
-                dmUbTensor[dmUbOffsetCurStackTile],
-                tvUbTensor[FLOAT_BLOCK_SIZE],
-                curRowNum);
-            AscendC::PipeBarrier<PIPE_V>();
+            //     下面的 Brcb+Mul,直接做 go=lo+go。使用 WholeReduceMin + V_S 同步，
+            //     不依赖 TPipe(兼容 ForwardResource910)。
             // D>256 spans several KV stacks, where the v4 running-max freeze is not exact.
-            bool skipRescale = embed <= 256U && tvUbTensor.GetValue(0) >= 1.0f;
+            bool skipRescale = false;
+            if (embed <= 256U && curRowNum > 0U && curRowNum <= FLOAT_VECTOR_SIZE) {
+                AscendC::WholeReduceMin<float>(
+                    tvUbTensor,
+                    dmUbTensor[dmUbOffsetCurStackTile],
+                    curRowNum,
+                    1,
+                    1,
+                    1,
+                    8);
+                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                skipRescale = tvUbTensor.GetValue(0) >= 1.0f;
+            }
 
             if (!skipRescale) {
                 AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);

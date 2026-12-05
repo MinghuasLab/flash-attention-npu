@@ -772,17 +772,17 @@ def test_flashdecode_respects_num_splits(num_splits, expected_fd):
     )
     torch.npu.synchronize()
 
-    # FAInferStaticTilingData uint32 fields: totalSplitNodeNum,
-    # needCoreNum, flashDecodeFlag and numSplits at word offsets 30..33.
+    # FAInferStaticTilingData uint32 fields: flashDecodeFlag (word 10),
+    # needCoreNum (word 11), totalSplitNodeNum (word 480), numSplits (word 481).
     tiling_words = scheduler_metadata.cpu().view(torch.int32)
-    assert bool(tiling_words[32].item()) is expected_fd
-    assert tiling_words[33].item() == max(num_splits, 1)
+    assert bool(tiling_words[10].item()) is expected_fd
+    assert tiling_words[481].item() == max(num_splits, 1)
     if expected_fd:
-        assert tiling_words[30].item() > 0
-        assert tiling_words[31].item() > batch_size * kv_heads
+        assert tiling_words[480].item() > 0
+        assert tiling_words[11].item() > batch_size * kv_heads
     else:
-        assert tiling_words[30].item() == 0
-        assert tiling_words[31].item() == 0
+        assert tiling_words[480].item() == 0
+        assert tiling_words[11].item() == 0
 
 
 @pytest.mark.skipif("Ascend910" not in _device_name, reason="Ascend910-only FD tiling ABI")
@@ -820,11 +820,11 @@ def test_flashdecode_is_independent_of_kv_storage_and_q_layout(metadata_path):
         seqused_k=used_k,
     )
     torch.npu.synchronize()
-    # FAInferStaticTilingData: needCoreNum and flashDecodeFlag are uint32
-    # fields at byte offsets 124 and 128 respectively.
+    # FAInferStaticTilingData: flashDecodeFlag and needCoreNum are uint32
+    # fields at byte offsets 40 and 44 (word offsets 10 and 11) respectively.
     tiling_words = scheduler_metadata.cpu().view(torch.int32)
-    assert tiling_words[32].item() == 1
-    assert tiling_words[31].item() > batch_size * kv_heads
+    assert tiling_words[10].item() == 1
+    assert tiling_words[11].item() > batch_size * kv_heads
 
     scheduling = (
         {"scheduler_metadata": scheduler_metadata, "num_splits": 0}
