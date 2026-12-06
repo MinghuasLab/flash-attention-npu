@@ -37,6 +37,8 @@ struct splitNode {
 
 constexpr uint32_t MAX_FD_ACTIVE_CORE_NUM = 32U;
 constexpr uint32_t MAX_FD_COMBINE_TASK_NUM = 32U;
+
+constexpr uint32_t MAX_FD_PARTIAL_NUM = 128U;
 constexpr uint32_t FD_COMBINE_ROW_TILE = 8U;
 constexpr uint32_t FD_SOURCE_SUB_BLOCK_NUM = 2U;
 constexpr uint32_t MAX_FD_COMBINE_AIV_NUM = MAX_FD_ACTIVE_CORE_NUM * FD_SOURCE_SUB_BLOCK_NUM;

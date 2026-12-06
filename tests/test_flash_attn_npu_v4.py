@@ -492,6 +492,11 @@ test_cases = [
     # D=512 partial buffer plan under FlashDecode.
     (torch.float16, 2, 8, 2, 16, 2048, 512, 0, 128, True, "BSND", False, -1, -1, 2, 0.0, False),
     (torch.bfloat16, 1, 8, 2, 16, 4096, 512, 1, 128, True, "TND", True, -1, -1, 2, 0.0, False),
+    # better fd strategy test cases.
+    (torch.float16, 5, 5, 1, 2, 8192, 128, 0, 128, False, "BSND", False, -1, -1, 0, 0.0, False),
+    (torch.float16, 7, 5, 1, 2, 8192, 128, 0, 128, False, "BSND", False, -1, -1, 0, 0.0, False),
+    (torch.float16, 8, 5, 1, 2, 8192, 128, 0, 128, False, "BSND", False, -1, -1, 0, 0.0, False),
+    (torch.bfloat16, 6, 5, 1, 3, 4096, 128, 0, 128, False, "BSND", False, -1, -1, 0, 0.0, False),
 ]
 
 

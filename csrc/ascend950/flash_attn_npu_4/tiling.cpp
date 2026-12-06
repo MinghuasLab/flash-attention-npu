@@ -2,11 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <cstring>
-#include <fstream>
-#include <iomanip>
-#include <iostream>
 #include <stdexcept>
 #include <vector>
 #include "tilingdata.h"
@@ -278,6 +273,16 @@ inline uint64_t AlignUpU64(uint64_t value, uint64_t alignment)
     return (value + alignment - 1U) / alignment * alignment;
 }
 
+uint32_t ChooseFdSplitCount(uint32_t baseNum, uint32_t coreNum, uint32_t kvTiles, uint32_t rowNum)
+{
+    return fa950_plan::FdSplitCount(baseNum, coreNum, kvTiles, rowNum);
+}
+
+uint32_t ChooseFdMultiRowSplitCount(uint32_t baseNum, uint32_t coreNum, uint32_t kvTiles, uint32_t rowNum)
+{
+    return fa950_plan::FdMultiRowSplitCount(baseNum, coreNum, kvTiles, rowNum);
+}
+
 void FillFdCombineCoreSchedules(FAInferTilingData& tiling)
 {
     struct SourcePartition {
@@ -385,8 +390,8 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
     }
 
     const uint32_t cfdMax = std::min(blockNum_, MAX_FD_ACTIVE_CORE_NUM);
-    const uint32_t bfdMax = std::min(MAX_FD_COMBINE_TASK_NUM, blockNum_ == 0U ? 0U : (3U * blockNum_ - 1U) / 10U);
-    tiling.fdPartialCapacity = (bfdMax == 0U || cfdMax == 0U) ? 0U : bfdMax + cfdMax - 1U;
+    // Filled in once the schedule below knows how many partials it really uses.
+    tiling.fdPartialCapacity = 0U;
 
     std::vector<FdBaseTaskHost> bases;
     const uint32_t groupSize = faInfo_.numHeads / faInfo_.kvHeads;
@@ -417,38 +422,36 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
     }
 
     tiling.fdBaseTaskNum = static_cast<uint32_t>(bases.size());
-    if (bases.empty() || bases.size() > bfdMax || cfdMax < 2U) {
+    if (bases.empty() || cfdMax < 2U || bases.size() > MAX_FD_COMBINE_TASK_NUM) {
         tiling.flashDecodeFlag = 0U;
         return;
     }
 
+    // Uniform split factor for the auto schedule, costed on the heaviest base.
+    uint32_t repKvTiles = 0U;
+    uint32_t repRowNum = 0U;
+    bool singleRowDecode = true;
+    for (const auto& base : bases) {
+        repKvTiles = std::max(repKvTiles, base.kvTiles);
+        repRowNum = std::max(repRowNum, base.rowNum);
+        singleRowDecode = singleRowDecode && base.qRows == 1U;
+    }
+    const uint32_t fdSplit =
+        faInfo_.numSplits == 1U
+            ? 1U
+            : (faInfo_.numSplits > 1U
+                   ? faInfo_.numSplits
+                   : (singleRowDecode
+                          ? ChooseFdSplitCount(static_cast<uint32_t>(bases.size()), cfdMax, repKvTiles, repRowNum)
+                          : ChooseFdMultiRowSplitCount(static_cast<uint32_t>(bases.size()), cfdMax, repKvTiles,
+                                                       repRowNum)));
+    if (fdSplit < 2U) {
+        tiling.flashDecodeFlag = 0U;
+        return;
+    }
     std::vector<uint32_t> splitCounts(bases.size(), 1U);
-    if (faInfo_.numSplits > 1U) {
-        for (uint32_t base = 0; base < bases.size(); ++base) {
-            splitCounts[base] = std::min(faInfo_.numSplits, bases[base].kvTiles);
-        }
-    } else {
-        uint32_t totalSegments = static_cast<uint32_t>(bases.size());
-        while (totalSegments < cfdMax) {
-            uint32_t bestBase = static_cast<uint32_t>(bases.size());
-            uint64_t bestCost = 0U;
-            for (uint32_t base = 0; base < bases.size(); ++base) {
-                if (splitCounts[base] >= bases[base].kvTiles) {
-                    continue;
-                }
-                const uint64_t cost =
-                    static_cast<uint64_t>(bases[base].rowNum) * bases[base].kvTiles / splitCounts[base];
-                if (bestBase == bases.size() || cost > bestCost) {
-                    bestBase = base;
-                    bestCost = cost;
-                }
-            }
-            if (bestBase == bases.size()) {
-                break;
-            }
-            ++splitCounts[bestBase];
-            ++totalSegments;
-        }
+    for (uint32_t base = 0; base < bases.size(); ++base) {
+        splitCounts[base] = std::min(fdSplit, bases[base].kvTiles);
     }
 
     std::vector<FdCandidateHost> candidates;
@@ -463,7 +466,7 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
     }
 
     const uint32_t activeCores = std::min(cfdMax, static_cast<uint32_t>(candidates.size()));
-    if (activeCores <= bases.size()) {
+    if (activeCores < 2U || candidates.size() <= bases.size()) {
         tiling.flashDecodeFlag = 0U;
         return;
     }
@@ -525,10 +528,11 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
         }
     }
 
-    if (combineCount == 0U || partialStart > tiling.fdPartialCapacity) {
+    if (combineCount == 0U) {
         tiling.flashDecodeFlag = 0U;
         return;
     }
+    tiling.fdPartialCapacity = partialStart;
 
     tiling.fdActiveCoreNum = activeCores;
     tiling.fdCombineTaskNum = combineCount;

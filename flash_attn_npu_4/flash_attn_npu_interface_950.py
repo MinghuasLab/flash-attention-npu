@@ -645,7 +645,7 @@ class FlashAttnFunc(torch.autograd.Function):
         window_size=(-1, -1),
         learnable_sink=None,
         softcap=0.0,
-        num_splits=1,
+        num_splits=0,
         pack_gqa=None,
         deterministic=False,
         score_mod=None,
@@ -705,7 +705,7 @@ class FlashAttnFunc(torch.autograd.Function):
             softcap,
             num_splits,
             pack_gqa,
-            True,
+            return_lse,  # PERF-AB: was literal True (forced LseMode=true in every run)
             None,  # scheduler_metadata: host tiling instead of a metadata launch
             layout,
             q_descale,
@@ -896,7 +896,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             softcap,
             num_splits,
             pack_gqa,
-            True,
+            return_lse,  # PERF-AB: was literal True (forced LseMode=true in every run)
             scheduler_metadata,
             layout,
             q_descale,
@@ -1073,7 +1073,7 @@ def flash_attn_func(
     window_size=(-1, -1),
     learnable_sink=None,
     softcap=0.0,
-    num_splits=1,
+    num_splits=0,
     pack_gqa=None,
     deterministic: bool = False,
     score_mod=None,

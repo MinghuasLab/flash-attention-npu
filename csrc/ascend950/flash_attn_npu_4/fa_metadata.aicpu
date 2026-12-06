@@ -25,7 +25,6 @@ namespace {
 constexpr uint32_t Q_TILE_CEIL = fa950_task::MAX_Q_ROWS;
 constexpr uint32_t N_SPLIT_HELPER = 2;
 constexpr uint32_t BASE_KV_SIZE = 128;
-constexpr uint32_t MAX_FD_CORES = 32;
 constexpr uint32_t MAX_FD_COMBINE_TASKS = 32;
 constexpr uint32_t MAX_FD_BASE_TASKS = 32;
 constexpr uint32_t MAX_FD_CANDIDATES = 1024;
@@ -194,7 +193,7 @@ __attribute__((noinline)) void FillFlashDecodeTiling(FAInferStaticTilingData* ti
     for (auto& schedule : tilingData->fdCombineCoreSchedules) {
         schedule = {};
     }
-    for (uint32_t i = 0; i < MAX_FD_CORES; ++i) {
+    for (uint32_t i = 0; i < MAX_FD_ACTIVE_CORE_NUM; ++i) {
         // Metadata launches use the fixed device block count because the host
         // cannot synchronously read fdActiveCoreNum. Empty schedules keep
         // inactive cores out of the task loop without unsigned -1 casts.
@@ -206,13 +205,9 @@ __attribute__((noinline)) void FillFlashDecodeTiling(FAInferStaticTilingData* ti
     }
 
     const uint32_t coreCount = metadataArgs->blockDim;
-    const uint32_t activeCoreCapacity = coreCount < MAX_FD_CORES ? coreCount : MAX_FD_CORES;
-    const uint32_t combineCapacity =
-        coreCount == 0
-            ? 0
-            : ((3 * coreCount - 1) / 10 < MAX_FD_COMBINE_TASKS ? (3 * coreCount - 1) / 10 : MAX_FD_COMBINE_TASKS);
-    tilingData->fdPartialCapacity =
-        combineCapacity == 0 || activeCoreCapacity == 0 ? 0 : combineCapacity + activeCoreCapacity - 1;
+    const uint32_t activeCoreCapacity = coreCount < MAX_FD_ACTIVE_CORE_NUM ? coreCount : MAX_FD_ACTIVE_CORE_NUM;
+    const uint32_t combineCapacity = coreCount == 0 ? 0 : MAX_FD_COMBINE_TASKS;
+    tilingData->fdPartialCapacity = coreCount == 0 ? 0 : MAX_FD_PARTIAL_NUM;
 
     FdBaseTask bases[MAX_FD_BASE_TASKS]{};
     uint32_t baseTaskCount = 0;
@@ -266,25 +261,33 @@ __attribute__((noinline)) void FillFlashDecodeTiling(FAInferStaticTilingData* ti
             totalSegments += splitCounts[base];
         }
     } else {
-        while (totalSegments < activeCoreCapacity) {
-            uint32_t bestBase = baseTaskCount;
-            uint64_t bestCost = 0;
-            for (uint32_t base = 0; base < baseTaskCount; ++base) {
-                if (splitCounts[base] >= bases[base].kvTiles) {
-                    continue;
-                }
-                const uint64_t cost =
-                    static_cast<uint64_t>(bases[base].rowNum) * bases[base].kvTiles / splitCounts[base];
-                if (bestBase == baseTaskCount || cost > bestCost) {
-                    bestBase = base;
-                    bestCost = cost;
-                }
-            }
-            if (bestBase == baseTaskCount) {
-                break;
-            }
-            ++splitCounts[bestBase];
-            ++totalSegments;
+        // Same wave/cost model as host tiling (fwd_tiling_policy.h). Splitting
+        // only "until the cores are filled" is not enough: when the base tasks
+        // already outnumber the cores, the last wave is partial and one extra
+        // KV split balances it, which is exactly what host tiling picks.
+        uint32_t repKvTiles = 0;
+        uint32_t repRowNum = 0;
+        bool singleRowDecode = true;
+        for (uint32_t base = 0; base < baseTaskCount; ++base) {
+            repKvTiles = repKvTiles > bases[base].kvTiles ? repKvTiles : bases[base].kvTiles;
+            repRowNum = repRowNum > bases[base].rowNum ? repRowNum : bases[base].rowNum;
+            singleRowDecode = singleRowDecode && bases[base].qRows == 1U;
+        }
+        const uint32_t fdSplitCap = MAX_FD_PARTIAL_NUM / baseTaskCount;
+        const uint32_t fdSplit = fa950_plan::FdAutoSplit(baseTaskCount, activeCoreCapacity, repKvTiles, repRowNum,
+                                                        singleRowDecode, fdSplitCap);
+        if (fdSplit < 2U) {
+            DisableFlashDecode(tilingData);
+            return;
+        }
+        totalSegments = 0;
+        for (uint32_t base = 0; base < baseTaskCount; ++base) {
+            splitCounts[base] = fdSplit < bases[base].kvTiles ? fdSplit : bases[base].kvTiles;
+            totalSegments += splitCounts[base];
+        }
+        if (totalSegments > tilingData->fdPartialCapacity) {
+            DisableFlashDecode(tilingData);
+            return;
         }
     }
 
@@ -306,7 +309,9 @@ __attribute__((noinline)) void FillFlashDecodeTiling(FAInferStaticTilingData* ti
     }
 
     const uint32_t activeCores = activeCoreCapacity < candidateCount ? activeCoreCapacity : candidateCount;
-    if (activeCores <= baseTaskCount) {
+    // Host parity: the veto is "splitting produced no extra segments", not
+    // "there are more base tasks than cores" (that case still balances waves).
+    if (activeCores < 2U || candidateCount <= baseTaskCount) {
         DisableFlashDecode(tilingData);
         return;
     }
@@ -315,8 +320,8 @@ __attribute__((noinline)) void FillFlashDecodeTiling(FAInferStaticTilingData* ti
     for (uint32_t i = 0; i < candidateCount; ++i) {
         totalCost += candidates[i].cost;
     }
-    uint32_t coreBegin[MAX_FD_CORES]{};
-    uint32_t coreEnd[MAX_FD_CORES]{};
+    uint32_t coreBegin[MAX_FD_ACTIVE_CORE_NUM]{};
+    uint32_t coreEnd[MAX_FD_ACTIVE_CORE_NUM]{};
     uint32_t candidateBegin = 0;
     uint64_t consumedCost = 0;
     for (uint32_t core = 0; core < activeCores; ++core) {

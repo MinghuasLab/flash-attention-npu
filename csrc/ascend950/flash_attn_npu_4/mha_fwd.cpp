@@ -390,8 +390,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
     // The Q bounds are declared maxima, so they prune only shapes that can
     // never host a one-tile partial (used lengths are never larger).
     const uint32_t metadataFdCoreCapacity = blockDim < MAX_FD_ACTIVE_CORE_NUM ? blockDim : MAX_FD_ACTIVE_CORE_NUM;
-    const uint32_t metadataFdCombineCapacity =
-        std::min(blockDim == 0 ? 0U : (3U * blockDim - 1U) / 10U, MAX_FD_COMBINE_TASK_NUM);
+    const uint32_t metadataFdCombineCapacity = blockDim == 0U ? 0U : MAX_FD_COMBINE_TASK_NUM;
     const int64_t declared_q_seqlen = max_seqlen_q_.has_value() ? max_seqlen_q_.value() : seqlen_q;
     const bool metadataDecodeCandidate = use_scheduler_metadata && num_splits != 1 && !is_local &&
                                          declared_q_seqlen > 0 && declared_q_seqlen <= 16 &&
@@ -401,7 +400,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
     constexpr uint64_t maxFdRows = 128;
     uint64_t metadataFdWorkspaceSize = 0;
     if (metadataDecodeCandidate && metadataFdCoreCapacity >= 2U && metadataFdCombineCapacity > 0U) {
-        const uint64_t partialCapacity = metadataFdCoreCapacity + metadataFdCombineCapacity - 1U;
+        const uint64_t partialCapacity = MAX_FD_PARTIAL_NUM;
         const uint64_t partialLseSize = partialCapacity * maxFdRows * sizeof(float);
         const uint64_t partialOOffset = optiling::AlignUpU64(partialLseSize, optiling::FD_WORKSPACE_ALIGNMENT);
         metadataFdWorkspaceSize = partialOOffset + partialCapacity * maxFdRows * head_size_v * sizeof(float);
