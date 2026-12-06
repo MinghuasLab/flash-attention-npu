@@ -59,6 +59,8 @@ struct FAInferContext {
     uint32_t maxNumBlocksPerBatch = 0;
     const int64_t* qSeqlenList{nullptr};
     const int64_t* kvSeqlenList{nullptr};
+    const int32_t* qTokenOffsets{nullptr};
+    const int32_t* kTokenOffsets{nullptr};
     float scaleValue = 0.0;
     float softcapValue = 0.0;
     size_t* workspaces{nullptr};
@@ -577,20 +579,21 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
         faInfo_.kvSeqlenList != nullptr
             ? (blockNum_ < MAX_CORE_START_NUM ? static_cast<uint32_t>(blockNum_) : MAX_CORE_START_NUM)
             : 0U;
+    const auto* qTokenOffsets = faInfo_.qTokenOffsets;
+    const auto* kTokenOffsets = faInfo_.kTokenOffsets;
+    faTilingData.coreStartOffsetMask = (qTokenOffsets != nullptr ? CORE_START_Q_OFFSET_VALID : 0U) |
+                                       (kTokenOffsets != nullptr ? CORE_START_K_OFFSET_VALID : 0U);
     uint32_t nextCore = 0U;
     for (int32_t batchIdx = 0; batchIdx < faInfo_.batch; batchIdx++) {
         uint32_t qSeqlen = *(faInfo_.qSeqlenList + batchIdx);
-        int32_t qTokenOffset = static_cast<int32_t>(batchIdx * faInfo_.maxQSeqlen);
         if (faInfo_.layout == FwdLayout::TND) {
-            uint64_t prevQSeqlenSum = *(faInfo_.qSeqlenList + batchIdx);
-            qTokenOffset = static_cast<int32_t>(prevQSeqlenSum);
-            qSeqlen = *(faInfo_.qSeqlenList + batchIdx + 1) - prevQSeqlenSum;
+            qSeqlen = static_cast<uint32_t>(faInfo_.qSeqlenList[batchIdx + 1] - faInfo_.qSeqlenList[batchIdx]);
         }
-        int32_t kTokenOffset = 0;
+        const int32_t qTokenOffset = qTokenOffsets != nullptr ? qTokenOffsets[batchIdx] : 0;
+        const int32_t kTokenOffset = kTokenOffsets != nullptr ? kTokenOffsets[batchIdx] : 0;
         int32_t kvSeqlen = 0;
         if (faInfo_.kvSeqlenList != nullptr) {
             if (faInfo_.layout == FwdLayout::TND && !faInfo_.pagedCacheFlag) {
-                kTokenOffset = static_cast<int32_t>(faInfo_.kvSeqlenList[batchIdx]);
                 kvSeqlen = static_cast<int32_t>(faInfo_.kvSeqlenList[batchIdx + 1] - faInfo_.kvSeqlenList[batchIdx]);
             } else {
                 kvSeqlen = static_cast<int32_t>(faInfo_.kvSeqlenList[batchIdx]);

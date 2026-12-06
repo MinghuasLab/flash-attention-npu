@@ -412,9 +412,11 @@ class FAIKernel950 {
                                                 headGroupBudget, faiTilingData->batch, coreNum,
                                                 qFormat != Format::TND, faiTilingData->maxKvSeqlen <= kvBaseTile_);
             curTotalTaskNum = preTotalTaskNum + taskShape.totalTasks;
+            const uint32_t offsetMask = runtimeTilingData->coreStartOffsetMask;
             int64_t qStart;
             if constexpr (qFormat == Format::TND) {
-                qStart = static_cast<int64_t>(cs.qTokenOffset);
+                qStart = (offsetMask & CORE_START_Q_OFFSET_VALID) != 0U ? static_cast<int64_t>(cs.qTokenOffset)
+                                                                        : gActualQseqlen.GetValue(curBatch);
             } else {
                 qStart = static_cast<int64_t>(curBatch) * faiTilingData->maxQSeqlen;
             }
@@ -431,7 +433,8 @@ class FAIKernel950 {
                 } else {
                     int64_t kStart;
                     if constexpr (kvFormat == Format::TND) {
-                        kStart = static_cast<int64_t>(cs.kTokenOffset);
+                        kStart = (offsetMask & CORE_START_K_OFFSET_VALID) != 0U ? static_cast<int64_t>(cs.kTokenOffset)
+                                                                                : gActualKvseqlen.GetValue(curBatch);
                     } else {
                         kStart = static_cast<int64_t>(curBatch) * params.kvSeqlenAllocated;
                     }

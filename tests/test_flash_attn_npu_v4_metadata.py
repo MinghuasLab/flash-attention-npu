@@ -61,8 +61,9 @@ def test_paged_swa_inferred_kv_length_ignores_unused_capacity(layout, num_pages)
 def _assert_950_flashdecode_metadata(tiling):
     # Ascend950 FAInferStaticTilingData uint32 fields: FD flag, combine tasks, partial tasks.
     tiling_words = tiling.cpu().view(torch.int32)
-    assert tiling_words[591].item() == 1
-    assert tiling_words[597].item() > tiling_words[596].item() > 0
+    flash_decode, combine_tasks, partial_tasks = tiling_words[[24, 28, 260]].tolist()
+    assert flash_decode == 1
+    assert partial_tasks > combine_tasks > 0
 
 
 def _expected_dense_metadata_calls():
@@ -353,6 +354,40 @@ def test_950_metadata_reuse_with_forward_parameters(page_size, paged):
             assert_fa_close(out, ref, ref, name="multi-stream metadata out")
             assert_fa_close(lse, ref_lse, ref_lse, name="multi-stream metadata lse")
         assert torch.equal(metadata, before)
+
+
+@pytest.mark.skipif("Ascend950" not in _device_name, reason="Ascend950-only metadata reuse")
+def test_950_static_metadata_reuse_with_packed_padding():
+    used = _int32_npu([2, 2])
+    packed = _int32_npu([0, 2, 4])
+    metadata = get_scheduler_metadata(
+        2, 2, 1, 1, 64, 1, cu_seqlens_q=packed, cu_seqlens_k=packed, seqused_q=used
+    )
+    for q_start, k_start in ((2, 2), (2, 8), (4, 8)):
+        q = torch.zeros((q_start + 2, 1, 64), dtype=torch.bfloat16, device="npu")
+        k = torch.zeros((k_start + 2, 1, 64), dtype=q.dtype, device=q.device)
+        v = torch.full_like(k, 99)
+        v[:2] = 1
+        v[k_start:] = 7
+        out, lse = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=_int32_npu([0, q_start, q_start + 2]),
+            cu_seqlens_k=_int32_npu([0, k_start, k_start + 2]),
+            seqused_q=used,
+            seqused_k=used,
+            max_seqlen_q=2,
+            max_seqlen_k=2,
+            num_splits=1,
+            return_lse=True,
+            scheduler_metadata=metadata,
+        )
+        torch.testing.assert_close(out[:2], v[:2], rtol=0, atol=0)
+        torch.testing.assert_close(out[q_start:], v[k_start:], rtol=0, atol=0)
+        expected_lse = torch.full_like(lse[:, :2], 2).log()
+        torch.testing.assert_close(lse[:, :2], expected_lse, rtol=0, atol=1e-6)
+        torch.testing.assert_close(lse[:, q_start:], expected_lse, rtol=0, atol=1e-6)
 
 
 def test_950_static_metadata_reuse_across_kv_layouts():

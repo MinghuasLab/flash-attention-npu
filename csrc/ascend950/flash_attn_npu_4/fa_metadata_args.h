@@ -47,9 +47,11 @@ inline uint64_t WorkSpaceSize(uint64_t n)
 }
 } // namespace fa_metadata
 struct FAMetadataArgs {
-    // cuSeqlensQAddr: physical TND offsets [batch+1] (used when hasSequsedQ == 0)
+    // cuSeqlensQAddr: physical Q offsets [batch+1], also used to derive lengths when hasSequsedQ == 0
     // seqlensQAddr:   per-batch *used* Q lengths [batch] (used when hasSequsedQ != 0)
     uint64_t cuSeqlensQAddr, seqlensQAddr, seqlensKAddr, metaOutAddr;
+    // Physical KV offsets for the current launch, independent of the KV length encoding.
+    uint64_t cuSeqlensKAddr;
     uint32_t batch, numHeads, numHeadsK, embeddingSize, embeddingSizeV;
     uint32_t maxQSeqlen;
     uint32_t maskType, blockDim, isVarlen, isVarlenKv, numSplits;

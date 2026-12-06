@@ -21,11 +21,16 @@ extern __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args);
 
 static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor& cache_seqlens,
                                            const std::optional<at::Tensor>& cu_seqlens_q,
-                                           const std::optional<at::Tensor>& seqused_q, const at::Tensor& runtime)
+                                           const std::optional<at::Tensor>& seqused_q, const at::Tensor& runtime,
+                                           const at::Tensor& launch_cu_seqlens_k)
 {
     auto metadata =
         at::empty({static_cast<int64_t>(fa_metadata::MetadataBytes(false))}, cache_seqlens.options().dtype(at::kByte));
     args.metaOutAddr = reinterpret_cast<uint64_t>(metadata.data_ptr());
+    const bool cache_k_offsets = (args.runtime.coreStartOffsetMask & CORE_START_K_OFFSET_VALID) != 0U;
+    if (cache_k_offsets) {
+        args.cuSeqlensKAddr = reinterpret_cast<uint64_t>(launch_cu_seqlens_k.data_ptr());
+    }
     const auto current = c10_npu::getCurrentNPUStream();
     const auto current_handle = current.stream(false);
     // The calling stream orders the length producers, metadata write and forward consumer.
@@ -41,6 +46,9 @@ static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor
     }
     if (seqused_q.has_value()) {
         c10_npu::NPUCachingAllocator::recordStream(seqused_q->storage().data_ptr(), current);
+    }
+    if (cache_k_offsets) {
+        c10_npu::NPUCachingAllocator::recordStream(launch_cu_seqlens_k.storage().data_ptr(), current);
     }
     if (runtime.defined()) {
         c10_npu::NPUCachingAllocator::recordStream(runtime.storage().data_ptr(), current);
