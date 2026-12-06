@@ -433,6 +433,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
     auto* cuSeqlensQ = reinterpret_cast<const int32_t*>(metadataArgs->cuSeqlensQAddr);
     auto* seqlensQ = reinterpret_cast<const int32_t*>(metadataArgs->seqlensQAddr);
     auto* seqlensK = reinterpret_cast<const int32_t*>(metadataArgs->seqlensKAddr);
+    auto* cuSeqlensK = reinterpret_cast<const int32_t*>(metadataArgs->cuSeqlensKAddr);
     auto* tilingBytes = reinterpret_cast<uint8_t*>(tilingData);
     std::memset(tilingData, 0, sizeof(*tilingData));
     tilingData->batch = metadataArgs->batch;
@@ -516,12 +517,11 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
     bool uniformTaskCount = true;
     const uint32_t coreStartLimit =
         metadataArgs->blockDim < MAX_CORE_START_NUM ? metadataArgs->blockDim : MAX_CORE_START_NUM;
+    const uint32_t offsetMask = metadataArgs->runtime.coreStartOffsetMask;
     uint32_t nextCore = 0U;
     for (uint32_t batchIndex = 0; batchIndex < metadataArgs->batch; ++batchIndex) {
-        const int32_t qTokenOffset =
-            metadataArgs->isVarlen != 0 ? cuSeqlensQ[batchIndex]
-                                        : static_cast<int32_t>(batchIndex * metadataArgs->maxQSeqlen);
-        const int32_t kTokenOffset = metadataArgs->isVarlenKv != 0 ? seqlensK[batchIndex] : 0;
+        const int32_t qTokenOffset = (offsetMask & CORE_START_Q_OFFSET_VALID) != 0U ? cuSeqlensQ[batchIndex] : 0;
+        const int32_t kTokenOffset = (offsetMask & CORE_START_K_OFFSET_VALID) != 0U ? cuSeqlensK[batchIndex] : 0;
         const uint32_t qSeqlen =
             metadataArgs->isVarlen ? (metadataArgs->hasSequsedQ != 0
                                           ? static_cast<uint32_t>(seqlensQ[batchIndex])

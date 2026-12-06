@@ -44,6 +44,7 @@ template <typename Writer>
 static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor& cache_seqlens,
                                            const std::optional<at::Tensor>& cu_seqlens_q,
                                            const std::optional<at::Tensor>& seqused_q, const at::Tensor& runtime,
+                                           const at::Tensor& launch_cu_seqlens_k,
                                            const char* kv_name, Writer&& write);
 
 #define CHECK_CONTIGUOUS(x) TORCH_CHECK(x.is_contiguous(), #x " must be contiguous")
@@ -372,6 +373,9 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
                                batch_size, seqlen_q, num_heads, num_heads_k, head_size_q, head_size_v,
                                softmax_scale_.value_or(1.0f / std::sqrt(static_cast<float>(head_size_q))), softcap,
                                return_lse, layout_enum, quantMode);
+        ctx.qTokenOffsets = q_cu_ptr;
+        // With both KV inputs, the host has copied only the used lengths. The kernel can read cu_seqlens_k.
+        ctx.kTokenOffsets = is_varlen_q && kv_is_cumulative ? kv_len_ptr : nullptr;
         ctx.flashDecodeFlag = num_splits != 1 && fd_shape_supported;
         ctx.numSplits = static_cast<uint32_t>(num_splits);
         optiling::FAInferTiling tiler(ctx);
@@ -476,9 +480,13 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
         args.windowSizeRight = window_size_right;
         if (runtime_dev.defined()) {
             args.runtimeAddr = reinterpret_cast<uint64_t>(runtime_dev.data_ptr());
+            if (is_varlen_q) {
+                launchRuntime.coreStartOffsetMask =
+                    CORE_START_Q_OFFSET_VALID | (is_varlen_kv ? CORE_START_K_OFFSET_VALID : 0U);
+            }
             args.runtime = launchRuntime;
         }
-        tiling_dev = GetSchedulerMetadataImpl(args, seqlens_k, cu_seqlens_q_, seqused_q_, runtime_dev,
+        tiling_dev = GetSchedulerMetadataImpl(args, seqlens_k, cu_seqlens_q_, seqused_q_, runtime_dev, cu_seqlens_k,
                                               kv_is_cumulative ? "cu_seqlens_k" : "seqused_k", forward_attrs);
     } else if (scheduler_metadata_.has_value()) {
         const auto& metadata = scheduler_metadata_.value();

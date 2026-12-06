@@ -38,6 +38,8 @@ struct splitNode {
 constexpr uint32_t MAX_FD_ACTIVE_CORE_NUM = 32U;
 constexpr uint32_t MAX_CORE_START_NUM = 32U;
 constexpr uint32_t MAX_FD_COMBINE_TASK_NUM = 32U;
+constexpr uint32_t CORE_START_Q_OFFSET_VALID = 1U;
+constexpr uint32_t CORE_START_K_OFFSET_VALID = 2U;
 
 constexpr uint32_t MAX_FD_PARTIAL_NUM = 128U;
 
@@ -541,6 +543,8 @@ struct FAInferRuntimeData {
     int64_t windowSizeLeft = 0;
     int64_t windowSizeRight = 0;
     uint32_t allowFlashDecode;
+    // Physical TND offsets in coreStarts are valid only for the launch that built them.
+    uint32_t coreStartOffsetMask = 0U;
 
     uint32_t get_numBlocks() const
     {
