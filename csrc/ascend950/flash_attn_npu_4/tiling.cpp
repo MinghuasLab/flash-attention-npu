@@ -618,8 +618,9 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
         }
         const uint32_t nextTotalTaskNum = totalTaskNum + batchTasks;
         while (nextCore < coreStartLimit && nextCore < nextTotalTaskNum) {
-            faTilingData.coreStarts[nextCore++] = {static_cast<uint32_t>(batchIdx), totalTaskNum, qTokenOffset,
-                                                   kTokenOffset, static_cast<int32_t>(qSeqlen), kvSeqlen};
+            faTilingData.coreStarts[nextCore++] = {
+                static_cast<uint32_t>(batchIdx), totalTaskNum, qTokenOffset, kTokenOffset,
+                static_cast<int32_t>(qSeqlen),   kvSeqlen};
         }
         totalTaskNum = nextTotalTaskNum;
     }
