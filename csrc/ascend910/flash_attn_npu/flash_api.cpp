@@ -500,8 +500,8 @@ std::vector<at::Tensor> mha_fwd_kvcache(
             }
             const uint32_t beginTask = totalTaskNum;
             totalTaskNum += curTaskNum;
-            fa_forward::RecordCoreStarts(tiling_cpu_ptr->coreStarts, blockDim, nextCore,
-                                         batchIdx, beginTask, totalTaskNum, qSeqlen,
+            fa_forward::RecordCoreStarts(tiling_cpu_ptr->coreStarts, blockDim, nextCore, batchIdx, beginTask,
+                                         totalTaskNum, qSeqlen,
                                          fa_forward::BatchStart{fa_forward::UNKNOWN_TOKEN_OFFSET});
         }
         tiling_cpu_ptr->set_totalTaskNum(totalTaskNum);
@@ -864,8 +864,8 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
             }
             const uint32_t beginTask = totalTaskNum;
             totalTaskNum += curTaskNum;
-            fa_forward::RecordCoreStarts(tiling_cpu_ptr->coreStarts, blockDim, nextCore,
-                                         batchIdx, beginTask, totalTaskNum, qSeqlen,
+            fa_forward::RecordCoreStarts(tiling_cpu_ptr->coreStarts, blockDim, nextCore, batchIdx, beginTask,
+                                         totalTaskNum, qSeqlen,
                                          fa_forward::BatchStart{fa_forward::UNKNOWN_TOKEN_OFFSET});
         }
         tiling_cpu_ptr->set_totalTaskNum(totalTaskNum);
@@ -1147,8 +1147,8 @@ std::vector<at::Tensor> mha_varlen_fwd(
             tiling_cpu_ptr->set_firstBatchTaskNum(tasksPerBatch);
             const uint32_t totalTasks = tasksPerBatch * batch_size;
             tiling_cpu_ptr->set_totalTaskNum(totalTasks);
-            for (uint32_t core = 0; core < blockDim && core < fa_forward::MAX_CORE_STARTS &&
-                                    core < totalTasks; ++core) {
+            for (uint32_t core = 0; core < blockDim && core < fa_forward::MAX_CORE_STARTS && core < totalTasks;
+                 ++core) {
                 const uint32_t startBatch = core / tasksPerBatch;
                 const uint32_t beginTask = startBatch * tasksPerBatch;
                 const uint32_t qTokenOffset = static_cast<uint32_t>(startBatch * max_seqlen_q);
@@ -1158,7 +1158,7 @@ std::vector<at::Tensor> mha_varlen_fwd(
                     offsets.kvSeqlen = max_seqlen_q;
                 }
                 tiling_cpu_ptr->coreStarts[core] = {startBatch, beginTask, beginTask + tasksPerBatch,
-                    static_cast<uint32_t>(max_seqlen_q), offsets};
+                                                    static_cast<uint32_t>(max_seqlen_q), offsets};
             }
         } else {
             // Always read current Q lengths: pointer identity or unchanged tensor
@@ -1202,8 +1202,8 @@ std::vector<at::Tensor> mha_varlen_fwd(
                     offsets.kvTokenOffset = qTokenOffset;
                     offsets.kvSeqlen = qSeqlen;
                 }
-                fa_forward::RecordCoreStarts(tiling_cpu_ptr->coreStarts, blockDim, nextCore,
-                                             batchIdx, beginTask, totalTaskNum, qSeqlen, offsets);
+                fa_forward::RecordCoreStarts(tiling_cpu_ptr->coreStarts, blockDim, nextCore, batchIdx, beginTask,
+                                             totalTaskNum, qSeqlen, offsets);
             }
             tiling_cpu_ptr->set_totalTaskNum(totalTaskNum);
         }

@@ -597,15 +597,15 @@ std::vector<at::Tensor> mha_fwd(
             const uint32_t beginTask = totalTaskNum;
             totalTaskNum += curTaskNum;
             const uint32_t qTokenOffset = cu_q_cpu.defined()
-                ? static_cast<uint32_t>(cu_q_cpu.data_ptr<int32_t>()[batchIdx])
-                : fa_forward::UNKNOWN_TOKEN_OFFSET;
+                                              ? static_cast<uint32_t>(cu_q_cpu.data_ptr<int32_t>()[batchIdx])
+                                              : fa_forward::UNKNOWN_TOKEN_OFFSET;
             fa_forward::BatchStart offsets{qTokenOffset};
             if (sharedPackedPrefix && qTokenOffset != fa_forward::UNKNOWN_TOKEN_OFFSET) {
                 offsets.kvTokenOffset = qTokenOffset;
                 offsets.kvSeqlen = static_cast<uint32_t>(seqlens_k_cpu[batchIdx]);
             }
-            fa_forward::RecordCoreStarts(tiling_cpu_ptr->coreStarts, blockDim, nextCore,
-                                         batchIdx, beginTask, totalTaskNum, static_cast<uint32_t>(qSeqlen), offsets);
+            fa_forward::RecordCoreStarts(tiling_cpu_ptr->coreStarts, blockDim, nextCore, batchIdx, beginTask,
+                                         totalTaskNum, static_cast<uint32_t>(qSeqlen), offsets);
         }
         tiling_cpu_ptr->set_totalTaskNum(totalTaskNum);
 

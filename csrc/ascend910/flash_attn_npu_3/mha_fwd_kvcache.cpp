@@ -159,8 +159,8 @@ class FAInferKernel {
         if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
             batchInfo.qTokenOffset = static_cast<uint32_t>(tensors.gActualQseqlen.GetValue(bIdx));
             batchInfo.qSeqlen = hasSeqUsedQ ? static_cast<uint32_t>(tensors.gSeqUsedQ.GetValue(bIdx))
-                                               : static_cast<uint32_t>(tensors.gActualQseqlen.GetValue(bIdx + 1)) -
-                                                     static_cast<uint32_t>(batchInfo.qTokenOffset);
+                                            : static_cast<uint32_t>(tensors.gActualQseqlen.GetValue(bIdx + 1)) -
+                                                  static_cast<uint32_t>(batchInfo.qTokenOffset);
         } else {
             batchInfo.qTokenOffset = static_cast<uint64_t>(bIdx) * maxQSeqlen;
             batchInfo.qSeqlen = maxQSeqlen;
@@ -172,11 +172,11 @@ class FAInferKernel {
         batchInfo.kvTokenOffset = 0;
         if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND && !PAGED_CACHE_FLAG) {
             const uint32_t kvPrefix = static_cast<uint32_t>(tensors.gActualKvseqlen.GetValue(bIdx));
-            batchInfo.kvSeqlenOld = hasSeqUsedKv ? static_cast<uint32_t>(tensors.gSeqUsedKv.GetValue(bIdx))
-                                                  : static_cast<uint32_t>(tensors.gActualKvseqlen.GetValue(bIdx + 1)) -
-                                                        kvPrefix;
-            batchInfo.kvTokenOffset = kvSeqlenAllocated != 0 ? static_cast<uint64_t>(bIdx) * kvSeqlenAllocated
-                                                             : kvPrefix;
+            batchInfo.kvSeqlenOld = hasSeqUsedKv
+                                        ? static_cast<uint32_t>(tensors.gSeqUsedKv.GetValue(bIdx))
+                                        : static_cast<uint32_t>(tensors.gActualKvseqlen.GetValue(bIdx + 1)) - kvPrefix;
+            batchInfo.kvTokenOffset =
+                kvSeqlenAllocated != 0 ? static_cast<uint64_t>(bIdx) * kvSeqlenAllocated : kvPrefix;
         } else {
             batchInfo.kvSeqlenOld = static_cast<uint32_t>(tensors.gActualKvseqlen.GetValue(bIdx));
             if constexpr (!PAGED_CACHE_FLAG && INPUT_LAYOUT != FaiKenel::inputLayout::BNSD) {
@@ -184,7 +184,6 @@ class FAInferKernel {
             }
         }
     }
-
 
     __aicore__ inline FAInferKernel() {}
 
@@ -509,11 +508,10 @@ class FAInferKernel {
                             }
 
                             const uint32_t currentTaskStateSlot = taskStateSequence % STACK_SLOTS;
-                            const bool hasTaskWork =
-                                runMainLoop(coreIdx, BIdx, batchInfo, (uint32_t)n1Idx, (uint32_t)s1Idx,
-                                            isSplitKV, stS2IdxNow, enS2IdxNow, gmOffsetLseFD, gmOffsetOFD,
-                                            globalTensors, descriptors, taskContexts, currentTaskStateSlot,
-                                            issuedStackCount, pipelineDrain, softmaxPingPongFlag);
+                            const bool hasTaskWork = runMainLoop(
+                                coreIdx, BIdx, batchInfo, (uint32_t)n1Idx, (uint32_t)s1Idx, isSplitKV, stS2IdxNow,
+                                enS2IdxNow, gmOffsetLseFD, gmOffsetOFD, globalTensors, descriptors, taskContexts,
+                                currentTaskStateSlot, issuedStackCount, pipelineDrain, softmaxPingPongFlag);
                             taskStateSequence += static_cast<uint32_t>(hasTaskWork);
 
                             if (isSplitKV) {
@@ -589,8 +587,8 @@ class FAInferKernel {
 
                     if (fusedTask) {
                         if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
-                            fusedShape = fa_fused::MakeTaskShape(
-                                batchInfo.qSeqlen, qHeads, kvHeads, batch, taskCoreNum, false);
+                            fusedShape =
+                                fa_fused::MakeTaskShape(batchInfo.qSeqlen, qHeads, kvHeads, batch, taskCoreNum, false);
                         }
                         curTotalTaskNumTmp += fusedShape.totalTasks;
                     } else {
@@ -648,9 +646,9 @@ class FAInferKernel {
 
                 const uint32_t currentTaskStateSlot = taskStateSequence % STACK_SLOTS;
                 const bool hasTaskWork =
-                    runMainLoop(coreIdx, curBatchTmp, batchInfo, qNBlockIdxCur, qSBlockIdxCur, false, 0,
-                                0, 0, 0, globalTensors, descriptors, taskContexts, currentTaskStateSlot,
-                                issuedStackCount, pipelineDrain, softmaxPingPongFlag, fusedHeadTile);
+                    runMainLoop(coreIdx, curBatchTmp, batchInfo, qNBlockIdxCur, qSBlockIdxCur, false, 0, 0, 0, 0,
+                                globalTensors, descriptors, taskContexts, currentTaskStateSlot, issuedStackCount,
+                                pipelineDrain, softmaxPingPongFlag, fusedHeadTile);
                 taskStateSequence += static_cast<uint32_t>(hasTaskWork);
             }
         }
@@ -724,10 +722,10 @@ class FAInferKernel {
         qNBlockSize = AscendC::Std::min(headTile, groupSize - subIdx * headTile);
     }
 
-    __aicore__ inline bool runMainLoop(uint32_t coreIdx, uint32_t BIdx, const BatchInfo& batchInfo,
-                                       uint32_t qNBlockIdx, uint32_t qSBlockIdx, bool isSplitKV, int32_t stS2IdxNow,
-                                       int32_t enS2IdxNow, uint64_t gmOffsetLseFD, uint64_t gmOffsetOFD,
-                                       GlobalTensorBundle& globalTensors, StackDescriptor (&descriptors)[STACK_SLOTS],
+    __aicore__ inline bool runMainLoop(uint32_t coreIdx, uint32_t BIdx, const BatchInfo& batchInfo, uint32_t qNBlockIdx,
+                                       uint32_t qSBlockIdx, bool isSplitKV, int32_t stS2IdxNow, int32_t enS2IdxNow,
+                                       uint64_t gmOffsetLseFD, uint64_t gmOffsetOFD, GlobalTensorBundle& globalTensors,
+                                       StackDescriptor (&descriptors)[STACK_SLOTS],
                                        DelayedPVTaskContext (&taskContexts)[STACK_SLOTS],
                                        const uint32_t& currentTaskStateSlot, uint32_t& issuedStackCount,
                                        uint32_t pipelineDrain, uint32_t& softmaxPingPongFlag,
@@ -877,10 +875,10 @@ class FAInferKernel {
         if (preloadedQ) {
             for (uint32_t seg = 0; seg < segNum; ++seg) {
                 LayoutQ layoutSegmentQ(segRows, embed);
-                blockMmadQK.template loadQGM<false>(
-                    gQ[gmOffsetQ + static_cast<uint64_t>(seg * segN) * qHeadStride], layoutSegmentQ,
-                    segRows, segN, static_cast<uint32_t>(qHeadStride),
-                    static_cast<uint32_t>(strideQ), seg * segL1Stride, seg == 0, seg + 1 == segNum);
+                blockMmadQK.template loadQGM<false>(gQ[gmOffsetQ + static_cast<uint64_t>(seg * segN) * qHeadStride],
+                                                    layoutSegmentQ, segRows, segN, static_cast<uint32_t>(qHeadStride),
+                                                    static_cast<uint32_t>(strideQ), seg * segL1Stride, seg == 0,
+                                                    seg + 1 == segNum);
             }
         }
 #endif
@@ -1285,8 +1283,7 @@ class FAInferKernel {
                 uint64_t gmOffsetVSrc = pvDesc.isAppendBlock ? task.gmOffsetVNew : task.gmOffsetV;
                 uint32_t kvSLoopNumTotal = task.kvSLoopNumTotal;
                 LayoutP layoutPTemp(task.rowNum, pvDesc.stackSeqTile, stackSeqTilePad);
-                uint64_t gmOffsetP =
-                    coreIdx * WORKSPACE_BLOCK_SIZE_DB * STACK_SLOTS + pvSlot * WORKSPACE_BLOCK_SIZE_DB;
+                uint64_t gmOffsetP = coreIdx * WORKSPACE_BLOCK_SIZE_DB * STACK_SLOTS + pvSlot * WORKSPACE_BLOCK_SIZE_DB;
                 if constexpr (PAGED_CACHE_FLAG) {
                     // Delayed PV derives its page cursor from its own stack, not the current QK task.
                     blockMmadPV.resetBlockStart(pvDesc.kvSIdx, pagedBlockSize);
