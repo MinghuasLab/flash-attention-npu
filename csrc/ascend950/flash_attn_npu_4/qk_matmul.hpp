@@ -185,13 +185,13 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
 
     __aicore__ inline AscendC::LocalTensor<ElementA> GetL1ATensor(uint32_t slotIdx, uint32_t elemOffset = 0U) const
     {
-        return MakeBufTensor<AscendC::TPosition::A1, ArchTag::L1_SIZE, ElementA>(
-            l1ABufStrideBytes * slotIdx + elemOffset * sizeof(ElementA));
+        return MakeBufTensor<AscendC::TPosition::A1, ArchTag::L1_SIZE, ElementA>(l1ABufStrideBytes * slotIdx +
+                                                                                 elemOffset * sizeof(ElementA));
     }
     __aicore__ inline AscendC::LocalTensor<ElementB> GetL1BTensor(uint32_t bufId) const
     {
-        return MakeBufTensor<AscendC::TPosition::A1, ArchTag::L1_SIZE, ElementB>(
-            l1BBaseByteOffset + l1BBufStrideBytes * bufId);
+        return MakeBufTensor<AscendC::TPosition::A1, ArchTag::L1_SIZE, ElementB>(l1BBaseByteOffset +
+                                                                                 l1BBufStrideBytes * bufId);
     }
     __aicore__ inline AscendC::LocalTensor<ElementA> GetL0ATensor(uint32_t bufId) const
     {
@@ -203,8 +203,8 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
     }
     __aicore__ inline AscendC::LocalTensor<ElementAccumulator> GetL0CTensor(uint32_t bufId) const
     {
-        return MakeBufTensor<AscendC::TPosition::CO1, ArchTag::L0C_SIZE, ElementAccumulator>(
-            L0C_PINGPONG_BUF_SIZE * bufId);
+        return MakeBufTensor<AscendC::TPosition::CO1, ArchTag::L0C_SIZE, ElementAccumulator>(L0C_PINGPONG_BUF_SIZE *
+                                                                                             bufId);
     }
 
     template <class Resource>

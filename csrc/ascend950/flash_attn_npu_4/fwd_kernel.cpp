@@ -409,8 +409,8 @@ class FAIKernel950 {
             preTotalTaskNum = cs.preTotalTaskNum;
             qSeqlen = static_cast<int64_t>(cs.qSeqlen);
             taskShape = fa950_task::DecodeShape(static_cast<uint32_t>(qSeqlen), groupSize, kvHeads_, qBaseTile_,
-                                                headGroupBudget, faiTilingData->batch, coreNum,
-                                                qFormat != Format::TND, faiTilingData->maxKvSeqlen <= kvBaseTile_);
+                                                headGroupBudget, faiTilingData->batch, coreNum, qFormat != Format::TND,
+                                                faiTilingData->maxKvSeqlen <= kvBaseTile_);
             curTotalTaskNum = preTotalTaskNum + taskShape.totalTasks;
             const uint32_t offsetMask = runtimeTilingData->coreStartOffsetMask;
             int64_t qStart;
@@ -443,14 +443,14 @@ class FAIKernel950 {
                 }
             }
             blockBOffset = static_cast<int64_t>(curBatch) * maxNumBlocksPerBatch_;
-            kvSeqlen = hasSeqUsedKv ? GetKvSeqLen(curBatch, gActualKvseqlen, gSeqUsedKv)
-                                    : static_cast<int64_t>(cs.kvSeqlen);
+            kvSeqlen =
+                hasSeqUsedKv ? GetKvSeqLen(curBatch, gActualKvseqlen, gSeqUsedKv) : static_cast<int64_t>(cs.kvSeqlen);
             cachedBatch = curBatch;
         } else {
             qSeqlen = GetQSeqLen(curBatch, faiTilingData->maxQSeqlen, gActualQseqlen, gSeqUsedQ);
             taskShape = fa950_task::DecodeShape(static_cast<uint32_t>(qSeqlen), groupSize, kvHeads_, qBaseTile_,
-                                                headGroupBudget, faiTilingData->batch, coreNum,
-                                                qFormat != Format::TND, faiTilingData->maxKvSeqlen <= kvBaseTile_);
+                                                headGroupBudget, faiTilingData->batch, coreNum, qFormat != Format::TND,
+                                                faiTilingData->maxKvSeqlen <= kvBaseTile_);
         }
         // Cross-task pipelining state
         uint32_t tileIssued = 0U;
@@ -568,12 +568,11 @@ class FAIKernel950 {
                 // One Q tile per KV head, each segment owning a 16-row padded
                 // L1 slice. The whole task's Q is issued here, once per task.
                 for (uint32_t seg = 0U; seg < segmentCount; ++seg) {
-                    auto gmSegmentQ = tla::MakeTensor(gQ[gmOffsetQ + seg * segmentHeads * qHeadStride],
-                                                      gmQLayoutTla, Arch::PositionGM{});
+                    auto gmSegmentQ = tla::MakeTensor(gQ[gmOffsetQ + seg * segmentHeads * qHeadStride], gmQLayoutTla,
+                                                      Arch::PositionGM{});
                     GemmCoord segmentShape{segmentRows, embed_, 0};
-                    blockMmadQK.template loadQGM<true>(gmSegmentQ, segmentShape, qSBlockSize, segmentHeads,
-                                                       qHeadStride, qSlot,
-                                                       seg * RoundUp(segmentRows, 16U) * RoundUp(embed_, 16U),
+                    blockMmadQK.template loadQGM<true>(gmSegmentQ, segmentShape, qSBlockSize, segmentHeads, qHeadStride,
+                                                       qSlot, seg * RoundUp(segmentRows, 16U) * RoundUp(embed_, 16U),
                                                        seg == 0U, seg + 1U == segmentCount);
                 }
             }
@@ -818,7 +817,8 @@ class FAIKernel950 {
                     auto ubSLayoutTla =
                         tla::MakeLayout<ElementS, LayoutS>(qkRowNumRound, RoundUp(kvSTileSizeAct, ubSRoundTile));
                     auto ubSLayoutTlaDN = tla::MakeLayout<ElementS, LayoutS>(RoundUp(kvSTileSizeAct, 16), 64);
-                    auto ubSCur = resource.ubBuf.template GetBufferByByte<ElementS>(ubPlan.s + ubPlan.sBytes * ubSBufId);
+                    auto ubSCur =
+                        resource.ubBuf.template GetBufferByByte<ElementS>(ubPlan.s + ubPlan.sBytes * ubSBufId);
                     auto ubSTensorTla = tla::MakeTensor(ubSCur, ubSLayoutTla, Arch::PositionUB{});
                     auto ubSTensorTlaDN = tla::MakeTensor(ubSCur, ubSLayoutTlaDN, Arch::PositionUB{});
                     uint32_t qkReadyFlagId = ubSBufId;

@@ -388,9 +388,8 @@ class FAIKernel950 {
         int64_t kvSeqlen = 0;
         // Fast O(1) wave-0 batch jump using Host/AICPU precomputed per-core start state.
         // Check padding1 (in cache line 0 alongside totalTaskNum) to avoid an extra cold GM miss.
-        const bool useCoreStart =
-            (flashDecodeFlag_ == 0U) && (faiTilingData->padding1 != 0U) &&
-            (coreIdx < MAX_CORE_START_NUM) && (taskBegin < taskEnd);
+        const bool useCoreStart = (flashDecodeFlag_ == 0U) && (faiTilingData->padding1 != 0U) &&
+                                  (coreIdx < MAX_CORE_START_NUM) && (taskBegin < taskEnd);
         if (useCoreStart) {
             const __gm__ CoreStartInfo& cs = faiTilingData->coreStarts[coreIdx];
             curBatch = cs.startBatch;
@@ -400,7 +399,8 @@ class FAIKernel950 {
             if (!hasSeqUsedQ && !hasSeqUsedKv) {
                 if constexpr (qFormat == Format::BNSD) {
                     qBOffset = static_cast<int64_t>(curBatch) * static_cast<int64_t>(qHeads_) * qHeadStride;
-                    oBOffset = static_cast<int64_t>(curBatch) * static_cast<int64_t>(faiTilingData->maxQSeqlen) * strideO;
+                    oBOffset =
+                        static_cast<int64_t>(curBatch) * static_cast<int64_t>(faiTilingData->maxQSeqlen) * strideO;
                 } else {
                     const int64_t qTokStart = static_cast<int64_t>(cs.qTokenOffset);
                     qBOffset = qTokStart * strideQ;
@@ -425,9 +425,8 @@ class FAIKernel950 {
         const bool tinyKvFusion = faiTilingData->maxKvSeqlen <= kvBaseTile_;
         fa950_task::Shape taskShape{};
         if (taskBegin < taskEnd) {
-            taskShape = fa950_task::MakeShape(static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_, qBaseTile_,
-                                              batchCount, coreNum, qFormat != Format::TND, false, FusedGroups,
-                                              tinyKvFusion);
+            taskShape = fa950_task::MakeShape(static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_, qBaseTile_, batchCount,
+                                              coreNum, qFormat != Format::TND, false, FusedGroups, tinyKvFusion);
         }
         // Cross-task pipelining state
         uint32_t tileIssued = 0U;
@@ -456,13 +455,15 @@ class FAIKernel950 {
                 // instead of accumulating per-step physical strides inside while.
                 if constexpr (qFormat == Format::BNSD) {
                     qBOffset = static_cast<int64_t>(curBatch) * static_cast<int64_t>(qHeads_) * qHeadStride;
-                    oBOffset = static_cast<int64_t>(curBatch) * static_cast<int64_t>(faiTilingData->maxQSeqlen) * strideO;
+                    oBOffset =
+                        static_cast<int64_t>(curBatch) * static_cast<int64_t>(faiTilingData->maxQSeqlen) * strideO;
                 } else if constexpr (qFormat == Format::TND) {
                     const int64_t qTokStart = static_cast<int64_t>(gActualQseqlen.GetValue(curBatch));
                     qBOffset = qTokStart * strideQ;
                     oBOffset = qTokStart * strideO;
                 } else {
-                    const int64_t qTokStart = static_cast<int64_t>(curBatch) * static_cast<int64_t>(faiTilingData->maxQSeqlen);
+                    const int64_t qTokStart =
+                        static_cast<int64_t>(curBatch) * static_cast<int64_t>(faiTilingData->maxQSeqlen);
                     qBOffset = qTokStart * strideQ;
                     oBOffset = qTokStart * strideO;
                 }
@@ -552,8 +553,8 @@ class FAIKernel950 {
                 // One Q tile per KV head; each segment owns a 16-row padded
                 // slice so the fused QK reads stay segment-local.
                 for (uint32_t seg = 0U; seg < segmentCount; ++seg) {
-                    auto gmSegmentQ = tla::MakeTensor(gQ[gmOffsetQ + seg * segmentHeads * qHeadStride],
-                                                      gmQLayoutTla, Arch::PositionGM{});
+                    auto gmSegmentQ = tla::MakeTensor(gQ[gmOffsetQ + seg * segmentHeads * qHeadStride], gmQLayoutTla,
+                                                      Arch::PositionGM{});
                     GemmCoord segmentShape{segmentRows, embed_, 0};
                     blockMmadQK.loadQGM(gmSegmentQ, segmentShape, qSBlockSize, segmentHeads, qHeadStride,
                                         seg * RoundUp(segmentRows, 16U) * RoundUp(embed_, 16U), seg == 0U,
@@ -815,7 +816,8 @@ class FAIKernel950 {
 #endif
                     pvTile.taskSlot = taskDescSlot;
 #ifdef __DAV_CUBE__
-                    auto ubSCur = resource.ubBuf.template GetBufferByByte<ElementS>(ubPlan.s + ubPlan.sBytes * ubSBufId);
+                    auto ubSCur =
+                        resource.ubBuf.template GetBufferByByte<ElementS>(ubPlan.s + ubPlan.sBytes * ubSBufId);
                     auto ubSLayoutTla =
                         tla::MakeLayout<ElementS, LayoutS>(qkRowNumRound, RoundUp(kvSTileSizeAct, ubSRoundTile));
                     auto ubSLayoutTlaDN = tla::MakeLayout<ElementS, LayoutS>(RoundUp(kvSTileSizeAct, 16), 64);
@@ -859,8 +861,8 @@ class FAIKernel950 {
                     uint32_t softmaxReadyFlagId = l1PBufId + UB_S_OTMP_BUF_STAGES;
                     Arch::CrossCoreFlag softmaxReadyFlag(softmaxReadyFlagId);
 #ifdef __DAV_VEC__
-                    auto l1PCur = resource.l1Buf.template GetBufferByByte<ElementP>(
-                        pvL1AddrStart_ + pvL1StrideBytes * l1PBufId);
+                    auto l1PCur =
+                        resource.l1Buf.template GetBufferByByte<ElementP>(pvL1AddrStart_ + pvL1StrideBytes * l1PBufId);
                     auto l1PLayoutTla = tla::MakeLayout<ElementP, Catlass::layout::zN>(rowNum, kvSTileSizeAct);
                     auto l1PTensorTla = tla::MakeTensor(l1PCur, l1PLayoutTla, Arch::PositionL1{});
                     // Task n's final lse rescale may still read the other slot.
@@ -975,12 +977,11 @@ class FAIKernel950 {
 #ifdef __DAV_CUBE__
                     uint32_t l1PBufId = pipelineTileSeqNow % pL1BufNum_;
                     // D512 LO holds one 128-column piece; use the delayed tile's rows.
-                    auto ubOTmpCur = resource.ubBuf.template GetBufferByByte<ElementOTmp>(
-                        ubPlan.lo + ubPlan.loBytes * ubOTmpBufId);
+                    auto ubOTmpCur =
+                        resource.ubBuf.template GetBufferByByte<ElementOTmp>(ubPlan.lo + ubPlan.loBytes * ubOTmpBufId);
                     auto ubOTmpLayoutTla =
                         tla::MakeLayout<ElementOTmp, LayoutOTmp>(pvTask.rowNumRound, d512 ? 128U : embedVRound);
-                    auto ubOTmpTensorTla =
-                        tla::MakeTensor(ubOTmpCur, ubOTmpLayoutTla, Arch::PositionUB{});
+                    auto ubOTmpTensorTla = tla::MakeTensor(ubOTmpCur, ubOTmpLayoutTla, Arch::PositionUB{});
                     uint32_t softmaxReadyFlagId = l1PBufId + UB_S_OTMP_BUF_STAGES;
                     Arch::CrossCoreFlag softmaxReadyFlag(softmaxReadyFlagId);
                     Arch::CrossCoreFlag pvReadyFlag(pvReadyFlagId);
@@ -1016,9 +1017,8 @@ class FAIKernel950 {
                                     kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag, l0AStagesIssued,
                                     l0BStagesIssued, true,
                                     seg * RoundUp(pvTask.segmentRows, 16U) * RoundUp(pvTile.kvSTileSizeAct, 16U),
-                                    seg * pvTask.segmentRows, pvTask.rowNum, seg == 0U,
-                                    seg + 1U == pvTask.segmentCount, seg, pvTask.segmentCount, piece == 0U,
-                                    piece == 3U);
+                                    seg * pvTask.segmentRows, pvTask.rowNum, seg == 0U, seg + 1U == pvTask.segmentCount,
+                                    seg, pvTask.segmentCount, piece == 0U, piece == 3U);
                                 l0AStagesIssued += pvL0ATotalStages_;
                                 l0BStagesIssued += pvL0BTotalStages_;
                             }
@@ -1389,10 +1389,9 @@ __schedmode__(1) CATLASS_GLOBAL
     // the same rule, so the batch/task mapping stays in sync.
     if constexpr (maskCategory != MaskCategory::NO_MASK) {
         const __gm__ FAInferTilingData* tilingData = reinterpret_cast<const __gm__ FAInferTilingData*>(tiling);
-        const bool simpleFastPath =
-            (tilingData->fusedCrossGroup == 0U) &&
-            !fa950_plan::IsD512(tilingData->embeddingSize, tilingData->embeddingSizeV) &&
-            (tilingData->flashDecodeFlag == 0U);
+        const bool simpleFastPath = (tilingData->fusedCrossGroup == 0U) &&
+                                    !fa950_plan::IsD512(tilingData->embeddingSize, tilingData->embeddingSizeV) &&
+                                    (tilingData->flashDecodeFlag == 0U);
         if (simpleFastPath) {
             faInfer.template operator()<false, false, false>(params);
         } else {
