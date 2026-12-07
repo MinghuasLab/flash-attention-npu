@@ -144,17 +144,25 @@ jobs:
           git config --global --add safe.directory "$PWD"
           # The resolved proxy config stays in place after checkout: a per-job
           # set/unset cycle races between concurrent matrix jobs on one host.
+          # proxy.conf is shared with ci/docker_proxy.sh: surrounding whitespace
+          # is ignored and a blank value disables the proxy.
           proxy_file="${PROXY_CONFIG_FILE:-${GOLDEN_CACHE_HOST_DIR:-/home/FA_NPU_CI_DATA}/proxy.conf}"
+          proxy_keys='GIT_PROXY|HTTPS_PROXY|HTTP_PROXY|https_proxy|http_proxy'
+          git_proxy=""
           if [ -f "$proxy_file" ]; then
-            git_proxy="$(sed -n 's/^\(GIT_PROXY\|HTTPS_PROXY\|HTTP_PROXY\|https_proxy\|http_proxy\)=//p' \
-              "$proxy_file" | tail -n1)"
+            git_proxy="$(sed -n -E "s/^[[:space:]]*($proxy_keys)[[:space:]]*=[[:space:]]*//p" "$proxy_file" \
+              | tail -n1 | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+            proxy_status="no usable proxy key in $proxy_file"
           else
-            git_proxy=""
+            proxy_status="no proxy config at $proxy_file"
           fi
           if [ -n "$git_proxy" ]; then
             git config --global http.https://github.com.proxy "$git_proxy"
+            proxy_display="$(printf '%s' "$git_proxy" | sed -E 's#://[^/@]+@#://***@#')"
+            echo "checkout proxy for github.com: $proxy_display (from $proxy_file)"
           else
             git config --global --unset-all http.https://github.com.proxy 2>/dev/null || true
+            echo "::warning::$proxy_status; github.com checkout connects directly"
           fi
 
       - uses: actions/checkout@v4
