@@ -135,9 +135,7 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
         AscendC::PipeBarrier<PIPE_V>();
     }
 
-    __aicore__ inline void ReleaseArithMaskEvents()
-    {
-    }
+    __aicore__ inline void ReleaseArithMaskEvents() {}
 
     __aicore__ inline void ApplyArithMask(uint32_t sUbOffset, uint32_t rowNumCurLoop, uint32_t columnNum,
                                           uint32_t columnNumRound, int64_t diagS0, uint32_t rowOffset,
