@@ -129,6 +129,8 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
     {
         keepUbTensor = resource.ubBuf.template GetBufferByByte<uint8_t>(CAUSAL_KEEP_UB_OFFSET);
         selectScalarUbTensor = resource.ubBuf.template GetBufferByByte<float>(SELECT_SCALAR_UB_OFFSET);
+        // ForwardResource910 constructs no TPipe; reserve EVENT_ID2 exclusively for SWA
+        // arith-mask S_V/V_S scalar sync and do not reuse it for other S_V/V_S waits on this core.
         maskSToVEventId = EVENT_ID2;
         maskVToSEventId = EVENT_ID2;
         AscendC::Duplicate(selectScalarUbTensor, -3.0e38f, FLOAT_BLOCK_SIZE);

@@ -869,10 +869,11 @@ class BlockEpilogue<
                     ApplySoftcap((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
                 }
                 if constexpr (HAS_ALIBI_) {
-                    ApplyAlibi(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
-                               static_cast<int64_t>(rowOffsetThisSubBlock + rowOffsetCurLoop), rowNumCurLoop,
-                               qSBlockSize, qSBlockBaseIdx, qNBlockBaseIdx, qKSeqDiff, alibiSlopesGm, slopesBatchOffset,
-                               alibiWorkUb, static_cast<int64_t>(kvSStartIdx));
+                    // ForwardResource910 has no TPipe; ApplyAlibi<false> reserves S_V/V_S EVENT_ID2 on this core.
+                    ApplyAlibi<false>(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
+                                      static_cast<int64_t>(rowOffsetThisSubBlock + rowOffsetCurLoop), rowNumCurLoop,
+                                      qSBlockSize, qSBlockBaseIdx, qNBlockBaseIdx, qKSeqDiff, alibiSlopesGm,
+                                      slopesBatchOffset, alibiWorkUb, static_cast<int64_t>(kvSStartIdx));
                 }
                 SubCoreCompute<false>(gOutputCurLoop, layoutOutputCurLoop, rowOffsetCurLoop, isFirstStackTile,
                                       isLastNoMaskStackTile, (delayedRowLoopIdx == 0),
@@ -1041,10 +1042,11 @@ class BlockEpilogue<
                     ApplySoftcap((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
                 }
                 if constexpr (HAS_ALIBI_) {
-                    ApplyAlibi(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
-                               static_cast<int64_t>(rowOffsetThisSubBlock + rowOffsetCurLoop), rowNumCurLoop,
-                               qSBlockSize, qSBlockBaseIdx, qNBlockBaseIdx, qKSeqDiff, alibiSlopesGm, slopesBatchOffset,
-                               alibiWorkUb, static_cast<int64_t>(kvSStartIdx));
+                    // ForwardResource910 has no TPipe; ApplyAlibi<false> reserves S_V/V_S EVENT_ID2 on this core.
+                    ApplyAlibi<false>(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
+                                      static_cast<int64_t>(rowOffsetThisSubBlock + rowOffsetCurLoop), rowNumCurLoop,
+                                      qSBlockSize, qSBlockBaseIdx, qNBlockBaseIdx, qKSeqDiff, alibiSlopesGm,
+                                      slopesBatchOffset, alibiWorkUb, static_cast<int64_t>(kvSStartIdx));
                 }
                 ApplyMask((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound, maskColumnRound,
                           addMaskUbOffset);
@@ -1225,10 +1227,11 @@ class BlockEpilogue<
                         ApplySoftcap((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
                     }
                     if constexpr (HAS_ALIBI_) {
-                        ApplyAlibi(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
-                                   static_cast<int64_t>(rowOffsetThisSubBlock + rowOffsetCurLoop), rowNumCurLoop,
-                                   qSBlockSize, qSBlockBaseIdx, qNBlockBaseIdx, qKSeqDiff, alibiSlopesGm,
-                                   slopesBatchOffset, alibiWorkUb, static_cast<int64_t>(kvSStartIdx));
+                        // ForwardResource910 has no TPipe; ApplyAlibi<false> reserves S_V/V_S EVENT_ID2 on this core.
+                        ApplyAlibi<false>(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
+                                          static_cast<int64_t>(rowOffsetThisSubBlock + rowOffsetCurLoop), rowNumCurLoop,
+                                          qSBlockSize, qSBlockBaseIdx, qNBlockBaseIdx, qKSeqDiff, alibiSlopesGm,
+                                          slopesBatchOffset, alibiWorkUb, static_cast<int64_t>(kvSStartIdx));
                     }
                     ApplyMask((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound, columnNumRoundPre,
                               addMaskUbOffset);
@@ -1259,10 +1262,11 @@ class BlockEpilogue<
                         ApplySoftcap((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
                     }
                     if constexpr (HAS_ALIBI_) {
-                        ApplyAlibi(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
-                                   static_cast<int64_t>(rowOffsetThisSubBlock + rowOffsetCurLoop), rowNumCurLoop,
-                                   qSBlockSize, qSBlockBaseIdx, qNBlockBaseIdx, qKSeqDiff, alibiSlopesGm,
-                                   slopesBatchOffset, alibiWorkUb, static_cast<int64_t>(kvSStartIdx));
+                        // ForwardResource910 has no TPipe; ApplyAlibi<false> reserves S_V/V_S EVENT_ID2 on this core.
+                        ApplyAlibi<false>(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
+                                          static_cast<int64_t>(rowOffsetThisSubBlock + rowOffsetCurLoop), rowNumCurLoop,
+                                          qSBlockSize, qSBlockBaseIdx, qNBlockBaseIdx, qKSeqDiff, alibiSlopesGm,
+                                          slopesBatchOffset, alibiWorkUb, static_cast<int64_t>(kvSStartIdx));
                     }
                     ApplyMask((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound, columnNumRoundPre,
                               addMaskUbOffset);
@@ -1274,10 +1278,11 @@ class BlockEpilogue<
                         ApplySoftcap((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
                     }
                     if constexpr (HAS_ALIBI_) {
-                        ApplyAlibi(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
-                                   static_cast<int64_t>(rowOffsetThisSubBlock + rowOffsetCurLoop), rowNumCurLoop,
-                                   qSBlockSize, qSBlockBaseIdx, qNBlockBaseIdx, qKSeqDiff, alibiSlopesGm,
-                                   slopesBatchOffset, alibiWorkUb, static_cast<int64_t>(kvSStartIdx));
+                        // ForwardResource910 has no TPipe; ApplyAlibi<false> reserves S_V/V_S EVENT_ID2 on this core.
+                        ApplyAlibi<false>(lsUbTensor, (pingpongFlag * MAX_UB_S_ELEM_NUM), columnNumRound, columnNum,
+                                          static_cast<int64_t>(rowOffsetThisSubBlock + rowOffsetCurLoop), rowNumCurLoop,
+                                          qSBlockSize, qSBlockBaseIdx, qNBlockBaseIdx, qKSeqDiff, alibiSlopesGm,
+                                          slopesBatchOffset, alibiWorkUb, static_cast<int64_t>(kvSStartIdx));
                     }
                     ApplyMask((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound, columnNumRoundNext,
                               addMaskUbOffset);

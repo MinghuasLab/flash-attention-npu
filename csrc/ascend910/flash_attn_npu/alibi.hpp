@@ -53,6 +53,7 @@ __aicore__ inline void SubBiasToScoreRow(AscendC::LocalTensor<float>& scoreUb, u
     AscendC::PipeBarrier<PIPE_V>();
 }
 
+template <bool UseTPipe = true>
 __aicore__ inline void ApplyAlibi(AscendC::LocalTensor<float>& scoreUb, uint32_t scoreOffset, uint32_t rowStride,
                                   uint32_t columnNum, int64_t absRowStart, uint32_t rowNumCurLoop, uint32_t qSBlockSize,
                                   int64_t qSBlockBaseIdx, int64_t qNBlockBaseIdx, int64_t alibiDiffS,
@@ -63,8 +64,14 @@ __aicore__ inline void ApplyAlibi(AscendC::LocalTensor<float>& scoreUb, uint32_t
         return;
     }
 
-    constexpr AscendC::TEventID eventIdSToV = EVENT_ID2;
-    constexpr AscendC::TEventID eventIdVToS = EVENT_ID2;
+    // Reserve EVENT_ID2 for ALiBi S_V/V_S sync on TPipe-less ForwardResource910 cores;
+    // TPipe-based callers (e.g. FAG backward) keep dynamic FetchEventID/ReleaseEventID.
+    AscendC::TEventID eventIdSToV = EVENT_ID2;
+    AscendC::TEventID eventIdVToS = EVENT_ID2;
+    if constexpr (UseTPipe) {
+        eventIdSToV = GetTPipePtr()->FetchEventID(AscendC::HardEvent::S_V);
+        eventIdVToS = GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_S);
+    }
 
     for (uint32_t ri = 0; ri < rowNumCurLoop; ++ri) {
         int64_t absRow = absRowStart + static_cast<int64_t>(ri);
@@ -73,6 +80,11 @@ __aicore__ inline void ApplyAlibi(AscendC::LocalTensor<float>& scoreUb, uint32_t
         int64_t baseColIdx = kvSStartIdx - (alibiDiffS + qSBlockBaseIdx + (absRow % qSBlockSize));
         BuildAlibiBiasRow(workUb, baseColIdx, slope, columnNum, eventIdSToV, eventIdVToS);
         SubBiasToScoreRow(scoreUb, scoreOffset + ri * rowStride, workUb, columnNum);
+    }
+
+    if constexpr (UseTPipe) {
+        GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::S_V>(eventIdSToV);
+        GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_S>(eventIdVToS);
     }
 }
 
