@@ -6,6 +6,10 @@
 // BSND/TND layout constants live in the self-contained fag_layout.hpp so the
 // light dispatch/stub TUs can use the named constants without this header's
 // kernel-header prerequisites.
+#include <cstddef>
+
+#include <catlass/detail/macros.hpp>
+
 #include "../../fag_tensor_strides.h"
 #include "fag_layout.hpp"
 
@@ -105,6 +109,19 @@ struct FAGTilingData {
     bool shortTndTaskSchedule = false;
 };
 
+constexpr uint32_t FAGV2_MAX_PARTITION_CUBES = 64;
+
+CATLASS_HOST_DEVICE constexpr uint32_t FagV2MixCoreCount(uint32_t vectorCoreCount)
+{
+    return vectorCoreCount / 2 + vectorCoreCount % 2;
+}
+
+CATLASS_HOST_DEVICE constexpr bool FagV2UsesCausalCuts(uint32_t vectorCoreCount, uint32_t cutCount)
+{
+    const auto cubes = FagV2MixCoreCount(vectorCoreCount);
+    return cubes > 0 && cubes <= FAGV2_MAX_PARTITION_CUBES && cutCount == cubes + 1;
+}
+
 struct FAGv2TilingData {
     int64_t pWorkSpaceOffset;
     int64_t dsWorkSpaceOffset;
@@ -127,9 +144,29 @@ struct FAGv2TilingData {
     int64_t sfmgPreBeginAddr;
     int64_t mm1WorkSpaceOffset;
     int64_t mm2WorkSpaceOffset;
+    // Fixed-width flags preserve the host/device tiling layout.
+    uint8_t deterministic;
+    uint8_t writeFirstDq;
+    uint8_t writeFirstDkv;
+    uint8_t directDkv;
+    uint8_t directDq;
+    uint32_t kvPartitions;
+    uint8_t balanceFull;
+    uint32_t causalCutCount;
+    uint64_t causalCuts[FAGV2_MAX_PARTITION_CUBES + 1];
+    uint32_t dqSecondPlaneStart[FAGV2_MAX_PARTITION_CUBES * 2];
     SoftMaxTiling softmaxTilingData;
     SoftMaxTiling softmaxGradTilingData;
+    int64_t dropMaskMaxQ;
+    int64_t dropMaskRowBytes;
+    float dropoutScale;
 };
+
+static_assert(offsetof(FAGv2TilingData, deterministic) == 160);
+static_assert(offsetof(FAGv2TilingData, kvPartitions) == 168);
+static_assert(offsetof(FAGv2TilingData, causalCuts) == 184);
+static_assert(offsetof(FAGv2TilingData, softmaxTilingData) == 1216);
+static_assert(sizeof(FAGv2TilingData) == 1240 + 2 * sizeof(SoftMaxTiling));
 
 struct DBParams {
     int64_t blockId;
