@@ -89,6 +89,11 @@ fi
 [ "$MODE" = "wheel" ] || die "unsupported RELEASE_BUILD_MODE=$MODE"
 
 dist_dir="${RELEASE_DIST_DIR:-$REPO_ROOT/dist/$MATRIX_NAME}"
+install_dir=""
+# The object files are root-owned build intermediates with no use beyond this
+# wheel, so they are removed on every normal exit; if a kill skips the trap,
+# the next job's prepare step removes the leftovers.
+trap 'rm -rf ${install_dir:+"$install_dir"} "$REPO_ROOT/build"' EXIT
 mkdir -p "$dist_dir"
 find "$dist_dir" -maxdepth 1 -type f -name '*.whl' -delete
 python3 setup.py bdist_wheel --dist-dir="$dist_dir"
@@ -99,7 +104,6 @@ wheel_path="${wheels[0]}"
 public_wheel_name="$(basename "$wheel_path")"
 wheel_path="$(python3 ci/validate_wheel.py --rename "$wheel_path")"
 install_dir="$(mktemp -d)"
-trap 'rm -rf "$install_dir"' EXIT
 ln -s "$wheel_path" "$install_dir/$public_wheel_name"
 python3 -m pip install --no-deps --no-index --target "$install_dir/site" "$install_dir/$public_wheel_name"
 PYTHONPATH="$install_dir/site" python3 -c \

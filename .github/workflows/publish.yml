@@ -135,8 +135,12 @@ jobs:
           if [ -n "$CI_DOCKER_CPUS" ]; then
             docker_cpu_args+=(--cpus="$CI_DOCKER_CPUS")
           fi
+          # Drop what earlier jobs left behind. The workspace persists across
+          # jobs, and the build output is root-owned, so it is removed as root.
+          # A failed removal leaves stale objects from another matrix row:
+          # fail the job rather than build a wheel on top of them.
           docker run --rm "${docker_cpu_args[@]}" --user 0:0 --entrypoint bash -v "$PWD:/workspace" "$MATRIX_IMAGE" \
-            -c 'chmod -R a+rwX /workspace 2>/dev/null || true'
+            -c 'rm -rf /workspace/build /workspace/dist || exit 1; chmod -R a+rwX /workspace 2>/dev/null || true'
           git config --global --add safe.directory "$PWD"
           # The resolved proxy config stays in place after checkout: a per-job
           # set/unset cycle races between concurrent matrix jobs on one host.
