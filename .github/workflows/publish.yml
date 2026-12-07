@@ -219,6 +219,10 @@ jobs:
             -e FLASH_ATTN_SKIP_SUBMODULE_INIT=1 \
             "$CI_DOCKER_IMAGE" bash ci/build_release_wheel.sh
 
+      # Best-effort: the wheel is already built, so failing to relax
+      # permissions must not discard it. A wheel that cannot be read then
+      # fails loudly at the upload step (root's umask normally leaves it
+      # world-readable).
       - name: Restore workspace permissions
         if: always()
         env:
@@ -229,7 +233,7 @@ jobs:
             docker_cpu_args+=(--cpus="$CI_DOCKER_CPUS")
           fi
           docker run --rm "${docker_cpu_args[@]}" --user 0:0 -v "$PWD:/workspace" "$MATRIX_IMAGE" \
-            bash -c 'chmod -R a+rwX /workspace'
+            bash -c 'chmod -R a+rwX /workspace' || echo "warning: could not relax workspace permissions"
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
@@ -241,7 +245,12 @@ jobs:
 
       - name: Clean up release containers
         if: always()
-        run: bash ci/cleanup_ci_containers.sh
+        run: |
+          if [ -f ci/cleanup_ci_containers.sh ]; then
+            bash ci/cleanup_ci_containers.sh
+          else
+            echo "cleanup script not found; skipping cleanup"
+          fi
 
   verify_wheels:
     name: Verify wheel artifacts
