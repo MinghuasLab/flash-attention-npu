@@ -3,7 +3,7 @@
 #ifndef FLASH_ATTENTION_REGULAR_H
 #define FLASH_ATTENTION_REGULAR_H
 
-#include "../fwd_core_start.h"
+#include "../flash_attn_npu/fwd_core_start.h"
 
 struct coreNode {
     int startBIdx;
@@ -64,7 +64,6 @@ struct FAInferStaticTilingData {
     uint64_t workSpaceSize;
     uint64_t padding1;
     uint64_t padding2;
-    // decode gemv kernel;
     uint32_t nsplitPerBatch;
     uint64_t splitLseTotalSize;
     uint64_t splitOTotalSize;

@@ -30,7 +30,7 @@
 
 #include "kernel_common.hpp"
 #include "kernel_operator.h"
-#include "../fwd_resource.hpp"
+#include "../flash_attn_npu/fwd_resource.hpp"
 #include "tilingdata.h"
 using namespace Catlass;
 using namespace KernelCommon;
@@ -513,13 +513,13 @@ class FAInferKernel {
                     }
                 }
             }
-        } else if (flashDecodeFlag == 0U) {
+        } else if (flashDecodeFlag == 0U && coreIdx < totalTaskNum) {
             uint32_t curBatchTmp = 0;
             uint32_t preTotalTaskNumTmp = 0;
             uint32_t curTotalTaskNumTmp = firstBatchTaskNum;
             BatchInfo batchInfo;
             fa_forward::BatchStart offsets{fa_forward::UNKNOWN_TOKEN_OFFSET};
-            if (coreIdx < totalTaskNum && coreIdx < fa_forward::MAX_CORE_STARTS) {
+            if (coreIdx < fa_forward::MAX_CORE_STARTS) {
                 const auto& start = fATilingData->coreStarts[coreIdx];
                 if (start.endTask > coreIdx) {
                     curBatchTmp = start.batch;
@@ -595,6 +595,7 @@ class FAInferKernel {
                         uint32_t curQNBlockTileCur = GetQNBlockTile(batchInfo.qSeqlen, groupSize);
                         curQNBlockNumCur = CeilDiv(groupSize, curQNBlockTileCur) * kvHeads;
                     }
+                    cachedBatch = curBatchTmp;
                 }
 
                 uint32_t taskIdxCurBatch = taskIdx - preTotalTaskNumTmp;

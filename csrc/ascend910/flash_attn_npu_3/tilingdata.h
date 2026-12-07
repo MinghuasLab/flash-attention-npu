@@ -5,7 +5,7 @@
 
 #include <cstdint>
 
-#include "../fwd_core_start.h"
+#include "../flash_attn_npu/fwd_core_start.h"
 
 struct coreNode {
     int startBIdx;
@@ -80,7 +80,6 @@ struct FAInferTilingData {
     uint32_t numSplits;
     coreNode coreInfo[25];
     splitNode splitInfo[25];
-    // every core. Only the fixed-layout (BSND/BNSD) path can publish it;
 
     uint32_t get_numHeads() const
     {

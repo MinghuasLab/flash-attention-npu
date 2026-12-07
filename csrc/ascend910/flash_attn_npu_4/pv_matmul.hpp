@@ -13,7 +13,7 @@
 #ifndef CATLASS_GEMM_BLOCK_MMAD_PV_HPP_T
 #define CATLASS_GEMM_BLOCK_MMAD_PV_HPP_T
 
-#include "../fwd_resource.hpp"
+#include "../flash_attn_npu/fwd_resource.hpp"
 #include "catlass/catlass.hpp"
 #include "catlass/arch/resource.hpp"
 #include "catlass/coord.hpp"

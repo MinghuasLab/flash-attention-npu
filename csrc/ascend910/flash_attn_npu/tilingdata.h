@@ -3,7 +3,7 @@
 #ifndef FLASH_ATTENTION_REGULAR_H
 #define FLASH_ATTENTION_REGULAR_H
 
-#include "../fwd_core_start.h"
+#include "fwd_core_start.h"
 
 struct coreNode {
     int startBIdx;
