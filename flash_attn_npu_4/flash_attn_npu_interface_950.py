@@ -705,7 +705,7 @@ class FlashAttnFunc(torch.autograd.Function):
             softcap,
             num_splits,
             pack_gqa,
-            return_lse,  # PERF-AB: was literal True (forced LseMode=true in every run)
+            True,
             None,  # scheduler_metadata: host tiling instead of a metadata launch
             layout,
             q_descale,
@@ -896,7 +896,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             softcap,
             num_splits,
             pack_gqa,
-            return_lse,  # PERF-AB: was literal True (forced LseMode=true in every run)
+            True,
             scheduler_metadata,
             layout,
             q_descale,

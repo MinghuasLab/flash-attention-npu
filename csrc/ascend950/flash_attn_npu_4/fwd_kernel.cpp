@@ -293,6 +293,12 @@ class FAIKernel950 {
         blockMmadPV.SetPageStride(params.storage.valuePageStride);
 #endif
 
+        // Launch-invariant tiling scalars. The task loop below cannot rely on the
+        // compiler hoisting these reads: GM stores through gQ/gK/gV/gO may alias
+        // the tiling buffer, so every textual read would stay a scalar GM load on
+        // the AIV critical path (once per task, and again per batch advance).
+        const uint32_t maxQSeqlen = faiTilingData->maxQSeqlen;
+        const int64_t kvSeqlenAllocated = params.kvSeqlenAllocated;
         const bool d512 = fa950_plan::IsD512(embed_, embedV_) && qBaseTile_ == Q_M_TILE_MAX;
 #ifdef __DAV_VEC__
         coreIdx = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
@@ -328,7 +334,7 @@ class FAIKernel950 {
 
         if constexpr (qFormat == Format::BNSD) {
             strideQ = embed_;
-            qHeadStride = static_cast<int64_t>(faiTilingData->maxQSeqlen) * embed_;
+            qHeadStride = static_cast<int64_t>(maxQSeqlen) * embed_;
         } else {
             strideQ = qHeads_ * embed_;
             qHeadStride = embed_;
@@ -345,8 +351,8 @@ class FAIKernel950 {
             if constexpr (kvFormat == Format::BNSD) {
                 strideK = embed_;
                 strideV = embedV_;
-                kvHeadStrideK = static_cast<int64_t>(params.kvSeqlenAllocated) * embed_;
-                kvHeadStrideV = static_cast<int64_t>(params.kvSeqlenAllocated) * embedV_;
+                kvHeadStrideK = static_cast<int64_t>(kvSeqlenAllocated) * embed_;
+                kvHeadStrideV = static_cast<int64_t>(kvSeqlenAllocated) * embedV_;
             } else {
                 strideK = kvHeads_ * embed_;
                 strideV = kvHeads_ * embedV_;
@@ -377,7 +383,7 @@ class FAIKernel950 {
         uint32_t curBatch = 0;
         uint32_t cachedBatch = 0xFFFFFFFFU;
         // Used lengths drive task counts; physical (region) lengths drive offsets.
-        int64_t qSeqlen = GetQSeqLen(curBatch, faiTilingData->maxQSeqlen, gActualQseqlen, gSeqUsedQ);
+        int64_t qSeqlen = GetQSeqLen(curBatch, maxQSeqlen, gActualQseqlen, gSeqUsedQ);
         int64_t kvSeqlen = 0;
         uint32_t curTotalTaskNum = firstBatchTaskNum_;
         uint32_t uniformTasks = static_cast<uint32_t>(faiTilingData->uniformBatchTaskCount);
@@ -431,7 +437,7 @@ class FAIKernel950 {
                 qStart = (offsetMask & CORE_START_Q_OFFSET_VALID) != 0U ? static_cast<int64_t>(cs.qTokenOffset)
                                                                         : gActualQseqlen.GetValue(curBatch);
             } else {
-                qStart = static_cast<int64_t>(curBatch) * faiTilingData->maxQSeqlen;
+                qStart = static_cast<int64_t>(curBatch) * maxQSeqlen;
             }
             if constexpr (qFormat == Format::BNSD) {
                 qBOffset = static_cast<int64_t>(curBatch) * qHeads_ * qHeadStride;
@@ -449,7 +455,7 @@ class FAIKernel950 {
                         kStart = (offsetMask & CORE_START_K_OFFSET_VALID) != 0U ? static_cast<int64_t>(cs.kTokenOffset)
                                                                                 : gActualKvseqlen.GetValue(curBatch);
                     } else {
-                        kStart = static_cast<int64_t>(curBatch) * params.kvSeqlenAllocated;
+                        kStart = static_cast<int64_t>(curBatch) * kvSeqlenAllocated;
                     }
                     kBOffset = kStart * strideK;
                     vBOffset = kStart * strideV;
@@ -460,7 +466,7 @@ class FAIKernel950 {
                 hasSeqUsedKv ? GetKvSeqLen(curBatch, gActualKvseqlen, gSeqUsedKv) : static_cast<int64_t>(cs.kvSeqlen);
             cachedBatch = curBatch;
         } else {
-            qSeqlen = GetQSeqLen(curBatch, faiTilingData->maxQSeqlen, gActualQseqlen, gSeqUsedQ);
+            qSeqlen = GetQSeqLen(curBatch, maxQSeqlen, gActualQseqlen, gSeqUsedQ);
             taskShape = buildTaskShape(static_cast<uint32_t>(qSeqlen));
         }
         // Cross-task pipelining state
@@ -484,7 +490,7 @@ class FAIKernel950 {
                         ++curBatch;
                         preTotalTaskNum = curTotalTaskNum;
                     }
-                    const int64_t nextQ = GetQSeqLen(curBatch, faiTilingData->maxQSeqlen, gActualQseqlen, gSeqUsedQ);
+                    const int64_t nextQ = GetQSeqLen(curBatch, maxQSeqlen, gActualQseqlen, gSeqUsedQ);
                     if (nextQ != qSeqlen) {
                         qSeqlen = nextQ;
                         taskShape = buildTaskShape(static_cast<uint32_t>(qSeqlen));
@@ -498,7 +504,7 @@ class FAIKernel950 {
                     if constexpr (qFormat == Format::TND) {
                         qStart = gActualQseqlen.GetValue(curBatch);
                     } else {
-                        qStart = static_cast<int64_t>(curBatch) * faiTilingData->maxQSeqlen;
+                        qStart = static_cast<int64_t>(curBatch) * maxQSeqlen;
                     }
                     if constexpr (qFormat == Format::BNSD) {
                         qBOffset = static_cast<int64_t>(curBatch) * qHeads_ * qHeadStride;
@@ -515,7 +521,7 @@ class FAIKernel950 {
                             if constexpr (kvFormat == Format::TND) {
                                 kStart = gActualKvseqlen.GetValue(curBatch);
                             } else {
-                                kStart = static_cast<int64_t>(curBatch) * params.kvSeqlenAllocated;
+                                kStart = static_cast<int64_t>(curBatch) * kvSeqlenAllocated;
                             }
                             kBOffset = kStart * strideK;
                             vBOffset = kStart * strideV;
@@ -587,13 +593,13 @@ class FAIKernel950 {
 #endif
 #ifdef __DAV_VEC__
             gmOffsetO = oBOffset + qSOffset * strideO + qNStartIdx * oHeadStride;
-            uint32_t lseHeadStride = static_cast<uint32_t>(faiTilingData->maxQSeqlen);
+            uint32_t lseHeadStride = maxQSeqlen;
             uint64_t lseOffset = static_cast<uint64_t>(qBOffset / strideQ) * qHeads_ +
                                  static_cast<uint64_t>(qNStartIdx) * lseHeadStride + qSOffset;
             if constexpr (qFormat == Format::BNSD) {
                 // LSE is packed as (B, H, maxQSeqlen); the batch index cannot be
                 // recovered from qBOffset/strideQ in BNSD, so use curBatch.
-                lseHeadStride = static_cast<uint32_t>(faiTilingData->maxQSeqlen);
+                lseHeadStride = maxQSeqlen;
                 lseOffset = static_cast<uint64_t>(curBatch) * qHeads_ * lseHeadStride +
                             static_cast<uint64_t>(qNStartIdx) * lseHeadStride + qSOffset;
             } else if constexpr (qFormat == Format::TND) {
@@ -737,13 +743,11 @@ class FAIKernel950 {
                     kvSplitEnd = AscendC::Std::min(kvSplitEnd, kvSLoopNum);
                     kvSplitStart = AscendC::Std::min(kvSplitStart, kvSplitEnd);
                     for (uint32_t combineIdx = 0; combineIdx < fdCombineTaskNum_; ++combineIdx) {
-                        const int32_t combineBaseTask = faiTilingData->fdCombineSchedules[combineIdx].baseTask;
-                        if (combineBaseTask == static_cast<int32_t>(taskIdx)) {
+                        const __gm__ FdCombineSchedule& combineSched = faiTilingData->fdCombineSchedules[combineIdx];
+                        if (combineSched.baseTask == static_cast<int32_t>(taskIdx)) {
                             writePartial = true;
-                            partialId =
-                                static_cast<uint32_t>(faiTilingData->fdCombineSchedules[combineIdx].partialStart +
-                                                      static_cast<int32_t>(coreIdx) -
-                                                      faiTilingData->fdCombineSchedules[combineIdx].firstCore);
+                            partialId = static_cast<uint32_t>(combineSched.partialStart +
+                                                              static_cast<int32_t>(coreIdx) - combineSched.firstCore);
                             break;
                         }
                     }
@@ -878,9 +882,9 @@ class FAIKernel950 {
                     uint32_t softmaxReadyFlagId = l1PBufId + UB_S_OTMP_BUF_STAGES;
                     Arch::CrossCoreFlag softmaxReadyFlag(softmaxReadyFlagId);
                     auto l1PLayoutTla = tla::MakeLayout<ElementP, Catlass::layout::zN>(rowNum, kvSTileSizeAct);
-                    auto l1PTensorTla = tla::MakeTensor(
-                        resource.l1Buf.template GetBufferByByte<ElementP>(l1Plan.off[2][l1PBufId]),
-                        l1PLayoutTla, Arch::PositionL1{});
+                    auto l1PTensorTla =
+                        tla::MakeTensor(resource.l1Buf.template GetBufferByByte<ElementP>(l1Plan.off[2][l1PBufId]),
+                                        l1PLayoutTla, Arch::PositionL1{});
 #ifdef __DAV_VEC__
                     // The previous task's final lse rescale may still read the
                     // other slot; give this task its own row statistics.

@@ -186,8 +186,8 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
 
     __aicore__ inline AscendC::LocalTensor<ElementA> GetL1ATensor(uint32_t slotIdx, uint32_t elemOffset = 0U) const
     {
-        return MakeBufTensor<AscendC::TPosition::A1, ArchTag::L1_SIZE, ElementA>(
-            l1Plan_.off[0][slotIdx] + elemOffset * sizeof(ElementA));
+        return MakeBufTensor<AscendC::TPosition::A1, ArchTag::L1_SIZE, ElementA>(l1Plan_.off[0][slotIdx] +
+                                                                                 elemOffset * sizeof(ElementA));
     }
     __aicore__ inline AscendC::LocalTensor<ElementB> GetL1BTensor(uint32_t bufId) const
     {
