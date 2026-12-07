@@ -44,7 +44,8 @@ class BlockEpilogue<EpilogueAtlasA2InitOutWhenZero<LSE_MODE_>, AttnOutType_, Lse
     static constexpr uint32_t UB_UINT8_BLOCK_SIZE = 16384;
     static constexpr uint32_t FLOAT_BLOCK_SIZE = 8;
 
-    __aicore__ inline BlockEpilogue(Arch::Resource<ArchTag>& resource)
+    template <class Resource>
+    __aicore__ inline BlockEpilogue(Resource& resource)
     {
         // Allocate UB space
         constexpr uint32_t ATTN_OUT_INIT_UB_TENSOR_OFFSET = 0;

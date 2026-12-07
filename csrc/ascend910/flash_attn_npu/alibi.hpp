@@ -68,8 +68,8 @@ __aicore__ inline void ApplyAlibi(
         return;
     }
 
-    AscendC::TEventID eventIdSToV = GetTPipePtr()->FetchEventID(AscendC::HardEvent::S_V);
-    AscendC::TEventID eventIdVToS = GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_S);
+    constexpr AscendC::TEventID eventIdSToV = EVENT_ID2;
+    constexpr AscendC::TEventID eventIdVToS = EVENT_ID2;
 
     for (uint32_t ri = 0; ri < rowNumCurLoop; ++ri) {
         int64_t absRow = absRowStart + static_cast<int64_t>(ri);
@@ -79,9 +79,6 @@ __aicore__ inline void ApplyAlibi(
         BuildAlibiBiasRow(workUb, baseColIdx, slope, columnNum, eventIdSToV, eventIdVToS);
         SubBiasToScoreRow(scoreUb, scoreOffset + ri * rowStride, workUb, columnNum);
     }
-
-    GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::S_V>(eventIdSToV);
-    GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_S>(eventIdVToS);
 }
 
 #endif

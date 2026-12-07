@@ -94,7 +94,8 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         pageStride = stride;
     }
 
-    __aicore__ inline void init(Arch::Resource<ArchTag>& resource, uint32_t nDyn, uint32_t kDyn,
+    template <class Resource>
+    __aicore__ inline void init(Resource& resource, uint32_t nDyn, uint32_t kDyn,
                                 uint32_t KVStackLen = 512, uint32_t l1BufAddrStart = 0, uint32_t vStages = 1U,
                                 uint32_t vSegLen = 0U, uint32_t vSliceWidth = 0U, uint32_t ndCopyBufAddr = 0U)
     {
@@ -122,7 +123,8 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         }
     }
 
-    __aicore__ inline void initCompactDecode(Arch::Resource<ArchTag>& resource, uint32_t pRows, uint32_t stackLen,
+    template <class Resource>
+    __aicore__ inline void initCompactDecode(Resource& resource, uint32_t pRows, uint32_t stackLen,
                                              uint32_t pBufAddr, uint32_t vBufAddr)
     {
         (void)pRows;
