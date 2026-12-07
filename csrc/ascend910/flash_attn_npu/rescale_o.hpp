@@ -79,7 +79,8 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float, HAS_DROPOUT_>, Ou
 
     __aicore__ inline ~BlockEpilogue() {}
 
-    __aicore__ inline void init(Arch::Resource<ArchTag>& resource, float dropoutValue_)
+    template <class Resource>
+    __aicore__ inline void init(Resource& resource, float dropoutValue_)
     {
         // Allocate UB space
         constexpr uint32_t LO_UB_TENSOR_OFFSET = 6 * UB_UINT8_BLOCK_SIZE;
@@ -402,9 +403,8 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float, HAS_DROPOUT_>, Ou
                 }
             }
             uint32_t rowStart = qSBlockIdx * VECTOR_SIZE + rowOffsetCurLoop;
-            uint32_t subBlockStart = (qNThisSubBlock == 0U)
-                                         ? rowStart
-                                         : qSBlockIdx * VECTOR_SIZE + rowOffsetCurLoop % qSThisSubBlock;
+            uint32_t subBlockStart =
+                (qNThisSubBlock == 0U) ? rowStart : qSBlockIdx * VECTOR_SIZE + rowOffsetCurLoop % qSThisSubBlock;
             if (!splitParams.isSplitkv) {
                 if (qNThisSubBlock == 0U) {
                     ClearInvalidOutputRows(0U, rowStart, curRowNum, invalidSuffixStartRow, invalidPrefixEndRow, qSeqlen,

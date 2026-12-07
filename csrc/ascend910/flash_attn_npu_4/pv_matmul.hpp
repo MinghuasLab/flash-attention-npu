@@ -94,9 +94,10 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         pageStride = stride;
     }
 
-    __aicore__ inline void init(Arch::Resource<ArchTag>& resource, uint32_t nDyn, uint32_t kDyn,
-                                uint32_t KVStackLen = 512, uint32_t l1BufAddrStart = 0, uint32_t vL1Stages = 0,
-                                uint32_t vSegLen = 0, uint32_t vSliceWidth = 0)
+    template <class Resource>
+    __aicore__ inline void init(Resource& resource, uint32_t nDyn, uint32_t kDyn, uint32_t KVStackLen = 512,
+                                uint32_t l1BufAddrStart = 0, uint32_t vL1Stages = 0, uint32_t vSegLen = 0,
+                                uint32_t vSliceWidth = 0)
     {
         maxKVStackLen = KVStackLen;
         // Allocate L1 memory space

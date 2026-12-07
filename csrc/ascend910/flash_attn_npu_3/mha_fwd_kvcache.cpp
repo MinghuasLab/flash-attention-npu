@@ -13,6 +13,7 @@
 #include "catlass/arch/arch.hpp"
 #include "catlass/arch/cross_core_sync.hpp"
 #include "catlass/arch/resource.hpp"
+#include "fwd_resource.hpp"
 #include "catlass/catlass.hpp"
 #include "catlass/epilogue/block/block_epilogue.hpp"
 #include "online_softmax.hpp"
@@ -1403,7 +1404,7 @@ class FAInferKernel {
     bool fusedTask = false;
     uint32_t taskCoreNum = 0;
 
-    Arch::Resource<ArchTag> resource;
+    Arch::ForwardResource910<ArchTag> resource;
     Arch::CrossCoreFlag qkReady{QK_READY_ID};
     Arch::CrossCoreFlag softmaxReady{SOFTMAX_READY_ID};
     Arch::CrossCoreFlag pvReady{PV_READY_ID};

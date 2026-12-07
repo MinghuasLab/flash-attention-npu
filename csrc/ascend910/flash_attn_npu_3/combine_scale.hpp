@@ -10,7 +10,6 @@
  * Modified by Minghua Shen, 2026.
  */
 
-
 #ifndef CATLASS_EPILOGUE_BLOCK_COMBINE_SCALE_HPP
 #define CATLASS_EPILOGUE_BLOCK_COMBINE_SCALE_HPP
 
@@ -38,7 +37,8 @@ class CombineScale {
 
     __aicore__ inline ~CombineScale() {}
 
-    __aicore__ inline void init(Arch::Resource<ArchTag>& resource)
+    template <class Resource>
+    __aicore__ inline void init(Resource& resource)
     {
         constexpr uint32_t LL_UB_OFFSET = 0;
         constexpr uint32_t LM_UB_OFFSET = 1 * STAGE2_UB_UINT8_BLOCK_SIZE;
