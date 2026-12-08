@@ -68,18 +68,18 @@ class BlockEpilogue<EpilogueFAQuantOnlineSoftmax<HAS_SOFTCAP, maskCategory>, Gem
     }
 
     template <class TensorP>
-    __aicore__ inline void
-    operator()(TensorP& l1PTensorTla, uint32_t rowNum, uint32_t qSBlockSize, uint32_t qSTileStart,
-               uint32_t kvSTileStart, uint32_t kvSTileSize, int32_t qSeqlen, int32_t kvSeqlen, int64_t windowLeft,
-               int64_t windowRight, float scaleValue, bool isFirstKvSTile, uint32_t ubSBufId, uint32_t l1PBufId,
-               Arch::CrossCoreFlag mm1ToSmFlag, Arch::CrossCoreFlag smToMm2Flag)
+    __aicore__ inline void operator()(TensorP& l1PTensorTla, uint32_t rowNum, uint32_t qSBlockSize,
+                                      uint32_t qSTileStart, uint32_t kvSTileStart, uint32_t kvSTileSize,
+                                      int32_t qSeqlen, int32_t kvSeqlen, int64_t windowLeft, int64_t windowRight,
+                                      float scaleValue, bool isFirstKvSTile, uint32_t ubSBufId, uint32_t l1PBufId,
+                                      Arch::CrossCoreFlag mm1ToSmFlag, Arch::CrossCoreFlag smToMm2Flag)
     {
         // Vector distances must be finite; clip each side against the
         // actual sequence only after scheduling with unlimited sentinels.
-        const int32_t windowSizeLeft = static_cast<int32_t>(
-            windowLeft < 0 ? kvSeqlen - 1 : min(windowLeft, static_cast<int64_t>(kvSeqlen - 1)));
-        const int32_t windowSizeRight = static_cast<int32_t>(
-            windowRight < 0 ? qSeqlen - 1 : min(windowRight, static_cast<int64_t>(qSeqlen - 1)));
+        const int32_t windowSizeLeft =
+            static_cast<int32_t>(windowLeft < 0 ? kvSeqlen - 1 : min(windowLeft, static_cast<int64_t>(kvSeqlen - 1)));
+        const int32_t windowSizeRight =
+            static_cast<int32_t>(windowRight < 0 ? qSeqlen - 1 : min(windowRight, static_cast<int64_t>(qSeqlen - 1)));
         constexpr uint32_t rowAlign = 32;
         const uint32_t rowSplit = RoundUp(rowNum, rowAlign) / 2;
         const uint32_t rowNumFirstSubCore = min(rowNum, rowSplit);
@@ -180,14 +180,13 @@ class BlockEpilogue<EpilogueFAQuantOnlineSoftmax<HAS_SOFTCAP, maskCategory>, Gem
     __simd_callee__ static inline void ApplySoftcap(Reg& valueVreg, float softcapValue, Mask& activeMask)
     {
         using namespace AscendC::Reg;
-        Reg numeratorVreg, denominatorVreg;
-        Muls(valueVreg, valueVreg, -2.0f, activeMask);
+        Reg numeratorVreg;
         Mins(valueVreg, valueVreg, 17.6f, activeMask);
         Exp(valueVreg, valueVreg, activeMask);
-        Duplicate(numeratorVreg, softcapValue);
-        Axpy(numeratorVreg, valueVreg, -softcapValue, activeMask);
-        Adds(denominatorVreg, valueVreg, 1.0f, activeMask);
-        Div(valueVreg, numeratorVreg, denominatorVreg, activeMask);
+        Adds(numeratorVreg, valueVreg, -1.0f, activeMask);
+        Muls(numeratorVreg, numeratorVreg, softcapValue, activeMask);
+        Adds(valueVreg, valueVreg, 1.0f, activeMask);
+        Div(valueVreg, numeratorVreg, valueVreg, activeMask);
     }
 
     __simd_callee__ static inline void ApplyKvTailMask(AscendC::Reg::RegTensor<float>& sVreg,
@@ -230,9 +229,9 @@ class BlockEpilogue<EpilogueFAQuantOnlineSoftmax<HAS_SOFTCAP, maskCategory>, Gem
             RegTensor<uint32_t> windowDistanceVreg;
             Adds(windowDistanceVreg, (RegTensor<uint32_t>&)qIndexVreg,
                  static_cast<uint32_t>(windowSizeRight - kvPosition), validRowB32Mask);
-            CompareScalar<uint32_t, AscendC::CMPMODE::LE>(visibleMask, windowDistanceVreg,
-                                                          static_cast<uint32_t>(windowSizeLeft) + static_cast<uint32_t>(windowSizeRight),
-                                                          validRowB32Mask);
+            CompareScalar<uint32_t, AscendC::CMPMODE::LE>(
+                visibleMask, windowDistanceVreg,
+                static_cast<uint32_t>(windowSizeLeft) + static_cast<uint32_t>(windowSizeRight), validRowB32Mask);
             if constexpr (!IsFullKvTile) {
                 MergeKvTailMask(visibleMask, kvRow, kvSTileSize, validRowB32Mask);
             }

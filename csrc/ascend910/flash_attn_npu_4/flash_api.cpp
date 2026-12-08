@@ -430,7 +430,7 @@ std::vector<at::Tensor> mha_fwd(
         runtimeData.set_maskType(static_cast<uint32_t>(FaiKenel::MaskType::MASK_CAUSAL));
     }
     if (has_softcap) {
-        runtimeData.set_scaleValue(softmax_scale / softcap);
+        runtimeData.set_scaleValue(2.0f * softmax_scale / softcap);
     } else {
         runtimeData.set_scaleValue(softmax_scale);
     }

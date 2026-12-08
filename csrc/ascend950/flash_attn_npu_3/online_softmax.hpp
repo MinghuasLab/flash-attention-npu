@@ -1221,14 +1221,12 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
     __simd_callee__ static inline void ApplySoftcap(Reg& srcVreg, Reg& softcapVreg, Mask& maskVreg, float softcapValue)
     {
         using namespace AscendC::MicroAPI;
-        Maxs(srcVreg, srcVreg, -8.8f, maskVreg);
-        Muls(srcVreg, srcVreg, -2.0f, maskVreg);
+        Mins(srcVreg, srcVreg, 17.6f, maskVreg);
         Exp(srcVreg, srcVreg, maskVreg);
+        Adds(softcapVreg, srcVreg, -1.0f, maskVreg);
+        Muls(softcapVreg, softcapVreg, softcapValue, maskVreg);
         Adds(srcVreg, srcVreg, 1.0f, maskVreg);
-        Duplicate(softcapVreg, 2 * softcapValue);
-        static constexpr DivSpecificMode mode = {MaskMergeMode::ZEROING, true};
-        Div<float, &mode>(srcVreg, softcapVreg, srcVreg, maskVreg);
-        Adds(srcVreg, srcVreg, -softcapValue, maskVreg);
+        Div(srcVreg, softcapVreg, srcVreg, maskVreg);
     }
 
     template <typename ElementS, typename ElementP, bool isUpdate>

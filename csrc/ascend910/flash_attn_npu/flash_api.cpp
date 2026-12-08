@@ -466,7 +466,7 @@ std::vector<at::Tensor> mha_fwd_kvcache(
         tiling_cpu_ptr->set_blockSize(static_cast<uint32_t>(page_block_size));
         tiling_cpu_ptr->set_maxNumBlocksPerBatch(static_cast<uint32_t>(max_num_blocks_per_seq));
         if (has_softcap) {
-            tiling_cpu_ptr->set_scaleValue(softmax_scale / softcap);
+            tiling_cpu_ptr->set_scaleValue(2.0f * softmax_scale / softcap);
         } else {
             tiling_cpu_ptr->set_scaleValue(softmax_scale);
         }
@@ -831,7 +831,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
             tiling_cpu_ptr->set_maskType(static_cast<uint32_t>(FaiKenel::MaskType::MASK_CAUSAL));
         }
         if (has_softcap) {
-            tiling_cpu_ptr->set_scaleValue(softmax_scale / softcap);
+            tiling_cpu_ptr->set_scaleValue(2.0f * softmax_scale / softcap);
         } else {
             tiling_cpu_ptr->set_scaleValue(softmax_scale);
         }
@@ -1114,7 +1114,7 @@ std::vector<at::Tensor> mha_varlen_fwd(
             tiling_cpu_ptr->set_maskType(static_cast<uint32_t>(FaiKenel::MaskType::MASK_CAUSAL));
         }
         if (has_softcap) {
-            tiling_cpu_ptr->set_scaleValue(softmax_scale / softcap);
+            tiling_cpu_ptr->set_scaleValue(2.0f * softmax_scale / softcap);
         } else {
             tiling_cpu_ptr->set_scaleValue(softmax_scale);
         }
@@ -1625,7 +1625,7 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     float scaleValue = softmax_scale.has_value() ? static_cast<float>(softmax_scale.value())
                                                  : 1.0f / std::sqrt(static_cast<float>(headdim));
     if (softcap > 0.0) {
-        scaleValue /= static_cast<float>(softcap);
+        scaleValue = 2.0f * scaleValue / static_cast<float>(softcap);
     }
     FAMetadataArgs args;
     args.cuSeqlensQAddr = is_varlen_q ? reinterpret_cast<uint64_t>(cuSeqlensQDev) : 0ULL;
