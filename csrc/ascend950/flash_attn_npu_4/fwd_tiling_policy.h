@@ -133,7 +133,8 @@ inline uint32_t FdModelSplit(uint32_t baseNum, uint32_t coreNum, uint32_t kvTile
 inline uint32_t FdSplitCount(uint32_t baseNum, uint32_t coreNum, uint32_t kvTiles, uint32_t rowNum,
                              uint32_t splitCap = FD_SPLIT_CAP_UNLIMITED)
 {
-    return FdModelSplit(baseNum, coreNum, kvTiles, rowNum, kvTiles < FD_SINGLE_WAVE_KV_TILES, splitCap);
+    const bool singleWaveOnly = kvTiles < FD_SINGLE_WAVE_KV_TILES && baseNum <= coreNum;
+    return FdModelSplit(baseNum, coreNum, kvTiles, rowNum, singleWaveOnly, splitCap);
 }
 
 // Several Q rows per base task: keep the heavy-row gate of the host tiler.
@@ -150,7 +151,8 @@ inline uint32_t FdMultiRowSplitCount(uint32_t baseNum, uint32_t coreNum, uint32_
         }
         return std::min<uint32_t>(2U, splitCap < 1U ? 1U : splitCap);
     }
-    return FdModelSplit(baseNum, coreNum, kvTiles, rowNum, kvTiles < FD_SINGLE_WAVE_KV_TILES, splitCap);
+    return FdModelSplit(baseNum, coreNum, kvTiles, rowNum,
+                        kvTiles < FD_SINGLE_WAVE_KV_TILES && baseNum <= coreNum, splitCap);
 }
 
 inline uint32_t FdAutoSplit(uint32_t baseNum, uint32_t coreNum, uint32_t kvTiles, uint32_t rowNum, bool singleRowDecode,

@@ -388,14 +388,13 @@ class FAIKernel950 {
         uint32_t curTotalTaskNum = firstBatchTaskNum_;
         uint32_t uniformTasks = static_cast<uint32_t>(faiTilingData->uniformBatchTaskCount);
         uint32_t headGroupBudget = faiTilingData->headGroupBudget;
-        // Flash decode enumerates its base tasks with FdShape, the same call the
-        // Host and AICPU use to build the split schedule and the combine list.
+        // Host and AICPU build the split schedule and the combine list over these
+        // base tasks, so the split and unsplit launches must enumerate them with
+        // the same call: one base task is one unit the split schedule may cut.
         auto buildTaskShape = [&](uint32_t qLen) __aicore__ -> fa950_task::Shape {
-            return flashDecodeFlag_ != 0U
-                       ? fa950_task::FdShape(qLen, groupSize, kvHeads_, qBaseTile_, false)
-                       : fa950_task::DecodeShape(qLen, groupSize, kvHeads_, qBaseTile_, headGroupBudget,
-                                                 faiTilingData->batch, coreNum, qFormat != Format::TND,
-                                                 faiTilingData->maxKvSeqlen <= kvBaseTile_);
+            return fa950_task::DecodeShape(qLen, groupSize, kvHeads_, qBaseTile_, headGroupBudget,
+                                           faiTilingData->batch, coreNum, qFormat != Format::TND,
+                                           faiTilingData->maxKvSeqlen <= kvBaseTile_);
         };
         auto taskShape = buildTaskShape(static_cast<uint32_t>(qSeqlen));
         uint32_t taskBegin = coreIdx;
@@ -531,15 +530,13 @@ class FAIKernel950 {
                     kvSeqlen = GetKvSeqLen(curBatch, gActualKvseqlen, gSeqUsedKv);
                     cachedBatch = curBatch;
                 }
-                task = fa950_task::Decode(taskShape, taskIdx - preTotalTaskNum, groupSize, kvHeads_);
+                task = fa950_task::Decode(taskShape, taskIdx - preTotalTaskNum, groupSize, kvHeads_,
+                                          maskCategory == MaskCategory::NO_MASK);
             }
             const uint32_t qSTileIdx = task.qTileIndex;
             const uint32_t qNStartIdx = task.firstHead + headOffset;
             const uint32_t kvHeadIdx = qNStartIdx / groupSize;
-            // The DN fast path owns a single K/V head per unit. The masked path
-            // keeps the whole task (possibly several KV heads) in one pipeline
-            // unit, so Q is loaded once per task and the epilogue runs once per
-            // KV tile over all merged rows.
+
             const uint32_t qNBlockSize = IsDN ? AscendC::Std::min(task.heads, groupSize) : task.heads;
             const bool lastUnit = headOffset + qNBlockSize == task.heads;
             int64_t gmOffsetQ = 0;

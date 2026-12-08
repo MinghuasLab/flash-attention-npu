@@ -251,12 +251,16 @@ struct Task {
     uint32_t qTileIndex, firstHead, heads;
 };
 
-FA950_TASK_INLINE Task Decode(const Shape& shape, uint32_t index, uint32_t group, uint32_t kvHeads)
+FA950_TASK_INLINE Task Decode(const Shape& shape, uint32_t index, uint32_t group, uint32_t kvHeads,
+                              bool qTileMajor = false)
 {
     const bool tail = index >= shape.fullTasks;
-    const uint32_t qTileIndex = tail ? shape.fullBlocks : index / shape.fullHeadTasks;
+    const bool qFirst = qTileMajor && shape.fullBlocks > 1U;
+    const uint32_t qTileIndex =
+        tail ? shape.fullBlocks : (qFirst ? index % shape.fullBlocks : index / shape.fullHeadTasks);
     const uint32_t tile = tail ? shape.headsPerTailTask : shape.headsPerFullTask;
-    const uint32_t headIndex = tail ? index - shape.fullTasks : index % shape.fullHeadTasks;
+    const uint32_t headIndex =
+        tail ? index - shape.fullTasks : (qFirst ? index / shape.fullBlocks : index % shape.fullHeadTasks);
     if (tile > group) {
         const uint32_t first = headIndex * tile;
         const uint32_t remaining = kvHeads * group - first;

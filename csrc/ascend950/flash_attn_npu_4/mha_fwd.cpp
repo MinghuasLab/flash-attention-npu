@@ -322,6 +322,14 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
     fa_window::NormalizeAttentionWindow(is_causal, seqlen_q, declared_k, window_size_left, window_size_right, is_causal,
                                         is_local);
     const uint32_t fdGroupSize = static_cast<uint32_t>(num_heads / num_heads_k);
+    const int64_t declared_q_bound = max_seqlen_q_.value_or(seqlen_q);
+    uint32_t launchBlockDim = blockDim;
+    if (declared_q_bound > 0 && declared_q_bound <= 16 && declared_k < 1024) {
+        const uint32_t decodeTaskUpperBound = static_cast<uint32_t>(batch_size) * static_cast<uint32_t>(num_heads);
+        if (decodeTaskUpperBound > 0U && decodeTaskUpperBound < launchBlockDim) {
+            launchBlockDim = decodeTaskUpperBound;
+        }
+    }
     if (!use_scheduler_metadata) {
         // seqused_q caps the *used* Q lengths; the packed region layout stays on cu.
         at::Tensor seqused_q_cpu;
@@ -355,13 +363,6 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
             max_q_seqlen = std::max(max_q_seqlen, q_len);
             max_kv_seqlen = std::max(max_kv_seqlen, kv_len);
         }
-        // FlashDecode only splits the KV axis of a base task, so its schedule
-        // is independent of the KV storage (paged / dense), the Q layout
-        // (TND / BSND / BNSD) and the Q mask (unmasked / causal). The remaining
-        // shape contract comes from the partial-buffer plan: one Q tile per
-        // base task (<= 16 rows), grouped Q rows within the 128-row partial
-        // capacity, and enough KV tiles to be worth splitting. Local (SWA)
-        // windows stay excluded: the combine pass cannot rebuild window masks.
         const bool fd_shape_supported = !is_local && min_q_seqlen > 0 && max_q_seqlen <= 16 && max_kv_seqlen >= 1024 &&
                                         static_cast<uint64_t>(max_q_seqlen) * fdGroupSize <= 128;
         SeqlenScratch scratch;
@@ -379,28 +380,17 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
         ctx.flashDecodeFlag = num_splits != 1 && fd_shape_supported;
         ctx.numSplits = static_cast<uint32_t>(num_splits);
         optiling::FAInferTiling tiler(ctx);
-        tiler.SetCoreNum(blockDim);
+        tiler.SetCoreNum(launchBlockDim);
         tiler.DoTiling(tilingData);
     }
 
-    // Metadata tiling also carries FlashDecode schedules, but the AICPU builds
-    // them from the *used* lengths, which can sit far below the declared bounds
-    // (max_seqlen_q, KV capacity). The host therefore cannot reproduce that
-    // decision, and must not read it back synchronously either. Mirror the
-    // kernel-side contract instead: reserve the partial workspace for every
-    // structurally eligible call and let the schedule decide. Only an explicit
-    // num_splits == 1 and a local (SWA) window are hard vetoes, because the
-    // AICPU applies the same two vetoes before generating any split.
-    // The Q bounds are declared maxima, so they prune only shapes that can
-    // never host a one-tile partial (used lengths are never larger).
-    const uint32_t metadataFdCoreCapacity = blockDim < MAX_FD_ACTIVE_CORE_NUM ? blockDim : MAX_FD_ACTIVE_CORE_NUM;
+    const uint32_t metadataFdCoreCapacity =
+        launchBlockDim < MAX_FD_ACTIVE_CORE_NUM ? launchBlockDim : MAX_FD_ACTIVE_CORE_NUM;
     const uint32_t metadataFdCombineCapacity = blockDim == 0U ? 0U : MAX_FD_COMBINE_TASK_NUM;
     const int64_t declared_q_seqlen = max_seqlen_q_.has_value() ? max_seqlen_q_.value() : seqlen_q;
     const bool metadataDecodeCandidate = use_scheduler_metadata && num_splits != 1 && !is_local &&
                                          declared_q_seqlen > 0 && declared_q_seqlen <= 16 &&
                                          static_cast<uint64_t>(declared_q_seqlen) * fdGroupSize <= 128;
-    // Same capacity plan as the tiler/AICPU: one partial slot per FD core plus
-    // one per combine task, and at most 128 grouped Q rows per partial.
     constexpr uint64_t maxFdRows = 128;
     uint64_t metadataFdWorkspaceSize = 0;
     if (metadataDecodeCandidate && metadataFdCoreCapacity >= 2U && metadataFdCombineCapacity > 0U) {
@@ -470,7 +460,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
         args.embeddingSizeV = head_size_v;
         args.maxQSeqlen = seqlen_q;
         args.maskType = launchRuntime.maskType;
-        args.blockDim = blockDim;
+        args.blockDim = launchBlockDim;
         args.isVarlen = is_varlen_q;
         args.isVarlenKv = kv_is_cumulative;
         args.numSplits = num_splits;
@@ -565,18 +555,9 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
     auto seqUsedQDev = seqused_q_.has_value() ? static_cast<uint8_t*>(seqused_q_.value().data_ptr()) : nullptr;
     auto seqUsedKvDev = seqused_k_.has_value() ? static_cast<uint8_t*>(seqused_k_.value().data_ptr()) : nullptr;
     auto blockTableDev = paged_KV ? static_cast<uint8_t*>(page_table.data_ptr()) : nullptr;
-    // Causal and SWA visibility are derived from Q/K positions in UB;
-    // neither the D512 nor the standard path needs a device-side mask.
     uint8_t* maskDev = nullptr;
 
-    // The unmasked entry selects the DN (narrow-Q) or the split-merge kernel on
-    // device from the actual schedule, so both tiling producers share one route
-    // and a FlashDecode schedule always reaches the combine pass.
     const bool enableDN = (!is_causal) && (!is_local) && (head_size_q <= 256) && (head_size_v <= 256);
-    // Always launch the full device block count: the FD schedule names its
-    // active cores explicitly, and launching all of them keeps SyncAll and the
-    // combine partition independent of the host's FD estimate.
-    const uint32_t launchBlockDim = blockDim;
 
     FwdLaunchArgs fwdArgs{
         is_bf16,   fmt,      mask_category, paged_KV,     enableDN,     return_lse,    is_softcap, launchBlockDim,

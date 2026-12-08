@@ -413,9 +413,21 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
         const uint32_t kvTileNum = (kvLen + tiling.kvBaseTile - 1U) / tiling.kvBaseTile;
         // Same enumeration the kernel decodes and the combine kernel reads back
         // from fdCombineTaskInfo, so the odd decode head tile is safe to use.
-        const auto taskShape = fa950_task::FdShape(qLen, groupSize, faInfo_.kvHeads, fdRowCap, quantized);
+        // Non-FP8 decode splits exactly the base tasks the unsplit schedule
+        // would run. Keeping the fused decode base (all KV heads of one Q tile
+        // in one task) matters for both counts: it keeps the split base inside
+        // MAX_FD_COMBINE_TASK_NUM for wide batches, and it lets each split read
+        // whole KV heads contiguously instead of one head per task. FP8 keeps
+        // the classic per-Q-tile grid of the quant kernel.
+        const auto taskShape =
+            quantized ? fa950_task::FdShape(qLen, groupSize, faInfo_.kvHeads, fdRowCap, quantized)
+                      : fa950_task::DecodeShape(qLen, groupSize, faInfo_.kvHeads, tiling.qBaseTile,
+                                                tiling.headGroupBudget, faInfo_.batch, blockNum_,
+                                                faInfo_.layout != FwdLayout::TND,
+                                                faInfo_.maxKvSeqlen <= tiling.kvBaseTile);
         for (uint32_t taskIdx = 0; taskIdx < taskShape.totalTasks; ++taskIdx) {
-            const auto task = fa950_task::Decode(taskShape, taskIdx, groupSize, faInfo_.kvHeads);
+            const auto task = fa950_task::Decode(taskShape, taskIdx, groupSize, faInfo_.kvHeads,
+                                                 faInfo_.maskType == MaskType::NO_MASK);
             const uint32_t qStart = task.qTileIndex * tiling.qBaseTile;
             const uint32_t qRows = std::min(tiling.qBaseTile, qLen - qStart);
             bases.push_back(
@@ -447,13 +459,17 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
                           ? ChooseFdSplitCount(static_cast<uint32_t>(bases.size()), cfdMax, repKvTiles, repRowNum)
                           : ChooseFdMultiRowSplitCount(static_cast<uint32_t>(bases.size()), cfdMax, repKvTiles,
                                                        repRowNum)));
-    if (fdSplit < 2U) {
+    // The partial regions are sized by bases * split, and a forced num_splits
+    // may ask for more than the FD workspace can hold.
+    const uint32_t partialSplitCap = MAX_FD_PARTIAL_NUM / static_cast<uint32_t>(bases.size());
+    const uint32_t effectiveSplit = std::min(fdSplit, partialSplitCap);
+    if (effectiveSplit < 2U) {
         tiling.flashDecodeFlag = 0U;
         return;
     }
     std::vector<uint32_t> splitCounts(bases.size(), 1U);
     for (uint32_t base = 0; base < bases.size(); ++base) {
-        splitCounts[base] = std::min(fdSplit, bases[base].kvTiles);
+        splitCounts[base] = std::min(effectiveSplit, bases[base].kvTiles);
     }
 
     std::vector<FdCandidateHost> candidates;

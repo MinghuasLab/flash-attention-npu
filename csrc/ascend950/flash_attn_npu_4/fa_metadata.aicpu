@@ -235,7 +235,8 @@ __attribute__((noinline)) void FillFlashDecodeTiling(FAInferStaticTilingData* ti
             return;
         }
         for (uint32_t taskIndex = 0; taskIndex < taskShape.totalTasks; ++taskIndex) {
-            const auto task = fa950_task::Decode(taskShape, taskIndex, groupSize, metadataArgs->numHeadsK);
+            const auto task = fa950_task::Decode(taskShape, taskIndex, groupSize, metadataArgs->numHeadsK,
+                                                 metadataArgs->maskType == 0U);
             const uint32_t qStart = task.qTileIndex * qBaseTile;
             const uint32_t qRows = qStart + qBaseTile < qSeqlen ? qBaseTile : qSeqlen - qStart;
             bases[baseTaskCount++] = {kvTileCount, qRows * task.heads, batchIndex, qStart, qRows, task.firstHead};
