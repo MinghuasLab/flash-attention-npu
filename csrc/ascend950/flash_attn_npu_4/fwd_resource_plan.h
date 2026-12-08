@@ -98,8 +98,19 @@ FA950_PLAN_INLINE constexpr UbPlan KernelUbPlan(uint32_t dv, uint32_t qTile)
     if (dv == 512U && qTile == 128U) {
         return MakeUbPlanD512();
     }
-    if (dv > 128U && qTile == 128U) {
-        return MakeUbPlan(dv, OTmpStages(dv));
+    // A dv > 128 layout needs at least 64*dv*4 B for one FP32 LO slot and
+    // 64*dv*2 B for the packed GO tile. The fixed small-query offsets below
+    // only leave 64 KiB for LO and 32 KiB for GO, i.e. they silently alias the
+    // second half of every row onto the next row once dv > 128 (dv=192 put the
+    // 128-column FixPipe piece on top of row+1). The row count is 64 in both
+    // plans, so the derived plan is valid for the Q64 tiles too.
+    if (dv > 128U) {
+        const uint32_t stages = OTmpStages(dv);
+        if (MakeUbPlan(dv, stages).total <= UB_CAPACITY) {
+            return MakeUbPlan(dv, stages);
+        }
+        // dv above ~288 does not fit the derived 64-row plan; no plan is known
+        // to work for such shapes yet, so keep the historical offsets.
     }
     // Preserve the established small-query/DN layout and its pipeline depths.
     UbPlan u = MakeUbPlan(128U, 2U);

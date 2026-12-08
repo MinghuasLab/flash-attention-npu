@@ -615,6 +615,12 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
         }
         // scatter O rows to per-head GM addresses.
+        // DataCopyPad advances the UB source of each block by RoundUp(blockLen, 32B) bytes,
+        // so the source row gap has to be measured against that 32B-aligned block length
+        // instead of embedV (colStride itself is block aligned: RoundUp(dv, 64)).
+        constexpr uint32_t ELE_NUM_PER_C0 = 32U / sizeof(ElementO);
+        const uint32_t alignedEmbedV = RoundUp(embedV, ELE_NUM_PER_C0);
+        const uint32_t srcRowGap = colStride > alignedEmbedV ? (colStride - alignedEmbedV) / ELE_NUM_PER_C0 : 0U;
         uint32_t groupRow = rowStart;
         uint32_t ubRowOffset = 0U;
         uint32_t remainingRows = rowCount;
@@ -624,7 +630,7 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
             uint32_t rowsThisHead = qSBlockSize - localS;
             rowsThisHead = rowsThisHead < remainingRows ? rowsThisHead : remainingRows;
             AscendC::DataCopyPad(gO[head * oHeadStride + localS * outputStride], goUbTensor16[ubRowOffset * colStride],
-                                 AscendC::DataCopyExtParams(rowsThisHead, embedV * sizeof(ElementO), 0,
+                                 AscendC::DataCopyExtParams(rowsThisHead, embedV * sizeof(ElementO), srcRowGap,
                                                             (outputStride - embedV) * sizeof(ElementO), 0));
             groupRow += rowsThisHead;
             ubRowOffset += rowsThisHead;
