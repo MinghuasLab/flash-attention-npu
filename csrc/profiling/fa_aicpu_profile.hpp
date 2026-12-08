@@ -42,7 +42,7 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
     };
 
     template <typename Launch>
-    void LaunchAicpuWithProfile(const TensorInfo& profile, Launch&& launch)
+    void LaunchAiCpu(const TensorInfo& profile, Launch&& launch)
     {
         if (IsEnabled()) {
             const PendingAicpuProfile pending(profile);

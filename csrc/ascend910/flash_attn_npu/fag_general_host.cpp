@@ -315,16 +315,16 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
     gen_args.workspaceDevice = workspaceDevice;
     gen_args.tilingDevice = tilingDevice;
 
-    const fa_profile::DispatchProfile profile(aclStream, blockDim,
-                                              {&dout, &q, &k, &v, &out, &mask_gpu_tensor, &softmax_lse,
-                                               &seqlenq_gpu_tensor, &seqlenk_gpu_tensor, &drop_mask_npu_tensor,
-                                               alibi_slopes},
-                                              {&dq, &dk, &dv});
-    if (is_varlen_q) {
-        launch_fag_general_dispatch<TND>(is_bf16, gen_args);
-    } else {
-        launch_fag_general_dispatch<BSND>(is_bf16, gen_args);
-    }
+    fa_profile::RunDispatch(aclStream, blockDim,
+                            FA_DFX_IN(dout, q, k, v, out, mask_gpu_tensor, softmax_lse, seqlenq_gpu_tensor,
+                                      seqlenk_gpu_tensor, drop_mask_npu_tensor, alibi_slopes),
+                            FA_DFX_OUT(dq, dk, dv), [&] {
+                                if (is_varlen_q) {
+                                    launch_fag_general_dispatch<TND>(is_bf16, gen_args);
+                                } else {
+                                    launch_fag_general_dispatch<BSND>(is_bf16, gen_args);
+                                }
+                            });
 
     auto opts = q.options();
     auto softmax_d = torch::empty({batch_size, nheads, max_seqlen_q}, opts.dtype(at::kFloat));

@@ -22,7 +22,7 @@
 #include <c10/core/Device.h>
 #include <torch/extension.h>
 
-#include "../../profiling/fa_profile.hpp"
+#include "../../profiling/fa_profiled_command.hpp"
 #include "acl/acl.h"
 #include "fwd_dispatch.hpp"
 #include "tiling.cpp"
@@ -443,16 +443,10 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
     launchRuntime.windowSizeLeft = window_size_left;
     launchRuntime.windowSizeRight = window_size_right;
     launchRuntime.allowFlashDecode = flashDecodeEnabled;
-    const auto write_forward = [&](std::ostream& fields) {
-        fa_profile::Window(fields, is_causal, window_size_left, window_size_right);
-        fields << " softmax_scale=" << scale << " softcap=" << softcap << " num_splits=" << num_splits;
-        if (max_seqlen_q_) {
-            fields << " max_seqlen_q=" << *max_seqlen_q_;
-        }
-        if (max_seqlen_k_) {
-            fields << " max_seqlen_k=" << *max_seqlen_k_;
-        }
-    };
+    const auto forward_attrs = FA_DFX_ATTRS(
+        {"causal", is_causal}, {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
+        {"softmax_scale", scale}, {"softcap", softcap}, {"num_splits", num_splits}, {"max_seqlen_q", max_seqlen_q_},
+        {"max_seqlen_k", max_seqlen_k_});
     if (use_scheduler_metadata && quantMode == 0) {
         runtime_dev = at::empty({static_cast<int64_t>(sizeof(FAInferRuntimeData))}, q.options().dtype(at::kByte));
     }
@@ -481,7 +475,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
             args.runtime = launchRuntime;
         }
         tiling_dev = GetSchedulerMetadataImpl(args, seqlens_k, cu_seqlens_q_, seqused_q_, runtime_dev,
-                                              kv_is_cumulative ? "cu_seqlens_k" : "seqused_k", write_forward);
+                                              kv_is_cumulative ? "cu_seqlens_k" : "seqused_k", forward_attrs);
     } else if (scheduler_metadata_.has_value()) {
         const auto& metadata = scheduler_metadata_.value();
         TORCH_CHECK(metadata.device() == q.device() && metadata.dtype() == at::kByte && metadata.is_contiguous(),
@@ -493,13 +487,11 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
         tiling_dev = metadata;
         if (quantMode == 0) {
             FARuntimeArgs runtimeArgs{reinterpret_cast<uint64_t>(runtime_dev.data_ptr()), launchRuntime};
-            fa_profile::TensorInfo runtime_profile("950/FA4/WriteFARuntime", {}, {&runtime_dev}, write_forward);
-            auto write_runtime = [runtimeArgs, aclStream, profile = std::move(runtime_profile)]() mutable -> int {
-                fa_profile::LaunchAicpuWithProfile(
-                    profile, [&] { fa_aicpu::fa_write_runtime_launch(&runtimeArgs, sizeof(runtimeArgs), aclStream); });
-                return 0;
-            };
-            at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_write_runtime", write_runtime);
+            fa_profile::RunAiCpu("ascendc_fa_write_runtime",
+                                 {"950/FA4/WriteFARuntime", FA_DFX_IN(), FA_DFX_OUT(runtime_dev), forward_attrs},
+                                 [runtimeArgs, aclStream]() mutable {
+                                     fa_aicpu::fa_write_runtime_launch(&runtimeArgs, sizeof(runtimeArgs), aclStream);
+                                 });
             c10_npu::NPUCachingAllocator::recordStream(runtime_dev.storage().data_ptr(),
                                                        c10_npu::getCurrentNPUStream());
         }
@@ -586,28 +578,16 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
                          static_cast<uint64_t>(layout_enum == FwdLayout::TND ? q.size(0) : batch_size * seqlen_q)};
     fwdArgs.kv_bnbd = paged_KV && quantMode == 0 && k.stride(1) == head_size_q &&
                       k.stride(2) == static_cast<int64_t>(page_block_size) * head_size_q;
-    fa_profile::TensorInfo profile(quantMode == 1 ? "950/FA4/FAInferDnQuant" : "950/FA4/FAInfer",
-                                   {{"q", &q},
-                                    {"k", &k},
-                                    {"v", &v},
-                                    {"page_table", &page_table},
-                                    {"cu_seqlens_q", &cu_seqlens_q},
-                                    {"cu_seqlens_k", &cu_seqlens_k},
-                                    {"seqused_q", fa_profile::Tensor(seqused_q_)},
-                                    {"seqused_k", fa_profile::Tensor(seqused_k_)},
-                                    {"scheduler_metadata", fa_profile::Tensor(scheduler_metadata_)},
-                                    {"scales.q", fa_profile::Tensor(q_descale_), "q_descale"},
-                                    {"scales.k", fa_profile::Tensor(k_descale_), "k_descale"},
-                                    {"scales.v", fa_profile::Tensor(v_descale_), "v_descale"}},
-                                   {&out, return_lse ? &softmaxlse : nullptr}, [&](std::ostream& fields) {
-                                       write_forward(fields);
-                                       fields << " return_lse=" << return_lse;
-                                   });
-    auto launch_fa_infer = [fwdArgs, profile = std::move(profile)]() -> int {
-        profile(fwdArgs.stream, fwdArgs.block_dim, [&] { launch_fwd(fwdArgs); });
-        return 0;
-    };
-    at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_infer", launch_fa_infer);
+    fa_profile::RunAiCore(
+        "ascendc_fa_infer", fwdArgs.stream, fwdArgs.block_dim,
+        {quantMode == 1 ? "950/FA4/FAInferDnQuant" : "950/FA4/FAInfer",
+         FA_DFX_IN({"q", q}, {"k", k}, {"v", v}, {"page_table", page_table}, {"cu_seqlens_q", cu_seqlens_q},
+                   {"cu_seqlens_k", cu_seqlens_k}, {"seqused_q", seqused_q_}, {"seqused_k", seqused_k_},
+                   {"scheduler_metadata", scheduler_metadata_}, {"scales.q", q_descale_, "q_descale"},
+                   {"scales.k", k_descale_, "k_descale"}, {"scales.v", v_descale_, "v_descale"}),
+         FA_DFX_OUT(out, return_lse ? &softmaxlse : nullptr),
+         fa_profile::ConcatAttrs(forward_attrs, FA_DFX_ATTRS({"return_lse", return_lse}))},
+        [fwdArgs] { launch_fwd(fwdArgs); });
 
     return {out, softmaxlse};
 }

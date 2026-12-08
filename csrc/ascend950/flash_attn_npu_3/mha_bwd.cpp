@@ -1,6 +1,6 @@
 // Copyright (c) 2026, Minghua Shen.
 
-#include "../../profiling/fa_profile.hpp"
+#include "../../profiling/fa_profiled_command.hpp"
 #include "../attention_window.h"
 #include <atomic>
 #include <cmath>
@@ -128,6 +128,14 @@ at::Tensor LaunchFagTilingProbe(fag_aicpu::Args args, const at::Tensor& q, const
     args.kPrefixes = reinterpret_cast<uint64_t>(k.const_data_ptr<int32_t>());
     args.usedQ = usedQ ? reinterpret_cast<uint64_t>(usedQ->const_data_ptr<int32_t>()) : 0;
     args.usedK = usedK ? reinterpret_cast<uint64_t>(usedK->const_data_ptr<int32_t>()) : 0;
+    fa_profile::TensorInfo profile{
+        "950/FA3/ComputeFAGTilingProbe",
+        FA_DFX_IN({"cu_seqlens_q", q}, {"cu_seqlens_k", k}, {"seqused_q", usedQ}, {"seqused_k", usedK},
+                  {"cached_plan", reuse != nullptr ? &output : nullptr}),
+        FA_DFX_OUT(output),
+        FA_DFX_ATTRS({"batch_size", args.info.batch}, {"max_seqlen_q", args.info.qSeqlen},
+                     {"max_seqlen_k", args.info.kvSeqlen}, {"validate_only", args.validateOnly != 0},
+                     {"exact_packed", args.exactPacked != 0}, {"cache_enabled", args.cacheEnabled != 0})};
     const auto stream = c10_npu::getCurrentNPUStream();
     if (directHandle != nullptr) {
         static const bool use_host_args = [] {
@@ -137,22 +145,21 @@ at::Tensor LaunchFagTilingProbe(fag_aicpu::Args args, const at::Tensor& q, const
         aclrtContext context = nullptr;
         if (use_host_args && fag_aicpu_registration.handle != nullptr &&
             aclrtGetCurrentContext(&context) == ACL_SUCCESS && context == fag_aicpu_registration.context) {
-            const auto error = aclrtLaunchKernelWithHostArgs(fag_aicpu_registration.handle, 1, directHandle, nullptr,
-                                                             &args, sizeof(args), nullptr, 0);
+            const auto error = fa_profile::LaunchAiCpuWithHostArgs(fag_aicpu_registration.handle, directHandle, 1,
+                                                                   &args, sizeof(args), profile);
             TORCH_CHECK(error == ACL_SUCCESS, "Ascend950 v3 bwd: AICPU launch failed, ACL error ", error);
             if (reuse != nullptr) {
                 ++reuse->host_args_launches;
             }
         } else {
-            fa_aicpu::fa_tiling_probe_launch(&args, sizeof(args), directHandle);
+            fa_profile::LaunchAiCpu(profile,
+                                    [&] { fa_aicpu::fa_tiling_probe_launch(&args, sizeof(args), directHandle); });
         }
     } else {
         const auto handle = stream.stream(false);
-        auto task = [handle, args]() mutable -> int {
+        fa_profile::RunAiCpu("ascendc_fag_tiling_probe", std::move(profile), [handle, args]() mutable {
             fa_aicpu::fa_tiling_probe_launch(&args, sizeof(args), handle);
-            return 0;
-        };
-        at_npu::native::OpCommand::RunOpApiV2("ascendc_fag_tiling_probe", task);
+        });
     }
     const at::Tensor* buffers[] = {&q, &k, &output, usedQ ? &*usedQ : nullptr, usedK ? &*usedK : nullptr};
     for (const auto* buffer : buffers) {
@@ -924,18 +931,19 @@ static std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor
     // kernel keeps its own boundary. Host TUs never name the ASC dtype
     // types (unavailable to the host frontend for torch >= 2.14 builds).
     const bool is_bf16 = q.dtype() == at::kBFloat16;
-    const fa_profile::TensorInfo profile({&dout, &q, &k, &v, &out, &mask_npu_tensor, &softmax_lse, &cu_q_device,
-                                          &cu_k_device, fa_profile::Tensor(seqused_q_), fa_profile::Tensor(seqused_k_)},
-                                         {&dq, &dk, &dv});
-    fa_profile::TensorInfo::LaunchRange profile_range(&profile, stream, launch_cores);
-    if (d512_partial) {
-        TORCH_CHECK(!deterministic, "Ascend950 v3 bwd: d512Partial requires non-deterministic path");
-        launch_fag_d512_partial(launch_args);
-    } else {
-        fag_bwd::launch_fag_backward_950(launch_args, column_plan_kind, is_mla, deterministic, launch_single_vec,
-                                         is_bf16);
-    }
-    profile_range.Finish();
+    fa_profile::LaunchAiCore(
+        stream, launch_cores,
+        {FA_DFX_IN(dout, q, k, v, out, mask_npu_tensor, softmax_lse, cu_q_device, cu_k_device, seqused_q_, seqused_k_),
+         FA_DFX_OUT(dq, dk, dv)},
+        [&] {
+            if (d512_partial) {
+                TORCH_CHECK(!deterministic, "Ascend950 v3 bwd: d512Partial requires non-deterministic path");
+                launch_fag_d512_partial(launch_args);
+            } else {
+                fag_bwd::launch_fag_backward_950(launch_args, column_plan_kind, is_mla, deterministic,
+                                                 launch_single_vec, is_bf16);
+            }
+        });
 
     if (!includeSoftmaxD) {
         return {dq, dk, dv};

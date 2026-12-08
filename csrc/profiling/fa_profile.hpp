@@ -27,7 +27,9 @@
 #include <string_view>
 #include <limits>
 #include <sys/syscall.h>
+#include <type_traits>
 #include <unistd.h>
+#include <variant>
 #include <vector>
 
 #include <ATen/ATen.h>
@@ -127,8 +129,8 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
                 }
                 // Keep software node correlation for in-process ACL sessions and for
                 // the msprof task-time=l0 exporter configured to collect shapes.
-                if (options.empty() || (SampleOptionEquals(options, "\"taskTime\"", "\"l0\"") &&
-                                        SampleOptionEquals(options, "\"aicoreShape\"", "\"on\""))) {
+                if (SampleOptionEquals(options, "\"taskTime\"", "\"l0\"") &&
+                    SampleOptionEquals(options, "\"aicoreShape\"", "\"on\"")) {
                     flags |= kTaskL0TensorEvents;
                 }
             }
@@ -165,11 +167,89 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
         return value ? &*value : nullptr;
     }
 
-    struct InputTensor {
-        const char* name;
+    struct TensorArg {
+        TensorArg(const at::Tensor* tensor) : tensor(tensor) {}
+        TensorArg(const at::Tensor& tensor) : TensorArg(&tensor) {}
+        TensorArg(const std::optional<at::Tensor>& tensor) : TensorArg(Tensor(tensor)) {}
+        TensorArg(const char* name, TensorArg arg, const char* loweredName = nullptr)
+            : tensor(arg.tensor), name(name), loweredName(loweredName)
+        {}
+
         const at::Tensor* tensor;
+        const char* name = nullptr;
         const char* loweredName = nullptr;
     };
+
+    using Inputs = std::initializer_list<TensorArg>;
+    using Outputs = std::initializer_list<TensorArg>;
+
+    struct WindowSize {
+        int64_t left;
+        int64_t right;
+    };
+
+    inline std::ostream& operator<<(std::ostream& out, WindowSize window)
+    {
+        return out << '[' << window.left << ',' << window.right << ']';
+    }
+
+    class Attribute {
+      public:
+        template <typename T>
+        Attribute(const char* name, T value) : name_(name), value_(Encode(value))
+        {}
+
+        template <typename T>
+        Attribute(const char* name, const std::optional<T>& value)
+            : name_(name), value_(value ? Encode(*value) : Value{})
+        {}
+
+        void Write(std::ostream& out) const
+        {
+            std::visit(
+                [&](const auto& value) {
+                    if constexpr (!std::is_same_v<std::decay_t<decltype(value)>, std::monostate>) {
+                        out << ' ' << name_ << '=' << value;
+                    }
+                },
+                value_);
+        }
+
+      private:
+        using Value = std::variant<std::monostate, bool, int64_t, uint64_t, double, WindowSize>;
+
+        template <typename T>
+        static Value Encode(T value)
+        {
+            if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+                return static_cast<std::conditional_t<std::is_signed_v<T>, int64_t, uint64_t>>(value);
+            } else {
+                return value;
+            }
+        }
+
+        const char* name_;
+        Value value_;
+    };
+
+    inline void WriteAttrs(std::ostream & out, std::initializer_list<Attribute> attrs)
+    {
+        for (const auto& attr : attrs) {
+            attr.Write(out);
+        }
+    }
+
+    template <typename T>
+    std::optional<T> When(bool enabled, T value)
+    {
+        return enabled ? std::optional<T>(value) : std::nullopt;
+    }
+
+    template <typename... Writers>
+    auto ConcatAttrs(Writers... writers)
+    {
+        return [=](std::ostream& out) { (writers(out), ...); };
+    }
 
     inline void ReportAttributes(const char* kernel, uint64_t begin, const std::string& attributes)
     {
@@ -208,11 +288,6 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
         aclprofDestroyStamp(stamp);
     }
 
-    inline void Window(std::ostream & attributes, bool causal, int64_t left, int64_t right)
-    {
-        attributes << " causal=" << causal << " window_size=[" << left << ',' << right << ']';
-    }
-
     inline aclDataType ProfileDataType(at::ScalarType type)
     {
         switch (type) {
@@ -241,7 +316,7 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
 
     class TensorInfo {
       public:
-        TensorInfo(std::initializer_list<const at::Tensor*> inputs, std::initializer_list<const at::Tensor*> outputs)
+        TensorInfo(Inputs inputs, Outputs outputs)
         {
             if (IsEnabled()) {
                 tensors_.reserve(inputs.size() + outputs.size());
@@ -251,8 +326,7 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
         }
 
         template <typename Writer>
-        TensorInfo(const char* kernel, std::initializer_list<InputTensor> inputs,
-                   std::initializer_list<const at::Tensor*> outputs, Writer&& write)
+        TensorInfo(const char* kernel, Inputs inputs, Outputs outputs, Writer&& write)
         {
             const unsigned active = mode.load(std::memory_order_relaxed);
             if ((active & kShapes) == 0) {
@@ -273,20 +347,17 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
                         }
                     }
                 }
-                // Each field written by the adapter starts with a space.
                 write(attributes);
                 attributes_ = attributes.str();
             } else {
-                for (const auto& input : inputs) {
-                    AppendTensor(input.tensor, MSPROF_GE_TENSOR_TYPE_INPUT);
-                }
+                Append(inputs, MSPROF_GE_TENSOR_TYPE_INPUT);
             }
             Append(outputs, MSPROF_GE_TENSOR_TYPE_OUTPUT);
         }
 
         class LaunchRange {
           public:
-            LaunchRange(const TensorInfo* profile, aclrtStream stream, uint32_t block_dim)
+            LaunchRange(const TensorInfo* profile, aclrtStream stream, uint32_t block_dim, bool software_node)
             {
                 if (!profile || profile->tensors_.empty()) {
                     return;
@@ -295,7 +366,7 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
                 if ((active & kShapes) == 0) {
                     return;
                 }
-                if ((active & kTaskL0TensorEvents) != 0) {
+                if (software_node || (active & kTaskL0TensorEvents) != 0) {
                     task_l0_profile_ = profile;
                     task_l0_begin_ = MsprofSysCycleTime();
                     return;
@@ -352,13 +423,13 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
         };
 
         template <typename Launch>
-        void operator()(aclrtStream stream, uint32_t block_dim, Launch&& launch) const
+        void operator()(aclrtStream stream, uint32_t block_dim, Launch&& launch, bool software_node = false) const
         {
             const uint64_t begin = !attributes_.empty() && (mode.load(std::memory_order_relaxed) & kAttributes) != 0
                                        ? MsprofSysCycleTime()
                                        : 0;
             {
-                LaunchRange range(this, stream, block_dim);
+                LaunchRange range(this, stream, block_dim, software_node);
                 launch();
             }
             if (begin != 0) {
@@ -428,10 +499,10 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
             return true;
         }
 
-        void Append(std::initializer_list<const at::Tensor*> tensors, uint32_t direction)
+        void Append(std::initializer_list<TensorArg> tensors, uint32_t direction)
         {
-            for (const at::Tensor* tensor : tensors) {
-                AppendTensor(tensor, direction);
+            for (const auto& tensor : tensors) {
+                AppendTensor(tensor.tensor, direction);
             }
         }
 
@@ -441,8 +512,7 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
         std::vector<aclprofTensor> tensors_;
     };
 
-    inline std::shared_ptr<const TensorInfo> ShareTensors(std::initializer_list<const at::Tensor*> inputs,
-                                                          std::initializer_list<const at::Tensor*> outputs)
+    inline std::shared_ptr<const TensorInfo> ShareTensors(Inputs inputs, Outputs outputs)
     {
         return IsEnabled() ? std::make_shared<const TensorInfo>(inputs, outputs) : nullptr;
     }
@@ -459,3 +529,9 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
     }
 
 } // namespace fa_profile
+
+// The launch helper copies tensor metadata before queuing the work. Attribute
+// expressions are evaluated there only when the profiling trace is enabled.
+#define FA_DFX_IN(...) (::fa_profile::Inputs{__VA_ARGS__})
+#define FA_DFX_OUT(...) (::fa_profile::Outputs{__VA_ARGS__})
+#define FA_DFX_ATTRS(...) [&](std::ostream& fa_dfx_fields) { ::fa_profile::WriteAttrs(fa_dfx_fields, {__VA_ARGS__}); }

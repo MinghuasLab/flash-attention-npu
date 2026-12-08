@@ -14,8 +14,7 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
     // the descriptors there so the queued launch owns them even on another thread.
     class DispatchProfile {
       public:
-        DispatchProfile(aclrtStream stream, uint32_t block_dim, std::initializer_list<const at::Tensor*> inputs,
-                        std::initializer_list<const at::Tensor*> outputs)
+        DispatchProfile(aclrtStream stream, uint32_t block_dim, Inputs inputs, Outputs outputs)
             : profile_(ShareTensors(inputs, outputs)), stream_(stream), block_dim_(block_dim),
               previous_(std::exchange(current_, this))
         {}
@@ -49,5 +48,12 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
         const DispatchProfile* const previous_;
         static inline thread_local const DispatchProfile* current_ = nullptr;
     };
+
+    template <typename Launch>
+    void RunDispatch(aclrtStream stream, uint32_t block_dim, Inputs inputs, Outputs outputs, Launch&& launch)
+    {
+        const DispatchProfile profile(stream, block_dim, inputs, outputs);
+        std::forward<Launch>(launch)();
+    }
 
 } // namespace fa_profile

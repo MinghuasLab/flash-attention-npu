@@ -1,6 +1,6 @@
 // Copyright (c) 2026, Minghua Shen.
 
-#include "../../profiling/fa_aicpu_profile.hpp"
+#include "../../profiling/fa_profiled_command.hpp"
 #include "../../profiling/fa_dispatch_profile.hpp"
 #include <torch/extension.h>
 #include "../attention_window.h"
@@ -124,15 +124,11 @@ static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor
     // Submit on the caller's stream so metadata is ordered relative to inputs and
     // same-stream consumers. Cross-stream consumers require an explicit dependency.
     FAMetadataArgs metaArgs = args;
-    fa_profile::TensorInfo profile(
-        "910/FA3/ComputeFAMetadataV3",
-        {{"cache_seqlens", &seqlensK}, {"cu_seqlens_q", fa_profile::Tensor(seqlensQ), "seqlens_q"}}, {&meta}, write);
-    auto metadata_task = [curHandle, metaArgs, profile = std::move(profile)]() mutable -> int {
-        fa_profile::LaunchAicpuWithProfile(
-            profile, [&] { fa_aicpu::fa_metadata_v3_launch(&metaArgs, sizeof(metaArgs), curHandle); });
-        return 0;
-    };
-    at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_metadata", metadata_task);
+    fa_profile::RunAiCpu(
+        "ascendc_fa_metadata",
+        {"910/FA3/ComputeFAMetadataV3", FA_DFX_IN({"cache_seqlens", seqlensK}, {"cu_seqlens_q", seqlensQ, "seqlens_q"}),
+         FA_DFX_OUT(meta), write},
+        [curHandle, metaArgs]() mutable { fa_aicpu::fa_metadata_v3_launch(&metaArgs, sizeof(metaArgs), curHandle); });
 
     c10_npu::NPUCachingAllocator::recordStream(meta.storage().data_ptr(), currentStream);
     c10_npu::NPUCachingAllocator::recordStream(seqlensK.storage().data_ptr(), currentStream);
@@ -815,36 +811,24 @@ std::vector<at::Tensor> mha_fwd(
         paged_KV ? static_cast<uint64_t>(v.stride(2)) : 0U,
         is_varlen_q ? static_cast<uint64_t>(q.size(0)) : 0U,
     };
-    fa_profile::TensorInfo profile(
-        "910/FA3/FAInfer",
-        {{"q", &q},
-         {"k", &k},
-         {"v", &v},
-         {nullptr, &mask_gpu_tensor},
-         {"page_table", &block_table},
-         {"cu_seqlens_q", is_varlen_q ? &seqlenq_gpu_tensor : nullptr, "q_seq"},
-         {is_varlen_kv ? "cu_seqlens_k" : (seqused_k_ ? "seqused_k" : nullptr), &seqlenk_gpu_tensor, "kv_seq"},
-         {"seqused_q", fa_profile::Tensor(seqused_q_)},
-         {"seqused_k", is_varlen_kv ? fa_profile::Tensor(seqused_k_) : nullptr},
-         {"qv", has_q_v ? fa_profile::Tensor(q_v_) : nullptr},
-         {"k_new", appendKV ? fa_profile::Tensor(k_new_) : nullptr},
-         {"v_new", appendKV ? fa_profile::Tensor(v_new_) : nullptr},
-         {"scheduler_metadata", !gemvShapeEarly ? fa_profile::Tensor(scheduler_metadata_) : nullptr}},
-        {&out, &softmaxlse}, [&](std::ostream& fields) {
-            fa_profile::Window(fields, is_causal, window_size_left, window_size_right);
-            fields << " softmax_scale=" << softmax_scale << " softcap=" << softcap;
-            if (is_varlen_q && max_seqlen_q_) {
-                fields << " max_seqlen_q=" << *max_seqlen_q_;
-            }
-            if (max_seqlen_k_) {
-                fields << " max_seqlen_k=" << *max_seqlen_k_;
-            }
-            if (paged_KV && !mlaDecodeGemv) {
-                fields << " num_splits=" << num_splits;
-            }
-        });
-    auto launch_fa_infer = [fwd_args, layout, profile = std::move(profile)]() -> int {
-        profile(fwd_args.aclStream, fwd_args.launchBlockDim, [&] {
+    fa_profile::RunAiCore(
+        "ascendc_fa_infer", fwd_args.aclStream, fwd_args.launchBlockDim,
+        {"910/FA3/FAInfer",
+         FA_DFX_IN({"q", q}, {"k", k}, {"v", v}, mask_gpu_tensor, {"page_table", block_table},
+                   {"cu_seqlens_q", is_varlen_q ? &seqlenq_gpu_tensor : nullptr, "q_seq"},
+                   {is_varlen_kv ? "cu_seqlens_k" : (seqused_k_ ? "seqused_k" : nullptr), seqlenk_gpu_tensor, "kv_seq"},
+                   {"seqused_q", seqused_q_}, {"seqused_k", is_varlen_kv ? fa_profile::Tensor(seqused_k_) : nullptr},
+                   {"qv", has_q_v ? fa_profile::Tensor(q_v_) : nullptr},
+                   {"k_new", appendKV ? fa_profile::Tensor(k_new_) : nullptr},
+                   {"v_new", appendKV ? fa_profile::Tensor(v_new_) : nullptr},
+                   {"scheduler_metadata", !gemvShapeEarly ? fa_profile::Tensor(scheduler_metadata_) : nullptr}),
+         FA_DFX_OUT(out, softmaxlse),
+         FA_DFX_ATTRS({"causal", is_causal},
+                      {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
+                      {"softmax_scale", softmax_scale}, {"softcap", softcap},
+                      {"max_seqlen_q", is_varlen_q ? max_seqlen_q_ : std::nullopt}, {"max_seqlen_k", max_seqlen_k_},
+                      {"num_splits", fa_profile::When(paged_KV && !mlaDecodeGemv, num_splits)})},
+        [fwd_args, layout] {
             switch (layout) {
             case 0:
                 launch_fwd<FaiKenel::inputLayout::TND>(fwd_args);
@@ -857,9 +841,6 @@ std::vector<at::Tensor> mha_fwd(
                 break;
             }
         });
-        return 0;
-    };
-    at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_infer", launch_fa_infer);
     return {out, softmaxlse};
 }
 
@@ -917,19 +898,14 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     // Append-KV tiling fields: kvNewSeqlen = new length (uniform), kvCacheSeqlen = cache capacity.
     args.kvNewSeqlen = (max_seqlen_k_new > 0) ? static_cast<uint32_t>(max_seqlen_k_new) : 0U;
     args.kvCacheSeqlen = static_cast<uint32_t>(max_seqlen_k);
-    const auto write = [&](std::ostream& fields) {
-        fields << " batch_size=" << batch_size << " max_seqlen_q=" << max_seqlen_q << " max_seqlen_k=" << max_seqlen_k
-               << " num_heads_q=" << num_heads_q << " num_heads_kv=" << num_heads_kv << " headdim=" << headdim
-               << " headdim_v=" << headdim_v << " num_splits=" << num_splits;
-        fa_profile::Window(fields, causal, window_size_left, window_size_right);
-        if (page_size) {
-            fields << " page_size=" << *page_size;
-        }
-        if (max_seqlen_k_new > 0) {
-            fields << " max_seqlen_k_new=" << max_seqlen_k_new;
-        }
-    };
-    return GetSchedulerMetadataImpl(args, cache_seqlens, seqlens_q, write);
+    return GetSchedulerMetadataImpl(
+        args, cache_seqlens, seqlens_q,
+        FA_DFX_ATTRS({"batch_size", batch_size}, {"max_seqlen_q", max_seqlen_q}, {"max_seqlen_k", max_seqlen_k},
+                     {"num_heads_q", num_heads_q}, {"num_heads_kv", num_heads_kv}, {"headdim", headdim},
+                     {"headdim_v", headdim_v}, {"num_splits", num_splits}, {"causal", causal},
+                     {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
+                     {"page_size", page_size},
+                     {"max_seqlen_k_new", fa_profile::When(max_seqlen_k_new > 0, max_seqlen_k_new)}));
 }
 
 std::vector<at::Tensor> mha_bwd(
@@ -1344,18 +1320,18 @@ std::vector<at::Tensor> mha_bwd(
     bwd_args.dvDevice = dvDevice;
     bwd_args.workspaceDevice = workspaceDevice;
     bwd_args.tilingDevice = tilingDevice;
-    const fa_profile::DispatchProfile profile(aclStream, blockDim,
-                                              {&dout, &q, &k, &v, &out, &mask_gpu_tensor, &softmax_lse,
-                                               &seqlenq_gpu_tensor, &seqlenk_gpu_tensor, fa_profile::Tensor(seqused_q_),
-                                               fa_profile::Tensor(seqused_k_)},
-                                              {&dq, &dk, &dv});
-    if (is_varlen_q) {
-        launch_bwd<TND>(bwd_args);
-    } else if (is_bnsd) {
-        launch_bwd<BNSD>(bwd_args);
-    } else {
-        launch_bwd<BSND>(bwd_args);
-    }
+    fa_profile::RunDispatch(aclStream, blockDim,
+                            FA_DFX_IN(dout, q, k, v, out, mask_gpu_tensor, softmax_lse, seqlenq_gpu_tensor,
+                                      seqlenk_gpu_tensor, seqused_q_, seqused_k_),
+                            FA_DFX_OUT(dq, dk, dv), [&] {
+                                if (is_varlen_q) {
+                                    launch_bwd<TND>(bwd_args);
+                                } else if (is_bnsd) {
+                                    launch_bwd<BNSD>(bwd_args);
+                                } else {
+                                    launch_bwd<BSND>(bwd_args);
+                                }
+                            });
 
     auto opts = q.options();
     auto softmax_d = torch::empty({batch_size, nheads, max_seqlen_q}, opts.dtype(at::kFloat));
@@ -1542,20 +1518,17 @@ std::vector<at::Tensor> mha_combine(at::Tensor out_partial, at::Tensor lse_parti
 
     const bool is_fp16 = (out_type == at::kHalf);
     const bool is_bf16 = (out_type == at::kBFloat16);
-    fa_profile::TensorInfo profile({&out_partial, &lse_partial}, {&out, return_lse ? &lse_out : nullptr});
-    auto launch_combine = [args, is_fp16, is_bf16, profile = std::move(profile)]() -> int {
-        profile(args.aclStream, args.launchBlockDim, [&] {
-            if (is_fp16) {
-                launch_combine_fp16(args);
-            } else if (is_bf16) {
-                launch_combine_bf16(args);
-            } else {
-                launch_combine_fp32(args);
-            }
-        });
-        return 0;
-    };
-    at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_combine", launch_combine);
+    fa_profile::RunAiCore("ascendc_fa_combine", args.aclStream, args.launchBlockDim,
+                          {FA_DFX_IN(out_partial, lse_partial), FA_DFX_OUT(out, return_lse ? &lse_out : nullptr)},
+                          [args, is_fp16, is_bf16] {
+                              if (is_fp16) {
+                                  launch_combine_fp16(args);
+                              } else if (is_bf16) {
+                                  launch_combine_bf16(args);
+                              } else {
+                                  launch_combine_fp32(args);
+                              }
+                          });
     return {out, lse_out};
 }
 

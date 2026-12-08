@@ -5,7 +5,7 @@
 
 #include <torch/extension.h>
 
-#include "../../profiling/fa_aicpu_profile.hpp"
+#include "../../profiling/fa_profiled_command.hpp"
 #include "mha_fwd.cpp"
 #include "mha_bwd.cpp"
 #include "fa_metadata_args.h"
@@ -28,14 +28,10 @@ static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor
     const auto stream = c10_npu::getCurrentNPUStream();
     const auto handle = stream.stream(false);
     // The caller's stream orders both the length producers and the attention launch.
-    fa_profile::TensorInfo profile("950/FA3/ComputeFAMetadata",
-                                   {{q_name, fa_profile::Tensor(qLengths)}, {kv_name, &kvLengths}}, {&meta}, write);
-    auto metadata_task = [handle, args, profile = std::move(profile)]() mutable -> int {
-        fa_profile::LaunchAicpuWithProfile(profile,
-                                           [&] { fa_aicpu::fa_metadata_950_v3_launch(&args, sizeof(args), handle); });
-        return 0;
-    };
-    at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_metadata", metadata_task);
+    fa_profile::RunAiCpu(
+        "ascendc_fa_metadata",
+        {"950/FA3/ComputeFAMetadata", FA_DFX_IN({q_name, qLengths}, {kv_name, kvLengths}), FA_DFX_OUT(meta), write},
+        [handle, args]() mutable { fa_aicpu::fa_metadata_950_v3_launch(&args, sizeof(args), handle); });
 
     c10_npu::NPUCachingAllocator::recordStream(meta.storage().data_ptr(), stream);
     c10_npu::NPUCachingAllocator::recordStream(kvLengths.storage().data_ptr(), stream);
@@ -113,18 +109,14 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     args.quantMode = quant_mode;
     // Schedule is scale/softcap independent; hasSoftcap is API parity only.
     (void)hasSoftcap;
-    const auto write = [&](std::ostream& fields) {
-        fields << " batch_size=" << batch_size << " max_seqlen_q=" << max_seqlen_q << " max_seqlen_k=" << max_seqlen_k
-               << " num_heads_q=" << num_heads_q << " num_heads_kv=" << num_heads_kv << " headdim=" << headdim
-               << " headdim_v=" << headdim_v;
-        fa_profile::Window(fields, causal, window_size_left, window_size_right);
-        if (page_size) {
-            fields << " page_size=" << *page_size;
-        }
-        fields << " quant_mode=" << args.quantMode;
-    };
-    return GetSchedulerMetadataImpl(args, kv_lengths, q_lengths, kv_cumulative ? "cu_seqlens_k" : "cache_seqlens",
-                                    q_cumulative ? "cu_seqlens_q" : "seqlens_q", write);
+    return GetSchedulerMetadataImpl(
+        args, kv_lengths, q_lengths, kv_cumulative ? "cu_seqlens_k" : "cache_seqlens",
+        q_cumulative ? "cu_seqlens_q" : "seqlens_q",
+        FA_DFX_ATTRS({"batch_size", batch_size}, {"max_seqlen_q", max_seqlen_q}, {"max_seqlen_k", max_seqlen_k},
+                     {"num_heads_q", num_heads_q}, {"num_heads_kv", num_heads_kv}, {"headdim", headdim},
+                     {"headdim_v", headdim_v}, {"causal", causal},
+                     {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
+                     {"page_size", page_size}, {"quant_mode", args.quantMode}));
 }
 
 // ---------------------------------------------------------------------------
@@ -303,20 +295,17 @@ std::vector<at::Tensor> mha_combine(at::Tensor out_partial, at::Tensor lse_parti
 
     const bool is_fp16 = (out_type == at::kHalf);
     const bool is_bf16 = (out_type == at::kBFloat16);
-    fa_profile::TensorInfo profile({&out_partial, &lse_partial}, {&out, return_lse ? &lse_out : nullptr});
-    auto launch_combine = [args, is_fp16, is_bf16, profile = std::move(profile)]() -> int {
-        profile(args.aclStream, args.launchBlockDim, [&] {
-            if (is_fp16) {
-                launch_combine_fp16(args);
-            } else if (is_bf16) {
-                launch_combine_bf16(args);
-            } else {
-                launch_combine_fp32(args);
-            }
-        });
-        return 0;
-    };
-    at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_combine", launch_combine);
+    fa_profile::RunAiCore("ascendc_fa_combine", args.aclStream, args.launchBlockDim,
+                          {FA_DFX_IN(out_partial, lse_partial), FA_DFX_OUT(out, return_lse ? &lse_out : nullptr)},
+                          [args, is_fp16, is_bf16] {
+                              if (is_fp16) {
+                                  launch_combine_fp16(args);
+                              } else if (is_bf16) {
+                                  launch_combine_bf16(args);
+                              } else {
+                                  launch_combine_fp32(args);
+                              }
+                          });
     return {out, lse_out};
 }
 
