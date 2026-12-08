@@ -369,7 +369,6 @@ class FAIKernel950 {
             kvHeadStrideV = params.storage.valueHeadStride;
         }
 
-        uint32_t embedVRound = RoundUp(embedV_, 16);
         uint32_t groupSize = qHeads_ / kvHeads_;
         // Exact D512 (Dq=Dk=Dv=512): single-slot Q/K/V L1, LO128/GO512 UB plan,
         // positional causal/SWA mask and four-piece PV delivery. Every branch
@@ -975,8 +974,8 @@ class FAIKernel950 {
 #ifdef __DAV_CUBE__
                     uint32_t l1PBufId = pipelineTileSeqNow % pL1BufNum_;
                     // D512 LO stores one 128-column piece per FixPipe round.
-                    auto ubOTmpLayoutTla =
-                        tla::MakeLayout<ElementOTmp, LayoutOTmp>(pvTask.rowNumRound, d512 ? 128U : embedVRound);
+                    auto ubOTmpLayoutTla = tla::MakeLayout<ElementOTmp, LayoutOTmp>(
+                        pvTask.rowNumRound, d512 ? 128U : EpilogueRescaleO::OtmpCols(ubPlan.goBytes, embedV_));
                     auto ubOTmpTensorTla = tla::MakeTensor(
                         resource.ubBuf.template GetBufferByByte<ElementOTmp>(ubPlan.lo + ubPlan.loBytes * ubOTmpBufId),
                         ubOTmpLayoutTla, Arch::PositionUB{});
