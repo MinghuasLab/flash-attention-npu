@@ -444,6 +444,7 @@ class BishengBuildExt(build_ext):
             f"-L{ascend_home}/lib64",
             "-lascendcl",
             "-ltorch_npu",
+            "-ltorch_python",
             "-ltiling_api",
             "-lplatform",
         ]
