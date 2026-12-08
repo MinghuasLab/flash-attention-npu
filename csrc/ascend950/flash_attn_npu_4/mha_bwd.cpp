@@ -27,6 +27,11 @@
 #include "../flash_attn_npu_3/fag_tiling.cpp"
 #include "../flash_attn_npu_3/fag_mla_tiling.hpp"
 #include "../flash_attn_npu_3/fag_bwd_d512_partial_host.hpp"
+// The fag_bwd:: backward launchers (explicit instantiations in the autogen
+// ASC TUs of flash_attn_npu_3) are a pure-pointer boundary: mha_bwd.cpp is
+// compiled as part of the host TU flash_api.cpp (torch >= 2.14 headers need
+// C++20, which the bisheng ASC frontend cannot parse) and only marshals
+// tensor data into the launch-args struct.
 #include "tiling/platform/platform_ascendc.h"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
@@ -450,13 +455,19 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
     if (deterministic) {
         FAGTiling950::ConfigureDetColumns(launch_args, fag_tiling_data, launch_single_vec, q);
     }
+    // General / MLA dispatch through the dtype-agnostic ASC entry in
+    // fag_bwd_dispatch_entry.cpp (the autogen ASC TUs provide the per-dtype
+    // instantiations it references); d512 keeps its own boundary. Host TUs
+    // never name the ASC dtype types (unavailable to the host frontend for
+    // torch >= 2.14 builds).
+    const bool is_bf16 = q.dtype() == at::kBFloat16;
     if (fag_tiling_data.d512Partial != 0) {
         TORCH_CHECK(!deterministic, "Ascend950 v4 bwd: d512Partial requires non-deterministic path");
         launch_fag_d512_partial(launch_args);
-    } else if (q.dtype() == at::kHalf) {
-        fag_bwd::LaunchForLayout<half>(launch_args, is_mla, deterministic, launch_single_vec);
     } else {
-        fag_bwd::LaunchForLayout<bfloat16_t>(launch_args, is_mla, deterministic, launch_single_vec);
+        // The v4 backward never selects the planned schedule (its autogen TUs
+        // do not instantiate LaunchPlanned), hence columnPlanKind = 0.
+        fag_bwd::launch_fag_backward_950(launch_args, 0U, is_mla, deterministic, launch_single_vec, is_bf16);
     }
 
     at::Tensor softmax_d = is_varlen ? at::empty({num_heads, q.size(0)}, q.options().dtype(at::kFloat))

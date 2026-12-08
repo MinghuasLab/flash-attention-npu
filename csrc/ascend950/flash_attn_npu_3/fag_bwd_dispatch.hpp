@@ -54,4 +54,15 @@ inline void WithBool(bool flag, Launch launch)
 }
 } // namespace detail
 
+// Dtype-agnostic host entry (host TUs never name the ASC dtype types): the
+// dtype-agnostic mirror of the per-dtype launch tree — planned / d512 /
+// MLA / generic, with the d512 boundary kept on the host side so the
+// TORCH_CHECK for the deterministic path stays in the host TU.
+// Defined in fag_bwd_dispatch_entry.cpp (its own ASC TU, so the definition
+// is emitted once instead of in every autogen TU that includes this header
+// — emitting it per TU made the ASC frontend generate several extra copies
+// of the device kernels and ballooned both build time and .so size).
+void launch_fag_backward_950(const LaunchArgs& a, uint32_t columnPlanKind, bool isMla, bool deterministic,
+                             bool singleVec, bool isBf16);
+
 } // namespace fag_bwd
