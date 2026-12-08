@@ -225,6 +225,8 @@ def validate_result(result, snapshot, audit_required, diff):
         if not isinstance(review.get(key), list):
             raise ValueError(f"invalid {key}")
     valid_lines = added_lines(diff)
+    anchored = []
+    dropped = []
     for item in review["inline_comments"]:
         if (
             not isinstance(item, dict)
@@ -238,7 +240,24 @@ def validate_result(result, snapshot, audit_required, diff):
         ):
             raise ValueError("invalid inline comment")
         if (item["path"], item["line"]) not in valid_lines:
-            raise ValueError("inline comment does not point to an added diff line")
+            dropped.append(item)
+            continue
+        anchored.append(item)
+    review["inline_comments"] = anchored
+    if dropped:
+        for item in dropped:
+            print(
+                f"[pr-review] dropping inline comment off added lines: {item['path']}:{item['line']}",
+                file=sys.stderr,
+            )
+        review["cross_cutting"].append(
+            {
+                "severity": "low",
+                "title": "Inline comment(s) could not be anchored on the diff",
+                "detail": "; ".join(f"{item['path']}:{item['line']}" for item in dropped),
+                "related_paths": sorted({item["path"] for item in dropped}),
+            }
+        )
     for item in review["cross_cutting"]:
         if (
             not isinstance(item, dict)
@@ -362,8 +381,15 @@ def review_main():
             env=safe_env,
         )
         if diff is None:
+            merge_base = run(
+                ["git", "merge-base", snapshot["base_sha"], snapshot["head_sha"]],
+                cwd=checkout,
+                env=safe_env,
+            ).strip()
+            if not SHA.fullmatch(merge_base):
+                raise ValueError(f"invalid merge-base: {merge_base!r}")
             diff = run(
-                ["git", "diff", "--no-ext-diff", snapshot["base_sha"], snapshot["head_sha"]],
+                ["git", "diff", "--no-ext-diff", merge_base, snapshot["head_sha"]],
                 cwd=checkout,
                 env=safe_env,
             )
