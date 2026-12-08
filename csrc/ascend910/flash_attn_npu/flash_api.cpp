@@ -43,7 +43,6 @@
 #include <c10/core/impl/TorchDispatchModeTLS.h>
 #include <torch/csrc/autograd/custom_function.h>
 #include <torch/csrc/jit/frontend/tracer.h>
-#include "fag_varlen_tiny_det.hpp"
 #include <cmath>
 #include <unordered_map>
 #include <deque>
@@ -1463,13 +1462,8 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
             auto dqPtr = static_cast<uint8_t*>(dq.data_ptr());
             auto dkPtr = static_cast<uint8_t*>(dk.data_ptr());
             auto dvPtr = static_cast<uint8_t*>(dv.data_ptr());
-            if (local_is_causal) {
-                FAG::FAGVarlenTinyDet<true><<<blocks, nullptr, aclStream>>>(
-                    qPtr, kPtr, vPtr, doutPtr, outPtr, lsePtr, dqPtr, dkPtr, dvPtr, rows, nheads, batch, softmax_scale);
-            } else {
-                FAG::FAGVarlenTinyDet<false><<<blocks, nullptr, aclStream>>>(
-                    qPtr, kPtr, vPtr, doutPtr, outPtr, lsePtr, dqPtr, dkPtr, dvPtr, rows, nheads, batch, softmax_scale);
-            }
+            launch_varlen_bwd_tiny_det(blocks, aclStream, local_is_causal, qPtr, kPtr, vPtr, doutPtr, outPtr, lsePtr,
+                                       dqPtr, dkPtr, dvPtr, rows, nheads, batch, softmax_scale);
             return 0;
         };
         at_npu::native::OpCommand::RunOpApiV2("ascendc_fag_varlen_tiny_det", launch);

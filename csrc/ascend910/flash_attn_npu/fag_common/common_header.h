@@ -116,6 +116,7 @@ __aicore__ inline T Min(const T lhs, const T rhs)
     return lhs < rhs ? lhs : rhs;
 }
 
+#if defined(__CCE__)
 // The two vector cores leave their BF16/FP16 rows in the corresponding
 // halves of the FP32 score tile. Convert both halves to one L1 fractal.
 template <typename T>
@@ -147,6 +148,7 @@ __aicore__ inline void LoadVectorScoreTile(AscendC::LocalTensor<T> dst, AscendC:
         AscendC::DataCopy(dst[upperRows * fractalWidth], src[2 * upperRows * rowStride], params);
     }
 }
+#endif
 
 enum class MaskType : uint32_t {
     NO_MASK = 0,
