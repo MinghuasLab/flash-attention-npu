@@ -2,7 +2,6 @@
 
 #pragma once
 
-#include <cstddef>
 #include <type_traits>
 #include <utility>
 
@@ -29,14 +28,11 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
     }
 
     // CANN does not attach tensor ranges to HostArgs launches. Report a software node for the same submission.
-    inline aclError LaunchAiCpuWithHostArgs(aclrtFuncHandle function, aclrtStream stream, uint32_t blocks, void* args,
-                                            std::size_t size, const TensorInfo& profile)
+    template <typename Launch>
+    aclError LaunchAiCpuWithHostArgs(aclrtStream stream, uint32_t blocks, const TensorInfo& profile, Launch&& launch)
     {
         aclError status = ACL_SUCCESS;
-        profile(
-            stream, blocks,
-            [&] { status = aclrtLaunchKernelWithHostArgs(function, blocks, stream, nullptr, args, size, nullptr, 0); },
-            /*software_node=*/true);
+        profile(stream, blocks, [&] { status = std::forward<Launch>(launch)(); }, /*software_node=*/true);
         return status;
     }
 

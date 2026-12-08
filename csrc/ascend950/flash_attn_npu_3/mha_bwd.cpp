@@ -145,8 +145,10 @@ at::Tensor LaunchFagTilingProbe(fag_aicpu::Args args, const at::Tensor& q, const
         aclrtContext context = nullptr;
         if (use_host_args && fag_aicpu_registration.handle != nullptr &&
             aclrtGetCurrentContext(&context) == ACL_SUCCESS && context == fag_aicpu_registration.context) {
-            const auto error = fa_profile::LaunchAiCpuWithHostArgs(fag_aicpu_registration.handle, directHandle, 1,
-                                                                   &args, sizeof(args), profile);
+            const auto error = fa_profile::LaunchAiCpuWithHostArgs(directHandle, 1, profile, [&] {
+                return fa_aicpu::fa_tiling_probe_launch_with_host_args(fag_aicpu_registration.handle, directHandle,
+                                                                       &args, sizeof(args));
+            });
             TORCH_CHECK(error == ACL_SUCCESS, "Ascend950 v3 bwd: AICPU launch failed, ACL error ", error);
             if (reuse != nullptr) {
                 ++reuse->host_args_launches;
