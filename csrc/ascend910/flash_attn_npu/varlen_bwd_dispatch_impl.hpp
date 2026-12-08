@@ -36,25 +36,25 @@ static_assert(sizeof(std::function<int()>) == 32, "cross-frontend std::function 
 // namespace, and MaskType / InputLayout (via fag_common/common_header.h).
 #include "mha_varlen_bwd.cpp"
 
-template <typename DType, MaskType maskType, bool HasSoftcap, bool HasAlibi, bool HasDropout = false>
+template <typename DType, MaskType maskType, bool HasSoftcap, bool HasAlibi, bool HasDropout = false,
+          uint32_t FixedHeadDim = 0>
 inline void LaunchVarlenBwdKernel(const VarlenBwdLaunchArgs& a, uint8_t* ptrDump)
 {
-    FAG::FAGVarlenOpt<DType, maskType, InputLayout::TND, HasSoftcap, HasAlibi, HasDropout>
+    FAG::FAGVarlenOpt<DType, maskType, InputLayout::TND, HasSoftcap, HasAlibi, FixedHeadDim, HasDropout>
         <<<a.blockDim, nullptr, a.aclStream>>>(
             a.fftsAddr, a.qDevice, a.kDevice, a.vDevice, a.dOutDevice, nullptr, nullptr, nullptr,
             HasDropout ? a.dropMaskDevice : nullptr, nullptr, a.attenMaskDevice, a.softMaxLseDevice, nullptr,
             a.outDevice, nullptr, a.cuSeqQlenDevice, a.cuSeqKvlenDevice, nullptr, nullptr, a.dqDevice, a.dkDevice,
-            a.dvDevice, a.alibiSlopesDevice, a.workspaceDevice, a.tilingDevice, ptrDump,
-            HasDropout ? a.dropMaskMaxQ : 0, HasDropout ? a.dropMaskRowBytes : 0, HasDropout ? a.dropoutScale : 1.0f);
+            a.dvDevice, a.alibiSlopesDevice, a.workspaceDevice, a.tilingDevice, ptrDump);
 }
 
-template <typename DType, bool HasSoftcap, bool HasAlibi, bool HasDropout = false>
+template <typename DType, bool HasSoftcap, bool HasAlibi, bool HasDropout = false, uint32_t FixedHeadDim = 0>
 inline void LaunchVarlenBwdMaskVariant(const VarlenBwdLaunchArgs& a, uint8_t* ptrDump)
 {
     if (a.is_causal) {
-        LaunchVarlenBwdKernel<DType, MaskType::MASK_CAUSAL, HasSoftcap, HasAlibi, HasDropout>(a, ptrDump);
+        LaunchVarlenBwdKernel<DType, MaskType::MASK_CAUSAL, HasSoftcap, HasAlibi, HasDropout, FixedHeadDim>(a, ptrDump);
     } else {
-        LaunchVarlenBwdKernel<DType, MaskType::NO_MASK, HasSoftcap, HasAlibi, HasDropout>(a, ptrDump);
+        LaunchVarlenBwdKernel<DType, MaskType::NO_MASK, HasSoftcap, HasAlibi, HasDropout, FixedHeadDim>(a, ptrDump);
     }
 }
 
@@ -65,6 +65,19 @@ void launch_varlen_bwd_impl(const VarlenBwdLaunchArgs& a)
         uint8_t* ptrDump = nullptr;
 #if defined(ENABLE_ASCENDC_DUMP)
         aclCheck(aclrtMalloc(reinterpret_cast<void**>(&ptrDump), ALL_DUMPSIZE, ACL_MEM_MALLOC_HUGE_FIRST));
+#else
+        if constexpr (std::is_same_v<DType, bfloat16_t>) {
+            if (!a.has_dropout && !a.is_softcap && !a.has_alibi) {
+                if (a.fixed_head_dim == 128) {
+                    LaunchVarlenBwdMaskVariant<DType, false, false, false, 128>(a, ptrDump);
+                    return 0;
+                }
+                if (a.fixed_head_dim == 256) {
+                    LaunchVarlenBwdMaskVariant<DType, false, false, false, 256>(a, ptrDump);
+                    return 0;
+                }
+            }
+        }
 #endif
         if (a.has_dropout) {
             LaunchVarlenBwdMaskVariant<DType, false, false, true>(a, ptrDump);

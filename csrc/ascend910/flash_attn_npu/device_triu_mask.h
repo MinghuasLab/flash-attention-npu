@@ -12,9 +12,8 @@
 
 // Initialize and synchronize only the device used by this caller.
 // Per-thread device caches avoid touching other workers' devices.
-inline at::Tensor MakeDeviceTriuMask()
+inline at::Tensor MakeDeviceTriuMask(c10::DeviceIndex idx)
 {
-    const auto idx = c10_npu::getCurrentNPUStream().device_index();
     static thread_local std::unordered_map<c10::DeviceIndex, at::Tensor> masks;
     auto found = masks.find(idx);
     if (found != masks.end()) {
@@ -27,6 +26,11 @@ inline at::Tensor MakeDeviceTriuMask()
     mask.triu_(/*diagonal=*/1);
     c10_npu::getCurrentNPUStream().synchronize();
     return masks.emplace(idx, std::move(mask)).first->second;
+}
+
+inline at::Tensor MakeDeviceTriuMask()
+{
+    return MakeDeviceTriuMask(c10_npu::getCurrentNPUStream().device_index());
 }
 
 #endif

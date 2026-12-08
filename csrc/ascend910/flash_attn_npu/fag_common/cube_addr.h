@@ -17,6 +17,8 @@
 #define __CUBEAddr_H__
 
 #include "common_header.h"
+#include "uniform_kv_partition.h"
+#include "packed_head_owner.h"
 
 template <MaskType maskType, InputLayout inputLayout>
 class CubeAddr {
@@ -247,10 +249,47 @@ class CubeAddr {
         globalCube3Addr = cube3AddrInfo;
         globalCubeAddr->blockLength = 0;
         globalCube3Addr->blockLength = 0;
+        if (usePartition) {
+            UniformKvPartition::Rectangle task;
+            if (partition.Next(task)) {
+                batchIdx = task.batch;
+                headNumIdx = task.head;
+                const int32_t qBase = batchIdx * s1;
+                const int32_t kBase = batchIdx * s2;
+                num = 0;
+                const bool cube3Rectangle = task.qCount == 4 || task.IsRectangular(0, task.qCount, task.kCount);
+                record_cube3(task.qTile, task.kTile, task.kCount, task.qCount, 0, cube3Rectangle, qBase, kBase);
+                const int32_t rowsPerEntry = task.qCount == 4 ? 2 : task.qCount;
+                for (int32_t row = 0; row < task.qCount; row += rowsPerEntry) {
+                    const int32_t columns = task.Columns(row, rowsPerEntry);
+                    if (columns > 0) {
+                        const bool rectangular = task.IsRectangular(row, rowsPerEntry, columns);
+                        record(task.qTile + row, task.kTile, columns, rowsPerEntry, 0, rectangular, qBase, kBase);
+                        globalCubeAddr->addrInfo[globalCubeAddr->blockLength - 1].firstKTile = task.firstK;
+                        num += rowsPerEntry * columns - !rectangular;
+                    }
+                }
+            }
+            return 0;
+        }
+
         int having = 0;
         while (1) {
+            if (ownerCount > 1 && batchIdx < batchNum &&
+                headOwners.Get(batchIdx, headNumIdx / ownerGroupSize, headNum / ownerGroupSize, ownerCount) !=
+                    ownerIndex) {
+                // Advance directly to the next owned head group through the normal prefix traversal.
+                headNumIdx += ownerGroupSize - 1 - headNumIdx % ownerGroupSize;
+                s1Idx = s1BlockNum;
+            }
             if (s1Idx < s1BlockNum && s2Idx < s2BlockNum) {
-                for (int lensIdx = 0; lensIdx < 2; lensIdx++) {
+                // Leave room for both query tiles to see their entire K sequence.
+                if (keepFullK && num != 0 && num + 2 * s2BlockNum > limit) {
+                    num = 0;
+                    ++coreSegmentBlockNum;
+                    break;
+                }
+                for (int lensIdx = useTallTiles ? 0 : 1; lensIdx < 3; lensIdx++) {
                     int lens = lengths[lensIdx];
                     if ((num + lens) <= limit && (s1Idx + lens - 1) < s1BlockNum) {
                         if (s2Idx != 0 && lens > s1MaxLength - s1Idx) {
@@ -262,71 +301,33 @@ class CubeAddr {
                         }
 
                         if (lens == ROW_4) {
-                            int col = (limit - num) / lens;
-                            int kx;
-                            bool ur;
-                            int reachS2Edge = s2BlockNum <= s1Idx + 1;
-                            int kxMax = (maskType == MaskType::NO_MASK || reachS2Edge) ? s2BlockNum : s1Idx + 1;
-
-                            if ((maskType == MaskType::NO_MASK) || (s2Idx + col < kxMax) || reachS2Edge) {
-                                kx = s2Idx + col < kxMax ? col : s2BlockNum - s2Idx;
-                                ur = true;
-
-                                record_cube3(s1Idx, s2Idx, kx, ROW_4, kx * ROW_4, ur, lastBatchQSum, lastBatchKSum);
-                                record(s1Idx, s2Idx, kx, ROW_2, kx * ROW_2, ur, lastBatchQSum, lastBatchKSum);
-                                num += kx * ROW_2;
-                                record(s1Idx + ROW_2, s2Idx, kx, ROW_2, kx * ROW_2, ur, lastBatchQSum, lastBatchKSum);
-                                num += kx * ROW_2;
-                                s2Idx += kx;
-
-                                if (s2Idx >= s2BlockNum) {
-                                    s2Idx = 0;
-                                    s1Idx += ROW_4;
+                            int32_t visibleEnd = s2BlockNum;
+                            if constexpr (maskType == MaskType::MASK_CAUSAL) {
+                                visibleEnd = visibleEnd < s1Idx + ROW_4 ? visibleEnd : s1Idx + ROW_4;
+                            }
+                            const int32_t available = (limit - num) / ROW_4;
+                            const int32_t remaining = visibleEnd - s2Idx;
+                            const int32_t columns = remaining < available ? remaining : available;
+                            record_cube3(s1Idx, s2Idx, columns, ROW_4, 0, true, lastBatchQSum, lastBatchKSum);
+                            for (int32_t row = s1Idx; row < s1Idx + ROW_4; row += ROW_2) {
+                                int32_t pairColumns = columns;
+                                bool rectangular = true;
+                                if constexpr (maskType == MaskType::MASK_CAUSAL) {
+                                    const int32_t visible = row + ROW_2 - s2Idx;
+                                    pairColumns = visible < pairColumns ? visible : pairColumns;
+                                    rectangular = pairColumns < visible;
                                 }
-                            } else if (s2Idx + col > s1Idx + 1) {
-                                ur = false;
-                                kx = 0;
-                                int cnt = 0;
-                                int col_blocks = 4 - (s1Idx < s2Idx);
-                                int lens_to_edge = s2BlockNum - s2Idx;
-                                int i = 0;
-
-                                while (col_blocks > 0) {
-                                    if ((limit - num - cnt - col_blocks >= 0) && (kx < lens_to_edge)) {
-                                        cnt += col_blocks;
-                                        kx += 1;
-                                        if (s1Idx <= s2Idx + i) {
-                                            col_blocks -= 1;
-                                        }
-                                        i += 1;
-                                    } else {
-                                        break;
-                                    }
+                                if (pairColumns > 0) {
+                                    const int32_t tiles = ROW_2 * pairColumns - !rectangular;
+                                    record(row, s2Idx, pairColumns, ROW_2, tiles, rectangular, lastBatchQSum,
+                                           lastBatchKSum);
+                                    num += tiles;
                                 }
-
-                                record_cube3(s1Idx, s2Idx, kx, ROW_4, cnt, ur, lastBatchQSum, lastBatchKSum);
-                                kx = s1Idx + ROW_2 - s2Idx;
-                                ur = false;
-                                record(s1Idx, s2Idx, kx, ROW_2, kx * ROW_2 - 1, ur, lastBatchQSum, lastBatchKSum);
-                                num += kx * ROW_2 - 1;
-                                s1Idx += ROW_2;
-                                blockAdd(ROW_2);
-                            } else {
-                                kx = (limit + 1 - num) / lens;
-                                int have_ur_block = kx != col;
-                                ur = kx == col;
-
-                                record_cube3(s1Idx, s2Idx, kx, ROW_4, kx * ROW_4 - have_ur_block, ur, lastBatchQSum,
-                                             lastBatchKSum);
-                                record(s1Idx, s2Idx, kx, ROW_2, kx * ROW_2 - have_ur_block, ur, lastBatchQSum,
-                                       lastBatchKSum);
-                                num += kx * ROW_2 - have_ur_block;
-                                record(s1Idx + ROW_2, s2Idx, kx, ROW_2, kx * ROW_2, true, lastBatchQSum, lastBatchKSum);
-                                num += kx * ROW_2;
-                                s2Idx += kx;
-                                if (have_ur_block) {
-                                    s1Idx += ROW_2;
-                                }
+                            }
+                            s2Idx += columns;
+                            if (s2Idx == visibleEnd) {
+                                s2Idx = 0;
+                                s1Idx += ROW_4;
                             }
                         } else {
                             blockAddCube3(lens);
@@ -398,10 +399,27 @@ class CubeAddr {
 
     __aicore__ void init(int32_t batchSize, int32_t heads, int32_t gin, int32_t headDims, uint32_t core_index,
                          uint32_t seq_q_len, uint32_t seq_k_len, __gm__ uint8_t* actual_seq_qlen,
-                         __gm__ uint8_t* actual_seq_kvlen, uint32_t cubeNum)
+                         __gm__ uint8_t* actual_seq_kvlen, uint32_t cubeNum, bool deterministic = false,
+                         bool splitGroupedHeads = false, bool balanceFull = false, bool unsplitDq = false,
+                         bool useTallTilesIn = false, bool exclusiveColumns = false, bool partitionColumns = false,
+                         __gm__ const uint64_t* causalCuts = nullptr)
     {
         batchNum = batchSize;
-        coreNum = cubeNum;
+        // One cube owns all query heads mapped to a packed batch's KV head.
+        // Preserve the tile packing within that owner's stream of work.
+        ownerGroupSize = splitGroupedHeads ? 1 : gin;
+        ownerCount = deterministic ? cubeNum : 1;
+        keepFullK = unsplitDq;
+        useTallTiles = useTallTilesIn;
+        ownerIndex = deterministic ? core_index : 0;
+        if constexpr (inputLayout == InputLayout::TND) {
+            if (deterministic && !balanceFull && !exclusiveColumns) {
+                headOwners.Init(batchSize, heads / ownerGroupSize, cubeNum, maskType == MaskType::MASK_CAUSAL,
+                                reinterpret_cast<__gm__ const int32_t*>(actual_seq_qlen),
+                                reinterpret_cast<__gm__ const int32_t*>(actual_seq_kvlen));
+            }
+        }
+        coreNum = deterministic ? 1 : cubeNum;
         headNum = heads;
         headDim = headDims;
         cu_seq_qlen_addr = actual_seq_qlen;
@@ -410,7 +428,7 @@ class CubeAddr {
         nheads_k = headNum / g;
         qSeqlenFixed = seq_q_len;
         kSeqlenFixed = seq_k_len;
-        cubeIdx = core_index;
+        cubeIdx = deterministic ? 0 : core_index;
         batchIdx = 0;
         headNumIdx = 0;
         s1Idx = 0;
@@ -434,9 +452,20 @@ class CubeAddr {
         s1TailLength = s1 % 128;
         lastBatchQSum = 0;
         lastBatchKSum = 0;
+        usePartition = balanceFull || exclusiveColumns;
+        if (usePartition) {
+            partition.Init(batchNum, headNum, s1BlockNum, s2BlockNum, core_index, cubeNum,
+                           maskType == MaskType::MASK_CAUSAL,
+                           (headDims == 256 && maskType == MaskType::NO_MASK) ||
+                               (headDims == 128 && s1BlockNum >= 16 &&
+                                (maskType == MaskType::MASK_CAUSAL ? gin > 1 : (gin > 1 || s1BlockNum >= 32))),
+                           exclusiveColumns, partitionColumns, causalCuts);
+        }
     }
 
   private:
+    bool usePartition = false;
+    UniformKvPartition partition;
     int32_t batchIdx = 0;
     int32_t headNumIdx = 0;
     int32_t s1Idx = 0;
@@ -463,8 +492,12 @@ class CubeAddr {
     __gm__ uint8_t* cu_seq_kvlen_addr;
 
     int32_t cubeIdx;
-    // ROW_4 deferred until Cube3 supports m_loop>2 (L0B preload currently assumes <=2).
-    // Dual cube/cube3 lists still active; with {2,1} both lists share ROW_2 geometry.
-    int32_t lengths[2] = {2, 1};
+    int32_t ownerCount = 1;
+    int32_t ownerIndex = 0;
+    int32_t ownerGroupSize = 1;
+    bool keepFullK = false;
+    PackedHeadOwner headOwners;
+    bool useTallTiles = false;
+    const int32_t lengths[3] = {4, 2, 1};
 };
 #endif

@@ -23,11 +23,9 @@ struct VarlenBwdLaunchArgs {
     bool is_causal;
     bool is_softcap;
     bool has_alibi;
+    uint32_t fixed_head_dim;
     bool has_dropout;
     uint8_t* dropMaskDevice;
-    int64_t dropMaskMaxQ;
-    int64_t dropMaskRowBytes;
-    float dropoutScale;
     uint8_t* qDevice;
     uint8_t* kDevice;
     uint8_t* vDevice;
