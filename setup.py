@@ -444,6 +444,7 @@ class BishengBuildExt(build_ext):
             f"-L{ascend_home}/lib64",
             "-lascendcl",
             "-ltorch_npu",
+            "-ltorch_python",
             "-ltiling_api",
             "-lplatform",
         ]
@@ -832,6 +833,11 @@ src_ascend910_v2 = glob.glob(
 # ASC TU with the AICPU metadata launch shim (host TU must not use <<<>>>).
 src_ascend910_v2 += glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu", "aicpu_launch.cpp"), recursive=True
+)
+# ASC TU with the deterministic short-sequence backward kernel and launcher.
+src_ascend910_v2 += glob.glob(
+    os.path.join(this_dir, "csrc/ascend910/flash_attn_npu", "fag_varlen_tiny_det.cpp"),
+    recursive=True,
 )
 src_ascend910_v2 += glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu", "fag_general_host.cpp"), recursive=True

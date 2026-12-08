@@ -56,14 +56,12 @@ static_assert(offsetof(VarlenBwdLaunchArgs, is_bf16) == 24, "cross-frontend laun
 static_assert(offsetof(VarlenBwdLaunchArgs, is_causal) == 25, "cross-frontend launch ABI");
 static_assert(offsetof(VarlenBwdLaunchArgs, is_softcap) == 26, "cross-frontend launch ABI");
 static_assert(offsetof(VarlenBwdLaunchArgs, has_alibi) == 27, "cross-frontend launch ABI");
-static_assert(offsetof(VarlenBwdLaunchArgs, has_dropout) == 28, "cross-frontend launch ABI");
-static_assert(offsetof(VarlenBwdLaunchArgs, dropMaskDevice) == 32, "cross-frontend launch ABI");
-static_assert(offsetof(VarlenBwdLaunchArgs, dropMaskMaxQ) == 40, "cross-frontend launch ABI");
-static_assert(offsetof(VarlenBwdLaunchArgs, dropMaskRowBytes) == 48, "cross-frontend launch ABI");
-static_assert(offsetof(VarlenBwdLaunchArgs, dropoutScale) == 56, "cross-frontend launch ABI");
-static_assert(offsetof(VarlenBwdLaunchArgs, qDevice) == 64, "cross-frontend launch ABI");
-static_assert(offsetof(VarlenBwdLaunchArgs, tilingDevice) == 176, "cross-frontend launch ABI");
-static_assert(sizeof(VarlenBwdLaunchArgs) == 184, "cross-frontend launch ABI");
+static_assert(offsetof(VarlenBwdLaunchArgs, fixed_head_dim) == 28, "cross-frontend launch ABI");
+static_assert(offsetof(VarlenBwdLaunchArgs, has_dropout) == 32, "cross-frontend launch ABI");
+static_assert(offsetof(VarlenBwdLaunchArgs, dropMaskDevice) == 40, "cross-frontend launch ABI");
+static_assert(offsetof(VarlenBwdLaunchArgs, qDevice) == 48, "cross-frontend launch ABI");
+static_assert(offsetof(VarlenBwdLaunchArgs, tilingDevice) == 160, "cross-frontend launch ABI");
+static_assert(sizeof(VarlenBwdLaunchArgs) == 168, "cross-frontend launch ABI");
 
 // Per-dtype implementation, defined in autogen/varlen_bwd_dispatch_<dtype>.cpp.
 // Each TU instantiates only its dtype's TND FAGVarlenOpt variants.
@@ -74,3 +72,8 @@ void launch_varlen_bwd_impl(const VarlenBwdLaunchArgs& a);
 // varlen_bwd_dispatch_impl.hpp. Host TUs call this so they never name the ASC
 // dtype types (unavailable to the host frontend for torch >= 2.14 builds).
 void launch_varlen_bwd_dispatch(const VarlenBwdLaunchArgs& a);
+
+// TinyDet uses a separate ASC translation unit, including its kernel launch.
+void launch_varlen_bwd_tiny_det(uint32_t blocks, aclrtStream stream, bool causal, uint8_t* q, uint8_t* k, uint8_t* v,
+                                uint8_t* dout, uint8_t* out, uint8_t* softmax_lse, uint8_t* dq, uint8_t* dk,
+                                uint8_t* dv, uint32_t rows, uint32_t heads, uint32_t batch, float scale);

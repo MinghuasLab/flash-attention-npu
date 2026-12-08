@@ -1,6 +1,5 @@
-#pragma once
-
 #include "kernel_operator.h"
+#include "varlen_bwd_dispatch.hpp"
 
 namespace FAG {
 
@@ -173,3 +172,16 @@ __global__ __vector__ void FAGVarlenTinyDet(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_
 }
 
 } // namespace FAG
+
+void launch_varlen_bwd_tiny_det(uint32_t blocks, aclrtStream stream, bool causal, uint8_t* q, uint8_t* k, uint8_t* v,
+                                uint8_t* dout, uint8_t* out, uint8_t* softmax_lse, uint8_t* dq, uint8_t* dk,
+                                uint8_t* dv, uint32_t rows, uint32_t heads, uint32_t batch, float scale)
+{
+    if (causal) {
+        FAG::FAGVarlenTinyDet<true>
+            <<<blocks, nullptr, stream>>>(q, k, v, dout, out, softmax_lse, dq, dk, dv, rows, heads, batch, scale);
+    } else {
+        FAG::FAGVarlenTinyDet<false>
+            <<<blocks, nullptr, stream>>>(q, k, v, dout, out, softmax_lse, dq, dk, dv, rows, heads, batch, scale);
+    }
+}
