@@ -24,7 +24,7 @@ from .block_sparsity import (
     _check_cumulative,
     _check_maximum_lengths,
 )
-from .utils import require_mxfp8_scales
+from .utils import require_mxfp8_runtime, require_mxfp8_scales
 
 
 class SchedulerMetadataTensorsTorch(NamedTuple):
@@ -391,6 +391,8 @@ def _prepare_config(
     from .callbacks import prepare_mod
     from .mods import callback_mode
 
+    if scales is not None:
+        require_mxfp8_runtime()
     mxfp8_scales = _resolve_mxfp8_scales(q, k, v, scales, layout=layout, canonical=True)
     aux, scalars = tuple(aux_tensors or ()), tuple(aux_scalars or ())
     if not isinstance(window_size, (tuple, list)) or len(window_size) != 2:

@@ -12,6 +12,7 @@ import pytest
 
 from flash_attn_npu_4.catlass_dsl import persistent
 from flash_attn_npu_4.catlass_dsl.cache_utils import JITCache, JITPersistentCache, get_jit_cache
+from flash_attn_npu_4.catlass_dsl.utils import catlass_version
 
 
 def factory(value):
@@ -219,13 +220,17 @@ print("CACHE_WORKER_OK")
 @pytest.mark.npu
 @pytest.mark.parametrize("kind", ["aux", "mxfp8", "mask"])
 def test_subprocess_load_bypasses_frontend_for_new_length(tmp_path, kind):
+    release, version = catlass_version()
+    if release < (2, 2):
+        pytest.skip("FA4 cross-process cache requires CATLASS >=2.2")
     env = dict(
         os.environ,
         FLASH_ATTENTION_CATLASS_DSL_CACHE_ENABLED="1",
         FLASH_ATTENTION_CATLASS_DSL_CACHE_DIR=str(tmp_path),
         CATLASS_DSL_FORCE_RECOMPILE="0",
     )
-    for length, forbid in ((17, 0), (33, 1)):
+
+    def run_worker(length, forbid):
         process = subprocess.run(
             [sys.executable, "-c", _WORKER, str(length), str(forbid), kind],
             env=env,
@@ -235,4 +240,25 @@ def test_subprocess_load_bypasses_frontend_for_new_length(tmp_path, kind):
         )
         assert process.returncode == 0, process.stdout + process.stderr
         assert "CACHE_WORKER_OK" in process.stdout
-    assert list(tmp_path.rglob("manifest.json"))
+
+    run_worker(17, 0)
+    run_worker(33, 1)
+    manifests = list(tmp_path.rglob("manifest.json"))
+    assert len(manifests) == (2 if kind == "aux" else 1)
+    for manifest in manifests:
+        metadata = json.loads(manifest.read_text())
+        assert metadata["catlass_version"] == version
+        launch = metadata["launch"]
+        if metadata["launch_abi"] == "runtime_metadata_v2":
+            assert launch["runtime_metadata"]["aiv_subblock_count"] == (1 if kind == "mask" else 2)
+        if kind == "mask":
+            # The mask kernel is AIV-only, so KernelRuntimeMetadata rejects a
+            # subblock count of 2 (non-mixed kernels require 1); load_function
+            # then raises and the worker must recompile.
+            if metadata["launch_abi"] == "runtime_metadata_v2":
+                launch["runtime_metadata"]["aiv_subblock_count"] = 2
+            else:
+                metadata["version"] = 1
+            manifest.write_text(json.dumps(metadata))
+    if kind == "mask":
+        run_worker(33, 0)

@@ -7,8 +7,7 @@ The independent golden remains in mxfp8_reference.py for benchmark reuse.
 
 Pure CPU boundary tables retain all values in one test per contract. NPU tests
 cover representative layouts, numerical edges, callbacks and runtime lifetimes;
-avoid multiplying these by every mask, head count and tail length. The ordered
-phase-handoff regression remains intact because it previously exposed a hang.
+avoid multiplying these by every mask, head count and tail length.
 Repeated launches are reserved for cache, stream and slot-reuse checks.
 """
 
@@ -32,6 +31,7 @@ from flash_attn_npu_4.catlass_dsl import (
     runtime,
     simd,
     simt,
+    utils,
 )
 from flash_attn_npu_4.catlass_dsl.block_sparsity import BlockSparseTensorsTorch
 from flash_attn_npu_4.catlass_dsl.cache_utils import get_jit_cache
@@ -58,6 +58,11 @@ from .mxfp8_reference import (
 from .test_utils import check
 
 # Independent CPU golden and scale encoding.
+
+
+@pytest.fixture(scope="module")
+def device(device, requires_mxfp8):
+    return device
 
 
 @pytest.fixture
@@ -354,7 +359,8 @@ def op_arguments(data, *, packed=False, layout="BSND"):
     )
 
 
-def test_mxfp8_fake_output_contract():
+def test_mxfp8_fake_output_contract(monkeypatch):
+    monkeypatch.setattr(utils, "catlass_version", lambda: ((2, 1), "2.1.0"))
     for packed, layout in [(False, "BSND"), (False, "BNSD"), (True, "BSND")]:
         data = inputs(packed=packed, layout=layout)
         args = op_arguments(data, packed=packed, layout=layout)
@@ -364,6 +370,30 @@ def test_mxfp8_fake_output_contract():
         assert out.shape == data[0].shape and out.dtype == torch.bfloat16
         assert lse.dtype == torch.float32
         assert lse.shape == ((4, 17) if packed else (1, 4, 17))
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_unsupported_runtime_rejects_mxfp8_before_launch(monkeypatch, packed):
+    monkeypatch.setattr(utils, "catlass_version", lambda: ((2, 1), "2.1.0"))
+    monkeypatch.setattr(graph, "_CALLBACKS", {0: (None,) * 6})
+    compile_plan = Mock(side_effect=AssertionError("MXFP8 plan compiled"))
+    monkeypatch.setattr(runtime, "_make_mxfp8_plan", compile_plan)
+    data = inputs(packed=packed)
+    args = list(op_arguments(data, packed=packed))
+    args[7] = [0, -1, -1, -1, -1, -1, -1] * 2
+    options = dict(scales=BlockScales(*data[3:]), return_lse=True)
+    if packed:
+        options.update(cu_seqlens_q=args[3], cu_seqlens_k=args[4])
+
+    entry = flash_attn_varlen_func if packed else flash_attn_func
+    message = "MXFP8 requires CATLASS >=2.2"
+    with pytest.raises(NotImplementedError, match=message):
+        entry(*data[:3], **options)
+    with pytest.raises(NotImplementedError, match=message):
+        graph._attention_fwd_mxfp8(*args)
+    with pytest.raises(NotImplementedError, match=message):
+        runtime.launch_mxfp8(*make_launch(packed=packed))
+    compile_plan.assert_not_called()
 
 
 @pytest.mark.parametrize("packed,layout", [(False, "BSND"), (False, "BNSD"), (True, "BNSD")])
@@ -512,18 +542,18 @@ def make_launch(*, packed=False, code=127, boundaries=(0, 65, 128), length=128):
 @pytest.mark.parametrize(
     "length,capacity,masked,expected",
     [
-        (128, None, False, ("general", 16)),
-        (1024, None, False, ("continuous", 4)),
-        (2048, None, False, ("continuous", 4)),
-        (2049, None, False, ("continuous", 4)),
-        (1024, None, True, ("continuous", 4)),
-        (1024, 1, False, ("continuous", 1)),
-        (1025, 2, False, ("continuous", 2)),
-        (2048, 16, False, ("continuous", 4)),
-        (2048, 16, True, ("continuous", 4)),
+        (128, None, False, (True, 6)),
+        (1024, None, False, (False, 4)),
+        (2048, None, False, (False, 4)),
+        (2049, None, False, (False, 4)),
+        (1024, None, True, (False, 6)),
+        (1024, 1, False, (False, 1)),
+        (1025, 2, False, (False, 2)),
+        (2048, 16, False, (False, 4)),
+        (2048, 16, True, (False, 6)),
     ],
 )
-def test_unified_plan_preserves_pipeline_and_repair_selection(
+def test_mxfp8_plan_selects_fp32_pipeline(
     monkeypatch,
     length,
     capacity,
@@ -547,7 +577,7 @@ def test_unified_plan_preserves_pipeline_and_repair_selection(
             block_size=(128, 128),
         )
     if masked:
-        config["mask_mod"] = builtin.causal()
+        config.update(mask_mod=builtin.sliding_window(128), aux_tensors=(), aux_scalars=())
     compiler = Mock(side_effect=lambda *args: SimpleNamespace())
     monkeypatch.setattr(runtime, "compile_cache", get_jit_cache())
     monkeypatch.setattr(runtime, "_compile_mxfp8", compiler)
@@ -555,15 +585,10 @@ def test_unified_plan_preserves_pipeline_and_repair_selection(
     monkeypatch.setattr(
         torch.npu, "get_device_properties", lambda device: SimpleNamespace(L2_cache_size=128 << 20)
     )
-    plan = runtime._make_mxfp8_plan(*data, offsets=None)
-
-    pipeline, group_size = expected
-    assert compiler.call_args_list[0].args[0][-8:-5] == (False, pipeline, group_size)
+    runtime._make_mxfp8_plan(*data)
+    options = compiler.call_args.args[0][-4:]
+    assert options[:2] == expected
     assert compiler.call_count == 1
-    if pipeline == "continuous":
-        assert plan.guard_elements == (4 * blocks + plan.block_num) * 16
-    else:
-        assert plan.guard_elements == 0
 
 
 def test_output_cache_policy_depends_on_capacity_and_working_set():
@@ -583,6 +608,7 @@ def mocked_launch(monkeypatch):
     cache = get_jit_cache()
 
     compiler, launcher = Mock(side_effect=lambda *args: SimpleNamespace()), Mock()
+    monkeypatch.setattr(utils, "catlass_version", lambda: ((2, 2), "2.2.0"))
     monkeypatch.setattr(runtime, "compile_cache", cache)
     monkeypatch.setattr(runtime, "_compile_mxfp8", compiler)
     monkeypatch.setattr(runtime, "_cores", lambda device: 28)
@@ -602,9 +628,9 @@ def test_warm_plan_rebinds_data_scales_outputs_and_aux(mocked_launch):
         q, k, v, out, lse, config = data
         expected = (q, k, v, *config["mxfp8_scales"])
         assert all(a is e for a, e in zip(actual[:6], expected))
-        assert actual[7] is out and actual[8] is lse
-        assert actual[15][0] is config["aux_tensors"][0]
-        assert actual[16][: len(config["aux_scalars"])] == config["aux_scalars"]
+        assert actual[6] is out and actual[7] is lse
+        assert actual[14][0] is config["aux_tensors"][0]
+        assert actual[15][: len(config["aux_scalars"])] == config["aux_scalars"]
     assert compiler.call_count == 1 and len(cache) == 1
     old_args, new_args = (call.args[1] for call in launcher.call_args_list)
     assert all(a.data_ptr() != b.data_ptr() for a, b in zip(old_args[:6], new_args[:6]))
@@ -629,16 +655,15 @@ def test_packed_boundaries_rebind_without_offset_preparation(mocked_launch, monk
     for tensors in data:
         runtime.launch_mxfp8(*tensors)
         args = launcher.call_args.args[1]
-        assert args[6].dtype == torch.int32 and args[6].numel() >= 1
-        assert args[14] is tensors[-1]["cu_k"]
+        assert args[12] is tensors[-1]["cu_q"] and args[13] is tensors[-1]["cu_k"]
         assert args[5].shape[0] == 3
     assert compiler.call_count == 1 and len(cache) == 1
-    old, new = (call.args[1][14] for call in launcher.call_args_list)
+    old, new = (call.args[1][13] for call in launcher.call_args_list)
     assert old.data_ptr() != new.data_ptr()
     # The device derives each prefix from these freshly bound boundaries.
     data[-1][-1]["cu_k"][1] = 65
     runtime.launch_mxfp8(*data[-1])
-    assert launcher.call_args.args[1][14].tolist() == [0, 65, 128]
+    assert launcher.call_args.args[1][13].tolist() == [0, 65, 128]
     assert compiler.call_count == 1
 
 
@@ -686,25 +711,6 @@ def test_gradients_are_rejected_before_compile(mocked_launch, operand):
     launcher.assert_not_called()
 
 
-def test_guard_storage_is_fresh_for_each_fused_launch(mocked_launch, monkeypatch):
-    from dataclasses import replace
-
-    _, compiler, launcher = mocked_launch
-    make_plan = runtime._make_mxfp8_plan
-    monkeypatch.setattr(
-        runtime, "_make_mxfp8_plan", lambda *args: replace(make_plan(*args), guard_elements=64)
-    )
-    for _ in range(2):
-        runtime.launch_mxfp8(*make_launch())
-    calls = launcher.call_args_list
-    launches = 1
-    assert len(calls) == 2 * launches and compiler.call_count == 1
-    first, second = calls[0].args[1][6], calls[launches].args[1][6]
-    assert first.shape == second.shape == (64,)
-    assert first.dtype == second.dtype == torch.int32
-    assert first.data_ptr() != second.data_ptr()
-
-
 def test_kv_pack_policy_requires_reuse_beyond_cache_capacity():
     assert not runtime._mxfp8_should_pack_kv(32 << 20, 128, 128 << 20)
     assert not runtime._mxfp8_should_pack_kv(512 << 20, 2, 128 << 20)
@@ -730,7 +736,7 @@ def test_mask_neighborhood_ignores_padded_sparse_capacity():
 
 
 @pytest.mark.parametrize("fallback", [False, True])
-def test_exact_auxiliary_plan_omits_guards_and_restores_them_on_fallback(monkeypatch, fallback):
+def test_auxiliary_plan_falls_back_to_general_fp32(monkeypatch, fallback):
     from flash_attn_npu_4.catlass_dsl.block_sparsity import BlockSparseTensorsTorch
 
     data = make_launch(packed=True, length=129)
@@ -757,13 +763,12 @@ def test_exact_auxiliary_plan_omits_guards_and_restores_them_on_fallback(monkeyp
     monkeypatch.setattr(
         torch.npu, "get_device_properties", lambda device: SimpleNamespace(L2_cache_size=128 << 20)
     )
-    plan = runtime._make_mxfp8_plan(*data, offsets=None)
-    assert calls[0][-7] == "exact_aux" and calls[0][-3]
+    runtime._make_mxfp8_plan(*data)
+    assert calls[0][-4] is False and calls[0][-1]
     if fallback:
-        assert len(calls) == 2 and calls[1][-7] == "continuous" and not calls[1][-3]
-        assert plan.guard_elements == (2 * 4 * 2 + plan.block_num) * 16
+        assert len(calls) == 2 and calls[1][-4] is True and not calls[1][-1]
     else:
-        assert len(calls) == 1 and plan.guard_elements == 0
+        assert len(calls) == 1
 
 
 # Device probability quantization and RNE bytes.
@@ -855,8 +860,8 @@ def _probability_probe(
     ph1 = tla.make_tensor(tla.recast_ptr(s + 32, dtype=tla.Int16), scale_layout)
     iv = tla.allocate(256, tla.Float32, tla.AddressSpace.ub, 256)
     inverses = tla.make_tensor(iv, tla.make_layout(tla.make_shape(4, 64), tla.make_stride(64, 1)))
-    ready = tla.flag("probe_ready", tla.arch.MTE2, tla.arch.VECTOR)
-    stored = tla.flag("probe_stored", tla.arch.VECTOR, tla.arch.MTE3)
+    ready = tla.flag("probe_ready", tla.pipes.MTE2, tla.pipes.VECTOR)
+    stored = tla.flag("probe_stored", tla.pipes.VECTOR, tla.pipes.MTE3)
     with tla.vector():
         tla.copy(pt, tla.make_tensor(source.ptr, matrix))
         tla.set_flag(ready)
@@ -1000,6 +1005,23 @@ def test_mxfp8_forward(device, record_property, sq, sk, kv_heads, options):
     if "softmax_scale" in ref:
         ref["scale"] = ref.pop("softmax_scale")
     verify(case, device, options=options, reference_options=ref, record_property=record_property)
+
+
+@pytest.mark.npu
+@pytest.mark.usefixtures("isolated_compile_cache")
+def test_mxfp8_paired_heads_generic_launch(device, record_property, monkeypatch):
+    # Equal Q/KV head counts pair adjacent heads on the generic path as well.
+    case = make_case(q_lengths=(33,), k_lengths=(65,), q_heads=4, kv_heads=4)
+    used = []
+    compile_original = runtime._compile_mxfp8
+
+    def capture(arguments, *rest):
+        used.append(arguments[-4])
+        return compile_original(arguments, *rest)
+
+    monkeypatch.setattr(runtime, "_compile_mxfp8", capture)
+    verify(case, device, record_property=record_property)
+    assert used == [True]
 
 
 @pytest.mark.npu
@@ -1255,7 +1277,7 @@ def test_mxfp8_fixed_return_shape(device):
     assert out.shape == inputs[0].shape and out.dtype == torch.bfloat16 and lse is None
 
 
-# Sparse traversal, online state and repair.
+# Sparse traversal and FP32 online state.
 
 
 @tla.kernel
@@ -1311,8 +1333,7 @@ def sparse_case(request):
 
 @pytest.mark.npu
 @pytest.mark.usefixtures("poisoned_mxfp8_l1")
-def test_post_quantized_empty_rows_with_stale_l1(device, sparse_case):
-    # Packed masks with capacity >= 8 also use PV to calculate the denominator.
+def test_packed_mask_empty_rows_with_stale_l1(device, sparse_case):
     # All mask bits are visible; the explicit empty/full/partial lists win.
     qlen, klen = sparse_case["q_lengths"][0], sparse_case["k_lengths"][0]
     words = torch.full((qlen, (klen + 31) // 32), -1, dtype=torch.int32).view(torch.uint32)
@@ -1327,14 +1348,13 @@ def test_post_quantized_empty_rows_with_stale_l1(device, sparse_case):
         mask_ref,
         _device_sparse(_counted_sparse_blocks(8), device),
         auxiliary=(words,),
-        normalize_quantized=True,
     )
 
 
 @pytest.mark.npu
-@pytest.mark.parametrize("score", [4.12, 4.125, -1.252, -1.254, -1.945, -1.947])
-def test_short_probability_guard_boundaries(device, sparse_case, score):
-    """Cross both repair thresholds with a constant-score, analytically stable row."""
+@pytest.mark.parametrize("score", [1.0003, 4.12, -1.254, -1.947])
+def test_sparse_lse_preserves_fp32_scores(device, sparse_case, score):
+    """Compare LSE tightly enough to detect FP16 score rounding."""
     case = copy.deepcopy(sparse_case)
     for operand in case["qkv"][:2]:
         operand.view(torch.uint8).fill_(0x38)  # E4M3FN 1.0: QK is exactly 128.
@@ -1349,7 +1369,7 @@ def test_short_probability_guard_boundaries(device, sparse_case, score):
         check(actual[:, rows], expected[:, rows])
     else:
         check(actual[:, :, rows], expected[:, :, rows])
-    check(lse[:, :, rows].to(torch.float16), expected_lse[:, :, rows])
+    torch.testing.assert_close(lse.cpu()[:, :, rows], expected_lse[:, :, rows], rtol=0, atol=3e-6)
 
 
 @simt
@@ -1380,7 +1400,6 @@ def _verify(
     auxiliary=(),
     scale=None,
     scalars=(),
-    normalize_quantized=False,
 ):
     inputs, scales = to_device(case, device)
     scales = {"scales": scales["scales"]}
@@ -1395,7 +1414,6 @@ def _verify(
         scalars=scalars,
         scale=scale,
         query_rows=[rows],
-        normalize_quantized=normalize_quantized,
     )
     previous = None
     for _ in range(3):
@@ -1413,10 +1431,7 @@ def _verify(
         assert torch.isfinite(out).all()
         assert not torch.isnan(lse).any()
         check(out[:, rows], expected[:, rows])
-        if normalize_quantized:
-            check_quantized_lse(lse[:, :, rows], expected_lse[:, :, rows])
-        else:
-            check(lse[:, :, rows].to(torch.float16), expected_lse[:, :, rows])
+        check_quantized_lse(lse[:, :, rows], expected_lse[:, :, rows])
         if previous is not None:
             assert torch.equal(out, previous)
         previous = out
@@ -1472,7 +1487,7 @@ def _run_sparse_case(case, sparse, device, scale):
 
 @pytest.mark.npu
 @pytest.mark.parametrize("capacity", [8])
-def test_sparse_concurrent_streams_own_repair_flags(device, capacity):
+def test_sparse_concurrent_streams(device, capacity):
     streams = [torch.npu.Stream(device=device) for _ in range(4)]
     pending = []
     sparse = _counted_sparse_blocks(capacity)
@@ -1491,14 +1506,12 @@ def test_sparse_concurrent_streams_own_repair_flags(device, capacity):
     for case, out, lse in pending:
         wanted, el = reference(case, sparse=sparse, query_rows=[rows])
         check(out[:, rows], wanted[:, rows])
-        check(lse[:, :, rows].to(torch.float16), el[:, :, rows])
+        check_quantized_lse(lse.cpu()[:, :, rows], el[:, :, rows])
 
 
 @pytest.mark.npu
-def test_short_phase_handoff_across_layouts(device):
-    # Keep the previously deadlocking sequence in one test so its coverage
-    # does not depend on pytest's ordering of parametrized cases.
-    # The same rows also cover one/two-slot scale reuse across query tiles.
+def test_sparse_scale_slots_across_layouts(device):
+    # Exercise scale-slot reuse with one or two selected KV blocks.
     rows = [128 * block + offset for block in range(16) for offset in (0, 127)]
     for layout, capacity in [("BSND", 8), ("BNSD", 1), ("BSND", 2), ("BNSD", 2), ("BNSD", 8)]:
         case = make_case(
@@ -1512,10 +1525,35 @@ def test_short_phase_handoff_across_layouts(device):
             check(out[:, rows], wanted[:, rows])
         else:
             check(out[:, :, rows], wanted[:, :, rows])
-        check(lse[:, :, rows].to(torch.float16), expected_lse[:, :, rows])
+        check_quantized_lse(lse.cpu()[:, :, rows], expected_lse[:, :, rows])
 
 
 # Sparse metadata and conservative callback proofs.
+
+
+def _blocks(case, mask, auxiliary):
+    rows = (max(case["q_lengths"]) + 127) // 128
+    columns = (max(case["k_lengths"]) + 127) // 128
+    shape = (len(case["q_lengths"]), 1, rows)
+    pc = torch.zeros(shape, dtype=torch.int32)
+    fc = torch.zeros_like(pc)
+    pi = torch.full((*shape, columns), -111, dtype=torch.int32)
+    fi = torch.full_like(pi, -111)
+    qoff = koff = 0
+    for batch, (qn, kn) in enumerate(zip(case["q_lengths"], case["k_lengths"])):
+        info = (qn, kn, qoff, koff)
+        for qb in range((qn + 127) // 128):
+            queries = torch.arange(qb * 128, min(qn, (qb + 1) * 128))[:, None]
+            for kb in reversed(range((kn + 127) // 128)):
+                keys = torch.arange(kb * 128, min(kn, (kb + 1) * 128))[None, :]
+                visible = mask(batch, 0, queries, keys, info, auxiliary, ())
+                if visible.any():
+                    counts, indices = (fc, fi) if visible.all() else (pc, pi)
+                    indices[batch, 0, qb, counts[batch, 0, qb]] = kb
+                    counts[batch, 0, qb] += 1
+        qoff += qn
+        koff += kn
+    return BlockSparseTensorsTorch(pc, pi, fc, fi, block_size=(128, 128))
 
 
 def test_periodic_prefix_proof_requires_exact_local_predicate():
@@ -1593,6 +1631,13 @@ def test_key_aux_trace_distinguishes_local_and_global_indices():
     assert _mx_trace_key_aux(global_key_filter.simt) == (True,)
     assert _mx_trace_key_aux(global_labels.simt) == ()
     assert _mx_trace_key_aux(global_window.simt) == ()
+
+
+@simt
+@tla.jit
+def prefix_or_same_label(b, h, q, k, info, aux, scalars):
+    q_label, k_label = aux[0][q], aux[0][k]
+    return (q >= k) | ((q_label >= 0) & (q_label == k_label))
 
 
 def test_auxiliary_cache_roles_are_conservative():
@@ -1677,10 +1722,9 @@ def test_single_segment_empty_inputs_with_capacity_hints(device, lengths):
 
 
 @pytest.mark.npu
-@pytest.mark.parametrize("layouts,repair", [((False, True), True)])
 @pytest.mark.usefixtures("isolated_compile_cache")
-def test_internal_kv_prepack_mixed_layouts_and_repair(device, monkeypatch, layouts, repair):
-    qp, kp = layouts
+def test_internal_kv_prepack_mixed_layouts(device, monkeypatch):
+    qp, kp = False, True
     case = make_case(
         q_lengths=(65, 129) if qp else (129, 129),
         k_lengths=(129, 31) if kp else (129, 129),
@@ -1690,12 +1734,11 @@ def test_internal_kv_prepack_mixed_layouts_and_repair(device, monkeypatch, layou
         kv_heads=2,
         seed=929,
     )
-    if repair:
-        for tensor, value in zip(case["qkv"][:2], (1.0, -1.0)):
-            code = torch.tensor(value).to(torch.float8_e4m3fn).view(torch.uint8)
-            tensor.view(torch.uint8).fill_(int(code))
-        case["kwargs"]["q_descale"].fill_(127)
-        case["kwargs"]["k_descale"].fill_(127)
+    for tensor, value in zip(case["qkv"][:2], (1.0, -1.0)):
+        code = torch.tensor(value).to(torch.float8_e4m3fn).view(torch.uint8)
+        tensor.view(torch.uint8).fill_(int(code))
+    case["kwargs"]["q_descale"].fill_(127)
+    case["kwargs"]["k_descale"].fill_(127)
     expected, logs = reference(case)
     inputs, kwargs = to_device(case, device)
     monkeypatch.setattr(runtime, "_mxfp8_should_pack_kv", lambda *args: True)
@@ -1714,5 +1757,167 @@ def test_internal_kv_prepack_mixed_layouts_and_repair(device, monkeypatch, layou
             check(output, expected)
             check_quantized_lse(lse.cpu(), logs)
         assert copied and all(copied)
+    finally:
+        runtime.clear_compile_cache()
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("kv_heads,scale,nonfinite", [(4, None, None), (2, -0.125, "k")])
+@pytest.mark.usefixtures("isolated_compile_cache")
+def test_full_tile_groups_with_odd_partials_and_unsorted_tail(
+    device, monkeypatch, kv_heads, scale, nonfinite
+):
+    # Force the wide-list schedule so four-tile grouping is exercised even
+    # with this small golden. The adaptive rebind test covers narrow lists.
+    properties = torch.npu.get_device_properties(device)
+    properties = SimpleNamespace(
+        **{name: getattr(properties, name) for name in dir(properties) if not name.startswith("_")}
+    )
+    properties.L2_cache_size = 256 << 10
+    monkeypatch.setattr(torch.npu, "get_device_properties", lambda device: properties)
+    case = make_case(
+        q_lengths=(1025, 1025), k_lengths=(1665, 1665), q_heads=4, kv_heads=kv_heads, seed=1214
+    )
+    if nonfinite:
+        which = {"q": 0, "k": 1, "v": 2}[nonfinite]
+        position = (256, 1664, 512)[which]
+        case["qkv"][which].view(torch.uint8)[which % 2, position, 0, 0] = 127
+    labels = torch.full((1665,), -1, dtype=torch.int32)
+
+    def mask(b, h, q, k, info, aux, scalars):
+        return (q >= k) | ((aux[0][q] >= 0) & (aux[0][q] == aux[0][k]))
+
+    partial = torch.zeros((2, 4, 9), dtype=torch.int32)
+    full = torch.zeros_like(partial)
+    partial_idx = torch.full((2, 4, 9, 14), -111, dtype=torch.int32)
+    full_idx = torch.full_like(partial_idx, -111)
+    # Tail block 13 visits all quartet/pair positions and an unmatched slot.
+    # Each list remains authoritative, independent of the causal callback.
+    selections = tuple([13, 4, 7, 6, 5, 8, 9, 10, 11, 12][:count] for count in range(11))
+    for b in range(2):
+        for h in range(4):
+            for q in range(9):
+                ordinal = b * 36 + h * 9 + q
+                pc = ordinal % 3
+                chosen = selections[ordinal % len(selections)]
+                partial[b, h, q] = pc
+                full[b, h, q] = len(chosen)
+                partial_idx[b, h, q, :pc] = torch.arange(pc)
+                if chosen:
+                    full_idx[b, h, q, : len(chosen)] = torch.tensor(chosen)
+    sparse = BlockSparseTensorsTorch(partial, partial_idx, full, full_idx, block_size=(128, 128))
+    blocks = _device_sparse(sparse, device)
+    inputs, kwargs = to_device(case, device)
+    kwargs = {"scales": kwargs["scales"]}
+    used = []
+    compile_original = runtime._compile_mxfp8
+
+    def capture(arguments, *rest):
+        used.append(arguments[-4])
+        assert arguments[-4] is False
+        assert arguments[-2].schedule_l2_bytes == 256 << 10
+        return compile_original(arguments, *rest)
+
+    monkeypatch.setattr(runtime, "_compile_mxfp8", capture)
+    runtime.clear_compile_cache()
+    device_labels = labels.to(device)
+    try:
+        for phase in range(2):
+            if phase:
+                for flat_index in range(sparse.full_block_cnt.numel()):
+                    index = (flat_index // 36, flat_index // 9 % 4, flat_index % 9)
+                    count = int(sparse.full_block_cnt[index])
+                    sparse.full_block_idx[index][:count] = sparse.full_block_idx[index][
+                        :count
+                    ].flip(0)
+                blocks.full_block_idx.copy_(sparse.full_block_idx)
+            expected, lse_ref = reference(
+                case, mask_mod=mask, sparse=sparse, aux=(labels,), scale=scale
+            )
+            actual, lse = flash_attn_func(
+                *inputs,
+                **kwargs,
+                mask_mod=prefix_or_same_label,
+                aux_tensors=(device_labels,),
+                block_sparse_tensors=blocks,
+                softmax_scale=scale,
+                return_lse=True,
+            )
+            actual, lse = actual.cpu(), lse.cpu()
+            assert torch.equal(torch.isnan(actual), torch.isnan(expected))
+            assert torch.equal(torch.isnan(lse), torch.isnan(lse_ref))
+            finite = torch.isfinite(expected)
+            check(actual[finite], expected[finite])
+            check_quantized_lse(lse[~torch.isnan(lse_ref)], lse_ref[~torch.isnan(lse_ref)])
+        assert used == [False]
+    finally:
+        runtime.clear_compile_cache()
+
+
+@simt
+@tla.jit
+def prefix_or_same_labels(b, h, q, k, info, aux, scalars):
+    same = aux[0][q] == aux[0][k]
+    for index in tla.range_constexpr(1, len(aux)):
+        same = same & (aux[index][q] == aux[index][k])
+    return (q >= k) | same
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("count,dtype", [(3, torch.int64), (4, torch.int32)])
+@pytest.mark.usefixtures("isolated_compile_cache")
+def test_full_tile_group_aux_cache_budget(device, monkeypatch, count, dtype):
+    # Three wide sources use six slots at the 248 KiB UB limit.
+    # Four narrow sources leave room for eight slots; both must stay native.
+    properties = torch.npu.get_device_properties(device)
+    properties = SimpleNamespace(
+        **{name: getattr(properties, name) for name in dir(properties) if not name.startswith("_")}
+    )
+    properties.L2_cache_size = 256 << 10
+    monkeypatch.setattr(torch.npu, "get_device_properties", lambda device: properties)
+    monkeypatch.setattr(runtime, "_cores", lambda device: 2)
+    case = make_case(q_lengths=(1025,), k_lengths=(1153,), q_heads=4, kv_heads=2, seed=1253)
+    labels = torch.arange(1153, dtype=dtype) // 256
+    labels[:8] = -1
+    aux = tuple(
+        torch.where(labels >= 0, labels + (1 << (34 + i) if dtype == torch.int64 else 100 * i), -1)
+        for i in range(count)
+    )
+
+    def mask(b, h, q, k, info, tensors, scalars):
+        same = q == q
+        for tensor in tensors:
+            same = same & (tensor[q] == tensor[k])
+        return (q >= k) | same
+
+    sparse = _blocks(case, mask, aux)
+    inputs, options = to_device(case, device)
+    options = {"scales": options["scales"]}
+    original = runtime._compile_mxfp8
+    used = []
+
+    def capture(args, *rest):
+        assert args[-4] is False
+        executor = original(args, *rest)
+        used.append(executor.jit_module.ub_static_bytes)
+        return executor
+
+    monkeypatch.setattr(runtime, "_compile_mxfp8", capture)
+    runtime.clear_compile_cache()
+    try:
+        rows = [0, 7, 8, 127, 128, 511, 512, 1023, 1024]
+        expected, logs = reference(case, mask_mod=mask, sparse=sparse, aux=aux, query_rows=[rows])
+        actual, lse = flash_attn_func(
+            *inputs,
+            **options,
+            mask_mod=prefix_or_same_labels,
+            aux_tensors=tuple(t.to(device) for t in aux),
+            block_sparse_tensors=_device_sparse(sparse, device),
+            return_lse=True,
+        )
+        check(actual.cpu()[:, rows], expected[:, rows])
+        check_quantized_lse(lse.cpu()[:, :, rows], logs[:, :, rows])
+        assert len(used) == 1
+        assert 0 < used[0] <= 248 * 1024
     finally:
         runtime.clear_compile_cache()

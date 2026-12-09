@@ -82,9 +82,10 @@ class _TensorBinding:
 
 @lru_cache(maxsize=1)
 def _prepared_tensor_binding():
-    import catlass
+    from .utils import catlass_version
 
-    return catlass.__version__.split(".")[:2] == ["2", "2"]
+    release, _ = catlass_version()
+    return release in ((2, 2), (2, 3))
 
 
 def _tensor(t, shape=None, *, logical=False, fp8=False):
@@ -271,7 +272,7 @@ def _launch(executor, runtime, *, block_num, device, tensor_shapes=None, fp8=Fal
             bind(
                 arg,
                 shapes.get(i),
-                logical=i in (6, 15) and isinstance(arg, tuple),
+                logical=(i == 14 if fp8 else i in (6, 15)) and isinstance(arg, tuple),
                 quantized=fp8 and i < 3,
             )
             for i, arg in enumerate(runtime)
@@ -675,7 +676,7 @@ def _compile_mxfp8(args, index_shape):
     from .kernels.flash_fwd_mxfp8_arch35 import flash_fwd_mxfp8_kernel
 
     tla = _tla()
-    samples = tuple(_sample(arg, index_shape.get(i), logical=i == 15) for i, arg in enumerate(args))
+    samples = tuple(_sample(arg, index_shape.get(i), logical=i == 14) for i, arg in enumerate(args))
     return tla.compile(flash_fwd_mxfp8_kernel, *samples, options="--npu-arch 3510")
 
 
@@ -685,15 +686,12 @@ class _MXFP8Features(NamedTuple):
     single_sequence: bool
     q_heads: int
     kv_heads: int
-    short_delay: bool
     stream_output: bool
     query_major: bool
-    bounded_inline: bool
-    paired_heads: bool
     dense_bounds: tuple = ()
-    key_aux: tuple = ()
     key_aux_scope: tuple = ()
     periodic_prefix: bool = False
+    schedule_l2_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -702,13 +700,11 @@ class _MXFP8Plan:
     integers: tuple
     total_tokens: object
     scale_type: object
-    scalar_types: tuple
     dummy: torch.Tensor
     block_num: int
-    guard_elements: int = 0
     pack_kv: bool = False
 
-    def arguments(self, q, k, v, out, lse, config, offsets):
+    def arguments(self, q, k, v, out, lse, config):
         sparse = config["block_sparse_tensors"]
         pc, pi, fc, fi = (
             (self.dummy,) * 4
@@ -725,7 +721,6 @@ class _MXFP8Plan:
             k,
             v,
             *config["mxfp8_scales"],
-            self.dummy if offsets is None else offsets,
             out,
             lse,
             pc,
@@ -764,41 +759,48 @@ def _mxfp8_should_pack_kv(kv_bytes, reuse, l2_bytes):
     return l2_bytes > 0 and kv_bytes > l2_bytes // 2 and reuse >= 8
 
 
-def _make_mxfp8_plan(q, k, v, out, lse, config, offsets):
+def _make_mxfp8_plan(q, k, v, out, lse, config):
     from .builtin import all_visible, identity, pipeline_adapter
+    from .kernels.flash_fwd_mxfp8_arch35 import (
+        _mx_is_periodic_prefix,
+        _mx_mask_bounds,
+        _mx_mask_depends_on_query,
+        _mx_mask_is_all_visible,
+        _mx_mask_span,
+        _mx_trace_affine_tree,
+        _mx_trace_key_aux,
+    )
     from .mods import callback_mode
 
     tla = _tla()
+    B, H, KH, Sq, Sk = (config[n] for n in ("B", "H", "KH", "Sq", "Sk"))
+    varlen = (config["cu_q"] is not None, config["cu_k"] is not None)
+    packed = any(varlen)
+    sparse = config["block_sparse_tensors"]
+    dense = sparse is None
+    aux_tensors, aux_scalars = config["aux_tensors"], config["aux_scalars"]
     program = config["score_mod"] or identity
     mask_program = config["mask_mod"] or all_visible
     if (
-        config["block_sparse_tensors"] is None
+        dense
         and mask_program is not all_visible
         and mask_program.simt is not None
-        and not config["aux_tensors"]
-        and not config["aux_scalars"]
+        and not aux_tensors
+        and not aux_scalars
+        and _mx_mask_is_all_visible(mask_program.simt)
     ):
-        from .kernels.flash_fwd_mxfp8_arch35 import _mx_mask_is_all_visible
-
-        if _mx_mask_is_all_visible(mask_program.simt):
-            mask_program = all_visible
+        mask_program = all_visible
+    specialize = (
+        program is identity
+        and mask_program.simt is not None
+        and (packed or (Sq >= 1024 and Sk >= 1024))
+    )
     mode = callback_mode(program, mask_program)
-    if (
-        (
-            config["cu_q"] is not None
-            or config["cu_k"] is not None
-            or (config["Sq"] >= 1024 and config["Sk"] >= 1024)
-        )
-        and program is identity
-        and mask_program is not all_visible
-        and mask_program.simt is not None
-    ):
+    if specialize and mask_program is not all_visible:
         mode = "simt"
     indexed = mode == "simt"
-    varlen = (config["cu_q"] is not None, config["cu_k"] is not None)
-    sequence_major = tuple(packed or config.get("layout", "BNSD") == "BSND" for packed in varlen)
-    specs = _aux_specs(config["aux_tensors"])
-    B, H, KH, Sq, Sk = (config[n] for n in ("B", "H", "KH", "Sq", "Sk"))
+    sequence_major = tuple(side or config.get("layout", "BNSD") == "BSND" for side in varlen)
+    specs = _aux_specs(aux_tensors)
     score = pipeline_adapter(program, "score", specs, mode=mode, varlen=varlen)
     mask = pipeline_adapter(mask_program, "mask", specs, mode=mode, varlen=varlen)
     vector_score = (
@@ -806,155 +808,62 @@ def _make_mxfp8_plan(q, k, v, out, lse, config, offsets):
         if indexed and program.simd is not None
         else None
     )
-    sparse = config["block_sparse_tensors"]
-    dense = sparse is None
-    if dense:
-        mb, mh = 1, 1
-    else:
-        mb, mh = sparse.mask_block_cnt.shape[:2]
-    constructors = {bool: tla.Bool, int: tla.Int32, float: tla.Float32}
+    mb, mh = (1, 1) if dense else sparse.mask_block_cnt.shape[:2]
     plan = _MXFP8Plan(
         executor=None,
         integers=tuple(tla.Int32(x) for x in (B, H, KH, Sq, Sk, (Sq + 127) // 128, mb, mh)),
         total_tokens=tla.Int32(q.shape[0] if varlen[0] else B * Sq),
         scale_type=tla.Float32,
-        scalar_types=tuple(constructors[type(x)] for x in config["aux_scalars"]),
         dummy=_sentinel(q.device),
         block_num=max(1, min(B * H * ((Sq + 127) // 128), _cores(q.device))),
     )
-    args = plan.arguments(q, k, v, out, lse, config, offsets)
-    static = (
-        varlen,
-        dense,
-        indexed,
-        score,
-        mask,
-        sequence_major,
-        dense and mask_program is not all_visible,
-        vector_score,
-        any(varlen) or Sq % 128 != 0 or Sk % 128 != 0,
-        program is identity,
-    )
-    continuous = (
-        program is identity
-        and mask_program.simt is not None
-        and ((Sq >= 1024 and Sk >= 1024) or any(varlen))
-    )
-    pipeline, group_size, guard_elements = "general", 16, 0
-    if continuous:
-        pipeline = "continuous"
-        # Auxiliary masks use up to four lookahead tiles; masks without
-        # auxiliary storage can use six. Neither traverses unused capacity.
-        # Keep two extra P slots while consuming every actual KV block.
-        group_size = (
-            4
-            if dense
-            else max(
-                1, min(4, max(sparse.mask_block_idx.shape[-1], sparse.full_block_idx.shape[-1]))
-            )
-        )
-        if not config["aux_tensors"]:
-            group_size = (
-                6
-                if dense
-                else max(
-                    1, min(6, max(sparse.mask_block_idx.shape[-1], sparse.full_block_idx.shape[-1]))
-                )
-            )
-        guard_elements = (B * H * ((Sq + 127) // 128) + plan.block_num) * 16
-    mask_kind = (
-        0
-        if mask_program is all_visible
-        else 2
-        if any(t.dtype == torch.uint32 for t in config["aux_tensors"])
-        else 1
-    )
-    aux_cache_meta = []
-    cache_bytes = 0
-    if continuous and mask_kind == 1:
-        valid_aux = all(
+    args = plan.arguments(q, k, v, out, lse, config)
+    aux_cache_meta = ()
+    mask_tree = None
+    if specialize and mask_program is not all_visible:
+        if not aux_tensors:
+            mask_tree = _mx_trace_affine_tree(mask_program.simt, len(aux_scalars), packed)
+        elif len(aux_tensors) <= 4 and all(
             1 <= t.ndim <= 3
             and t.is_contiguous()
             and t.dtype in (torch.int32, torch.int64)
             and t.shape[-1] >= max(Sq, Sk)
             and (
-                not any(varlen)
+                not packed
                 or t.ndim >= 2
                 or t.shape[0]
                 >= max(q.shape[0] if varlen[0] else Sq, k.shape[0] if varlen[1] else Sk)
             )
-            for t in config["aux_tensors"]
-        )
-        if valid_aux:
-            sizes = [
-                (t.numel() * t.element_size() + 511) // 512 * 512 for t in config["aux_tensors"]
-            ]
-            tile_cache = bool(any(varlen) or Sq % 128 or Sk % 128 or sum(sizes) > 131072)
-            for tensor, size in zip(config["aux_tensors"], sizes):
-                storage = 3 * 128 * tensor.element_size() if tile_cache else size
-                if cache_bytes + storage > 131072:
-                    aux_cache_meta = []
-                    break
-                # Negative offsets select query + two KV tile caches.
-                offset = -1 - cache_bytes if tile_cache else cache_bytes
-                aux_cache_meta.append(
-                    (
-                        offset if tile_cache else 0,
-                        (None,) * tensor.ndim,
-                        (None,) * tensor.ndim,
-                        tensor.element_size() == 8,
-                    )
-                )
-                cache_bytes += storage
-    post_quant = (
-        continuous
-        and sparse is not None
-        and not any(varlen)
-        and mask_kind == 2
-        and max(sparse.mask_block_idx.shape[-1], sparse.full_block_idx.shape[-1]) >= 8
+            for t in aux_tensors
+        ):
+            offset = 0
+            for tensor in aux_tensors:
+                axes = (None,) * tensor.ndim
+                aux_cache_meta += ((offset, axes, axes, tensor.element_size() == 8),)
+                offset += 3 * 128 * tensor.element_size()
+    generic = not specialize or (
+        mask_program is not all_visible and mask_tree is None and not aux_cache_meta
     )
-    inline_quantize = None
-    bounded_inline, periodic_mask = False, False
-    mask_span = None
-    if continuous and mask_kind == 1 and not config["aux_tensors"]:
-        from .kernels.flash_fwd_mxfp8_arch35 import _mx_trace_affine_mask
-
-        traced = _mx_trace_affine_mask(
-            mask_program.simt, Sq, Sk, len(config["aux_scalars"]), post_quant, any(varlen)
-        )
-        if traced is not None:
-            inline_quantize, bounded_inline, mask_span, periodic_mask = traced
-    if (
-        dense
-        and continuous
-        and config["aux_scalars"]
-        and not config["aux_tensors"]
-        and inline_quantize is None
-    ):
-        # Opaque scalar-dependent callbacks retain the exact general path.
-        continuous, pipeline, group_size, guard_elements = False, "general", 16, 0
-    wide_mask = inline_quantize is not None and mask_span is None
-    if continuous and aux_cache_meta and mask_kind == 1:
-        from .kernels.flash_fwd_mxfp8_arch35 import _mx_mask_depends_on_query
-
-        # A KV-only mask permits the same head-major reuse as a wide affine
-        # mask. Apply the existing working-set/reuse threshold to its layout
-        # copies too; neither auxiliary values nor boundary values are read.
-        wide_mask = wide_mask or not _mx_mask_depends_on_query(
-            mask, config["aux_tensors"], args[16]
-        )
+    mask_span = _mx_mask_span(mask_tree) if mask_tree is not None else None
+    wide_mask = mask_tree is not None and mask_span is None
+    if aux_cache_meta:
+        # A KV-only mask permits the same head-major reuse as a wide affine mask.
+        wide_mask = not _mx_mask_depends_on_query(mask, aux_tensors, args[15])
+    selected = (
+        (Sk + 127) // 128
+        if dense
+        else max(sparse.mask_block_idx.shape[-1], sparse.full_block_idx.shape[-1])
+    )
+    group_size = 4 if aux_tensors and specialize else 6
+    if specialize and not dense:
+        group_size = max(1, min(group_size, selected))
     stream_output = False
     pack_kv = False
-    if continuous:
-        tensors = (*args[:6], *args[7:13], *config["aux_tensors"])
+    l2_bytes, kv_bytes = 0, 0
+    if specialize:
         properties = torch.npu.get_device_properties(q.device)
-        stream_output = _mxfp8_stream_output(tensors, int(getattr(properties, "L2_cache_size", 0)))
         l2_bytes = int(getattr(properties, "L2_cache_size", 0))
-        selected = (
-            (Sk + 127) // 128
-            if dense
-            else max(sparse.mask_block_idx.shape[-1], sparse.full_block_idx.shape[-1])
-        )
+        stream_output = _mxfp8_stream_output((*args[:12], *aux_tensors), l2_bytes)
         reuse = H * ((Sq + 127) // 128) * selected / max(1, KH * ((Sk + 127) // 128))
         kv_bytes = sum(t.numel() * t.element_size() for t in (k, v, *config["mxfp8_scales"][1:]))
         pack_kv = (
@@ -964,93 +873,58 @@ def _make_mxfp8_plan(q, k, v, out, lse, config, offsets):
         )
         if pack_kv:
             sequence_major = (sequence_major[0], False)
-            static = (*static[:5], sequence_major, *static[6:])
-    # Narrow sparse neighborhoods stream adjacent heads together. Wider
-    # neighborhoods reuse a head's K/V across consecutive query blocks.
-    query_major = not dense and not wide_mask
-    paired_heads = (
-        continuous
-        and not config["aux_tensors"]
-        and sequence_major[0]
-        and sequence_major[1]
-        and H == KH
-        and KH % 2 == 0
-        and mask_span is not None
-        and mask_span <= 257
+    query_major = (not dense and not wide_mask) or (
+        dense and not generic and kv_bytes <= l2_bytes // 2
     )
-    # The exact online auxiliary pipeline has no speculative phase or repair.
-    # Trace the same fake auxiliary dtypes/scalars passed to the compiler.
-    legacy_guard_elements = guard_elements
+    dense_bounds = ()
+    if dense and mask_tree is not None:
+        lower, upper = _mx_mask_bounds(mask_tree)
+        if lower or upper:
+            dense_bounds = (tuple(lower), tuple(upper))
+    key_aux_scope = ()
     if (
-        continuous
-        and 0 < len(aux_cache_meta) <= 4
-        and (dense or any(varlen) or all(t.ndim == 1 for t in config["aux_tensors"]))
+        dense
+        and len(aux_cache_meta) == 1
+        and aux_tensors[0].ndim == 1
+        and aux_tensors[0].dtype == torch.int32
+        and not aux_scalars
     ):
-        from .kernels.flash_fwd_mxfp8_arch35 import _mx_mask_depends_on_query, _mx_repair_aux
-
-        if _mx_mask_depends_on_query(mask, _sample(args[15], logical=True), args[16]):
-            pipeline, guard_elements = "exact_aux", 0
-            aux_cache_meta = _mx_repair_aux(tuple(aux_cache_meta))
-    # Few-block periodic neighborhoods often have only a handful of visible
-    # keys in some rows. Avoid speculating on those rows and repairing them.
-    if continuous and periodic_mask and mask_span is None and max(Sq, Sk) <= 2048:
-        pipeline, guard_elements = "exact_aux", 0
-    if continuous and dense and pipeline == "exact_aux" and kv_bytes <= l2_bytes // 2:
-        query_major = True
-    from .kernels.flash_fwd_mxfp8_arch35 import _mx_is_periodic_prefix
-
+        key_aux_scope = _mx_trace_key_aux(mask_program.simt)
     features = _MXFP8Features(
-        single_sequence=B == 1 and any(varlen),
+        single_sequence=B == 1 and packed,
         q_heads=H,
         kv_heads=KH,
-        short_delay=pipeline == "continuous" and max(Sq, Sk) <= 2048,
         stream_output=stream_output,
         query_major=query_major,
-        bounded_inline=bounded_inline,
-        paired_heads=paired_heads,
-        dense_bounds=(),
+        schedule_l2_bytes=l2_bytes
+        if (
+            not generic
+            and query_major
+            and not dense
+            and not packed
+            and sequence_major[0]
+            and kv_bytes > l2_bytes > 0
+        )
+        else 0,
+        dense_bounds=dense_bounds,
+        key_aux_scope=key_aux_scope,
         periodic_prefix=dense
-        and pipeline == "exact_aux"
-        and periodic_mask
-        and not config["aux_tensors"]
-        and not config["aux_scalars"]
-        and _mx_is_periodic_prefix(mask_program.simt, len(config["aux_scalars"]), any(varlen)),
+        and mask_tree is not None
+        and not aux_scalars
+        and _mx_is_periodic_prefix(mask_program.simt, len(aux_scalars), packed),
     )
-    if (
-        continuous
-        and dense
-        and len(aux_cache_meta) == 1
-        and len(config["aux_tensors"]) == 1
-        and config["aux_tensors"][0].ndim == 1
-        and config["aux_tensors"][0].dtype == torch.int32
-        and not config["aux_scalars"]
-    ):
-        from .kernels.flash_fwd_mxfp8_arch35 import _mx_trace_key_aux
-
-        key_aux_scope = _mx_trace_key_aux(mask_program.simt)
-        # Multi-sequence launches retain the established mask-cache quantizer.
-        features = features._replace(
-            key_aux_scope=key_aux_scope, key_aux=key_aux_scope if B == 1 else ()
-        )
-    if continuous and dense and mask_program is not all_visible and not config["aux_tensors"]:
-        from .kernels.flash_fwd_mxfp8_arch35 import _mx_dense_mask_bounds
-
-        features = features._replace(
-            dense_bounds=_mx_dense_mask_bounds(
-                mask_program.simt, len(config["aux_scalars"]), any(varlen)
-            )
-        )
     static = (
-        *static,
-        False,
-        pipeline,
-        group_size,
-        mask_kind,
-        features,
-        tuple(aux_cache_meta),
-        inline_quantize,
-        post_quant,
+        varlen,
+        dense,
+        indexed,
+        score,
+        mask,
+        sequence_major,
+        dense and mask_program is not all_visible,
+        vector_score,
+        packed or Sq % 128 != 0 or Sk % 128 != 0,
     )
+    options = (generic, group_size, features, aux_cache_meta)
     key = (
         "mxfp8",
         q.device,
@@ -1059,40 +933,34 @@ def _make_mxfp8_plan(q, k, v, out, lse, config, offsets):
         "3510",
         H,
         KH,
-        static,
-        _aux_key(config["aux_tensors"]),
+        (*static, *options),
+        _aux_key(aux_tensors),
         tuple(str(t.dtype) for t in config["mxfp8_scales"]),
-        tuple(type(x).__name__ for x in config["aux_scalars"]),
+        tuple(type(x).__name__ for x in aux_scalars),
     )
 
     def compile_selected():
+        index_shapes = _index_shapes(sparse, first=9, second=11)
         try:
-            return _compile_mxfp8((*args, *static), _index_shapes(sparse))
+            return _compile_mxfp8((*args, *static, *options), index_shapes)
         except Exception:
-            if not aux_cache_meta:
+            if generic:
                 raise
-            fallback = list(static)
-            # Fallback is a compiler capability choice shared by every size
-            # in this specialization; retain it with the compiled function.
-            if pipeline == "exact_aux":
-                fallback[-7] = "continuous"
-            fallback[-3] = ()
-            fallback[-4] = features._replace(key_aux=())
-            compiled = _compile_mxfp8((*args, *fallback), _index_shapes(sparse))
-            compiled._attention_guarded_fallback = pipeline == "exact_aux"
-            return compiled
+            # Unsupported vector callbacks can use the general FP32 pipeline.
+            fallback = features._replace(
+                key_aux_scope=(), periodic_prefix=False, schedule_l2_bytes=0
+            )
+            return _compile_mxfp8((*args, *static, True, group_size, fallback, ()), index_shapes)
 
     executor = compile_cache.get_or_compile(key, compile_selected)
-    # Scratch belongs to this invocation, including a cached fallback.
-    if getattr(executor, "_attention_guarded_fallback", False):
-        guard_elements = legacy_guard_elements
-
-    return replace(plan, executor=executor, guard_elements=guard_elements, pack_kv=pack_kv)
+    return replace(plan, executor=executor, pack_kv=pack_kv)
 
 
 def launch_mxfp8(q, k, v, out, lse, config):
     from .interface import _resolve_mxfp8_scales
+    from .utils import require_mxfp8_runtime
 
+    require_mxfp8_runtime()
     scales = _resolve_mxfp8_scales(
         q, k, v, config["mxfp8_scales"], layout=config.get("layout", "BNSD")
     )
@@ -1105,12 +973,7 @@ def launch_mxfp8(q, k, v, out, lse, config):
     if q.numel() == 0:
         return
     sparse = config["block_sparse_tensors"]
-    offsets = None
-    plan = _make_mxfp8_plan(q, k, v, out, lse, config, offsets)
-    if plan.guard_elements:
-        # Both vector sub-blocks write one flag in their own 32-byte segment.
-        # Every invocation owns its storage; concurrent streams never share it.
-        offsets = torch.empty(plan.guard_elements, dtype=torch.int32, device=q.device)
+    plan = _make_mxfp8_plan(q, k, v, out, lse, config)
     if plan.pack_kv:
         # Preserve the public TND/BSND metadata while packing internal storage
         # by head. The complete cu_seqlens contract remains device-side.
@@ -1128,13 +991,13 @@ def launch_mxfp8(q, k, v, out, lse, config):
             )
         k, v, ks, vs = packed
         config = dict(config, mxfp8_scales=(scales[0], ks, vs))
-    args = plan.arguments(q, k, v, out, lse, config, offsets)
+    args = plan.arguments(q, k, v, out, lse, config)
     _launch(
         plan.executor,
         args,
         block_num=plan.block_num,
         device=q.device,
-        tensor_shapes=_index_shapes(sparse),
+        tensor_shapes=_index_shapes(sparse, first=9, second=11),
         fp8=True,
     )
 

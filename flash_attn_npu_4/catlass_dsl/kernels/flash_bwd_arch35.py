@@ -172,6 +172,7 @@ def _pds_pass_impl(
             p16 = pp.to(
                 dtype,
                 tla.params.CastParams(
+                    sat_mode=tla.params.SatMode.NOSAT,
                     round_mode=tla.params.RoundMode.CAST_ROUND,
                     reg_slot=tla.params.RegSlot.ZERO,
                 ),
@@ -179,6 +180,7 @@ def _pds_pass_impl(
             ds16 = ds2.to(
                 dtype,
                 tla.params.CastParams(
+                    sat_mode=tla.params.SatMode.NOSAT,
                     round_mode=tla.params.RoundMode.CAST_ROUND,
                     reg_slot=tla.params.RegSlot.ZERO,
                 ),
@@ -387,10 +389,10 @@ def flash_bwd_kernel(
     a1 = tla.allocate(16384, dtype, tla.AddressSpace.l0a, 512)
     b0 = tla.allocate(16384, dtype, tla.AddressSpace.l0b, 512)
     b1 = tla.allocate(16384, dtype, tla.AddressSpace.l0b, 512)
-    c0 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 512)
-    c1 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 512)
-    cq0 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 512)
-    cq1 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 512)
+    c0 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 1024)
+    c1 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 1024)
+    cq0 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 1024)
+    cq1 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 1024)
     # Each AIV receives 64 query columns from SPLIT_N: UB[K,Q/2].
     scores = tla.allocate(16384, tla.Float32, tla.AddressSpace.ub, 256)
     dps = tla.allocate(16384, tla.Float32, tla.AddressSpace.ub, 256)
@@ -440,47 +442,47 @@ def flash_bwd_kernel(
                     ws_init_src,
                 )
             # All zero stores, on all AIVs, precede the first atomic update.
-            tla.cross_core_set_flag(workspace_all, tla.arch.MTE3)
-            tla.cross_core_wait_flag(workspace_all, tla.arch.MTE3)
+            tla.cross_core_set_flag(workspace_all, tla.pipes.MTE3)
+            tla.cross_core_wait_flag(workspace_all, tla.pipes.MTE3)
             if tla.arch.sub_block_idx() == 0:
-                tla.cross_core_set_flag(workspace_handoff, tla.arch.MTE3, aiv_id=0)
+                tla.cross_core_set_flag(workspace_handoff, tla.pipes.MTE3, aiv_id=0)
             else:
-                tla.cross_core_set_flag(workspace_handoff, tla.arch.MTE3, aiv_id=1)
+                tla.cross_core_set_flag(workspace_handoff, tla.pipes.MTE3, aiv_id=1)
             tla.pipe_barrier(tla.pipes.ALL)
         with tla.cube():
-            tla.cross_core_wait_flag(workspace_handoff, tla.arch.FIX, aiv_id=0)
-            tla.cross_core_wait_flag(workspace_handoff, tla.arch.FIX, aiv_id=1)
+            tla.cross_core_wait_flag(workspace_handoff, tla.pipes.FIX, aiv_id=0)
+            tla.cross_core_wait_flag(workspace_handoff, tla.pipes.FIX, aiv_id=1)
             tla.pipe_barrier(tla.pipes.ALL)
 
-    ab0_free = tla.flag("ab0_free", tla.arch.CUBE, tla.arch.MTE1)
-    ab0_ready = tla.flag("ab0_ready", tla.arch.MTE1, tla.arch.CUBE)
-    ab1_free = tla.flag("ab1_free", tla.arch.CUBE, tla.arch.MTE1)
-    ab1_ready = tla.flag("ab1_ready", tla.arch.MTE1, tla.arch.CUBE)
-    c0_free = tla.flag("c0_free", tla.arch.FIX, tla.arch.CUBE)
-    c0_ready = tla.flag("c0_ready", tla.arch.CUBE, tla.arch.FIX)
-    c1_free = tla.flag("c1_free", tla.arch.FIX, tla.arch.CUBE)
-    c1_ready = tla.flag("c1_ready", tla.arch.CUBE, tla.arch.FIX)
-    qdo_ready0 = tla.flag("qdo_ready0", tla.arch.MTE2, tla.arch.MTE1)
-    qdo_ready1 = tla.flag("qdo_ready1", tla.arch.MTE2, tla.arch.MTE1)
+    ab0_free = tla.flag("ab0_free", tla.pipes.CUBE, tla.pipes.MTE1)
+    ab0_ready = tla.flag("ab0_ready", tla.pipes.MTE1, tla.pipes.CUBE)
+    ab1_free = tla.flag("ab1_free", tla.pipes.CUBE, tla.pipes.MTE1)
+    ab1_ready = tla.flag("ab1_ready", tla.pipes.MTE1, tla.pipes.CUBE)
+    c0_free = tla.flag("c0_free", tla.pipes.FIX, tla.pipes.CUBE)
+    c0_ready = tla.flag("c0_ready", tla.pipes.CUBE, tla.pipes.FIX)
+    c1_free = tla.flag("c1_free", tla.pipes.FIX, tla.pipes.CUBE)
+    c1_ready = tla.flag("c1_ready", tla.pipes.CUBE, tla.pipes.FIX)
+    qdo_ready0 = tla.flag("qdo_ready0", tla.pipes.MTE2, tla.pipes.MTE1)
+    qdo_ready1 = tla.flag("qdo_ready1", tla.pipes.MTE2, tla.pipes.MTE1)
     tail_scratch = dq_cast
-    tail_zero = tla.flag("tail_zero", tla.arch.VECTOR, tla.arch.MTE2)
-    tail_loaded = tla.flag("tail_loaded", tla.arch.MTE2, tla.arch.VECTOR)
-    tail_stored = tla.flag("tail_stored", tla.arch.VECTOR, tla.arch.MTE3)
+    tail_zero = tla.flag("tail_zero", tla.pipes.VECTOR, tla.pipes.MTE2)
+    tail_loaded = tla.flag("tail_loaded", tla.pipes.MTE2, tla.pipes.VECTOR)
+    tail_stored = tla.flag("tail_stored", tla.pipes.VECTOR, tla.pipes.MTE3)
     tail_free = tla.cross_flag("tail_free", mode=4)
     tail_ready = tla.cross_flag("tail_ready", mode=4)
 
-    qdo_free0 = tla.flag("qdo_free0", tla.arch.MTE1, tla.arch.MTE2)
-    qdo_free1 = tla.flag("qdo_free1", tla.arch.MTE1, tla.arch.MTE2)
-    k_ready = tla.flag("k_ready", tla.arch.MTE2, tla.arch.MTE1)
-    v_ready = tla.flag("v_ready", tla.arch.MTE2, tla.arch.MTE1)
-    k_free = tla.flag("k_free", tla.arch.MTE1, tla.arch.MTE2)
-    v_free = tla.flag("v_free", tla.arch.MTE1, tla.arch.MTE2)
-    cq_ready0 = tla.flag("cq_ready0", tla.arch.CUBE, tla.arch.FIX)
-    cq_ready1 = tla.flag("cq_ready1", tla.arch.CUBE, tla.arch.FIX)
-    cq_free0 = tla.flag("cq_free0", tla.arch.FIX, tla.arch.CUBE)
-    cq_free1 = tla.flag("cq_free1", tla.arch.FIX, tla.arch.CUBE)
-    vec_loaded = tla.flag("vec_loaded", tla.arch.MTE2, tla.arch.VECTOR)
-    vec_stored = tla.flag("vec_stored", tla.arch.VECTOR, tla.arch.MTE3)
+    qdo_free0 = tla.flag("qdo_free0", tla.pipes.MTE1, tla.pipes.MTE2)
+    qdo_free1 = tla.flag("qdo_free1", tla.pipes.MTE1, tla.pipes.MTE2)
+    k_ready = tla.flag("k_ready", tla.pipes.MTE2, tla.pipes.MTE1)
+    v_ready = tla.flag("v_ready", tla.pipes.MTE2, tla.pipes.MTE1)
+    k_free = tla.flag("k_free", tla.pipes.MTE1, tla.pipes.MTE2)
+    v_free = tla.flag("v_free", tla.pipes.MTE1, tla.pipes.MTE2)
+    cq_ready0 = tla.flag("cq_ready0", tla.pipes.CUBE, tla.pipes.FIX)
+    cq_ready1 = tla.flag("cq_ready1", tla.pipes.CUBE, tla.pipes.FIX)
+    cq_free0 = tla.flag("cq_free0", tla.pipes.FIX, tla.pipes.CUBE)
+    cq_free1 = tla.flag("cq_free1", tla.pipes.FIX, tla.pipes.CUBE)
+    vec_loaded = tla.flag("vec_loaded", tla.pipes.MTE2, tla.pipes.VECTOR)
+    vec_stored = tla.flag("vec_stored", tla.pipes.VECTOR, tla.pipes.MTE3)
     cv_ready0 = tla.cross_flag("cv_ready0", mode=4)
     cv_ready1 = tla.cross_flag("cv_ready1", mode=4)
     cv_free0 = tla.cross_flag("cv_free0", mode=4)
@@ -504,12 +506,12 @@ def flash_bwd_kernel(
         tla.set_flag(qdo_free1)
         tla.set_flag(cq_free0)
         tla.set_flag(cq_free1)
-        _cv_set(pds_free0, tla.arch.MTE1)
-        _cv_set(pds_free1, tla.arch.MTE1)
+        _cv_set(pds_free0, tla.pipes.MTE1)
+        _cv_set(pds_free1, tla.pipes.MTE1)
     with tla.vector():
-        _v_set(cv_free0, tla.arch.VECTOR)
-        _v_set(cv_free1, tla.arch.VECTOR)
-        _v_set(output_free, tla.arch.MTE3)
+        _v_set(cv_free0, tla.pipes.VECTOR)
+        _v_set(cv_free1, tla.pipes.VECTOR)
+        _v_set(output_free, tla.pipes.MTE3)
 
     tick = tla.as_numeric(0)
     query_serial = tla.as_numeric(0)
@@ -677,9 +679,9 @@ def flash_bwd_kernel(
                 )
                 tla.set_flag(v_free)
                 if delta_slot == 0:
-                    _cv_wait(cv_free0, tla.arch.FIX)
+                    _cv_wait(cv_free0, tla.pipes.FIX)
                 else:
-                    _cv_wait(cv_free1, tla.arch.FIX)
+                    _cv_wait(cv_free1, tla.pipes.FIX)
                 dot_ub = tla.make_tensor(
                     scores + delta_slot * 8192,
                     tla.make_layout(tla.make_shape(128, 128), tla.make_stride(64, 1)),
@@ -691,9 +693,9 @@ def flash_bwd_kernel(
                 )
                 tla.set_flag(c1_free)
                 if delta_slot == 0:
-                    _cv_set(cv_ready0, tla.arch.FIX)
+                    _cv_set(cv_ready0, tla.pipes.FIX)
                 else:
-                    _cv_set(cv_ready1, tla.arch.FIX)
+                    _cv_set(cv_ready1, tla.pipes.FIX)
         if count > 0:
             with tla.vector():
                 vi = tla.arch.sub_block_idx()
@@ -792,9 +794,9 @@ def flash_bwd_kernel(
                 tla.wait_flag(vec_loaded)
                 if tla.const_expr(generic and indexed):
                     if delta_slot == 0:
-                        _v_wait(cv_ready0, tla.arch.VECTOR)
+                        _v_wait(cv_ready0, tla.pipes.VECTOR)
                     else:
-                        _v_wait(cv_ready1, tla.arch.VECTOR)
+                        _v_wait(cv_ready1, tla.pipes.VECTOR)
                     dot_tile = tla.make_tensor(
                         scores + delta_slot * 8192,
                         tla.make_layout(tla.make_shape(128, 64), tla.make_stride(64, 1)),
@@ -804,14 +806,13 @@ def flash_bwd_kernel(
                         dd[row] = dot_tile[vi * 64 + row, row]
                     tla.pipe_barrier(tla.pipes.ALL)
                     if delta_slot == 0:
-                        _v_set(cv_free0, tla.arch.VECTOR)
+                        _v_set(cv_free0, tla.pipes.VECTOR)
                     else:
-                        _v_set(cv_free1, tla.arch.VECTOR)
+                        _v_set(cv_free1, tla.pipes.VECTOR)
                 else:
                     with tla.vec.func(mode="simd"):
                         f32mask = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.Float32)
                         b16mask = tla.create_mask(pattern=tla.mask.ALL, dtype=dtype)
-                        one = tla.update_mask(1, dtype=tla.Float32)[0]
                         for row in tla.range(64):
                             dr = tla.tile_view(
                                 du, tla.make_shape(1, 128), tla.make_coord(row, 0)
@@ -850,7 +851,7 @@ def flash_bwd_kernel(
                                 tla.full(r1, dtype=tla.Float32),
                             )
                             tla.tile_view(dd, tla.make_shape(1), tla.make_coord(row)).store(
-                                value, tla.params.UnalignStoreParams(), mask=one
+                                value, tla.params.UnalignStoreParams()
                             )
                         tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
 
@@ -948,9 +949,9 @@ def flash_bwd_kernel(
                     )
                     tla.set_flag(k_free)
                     if slot == 0:
-                        _cv_wait(cv_free0, tla.arch.FIX)
+                        _cv_wait(cv_free0, tla.pipes.FIX)
                     else:
-                        _cv_wait(cv_free1, tla.arch.FIX)
+                        _cv_wait(cv_free1, tla.pipes.FIX)
                     su = tla.make_tensor(
                         scores + slot * 8192,
                         tla.make_layout(tla.make_shape(128, 128), tla.make_stride(64, 1)),
@@ -985,9 +986,9 @@ def flash_bwd_kernel(
                     )
                     tla.set_flag(c1_free)
                     if slot == 0:
-                        _cv_set(cv_ready0, tla.arch.FIX)
+                        _cv_set(cv_ready0, tla.pipes.FIX)
                     else:
-                        _cv_set(cv_ready1, tla.arch.FIX)
+                        _cv_set(cv_ready1, tla.pipes.FIX)
                 with tla.vector():
                     vi2 = tla.arch.sub_block_idx()
                     # Tail staging has finished. Borrow dQ cast scratch until PDS
@@ -1044,9 +1045,9 @@ def flash_bwd_kernel(
                             tla.pipe_barrier(tla.pipes.ALL)
                     # Independent mask generation overlaps QK/dP Cube work.
                     if slot == 0:
-                        _v_wait(cv_ready0, tla.arch.VECTOR)
+                        _v_wait(cv_ready0, tla.pipes.VECTOR)
                     else:
-                        _v_wait(cv_ready1, tla.arch.VECTOR)
+                        _v_wait(cv_ready1, tla.pipes.VECTOR)
                     s_ub = tla.make_tensor(
                         scores + slot * 8192,
                         tla.make_layout(tla.make_shape(128, 64), tla.make_stride(64, 1)),
@@ -1163,11 +1164,11 @@ def flash_bwd_kernel(
                                 indexed and not generic,
                             )
                     if slot == 0:
-                        _v_set(cv_free0, tla.arch.VECTOR)
-                        _v_wait(pds_free0, tla.arch.MTE3)
+                        _v_set(cv_free0, tla.pipes.VECTOR)
+                        _v_wait(pds_free0, tla.pipes.MTE3)
                     else:
-                        _v_set(cv_free1, tla.arch.VECTOR)
-                        _v_wait(pds_free1, tla.arch.MTE3)
+                        _v_set(cv_free1, tla.pipes.VECTOR)
+                        _v_wait(pds_free1, tla.pipes.MTE3)
                     tla.set_flag(vec_stored)
                     tla.wait_flag(vec_stored)
                     _publish_dn(probs, lp + slot * 16384)
@@ -1175,9 +1176,9 @@ def flash_bwd_kernel(
                     # One UB P/dS pair is reused by the next producer tile.
                     tla.pipe_barrier(tla.pipes.ALL)
                     if slot == 0:
-                        _v_set(pds_ready0, tla.arch.MTE3)
+                        _v_set(pds_ready0, tla.pipes.MTE3)
                     else:
-                        _v_set(pds_ready1, tla.arch.MTE3)
+                        _v_set(pds_ready1, tla.pipes.MTE3)
 
             if stage1_kind != 0:
                 if consumer_index == 0:
@@ -1229,9 +1230,9 @@ def flash_bwd_kernel(
                             else:
                                 tla.wait_flag(cq_free1)
                         if consume_slot == 0:
-                            _cv_wait(pds_ready0, tla.arch.MTE1)
+                            _cv_wait(pds_ready0, tla.pipes.MTE1)
                         else:
-                            _cv_wait(pds_ready1, tla.arch.MTE1)
+                            _cv_wait(pds_ready1, tla.pipes.MTE1)
                     consumer_valid_k = min(128, consumer_klen - stage1_kb * 128)
                     pipeline_load_rows(
                         k,
@@ -1318,9 +1319,9 @@ def flash_bwd_kernel(
                         )
                         tla.set_flag(c1_free)
                         if consume_slot == 0:
-                            _cv_set(pds_free0, tla.arch.MTE1)
+                            _cv_set(pds_free0, tla.pipes.MTE1)
                         else:
-                            _cv_set(pds_free1, tla.arch.MTE1)
+                            _cv_set(pds_free1, tla.pipes.MTE1)
 
                         if stage1_last != 0:
                             # Final dV has copied dO; dK copied Q before it.
@@ -1335,7 +1336,7 @@ def flash_bwd_kernel(
                         with tla.cube():
                             # Both AIVs must finish prior output DMA before FIX
                             # can overwrite the dedicated dQ staging buffer.
-                            _cv_wait(output_free, tla.arch.FIX)
+                            _cv_wait(output_free, tla.pipes.FIX)
                             if stage1_kind == 1:
                                 if consumer_qslot == 0:
                                     tla.wait_flag(cq_ready0)
@@ -1365,9 +1366,9 @@ def flash_bwd_kernel(
                                     tla.set_flag(cq_free0)
                                 else:
                                     tla.set_flag(cq_free1)
-                            _cv_set(output_ready, tla.arch.FIX)
+                            _cv_set(output_ready, tla.pipes.FIX)
                         with tla.vector():
-                            _v_wait(output_ready, tla.arch.VECTOR)
+                            _v_wait(output_ready, tla.pipes.VECTOR)
                             if stage1_kind == 2:
                                 zub = tla.make_tensor(
                                     dq_stage,
@@ -1391,7 +1392,7 @@ def flash_bwd_kernel(
                                 scale,
                                 vec_stored,
                             )
-                            _v_set(output_free, tla.arch.MTE3)
+                            _v_set(output_free, tla.pipes.MTE3)
                     consumer_serial = consumer_serial + 1
                     consumer_index = tla.as_numeric(0)
                 else:
@@ -1411,12 +1412,12 @@ def flash_bwd_kernel(
         tla.wait_flag(qdo_free1)
         tla.wait_flag(cq_free0)
         tla.wait_flag(cq_free1)
-        _cv_wait(cv_free0, tla.arch.FIX)
-        _cv_wait(cv_free1, tla.arch.FIX)
-        _cv_wait(output_free, tla.arch.FIX)
+        _cv_wait(cv_free0, tla.pipes.FIX)
+        _cv_wait(cv_free1, tla.pipes.FIX)
+        _cv_wait(output_free, tla.pipes.FIX)
     with tla.vector():
-        _v_wait(pds_free0, tla.arch.MTE3)
-        _v_wait(pds_free1, tla.arch.MTE3)
+        _v_wait(pds_free0, tla.pipes.MTE3)
+        _v_wait(pds_free1, tla.pipes.MTE3)
 
     if tla.const_expr(len(workspace) > 0):
         # All cores join before final dK scaling and dK/dV conversion; reuse UB.
@@ -1425,16 +1426,16 @@ def flash_bwd_kernel(
         # atomic add; the all-AIV join extends that completion to all AICs.
         with tla.cube():
             tla.pipe_barrier(tla.pipes.ALL)
-            tla.cross_core_set_flag(workspace_handoff, tla.arch.FIX, aiv_id=0)
-            tla.cross_core_set_flag(workspace_handoff, tla.arch.FIX, aiv_id=1)
+            tla.cross_core_set_flag(workspace_handoff, tla.pipes.FIX, aiv_id=0)
+            tla.cross_core_set_flag(workspace_handoff, tla.pipes.FIX, aiv_id=1)
         with tla.vector():
             tla.pipe_barrier(tla.pipes.ALL)
             if tla.arch.sub_block_idx() == 0:
-                tla.cross_core_wait_flag(workspace_handoff, tla.arch.MTE2, aiv_id=0)
+                tla.cross_core_wait_flag(workspace_handoff, tla.pipes.MTE2, aiv_id=0)
             else:
-                tla.cross_core_wait_flag(workspace_handoff, tla.arch.MTE2, aiv_id=1)
-            tla.cross_core_set_flag(workspace_all, tla.arch.MTE2)
-            tla.cross_core_wait_flag(workspace_all, tla.arch.MTE2)
+                tla.cross_core_wait_flag(workspace_handoff, tla.pipes.MTE2, aiv_id=1)
+            tla.cross_core_set_flag(workspace_all, tla.pipes.MTE2)
+            tla.cross_core_wait_flag(workspace_all, tla.pipes.MTE2)
             ws_finish_layout_ub = tla.make_layout(tla.make_shape(4096), tla.make_stride(1))
             ws_finish_ku = tla.make_tensor(scores, ws_finish_layout_ub)
             ws_finish_vu = tla.make_tensor(dps, ws_finish_layout_ub)
@@ -1489,6 +1490,7 @@ def flash_bwd_kernel(
                         ws_finish_kc = ws_finish_kval.to(
                             ws_finish_dk.ptr.dtype,
                             tla.params.CastParams(
+                                sat_mode=tla.params.SatMode.NOSAT,
                                 round_mode=tla.params.RoundMode.CAST_ROUND,
                                 reg_slot=tla.params.RegSlot.ZERO,
                             ),
@@ -1496,6 +1498,7 @@ def flash_bwd_kernel(
                         ws_finish_vc = ws_finish_vval.to(
                             ws_finish_dv.ptr.dtype,
                             tla.params.CastParams(
+                                sat_mode=tla.params.SatMode.NOSAT,
                                 round_mode=tla.params.RoundMode.CAST_ROUND,
                                 reg_slot=tla.params.RegSlot.ZERO,
                             ),

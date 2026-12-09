@@ -19,7 +19,16 @@ from pathlib import Path
 import sys
 import types
 
-ABI_VERSION = 1
+from .utils import catlass_version
+
+ABI_VERSION = 2
+_LAUNCH_FIELDS = (
+    "entrypoint",
+    "kernel_mode",
+    "ub_static_bytes",
+    "ub_programmable_bytes",
+    "ub_dynamic_base",
+)
 
 
 def file_digest(path):
@@ -136,21 +145,31 @@ def key_digest(key):
 
 
 @lru_cache(maxsize=1)
+def _launch_abi():
+    release, _ = catlass_version()
+    if release not in ((2, 2), (2, 3)):
+        raise RuntimeError("persistent attention cache requires a CATLASS 2.2 or 2.3 launch ABI")
+
+    from catlass.base_dsl.jit_executor import JitModule
+
+    names = {field.name for field in fields(JitModule)}
+    if "print_config" in names:
+        return "runtime_metadata_v2"
+    if {"is_mixed", "uses_scalar_print", "uses_tensor_print"} <= names:
+        return "legacy"
+    raise RuntimeError("unrecognized CATLASS persistent launch ABI")
+
+
+@lru_cache(maxsize=1)
 def source_fingerprint():
+    launch_abi = _launch_abi()
     import catlass
     from catlass import execution
     from catlass.bc_compile import get_bc_paths
     from catlass.compiler_bridge import resolve_bridge_extension_path
 
-    versions = {}
-    for name in ("ascend-catlass-dsl", "torch", "torch_npu"):
-        versions[name] = importlib.metadata.version(name)
-    if versions["ascend-catlass-dsl"].split(".")[:2] != ["2", "2"] or not hasattr(
-        execution, "_new_jit_compiled_function"
-    ):
-        raise RuntimeError(
-            "persistent attention cache requires the CATLASS 2.2 prepared-executor API"
-        )
+    versions = {name: importlib.metadata.version(name) for name in ("torch", "torch_npu")}
+    versions["catlass"] = catlass_version()[1]
     sources = []
     for root in (Path(__file__).parent, Path(catlass.__file__).parent):
         for path in sorted(root.rglob("*.py")):
@@ -163,6 +182,7 @@ def source_fingerprint():
     return _json_digest(
         (
             ABI_VERSION,
+            launch_abi,
             sys.version_info[:3],
             versions,
             sources,
@@ -197,17 +217,42 @@ def _read_tree(data):
     )
 
 
+def _runtime_metadata(data, entrypoint, kernel_mode):
+    from catlass.compiler_metadata import KernelRuntimeMetadata
+
+    runtime = KernelRuntimeMetadata.from_dict(data)
+    if runtime.entrypoint != entrypoint or runtime.kernel_mode != kernel_mode:
+        raise ValueError("CATLASS runtime metadata does not match the kernel entrypoint or mode")
+    if (
+        runtime.uses_scalar_print
+        or runtime.uses_tensor_print
+        or runtime.uses_simt_print
+        or runtime.uses_debug_tunnel
+    ):
+        raise TypeError("debug kernels use CATLASS's own artifact cache")
+    return runtime
+
+
 def export_function(fn, directory):
     """Export a compiled function into an unpublished temporary directory."""
     import shutil
     from catlass.compiler_bridge import kernel_abi_to_dict
 
     module, artifacts = fn.jit_module, fn.artifacts
-    if module.uses_scalar_print or module.uses_tensor_print:
-        raise TypeError("debug-print kernels use the backend's own artifact cache")
+    launch_abi = _launch_abi()
+    launch = {name: getattr(module, name) for name in _LAUNCH_FIELDS}
     # Include transitive C++/system headers discovered by the real compiler.
     # Hash contents even where CATLASS itself records only size/mtime.
     backend = json.loads((artifacts.cache_dir / "manifest.json").read_text())
+    if launch_abi == "runtime_metadata_v2":
+        runtime = _runtime_metadata(
+            backend["runtime_metadata"], module.entrypoint, module.kernel_mode
+        )
+        launch["runtime_metadata"] = runtime.to_dict()
+    else:
+        if module.uses_scalar_print or module.uses_tensor_print:
+            raise TypeError("debug kernels use CATLASS's own artifact cache")
+        launch["is_mixed"] = module.is_mixed
     dependencies = sorted(
         {
             entry["path"]
@@ -229,18 +274,15 @@ def export_function(fn, directory):
             }
         )
     metadata = {
-        field.name: getattr(module, field.name)
-        for field in fields(module)
-        if field.name not in ("kernel_binary_path", "execution_args", "print_metadata")
+        "version": ABI_VERSION,
+        "catlass_version": catlass_version()[1],
+        "launch_abi": launch_abi,
+        "launch": launch,
+        "backend_key": artifacts.cache_key,
+        "dependencies": {path: file_digest(path) for path in dependencies},
+        "abi": kernel_abi_to_dict(module.execution_args.kernel_abi),
+        "trees": trees,
     }
-    metadata.update(
-        version=ABI_VERSION,
-        backend_key=artifacts.cache_key,
-        guarded_fallback=getattr(fn, "_attention_guarded_fallback", False),
-        dependencies={path: file_digest(path) for path in dependencies},
-        abi=kernel_abi_to_dict(module.execution_args.kernel_abi),
-        trees=trees,
-    )
     shutil.copyfile(module.kernel_binary_path, directory / "kernel.o")
     (directory / "tla.mlir").write_text(artifacts.MLIR)
     (directory / "lowered.mlir").write_text(artifacts.LLVM)
@@ -262,12 +304,17 @@ def load_function(directory):
     from catlass.execution import _prepare_abi_packer
 
     metadata = json.loads((directory / "manifest.json").read_text())
-    if metadata.pop("version") != ABI_VERSION:
+    launch_abi = _launch_abi()
+    if (
+        metadata["version"] != ABI_VERSION
+        or metadata["catlass_version"] != catlass_version()[1]
+        or metadata["launch_abi"] != launch_abi
+    ):
         raise ValueError("persistent cache ABI changed")
-    for path, digest in metadata.pop("dependencies").items():
+    for path, digest in metadata["dependencies"].items():
         if file_digest(path) != digest:
             raise ValueError(f"compiler dependency changed: {path}")
-    checksums = metadata.pop("checksums")
+    checksums = metadata["checksums"]
     for name in ("kernel.o", "tla.mlir", "lowered.mlir"):
         if file_digest(directory / name) != checksums[name]:
             raise ValueError(f"corrupt artifact: {name}")
@@ -281,32 +328,50 @@ def load_function(directory):
                 for b in entry["bindings"]
             ),
         )
-        for entry in metadata.pop("trees")
+        for entry in metadata["trees"]
     )
-    abi = kernel_abi_from_dict(metadata.pop("abi"))
-    backend_key = metadata.pop("backend_key")
-    guarded_fallback = metadata.pop("guarded_fallback", False)
+    launch = metadata["launch"]
+    module_args = {name: launch[name] for name in _LAUNCH_FIELDS}
+    abi = kernel_abi_from_dict(metadata["abi"])
     execution_args = ExecutionArgs(
         kernel_abi=abi,
         argument_trees=trees,
-        abi_packer=_prepare_abi_packer(abi, expected_entrypoint=metadata["entrypoint"]),
+        abi_packer=_prepare_abi_packer(abi, expected_entrypoint=launch["entrypoint"]),
     )
+    if launch_abi == "runtime_metadata_v2":
+        from catlass.base_dsl.runtime.print_config import _PrintLaunchConfig
+
+        runtime = _runtime_metadata(
+            launch["runtime_metadata"], launch["entrypoint"], launch["kernel_mode"]
+        )
+        module_args["print_config"] = _PrintLaunchConfig(
+            mixed_core=runtime.is_mixed, aiv_subblock_count=runtime.aiv_subblock_count
+        )
+    else:
+        is_mixed = launch["is_mixed"]
+        if type(is_mixed) is not bool:
+            raise ValueError("invalid legacy CATLASS mixed-core flag")
+        module_args.update(
+            is_mixed=is_mixed,
+            uses_scalar_print=False,
+            uses_tensor_print=False,
+            print_metadata=None,
+            print_helper_core=None,
+        )
     module = JitModule(
         kernel_binary_path=directory / "kernel.o",
         execution_args=execution_args,
-        print_metadata=None,
-        **metadata,
+        **module_args,
     )
     artifacts = JitFunctionArtifacts(
         MLIR=(directory / "tla.mlir").read_text(),
         LLVM=(directory / "lowered.mlir").read_text(),
         BINARY=directory / "kernel.o",
-        cache_key=backend_key,
+        cache_key=metadata["backend_key"],
         cache_dir=directory,
         hivmc_path=None,
     )
     fn = JitCompiledFunction(jit_module=module, artifacts=artifacts)
-    fn._attention_guarded_fallback = guarded_fallback
     # Materialize the device owner while the caller holds the disk read lock.
     # A concurrent persistent clear may then unlink files without invalidating
     # a function already returned to a launch in another thread/process.

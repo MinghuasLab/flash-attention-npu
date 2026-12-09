@@ -91,10 +91,10 @@ def _fix(
 ):
     if slot == 0:
         tla.wait_flag(done0)
-        _cwait(channel0, tla.arch.FIX)
+        _cwait(channel0, tla.pipes.FIX)
     else:
         tla.wait_flag(done1)
-        _cwait(channel1, tla.arch.FIX)
+        _cwait(channel1, tla.pipes.FIX)
     if tla.const_expr(split_n):
         # The descriptor keeps the full N extent; each AIV destination stride
         # is N/2. The hardware dual-destination split owns those half columns.
@@ -117,10 +117,10 @@ def _fix(
         )
     if slot == 0:
         tla.set_flag(free0)
-        _cset(channel0, tla.arch.FIX)
+        _cset(channel0, tla.pipes.FIX)
     else:
         tla.set_flag(free1)
-        _cset(channel1, tla.arch.FIX)
+        _cset(channel1, tla.pipes.FIX)
 
 
 @tla.jit
@@ -814,6 +814,7 @@ def _accumulate_pv(
                 oval = tla.mul(value, inv_l).to(
                     dtype,
                     tla.params.CastParams(
+                        sat_mode=tla.params.SatMode.NOSAT,
                         round_mode=tla.params.RoundMode.CAST_ROUND,
                         reg_slot=tla.params.RegSlot.ZERO,
                     ),
@@ -857,7 +858,9 @@ def _empty_mask_prob(pflat, safem, dtype: tla.Constexpr):
     p16 = prob.to(
         dtype,
         tla.params.CastParams(
-            round_mode=tla.params.RoundMode.CAST_ROUND, reg_slot=tla.params.RegSlot.ZERO
+            sat_mode=tla.params.SatMode.NOSAT,
+            round_mode=tla.params.RoundMode.CAST_ROUND,
+            reg_slot=tla.params.RegSlot.ZERO,
         ),
     )
     packed, unused = tla.deinterleave(p16, p16)
@@ -905,25 +908,33 @@ def _probability_pass(
         p0 = prob0.to(
             dtype,
             tla.params.CastParams(
-                round_mode=tla.params.RoundMode.CAST_ROUND, reg_slot=tla.params.RegSlot.ZERO
+                sat_mode=tla.params.SatMode.NOSAT,
+                round_mode=tla.params.RoundMode.CAST_ROUND,
+                reg_slot=tla.params.RegSlot.ZERO,
             ),
         )
         p1 = prob1.to(
             dtype,
             tla.params.CastParams(
-                round_mode=tla.params.RoundMode.CAST_ROUND, reg_slot=tla.params.RegSlot.ZERO
+                sat_mode=tla.params.SatMode.NOSAT,
+                round_mode=tla.params.RoundMode.CAST_ROUND,
+                reg_slot=tla.params.RegSlot.ZERO,
             ),
         )
         p2 = prob2.to(
             dtype,
             tla.params.CastParams(
-                round_mode=tla.params.RoundMode.CAST_ROUND, reg_slot=tla.params.RegSlot.ZERO
+                sat_mode=tla.params.SatMode.NOSAT,
+                round_mode=tla.params.RoundMode.CAST_ROUND,
+                reg_slot=tla.params.RegSlot.ZERO,
             ),
         )
         p3 = prob3.to(
             dtype,
             tla.params.CastParams(
-                round_mode=tla.params.RoundMode.CAST_ROUND, reg_slot=tla.params.RegSlot.ZERO
+                sat_mode=tla.params.SatMode.NOSAT,
+                round_mode=tla.params.RoundMode.CAST_ROUND,
+                reg_slot=tla.params.RegSlot.ZERO,
             ),
         )
         packed0, unused0 = tla.deinterleave(p0, p0)
@@ -970,25 +981,33 @@ def _probability_pass(
         p0 = prob0.to(
             dtype,
             tla.params.CastParams(
-                round_mode=tla.params.RoundMode.CAST_ROUND, reg_slot=tla.params.RegSlot.ZERO
+                sat_mode=tla.params.SatMode.NOSAT,
+                round_mode=tla.params.RoundMode.CAST_ROUND,
+                reg_slot=tla.params.RegSlot.ZERO,
             ),
         )
         p1 = prob1.to(
             dtype,
             tla.params.CastParams(
-                round_mode=tla.params.RoundMode.CAST_ROUND, reg_slot=tla.params.RegSlot.ZERO
+                sat_mode=tla.params.SatMode.NOSAT,
+                round_mode=tla.params.RoundMode.CAST_ROUND,
+                reg_slot=tla.params.RegSlot.ZERO,
             ),
         )
         p2 = prob2.to(
             dtype,
             tla.params.CastParams(
-                round_mode=tla.params.RoundMode.CAST_ROUND, reg_slot=tla.params.RegSlot.ZERO
+                sat_mode=tla.params.SatMode.NOSAT,
+                round_mode=tla.params.RoundMode.CAST_ROUND,
+                reg_slot=tla.params.RegSlot.ZERO,
             ),
         )
         p3 = prob3.to(
             dtype,
             tla.params.CastParams(
-                round_mode=tla.params.RoundMode.CAST_ROUND, reg_slot=tla.params.RegSlot.ZERO
+                sat_mode=tla.params.SatMode.NOSAT,
+                round_mode=tla.params.RoundMode.CAST_ROUND,
+                reg_slot=tla.params.RegSlot.ZERO,
             ),
         )
         packed0, unused0 = tla.deinterleave(p0, p0)
@@ -1233,6 +1252,7 @@ def _pair_softmax(
                         p16 = prob.to(
                             dtype,
                             tla.params.CastParams(
+                                sat_mode=tla.params.SatMode.NOSAT,
                                 round_mode=tla.params.RoundMode.CAST_ROUND,
                                 reg_slot=tla.params.RegSlot.ZERO,
                             ),
@@ -1302,7 +1322,9 @@ def _pair_first_prob(scores, pflat, mstate, lstate, dtype: tla.Constexpr, empty)
                 p16 = prob.to(
                     dtype,
                     tla.params.CastParams(
-                        round_mode=tla.params.RoundMode.CAST_ROUND, reg_slot=tla.params.RegSlot.ZERO
+                        sat_mode=tla.params.SatMode.NOSAT,
+                        round_mode=tla.params.RoundMode.CAST_ROUND,
+                        reg_slot=tla.params.RegSlot.ZERO,
                     ),
                 )
                 packed, unused = tla.deinterleave(p16, p16)
@@ -1334,7 +1356,9 @@ def _normalize_pair_pv(pv, out, m, l, lse, dtype: tla.Constexpr):
             value = tla.mul(value, inv).to(
                 dtype,
                 tla.params.CastParams(
-                    round_mode=tla.params.RoundMode.CAST_ROUND, reg_slot=tla.params.RegSlot.ZERO
+                    sat_mode=tla.params.SatMode.NOSAT,
+                    round_mode=tla.params.RoundMode.CAST_ROUND,
+                    reg_slot=tla.params.RegSlot.ZERO,
                 ),
             )
             tla.tile_view(out, tla.make_shape(1, 64), tla.make_coord(row, col)).store(
@@ -1472,10 +1496,10 @@ def _paired_pipeline(
     la1 = tla.allocate(16384, dtype, tla.AddressSpace.l0a, 512)
     lb0 = tla.allocate(16384, dtype, tla.AddressSpace.l0b, 512)
     lb1 = tla.allocate(16384, dtype, tla.AddressSpace.l0b, 512)
-    ls0 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 512)
-    ls1 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 512)
-    lo0 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 512)
-    lo1 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 512)
+    ls0 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 1024)
+    ls1 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 1024)
+    lo0 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 1024)
+    lo1 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 1024)
     us00 = tla.allocate(8192, tla.Float32, tla.AddressSpace.ub, 256)
     us01 = tla.allocate(8192, tla.Float32, tla.AddressSpace.ub, 256)
     us10 = tla.allocate(8192, tla.Float32, tla.AddressSpace.ub, 256)
@@ -1510,34 +1534,34 @@ def _paired_pipeline(
     alpha1 = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 256)
     alpha2 = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 256)
     ulse_out = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 256)
-    qfree = tla.flag("pair_qfree", tla.arch.MTE1, tla.arch.MTE2)
-    qload = tla.flag("pair_qload", tla.arch.MTE2, tla.arch.MTE1)
-    kfree0 = tla.flag("pair_kfree0", tla.arch.MTE1, tla.arch.MTE2)
-    kfree1 = tla.flag("pair_kfree1", tla.arch.MTE1, tla.arch.MTE2)
-    kload0 = tla.flag("pair_kload0", tla.arch.MTE2, tla.arch.MTE1)
-    kload1 = tla.flag("pair_kload1", tla.arch.MTE2, tla.arch.MTE1)
-    vfree0 = tla.flag("pair_vfree0", tla.arch.MTE1, tla.arch.MTE2)
-    vfree1 = tla.flag("pair_vfree1", tla.arch.MTE1, tla.arch.MTE2)
-    vload0 = tla.flag("pair_vload0", tla.arch.MTE2, tla.arch.MTE1)
-    vload1 = tla.flag("pair_vload1", tla.arch.MTE2, tla.arch.MTE1)
-    abfree0 = tla.flag("pair_abfree0", tla.arch.CUBE, tla.arch.MTE1)
-    abfree1 = tla.flag("pair_abfree1", tla.arch.CUBE, tla.arch.MTE1)
-    abload0 = tla.flag("pair_abload0", tla.arch.MTE1, tla.arch.CUBE)
-    abload1 = tla.flag("pair_abload1", tla.arch.MTE1, tla.arch.CUBE)
-    sfree0 = tla.flag("pair_sfree0", tla.arch.FIX, tla.arch.CUBE)
-    sfree1 = tla.flag("pair_sfree1", tla.arch.FIX, tla.arch.CUBE)
-    sdone0 = tla.flag("pair_sdone0", tla.arch.CUBE, tla.arch.FIX)
-    sdone1 = tla.flag("pair_sdone1", tla.arch.CUBE, tla.arch.FIX)
-    ofree0 = tla.flag("pair_ofree0", tla.arch.FIX, tla.arch.CUBE)
-    ofree1 = tla.flag("pair_ofree1", tla.arch.FIX, tla.arch.CUBE)
-    odone0 = tla.flag("pair_odone0", tla.arch.CUBE, tla.arch.FIX)
-    odone1 = tla.flag("pair_odone1", tla.arch.CUBE, tla.arch.FIX)
-    pfree0 = tla.flag("pair_pfree0", tla.arch.MTE3, tla.arch.VECTOR)
-    pfree1 = tla.flag("pair_pfree1", tla.arch.MTE3, tla.arch.VECTOR)
-    pready0 = tla.flag("pair_pready0", tla.arch.VECTOR, tla.arch.MTE3)
-    pready1 = tla.flag("pair_pready1", tla.arch.VECTOR, tla.arch.MTE3)
-    outfree = tla.flag("pair_outfree", tla.arch.MTE3, tla.arch.VECTOR)
-    outready = tla.flag("pair_outready", tla.arch.VECTOR, tla.arch.MTE3)
+    qfree = tla.flag("pair_qfree", tla.pipes.MTE1, tla.pipes.MTE2)
+    qload = tla.flag("pair_qload", tla.pipes.MTE2, tla.pipes.MTE1)
+    kfree0 = tla.flag("pair_kfree0", tla.pipes.MTE1, tla.pipes.MTE2)
+    kfree1 = tla.flag("pair_kfree1", tla.pipes.MTE1, tla.pipes.MTE2)
+    kload0 = tla.flag("pair_kload0", tla.pipes.MTE2, tla.pipes.MTE1)
+    kload1 = tla.flag("pair_kload1", tla.pipes.MTE2, tla.pipes.MTE1)
+    vfree0 = tla.flag("pair_vfree0", tla.pipes.MTE1, tla.pipes.MTE2)
+    vfree1 = tla.flag("pair_vfree1", tla.pipes.MTE1, tla.pipes.MTE2)
+    vload0 = tla.flag("pair_vload0", tla.pipes.MTE2, tla.pipes.MTE1)
+    vload1 = tla.flag("pair_vload1", tla.pipes.MTE2, tla.pipes.MTE1)
+    abfree0 = tla.flag("pair_abfree0", tla.pipes.CUBE, tla.pipes.MTE1)
+    abfree1 = tla.flag("pair_abfree1", tla.pipes.CUBE, tla.pipes.MTE1)
+    abload0 = tla.flag("pair_abload0", tla.pipes.MTE1, tla.pipes.CUBE)
+    abload1 = tla.flag("pair_abload1", tla.pipes.MTE1, tla.pipes.CUBE)
+    sfree0 = tla.flag("pair_sfree0", tla.pipes.FIX, tla.pipes.CUBE)
+    sfree1 = tla.flag("pair_sfree1", tla.pipes.FIX, tla.pipes.CUBE)
+    sdone0 = tla.flag("pair_sdone0", tla.pipes.CUBE, tla.pipes.FIX)
+    sdone1 = tla.flag("pair_sdone1", tla.pipes.CUBE, tla.pipes.FIX)
+    ofree0 = tla.flag("pair_ofree0", tla.pipes.FIX, tla.pipes.CUBE)
+    ofree1 = tla.flag("pair_ofree1", tla.pipes.FIX, tla.pipes.CUBE)
+    odone0 = tla.flag("pair_odone0", tla.pipes.CUBE, tla.pipes.FIX)
+    odone1 = tla.flag("pair_odone1", tla.pipes.CUBE, tla.pipes.FIX)
+    pfree0 = tla.flag("pair_pfree0", tla.pipes.MTE3, tla.pipes.VECTOR)
+    pfree1 = tla.flag("pair_pfree1", tla.pipes.MTE3, tla.pipes.VECTOR)
+    pready0 = tla.flag("pair_pready0", tla.pipes.VECTOR, tla.pipes.MTE3)
+    pready1 = tla.flag("pair_pready1", tla.pipes.VECTOR, tla.pipes.MTE3)
+    outfree = tla.flag("pair_outfree", tla.pipes.MTE3, tla.pipes.VECTOR)
+    outready = tla.flag("pair_outready", tla.pipes.VECTOR, tla.pipes.MTE3)
     sch00 = tla.cross_flag("pair_sch00", mode=4)
     sch01 = tla.cross_flag("pair_sch01", mode=4)
     sch10 = tla.cross_flag("pair_sch10", mode=4)
@@ -1550,9 +1574,9 @@ def _paired_pipeline(
     pch2 = tla.cross_flag("pair_pch2", mode=4)
     och0 = tla.cross_flag("pair_och0", mode=4)
     och1 = tla.cross_flag("pair_och1", mode=4)
-    tail_zero = tla.flag("pair_tail_zero", tla.arch.VECTOR, tla.arch.MTE2)
-    tail_loaded = tla.flag("pair_tail_loaded", tla.arch.MTE2, tla.arch.VECTOR)
-    tail_stored = tla.flag("pair_tail_stored", tla.arch.VECTOR, tla.arch.MTE3)
+    tail_zero = tla.flag("pair_tail_zero", tla.pipes.VECTOR, tla.pipes.MTE2)
+    tail_loaded = tla.flag("pair_tail_loaded", tla.pipes.MTE2, tla.pipes.VECTOR)
+    tail_stored = tla.flag("pair_tail_stored", tla.pipes.VECTOR, tla.pipes.MTE3)
     tail_free = tla.cross_flag("pair_tail_free", mode=4)
     tail_ready = tla.cross_flag("pair_tail_ready", mode=4)
     with tla.cube():
@@ -1567,20 +1591,20 @@ def _paired_pipeline(
         tla.set_flag(sfree1)
         tla.set_flag(ofree0)
         tla.set_flag(ofree1)
-        _cset(pch0, tla.arch.MTE1)
-        _cset(pch1, tla.arch.MTE1)
-        _cset(pch2, tla.arch.MTE1)
+        _cset(pch0, tla.pipes.MTE1)
+        _cset(pch1, tla.pipes.MTE1)
+        _cset(pch2, tla.pipes.MTE1)
     with tla.vector():
         tla.set_flag(pfree0)
         tla.set_flag(pfree1)
         tla.set_flag(outfree)
-        _vset(sch00, tla.arch.VECTOR)
-        _vset(sch01, tla.arch.VECTOR)
-        _vset(sch10, tla.arch.VECTOR)
+        _vset(sch00, tla.pipes.VECTOR)
+        _vset(sch01, tla.pipes.VECTOR)
+        _vset(sch10, tla.pipes.VECTOR)
         if tla.const_expr(not indexed or reuse_score_buffers):
-            _vset(sch11, tla.arch.VECTOR)
-        _vset(och0, tla.arch.VECTOR)
-        _vset(och1, tla.arch.VECTOR)
+            _vset(sch11, tla.pipes.VECTOR)
+        _vset(och0, tla.pipes.VECTOR)
+        _vset(och1, tla.pipes.VECTOR)
     mm_serial = tla.as_numeric(0)
     tick = tla.as_numeric(0)
     q_serial = tla.as_numeric(0)
@@ -2006,13 +2030,13 @@ def _paired_pipeline(
                             tla.make_layout(tla.make_shape(64), tla.make_stride(1)),
                         )
                     if slot == 0:
-                        _vwait(sch00, tla.arch.VECTOR)
+                        _vwait(sch00, tla.pipes.VECTOR)
                         if has_second:
-                            _vwait(sch01, tla.arch.VECTOR)
+                            _vwait(sch01, tla.pipes.VECTOR)
                     else:
-                        _vwait(sch10, tla.arch.VECTOR)
+                        _vwait(sch10, tla.pipes.VECTOR)
                         if has_second:
-                            _vwait(sch11, tla.arch.VECTOR)
+                            _vwait(sch11, tla.pipes.VECTOR)
                     if tla.const_expr(not indexed):
                         tla.wait_flag(pfree0)
                         tla.wait_flag(pfree1)
@@ -2116,17 +2140,17 @@ def _paired_pipeline(
                         if has_second:
                             if reuse_probability:
                                 if slot == 0:
-                                    _vset(sch01, tla.arch.VECTOR)
+                                    _vset(sch01, tla.pipes.VECTOR)
                                 else:
-                                    _vset(sch11, tla.arch.VECTOR)
+                                    _vset(sch11, tla.pipes.VECTOR)
                             else:
                                 first_probability_ptr = tla.recast_ptr(usptr1, dtype=dtype)
                         if pslot == 0:
-                            _vwait(pch0, tla.arch.MTE3)
+                            _vwait(pch0, tla.pipes.MTE3)
                         elif pslot == 1:
-                            _vwait(pch1, tla.arch.MTE3)
+                            _vwait(pch1, tla.pipes.MTE3)
                         else:
-                            _vwait(pch2, tla.arch.MTE3)
+                            _vwait(pch2, tla.pipes.MTE3)
                         single_pref = tla.make_tensor(
                             up0, tla.make_layout(tla.make_shape(129, 64), tla.make_stride(64, 1))
                         )
@@ -2161,9 +2185,9 @@ def _paired_pipeline(
                                         scores0, first_pflat, mstate, lstate, dtype, empty0
                                     )
                         if slot == 0:
-                            _vset(sch00, tla.arch.VECTOR)
+                            _vset(sch00, tla.pipes.VECTOR)
                         else:
-                            _vset(sch10, tla.arch.VECTOR)
+                            _vset(sch10, tla.pipes.VECTOR)
                         if not reuse_probability:
                             tla.set_flag(pready0)
                             tla.wait_flag(pready0)
@@ -2183,21 +2207,21 @@ def _paired_pipeline(
                         tla.copy(first_dst, first_psrc)
                         if has_second and not reuse_probability:
                             if slot == 0:
-                                _vset(sch01, tla.arch.MTE3)
+                                _vset(sch01, tla.pipes.MTE3)
                             else:
-                                _vset(sch11, tla.arch.MTE3)
+                                _vset(sch11, tla.pipes.MTE3)
                         else:
                             tla.set_flag(pfree0)
                         if pslot == 0:
-                            _vset(pch0, tla.arch.MTE3)
+                            _vset(pch0, tla.pipes.MTE3)
                         elif pslot == 1:
-                            _vset(pch1, tla.arch.MTE3)
+                            _vset(pch1, tla.pipes.MTE3)
                         else:
-                            _vset(pch2, tla.arch.MTE3)
+                            _vset(pch2, tla.pipes.MTE3)
                     else:
                         if tla.const_expr(indexed):
                             if has_second:
-                                _vset(sch01, tla.arch.VECTOR)
+                                _vset(sch01, tla.pipes.VECTOR)
                             if full_pair:
                                 with tla.vec.func(mode="simd"):
                                     _full_pair_first_prob(
@@ -2207,25 +2231,25 @@ def _paired_pipeline(
                                 with tla.vec.func(mode="simd"):
                                     _pair_first_prob(scores0, pflat0, mstate, lstate, dtype, empty0)
                         if slot == 0:
-                            _vset(sch00, tla.arch.VECTOR)
+                            _vset(sch00, tla.pipes.VECTOR)
                             if tla.const_expr(not indexed):
                                 if has_second:
-                                    _vset(sch01, tla.arch.VECTOR)
+                                    _vset(sch01, tla.pipes.VECTOR)
                         else:
-                            _vset(sch10, tla.arch.VECTOR)
+                            _vset(sch10, tla.pipes.VECTOR)
                             if tla.const_expr(not indexed):
                                 if has_second:
-                                    _vset(sch11, tla.arch.VECTOR)
+                                    _vset(sch11, tla.pipes.VECTOR)
                         tla.set_flag(pready0)
                         tla.wait_flag(pready0)
                         tla.set_flag(pready1)
                         tla.wait_flag(pready1)
                         if pslot == 0:
-                            _vwait(pch0, tla.arch.MTE3)
+                            _vwait(pch0, tla.pipes.MTE3)
                         elif pslot == 1:
-                            _vwait(pch1, tla.arch.MTE3)
+                            _vwait(pch1, tla.pipes.MTE3)
                         else:
-                            _vwait(pch2, tla.arch.MTE3)
+                            _vwait(pch2, tla.pipes.MTE3)
                         for lane in tla.range_constexpr(2):
                             if lane == 0 or has_second:
                                 upptr = up0 if tla.const_expr(lane == 0) else up1
@@ -2250,11 +2274,11 @@ def _paired_pipeline(
                         tla.set_flag(pfree0)
                         tla.set_flag(pfree1)
                         if pslot == 0:
-                            _vset(pch0, tla.arch.MTE3)
+                            _vset(pch0, tla.pipes.MTE3)
                         elif pslot == 1:
-                            _vset(pch1, tla.arch.MTE3)
+                            _vset(pch1, tla.pipes.MTE3)
                         else:
-                            _vset(pch2, tla.arch.MTE3)
+                            _vset(pch2, tla.pipes.MTE3)
             if stage2_kind != 0:
                 pv_task = tla.arch.block_idx() + pv_q_serial * tla.arch.block_num()
                 if tla.const_expr(dense and not (dense_mask and indexed)):
@@ -2302,11 +2326,11 @@ def _paired_pipeline(
                         pvalphaptr = alpha2
                     with tla.cube():
                         if pvpslot == 0:
-                            _cwait(pch0, tla.arch.MTE1)
+                            _cwait(pch0, tla.pipes.MTE1)
                         elif pvpslot == 1:
-                            _cwait(pch1, tla.arch.MTE1)
+                            _cwait(pch1, tla.pipes.MTE1)
                         else:
-                            _cwait(pch2, tla.arch.MTE1)
+                            _cwait(pch2, tla.pipes.MTE1)
                     for pv_lane in tla.range_constexpr(2):
                         if pv_lane == 0 or pv_second:
                             lvptr = lv0 if tla.const_expr(pv_lane == 0) else lv1
@@ -2366,11 +2390,11 @@ def _paired_pipeline(
                             mm_serial = mm_serial + 1
                     with tla.cube():
                         if pvpslot == 0:
-                            _cset(pch0, tla.arch.MTE1)
+                            _cset(pch0, tla.pipes.MTE1)
                         elif pvpslot == 1:
-                            _cset(pch1, tla.arch.MTE1)
+                            _cset(pch1, tla.pipes.MTE1)
                         else:
-                            _cset(pch2, tla.arch.MTE1)
+                            _cset(pch2, tla.pipes.MTE1)
                         pv_ref = tla.make_tensor(
                             loptr,
                             tla.make_layout(tla.make_shape(128, 128), tla.make_stride(128, 1)),
@@ -2390,9 +2414,9 @@ def _paired_pipeline(
                         )
                     with tla.vector():
                         if pvslot == 0:
-                            _vwait(och0, tla.arch.VECTOR)
+                            _vwait(och0, tla.pipes.VECTOR)
                         else:
-                            _vwait(och1, tla.arch.VECTOR)
+                            _vwait(och1, tla.pipes.VECTOR)
                         pvub = tla.make_tensor(
                             uoptr, tla.make_layout(tla.make_shape(64, 128), tla.make_stride(128, 1))
                         )
@@ -2439,15 +2463,15 @@ def _paired_pipeline(
                         # Keep the current one owned until the next accumulation.
                         if pv_iter != 0:
                             if pvslot == 0:
-                                _vset(och1, tla.arch.VECTOR)
+                                _vset(och1, tla.pipes.VECTOR)
                             else:
-                                _vset(och0, tla.arch.VECTOR)
+                                _vset(och0, tla.pipes.VECTOR)
                         if stage2_last != 0:
                             if tla.const_expr(not reuse_score_buffers):
                                 if pvslot == 0:
-                                    _vset(och0, tla.arch.VECTOR)
+                                    _vset(och0, tla.pipes.VECTOR)
                                 else:
-                                    _vset(och1, tla.arch.VECTOR)
+                                    _vset(och1, tla.pipes.VECTOR)
                 else:
                     with tla.vector():
                         tla.wait_flag(outfree)
@@ -2518,9 +2542,9 @@ def _paired_pipeline(
                                 # FIX may reclaim the final PV only after both
                                 # output DMAs finish reading its compact prefix.
                                 if (tick - 2) % 2 == 0:
-                                    _vset(och0, tla.arch.MTE3)
+                                    _vset(och0, tla.pipes.MTE3)
                                 else:
-                                    _vset(och1, tla.arch.MTE3)
+                                    _vset(och1, tla.pipes.MTE3)
                             else:
                                 tla.set_flag(pfree0)
                     pv_q_serial = pv_q_serial + 1
@@ -2541,20 +2565,20 @@ def _paired_pipeline(
         tla.wait_flag(sfree1)
         tla.wait_flag(ofree0)
         tla.wait_flag(ofree1)
-        _cwait(sch00, tla.arch.FIX)
-        _cwait(sch01, tla.arch.FIX)
-        _cwait(sch10, tla.arch.FIX)
+        _cwait(sch00, tla.pipes.FIX)
+        _cwait(sch01, tla.pipes.FIX)
+        _cwait(sch10, tla.pipes.FIX)
         if tla.const_expr(not indexed or reuse_score_buffers):
-            _cwait(sch11, tla.arch.FIX)
-        _cwait(och0, tla.arch.FIX)
-        _cwait(och1, tla.arch.FIX)
+            _cwait(sch11, tla.pipes.FIX)
+        _cwait(och0, tla.pipes.FIX)
+        _cwait(och1, tla.pipes.FIX)
     with tla.vector():
         tla.wait_flag(pfree0)
         tla.wait_flag(pfree1)
         tla.wait_flag(outfree)
-        _vwait(pch0, tla.arch.MTE3)
-        _vwait(pch1, tla.arch.MTE3)
-        _vwait(pch2, tla.arch.MTE3)
+        _vwait(pch0, tla.pipes.MTE3)
+        _vwait(pch1, tla.pipes.MTE3)
+        _vwait(pch2, tla.pipes.MTE3)
 
 
 @tla.kernel
@@ -2700,10 +2724,10 @@ def flash_fwd_kernel(
         la1 = tla.allocate(16384, dtype, tla.AddressSpace.l0a, 512)
         lb0 = tla.allocate(16384, dtype, tla.AddressSpace.l0b, 512)
         lb1 = tla.allocate(16384, dtype, tla.AddressSpace.l0b, 512)
-        ls0 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 512)
-        ls1 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 512)
-        lo0 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 512)
-        lo1 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 512)
+        ls0 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 1024)
+        ls1 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 1024)
+        lo0 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 1024)
+        lo1 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 1024)
         us0 = tla.allocate(8192, tla.Float32, tla.AddressSpace.ub, 256)
         us1 = tla.allocate(8192, tla.Float32, tla.AddressSpace.ub, 256)
         up0 = tla.allocate(8256, dtype, tla.AddressSpace.ub, 256)
@@ -2726,40 +2750,40 @@ def flash_fwd_kernel(
         alpha2 = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 256)
 
         tail_scratch = uout
-        tail_zero = tla.flag("tail_zero", tla.arch.VECTOR, tla.arch.MTE2)
-        tail_loaded = tla.flag("tail_loaded", tla.arch.MTE2, tla.arch.VECTOR)
-        tail_stored = tla.flag("tail_stored", tla.arch.VECTOR, tla.arch.MTE3)
+        tail_zero = tla.flag("tail_zero", tla.pipes.VECTOR, tla.pipes.MTE2)
+        tail_loaded = tla.flag("tail_loaded", tla.pipes.MTE2, tla.pipes.VECTOR)
+        tail_stored = tla.flag("tail_stored", tla.pipes.VECTOR, tla.pipes.MTE3)
         tail_free = tla.cross_flag("tail_free", mode=4)
         tail_ready = tla.cross_flag("tail_ready", mode=4)
 
-        qfree = tla.flag("qfree", tla.arch.MTE1, tla.arch.MTE2)
-        qload = tla.flag("qload", tla.arch.MTE2, tla.arch.MTE1)
-        kfree0 = tla.flag("kfree0", tla.arch.MTE1, tla.arch.MTE2)
-        kfree1 = tla.flag("kfree1", tla.arch.MTE1, tla.arch.MTE2)
-        kload0 = tla.flag("kload0", tla.arch.MTE2, tla.arch.MTE1)
-        kload1 = tla.flag("kload1", tla.arch.MTE2, tla.arch.MTE1)
-        vfree0 = tla.flag("vfree0", tla.arch.MTE1, tla.arch.MTE2)
-        vfree1 = tla.flag("vfree1", tla.arch.MTE1, tla.arch.MTE2)
-        vload0 = tla.flag("vload0", tla.arch.MTE2, tla.arch.MTE1)
-        vload1 = tla.flag("vload1", tla.arch.MTE2, tla.arch.MTE1)
-        abfree0 = tla.flag("abfree0", tla.arch.CUBE, tla.arch.MTE1)
-        abfree1 = tla.flag("abfree1", tla.arch.CUBE, tla.arch.MTE1)
-        abload0 = tla.flag("abload0", tla.arch.MTE1, tla.arch.CUBE)
-        abload1 = tla.flag("abload1", tla.arch.MTE1, tla.arch.CUBE)
-        sfree0 = tla.flag("sfree0", tla.arch.FIX, tla.arch.CUBE)
-        sfree1 = tla.flag("sfree1", tla.arch.FIX, tla.arch.CUBE)
-        sdone0 = tla.flag("sdone0", tla.arch.CUBE, tla.arch.FIX)
-        sdone1 = tla.flag("sdone1", tla.arch.CUBE, tla.arch.FIX)
-        ofree0 = tla.flag("ofree0", tla.arch.FIX, tla.arch.CUBE)
-        ofree1 = tla.flag("ofree1", tla.arch.FIX, tla.arch.CUBE)
-        odone0 = tla.flag("odone0", tla.arch.CUBE, tla.arch.FIX)
-        odone1 = tla.flag("odone1", tla.arch.CUBE, tla.arch.FIX)
-        pfree0 = tla.flag("pfree0", tla.arch.MTE3, tla.arch.VECTOR)
-        pfree1 = tla.flag("pfree1", tla.arch.MTE3, tla.arch.VECTOR)
-        pready0 = tla.flag("pready0", tla.arch.VECTOR, tla.arch.MTE3)
-        pready1 = tla.flag("pready1", tla.arch.VECTOR, tla.arch.MTE3)
-        outfree = tla.flag("outfree", tla.arch.MTE3, tla.arch.VECTOR)
-        outready = tla.flag("outready", tla.arch.VECTOR, tla.arch.MTE3)
+        qfree = tla.flag("qfree", tla.pipes.MTE1, tla.pipes.MTE2)
+        qload = tla.flag("qload", tla.pipes.MTE2, tla.pipes.MTE1)
+        kfree0 = tla.flag("kfree0", tla.pipes.MTE1, tla.pipes.MTE2)
+        kfree1 = tla.flag("kfree1", tla.pipes.MTE1, tla.pipes.MTE2)
+        kload0 = tla.flag("kload0", tla.pipes.MTE2, tla.pipes.MTE1)
+        kload1 = tla.flag("kload1", tla.pipes.MTE2, tla.pipes.MTE1)
+        vfree0 = tla.flag("vfree0", tla.pipes.MTE1, tla.pipes.MTE2)
+        vfree1 = tla.flag("vfree1", tla.pipes.MTE1, tla.pipes.MTE2)
+        vload0 = tla.flag("vload0", tla.pipes.MTE2, tla.pipes.MTE1)
+        vload1 = tla.flag("vload1", tla.pipes.MTE2, tla.pipes.MTE1)
+        abfree0 = tla.flag("abfree0", tla.pipes.CUBE, tla.pipes.MTE1)
+        abfree1 = tla.flag("abfree1", tla.pipes.CUBE, tla.pipes.MTE1)
+        abload0 = tla.flag("abload0", tla.pipes.MTE1, tla.pipes.CUBE)
+        abload1 = tla.flag("abload1", tla.pipes.MTE1, tla.pipes.CUBE)
+        sfree0 = tla.flag("sfree0", tla.pipes.FIX, tla.pipes.CUBE)
+        sfree1 = tla.flag("sfree1", tla.pipes.FIX, tla.pipes.CUBE)
+        sdone0 = tla.flag("sdone0", tla.pipes.CUBE, tla.pipes.FIX)
+        sdone1 = tla.flag("sdone1", tla.pipes.CUBE, tla.pipes.FIX)
+        ofree0 = tla.flag("ofree0", tla.pipes.FIX, tla.pipes.CUBE)
+        ofree1 = tla.flag("ofree1", tla.pipes.FIX, tla.pipes.CUBE)
+        odone0 = tla.flag("odone0", tla.pipes.CUBE, tla.pipes.FIX)
+        odone1 = tla.flag("odone1", tla.pipes.CUBE, tla.pipes.FIX)
+        pfree0 = tla.flag("pfree0", tla.pipes.MTE3, tla.pipes.VECTOR)
+        pfree1 = tla.flag("pfree1", tla.pipes.MTE3, tla.pipes.VECTOR)
+        pready0 = tla.flag("pready0", tla.pipes.VECTOR, tla.pipes.MTE3)
+        pready1 = tla.flag("pready1", tla.pipes.VECTOR, tla.pipes.MTE3)
+        outfree = tla.flag("outfree", tla.pipes.MTE3, tla.pipes.VECTOR)
+        outready = tla.flag("outready", tla.pipes.VECTOR, tla.pipes.MTE3)
         sch0 = tla.cross_flag("sch0", mode=4)
         sch1 = tla.cross_flag("sch1", mode=4)
         pch0 = tla.cross_flag("pch0", mode=4)
@@ -2780,17 +2804,17 @@ def flash_fwd_kernel(
             tla.set_flag(sfree1)
             tla.set_flag(ofree0)
             tla.set_flag(ofree1)
-            _cset(pch0, tla.arch.MTE1)
-            _cset(pch1, tla.arch.MTE1)
-            _cset(pch2, tla.arch.MTE1)
+            _cset(pch0, tla.pipes.MTE1)
+            _cset(pch1, tla.pipes.MTE1)
+            _cset(pch2, tla.pipes.MTE1)
         with tla.vector():
             tla.set_flag(pfree0)
             tla.set_flag(pfree1)
             tla.set_flag(outfree)
-            _vset(sch0, tla.arch.VECTOR)
-            _vset(sch1, tla.arch.VECTOR)
-            _vset(och0, tla.arch.VECTOR)
-            _vset(och1, tla.arch.VECTOR)
+            _vset(sch0, tla.pipes.VECTOR)
+            _vset(sch1, tla.pipes.VECTOR)
+            _vset(och0, tla.pipes.VECTOR)
+            _vset(och1, tla.pipes.VECTOR)
 
         mm_serial = tla.as_numeric(0)
         tick = tla.as_numeric(0)
@@ -3200,10 +3224,10 @@ def flash_fwd_kernel(
                                 tla.set_flag(pfree0)
                                 tla.set_flag(pfree1)
                         if slot == 0:
-                            _vwait(sch0, tla.arch.VECTOR)
+                            _vwait(sch0, tla.pipes.VECTOR)
                             tla.wait_flag(pfree0)
                         else:
-                            _vwait(sch1, tla.arch.VECTOR)
+                            _vwait(sch1, tla.pipes.VECTOR)
                             tla.wait_flag(pfree1)
                         vi = tla.arch.sub_block_idx()
                         scores = tla.make_tensor(
@@ -3456,6 +3480,7 @@ def flash_fwd_kernel(
                                     p16 = prob.to(
                                         dtype,
                                         tla.params.CastParams(
+                                            sat_mode=tla.params.SatMode.NOSAT,
                                             round_mode=tla.params.RoundMode.CAST_ROUND,
                                             reg_slot=tla.params.RegSlot.ZERO,
                                         ),
@@ -3487,17 +3512,17 @@ def flash_fwd_kernel(
                         if slot == 0:
                             tla.set_flag(pready0)
                             tla.wait_flag(pready0)
-                            _vset(sch0, tla.arch.VECTOR)
+                            _vset(sch0, tla.pipes.VECTOR)
                         else:
                             tla.set_flag(pready1)
                             tla.wait_flag(pready1)
-                            _vset(sch1, tla.arch.VECTOR)
+                            _vset(sch1, tla.pipes.VECTOR)
                         if pslot == 0:
-                            _vwait(pch0, tla.arch.MTE3)
+                            _vwait(pch0, tla.pipes.MTE3)
                         elif pslot == 1:
-                            _vwait(pch1, tla.arch.MTE3)
+                            _vwait(pch1, tla.pipes.MTE3)
                         else:
-                            _vwait(pch2, tla.arch.MTE3)
+                            _vwait(pch2, tla.pipes.MTE3)
                         pdst = tla.tile_view(
                             _matrix(lpptr, False),
                             tla.make_shape(128, 64),
@@ -3510,11 +3535,11 @@ def flash_fwd_kernel(
                         else:
                             tla.set_flag(pfree1)
                         if pslot == 0:
-                            _vset(pch0, tla.arch.MTE3)
+                            _vset(pch0, tla.pipes.MTE3)
                         elif pslot == 1:
-                            _vset(pch1, tla.arch.MTE3)
+                            _vset(pch1, tla.pipes.MTE3)
                         else:
-                            _vset(pch2, tla.arch.MTE3)
+                            _vset(pch2, tla.pipes.MTE3)
 
                 if stage2_kind != 0:
                     # Ordered consumption recovers the original task without
@@ -3603,11 +3628,11 @@ def flash_fwd_kernel(
                         )
                         with tla.cube():
                             if pvpslot == 0:
-                                _cwait(pch0, tla.arch.MTE1)
+                                _cwait(pch0, tla.pipes.MTE1)
                             elif pvpslot == 1:
-                                _cwait(pch1, tla.arch.MTE1)
+                                _cwait(pch1, tla.pipes.MTE1)
                             else:
-                                _cwait(pch2, tla.arch.MTE1)
+                                _cwait(pch2, tla.pipes.MTE1)
                             pv = _mm(
                                 _matrix(pvlpptr, True),
                                 _matrix(lvptr, False),
@@ -3630,11 +3655,11 @@ def flash_fwd_kernel(
                             else:
                                 tla.set_flag(vfree1)
                             if pvpslot == 0:
-                                _cset(pch0, tla.arch.MTE1)
+                                _cset(pch0, tla.pipes.MTE1)
                             elif pvpslot == 1:
-                                _cset(pch1, tla.arch.MTE1)
+                                _cset(pch1, tla.pipes.MTE1)
                             else:
-                                _cset(pch2, tla.arch.MTE1)
+                                _cset(pch2, tla.pipes.MTE1)
                             _fix(
                                 pv,
                                 uoptr,
@@ -3650,9 +3675,9 @@ def flash_fwd_kernel(
                         mm_serial = mm_serial + 1
                         with tla.vector():
                             if pvslot == 0:
-                                _vwait(och0, tla.arch.VECTOR)
+                                _vwait(och0, tla.pipes.VECTOR)
                             else:
-                                _vwait(och1, tla.arch.VECTOR)
+                                _vwait(och1, tla.pipes.VECTOR)
                             pvub = tla.make_tensor(
                                 uoptr,
                                 tla.make_layout(tla.make_shape(64, 128), tla.make_stride(128, 1)),
@@ -3744,23 +3769,23 @@ def flash_fwd_kernel(
                                     # Keep the current PV buffer as the accumulator;
                                     # only its previous source is free for the next FIX.
                                     if pvslot == 0:
-                                        _vset(och1, tla.arch.VECTOR)
+                                        _vset(och1, tla.pipes.VECTOR)
                                     else:
-                                        _vset(och0, tla.arch.VECTOR)
+                                        _vset(och0, tla.pipes.VECTOR)
                                     if stage2_last != 0:
                                         if pvslot == 0:
-                                            _vset(och0, tla.arch.VECTOR)
+                                            _vset(och0, tla.pipes.VECTOR)
                                         else:
-                                            _vset(och1, tla.arch.VECTOR)
+                                            _vset(och1, tla.pipes.VECTOR)
                                 else:
                                     if pvslot == 0:
-                                        _vset(och0, tla.arch.VECTOR)
+                                        _vset(och0, tla.pipes.VECTOR)
                                         if pv_iter == 1:
-                                            _vset(och1, tla.arch.VECTOR)
+                                            _vset(och1, tla.pipes.VECTOR)
                                     else:
-                                        _vset(och1, tla.arch.VECTOR)
+                                        _vset(och1, tla.pipes.VECTOR)
                                         if pv_iter == 1:
-                                            _vset(och0, tla.arch.VECTOR)
+                                            _vset(och0, tla.pipes.VECTOR)
 
                     else:
                         # EMPTY is an ordered query event. It uses no Cube/P
@@ -3858,6 +3883,7 @@ def flash_fwd_kernel(
                                                 oval = tla.mul(aval, lv_final).to(
                                                     dtype,
                                                     tla.params.CastParams(
+                                                        sat_mode=tla.params.SatMode.NOSAT,
                                                         round_mode=tla.params.RoundMode.CAST_ROUND,
                                                         reg_slot=tla.params.RegSlot.ZERO,
                                                     ),
@@ -3877,9 +3903,9 @@ def flash_fwd_kernel(
                                 tla.wait_flag(outready)
                                 if stage2_kind == 1 and pv_tile_index == 0:
                                     if (tick - 2) % 2 == 0:
-                                        _vset(och0, tla.arch.VECTOR)
+                                        _vset(och0, tla.pipes.VECTOR)
                                     else:
-                                        _vset(och1, tla.arch.VECTOR)
+                                        _vset(och1, tla.pipes.VECTOR)
                                 store_rows = min(64, max(0, pv_qlen - pv_qstart - vo * 64))
                                 if store_rows > 0:
                                     ogm = tla.make_tensor(
@@ -3930,14 +3956,14 @@ def flash_fwd_kernel(
             tla.wait_flag(sfree1)
             tla.wait_flag(ofree0)
             tla.wait_flag(ofree1)
-            _cwait(sch0, tla.arch.FIX)
-            _cwait(sch1, tla.arch.FIX)
-            _cwait(och0, tla.arch.FIX)
-            _cwait(och1, tla.arch.FIX)
+            _cwait(sch0, tla.pipes.FIX)
+            _cwait(sch1, tla.pipes.FIX)
+            _cwait(och0, tla.pipes.FIX)
+            _cwait(och1, tla.pipes.FIX)
         with tla.vector():
             tla.wait_flag(pfree0)
             tla.wait_flag(pfree1)
             tla.wait_flag(outfree)
-            _vwait(pch0, tla.arch.MTE3)
-            _vwait(pch1, tla.arch.MTE3)
-            _vwait(pch2, tla.arch.MTE3)
+            _vwait(pch0, tla.pipes.MTE3)
+            _vwait(pch1, tla.pipes.MTE3)
+            _vwait(pch2, tla.pipes.MTE3)
