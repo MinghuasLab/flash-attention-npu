@@ -130,8 +130,11 @@ BUILD_NPU = get_build_npu()
 # FLASH_ATTN_MSSANITIZER_MODE=auto（默认：910 static / 950 runtime）、static、runtime。
 # 910 图捕获须使用 runtime 或普通构建；静态插桩会触发 AssignGlobalHead 107030。
 # runtime 仅准备运行时插桩产物，是否覆盖图内 kernel 仍须检查工具日志和越界对照。
-# "-g" 用于异常报告输出文件名/行号/调用栈；静态插桩可检测越界访问、多核踩踏、非对齐访问等。
-# 仅用于调试定位，会显著增大二进制并降低性能。建议通过 bdist_wheel 独立产出检测版，
+# FLASH_ATTN_MSSANITIZER_DEBUG=TRUE（默认）时为设备和 host 追加 "-g"，
+# 供异常报告输出文件名/行号/调用栈。设为 FALSE 可去掉 -g、缩小二进制；
+# 静态插桩仍检测越界访问、多核踩踏、非对齐访问，但报告没有源码位置。
+# 仅在 FLASH_ATTN_ENABLE_MSSANITIZER=TRUE 时生效。
+# 检测构建会显著增大二进制并降低性能。建议通过 bdist_wheel 独立产出检测版，
 # 避免覆盖正常版本（editable 安装下正常 .so 位于 flash_attn_npu/ 目录内）。
 ENABLE_MSSANITIZER = os.getenv("FLASH_ATTN_ENABLE_MSSANITIZER", "FALSE") == "TRUE"
 
@@ -156,6 +159,12 @@ if MSSANITIZER_MODE not in ("auto", "static", "runtime"):
         f"Invalid FLASH_ATTN_MSSANITIZER_MODE={MSSANITIZER_MODE!r}; "
         "choose auto, static, or runtime."
     )
+_mssanitizer_debug = os.getenv("FLASH_ATTN_MSSANITIZER_DEBUG", "TRUE").upper()
+if _mssanitizer_debug not in ("TRUE", "FALSE"):
+    raise RuntimeError(
+        f"Invalid FLASH_ATTN_MSSANITIZER_DEBUG={_mssanitizer_debug!r}; choose TRUE or FALSE."
+    )
+MSSANITIZER_DEBUG = _mssanitizer_debug == "TRUE"
 
 
 def get_platform():
@@ -444,7 +453,6 @@ class BishengBuildExt(build_ext):
             f"-L{ascend_home}/lib64",
             "-lascendcl",
             "-ltorch_npu",
-            "-ltorch_python",
             "-ltiling_api",
             "-lplatform",
         ]
@@ -480,26 +488,30 @@ class BishengBuildExt(build_ext):
             f"-include{os.path.join(ext_src_dir, 'host_compat.hpp')}",
             *host_include_flags,
         ]
+        debug_flags = ["-g"] if ENABLE_MSSANITIZER and MSSANITIZER_DEBUG else []
         if use_ms_static:
             # msSanitizer 静态插桩：-g 生成定位信息（异常报告输出文件名/行号/调用栈），
             # --cce-enable-sanitizer 开启内存异常检测插桩。
-            device_compile_common += ["-g", "--cce-enable-sanitizer"]
+            # FLASH_ATTN_MSSANITIZER_DEBUG=FALSE 时去掉 -g。
+            device_compile_common += [*debug_flags, "--cce-enable-sanitizer"]
+            debug_text = "-g " if debug_flags else ""
             print(
-                f"[mssanitizer] {ext_name}: 已启用静态插桩 -g --cce-enable-sanitizer；"
+                f"[mssanitizer] {ext_name}: 已启用静态插桩 {debug_text}--cce-enable-sanitizer；"
                 f"必须通过检测运行时启动：mssanitizer --tool=memcheck -- python -m pytest ...；"
                 f"图捕获检测请使用 FLASH_ATTN_MSSANITIZER_MODE=runtime 重新构建"
             )
         elif ENABLE_MSSANITIZER:
             # Runtime instrumentation: retain symbols and avoid jump tables.
             # Do not link static stubs, which cannot initialize during capture.
-            device_compile_common += ["-g", "-fno-jump-tables"]
+            device_compile_common += [*debug_flags, "-fno-jump-tables"]
+            debug_text = "-g " if debug_flags else ""
             print(
-                f"[mssanitizer] {ext_name}: 运行时插桩模式，已追加 -g -fno-jump-tables；"
+                f"[mssanitizer] {ext_name}: 运行时插桩模式，已追加 {debug_text}-fno-jump-tables；"
                 f"内存检测请用：mssanitizer --tool=memcheck -- python -m pytest ...；"
                 f"图回放成功不代表图内 kernel 已被检测，请核对检测日志与越界对照"
             )
 
-        if ENABLE_MSSANITIZER:
+        if debug_flags:
             # Keep debug information on the host side as well, as before host and
             # device code were compiled separately. Coverage boundary: static
             # --cce-enable-sanitizer instruments ASC (device) code only and the
