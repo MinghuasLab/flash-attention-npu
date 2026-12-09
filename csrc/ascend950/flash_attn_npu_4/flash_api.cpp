@@ -9,6 +9,7 @@
 
 #include "device_triu_mask.h"
 #include "fa_metadata_args.h"
+#include "../../profiling/fa_profiled_command.hpp"
 #include "mha_fwd.cpp"
 #include "mha_bwd.cpp"
 #include "combine_dispatch.hpp"
@@ -21,9 +22,11 @@
 // flash_api.cpp is a host TU and must not use ASC launch syntax.
 #include "aicpu_launch.hpp"
 
+template <typename Writer>
 static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor& cache_seqlens,
                                            const std::optional<at::Tensor>& cu_seqlens_q,
-                                           const std::optional<at::Tensor>& seqused_q, const at::Tensor& runtime)
+                                           const std::optional<at::Tensor>& seqused_q, const at::Tensor& runtime,
+                                           const char* kv_name, Writer&& write)
 {
     auto metadata =
         at::empty({static_cast<int64_t>(fa_metadata::MetadataBytes(false))}, cache_seqlens.options().dtype(at::kByte));
@@ -31,11 +34,12 @@ static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor
     const auto current = c10_npu::getCurrentNPUStream();
     const auto current_handle = current.stream(false);
     // The calling stream orders the length producers, metadata write and forward consumer.
-    auto task = [current_handle, args]() mutable -> int {
-        fa_aicpu::fa_metadata_950_v4_launch(&args, sizeof(args), current_handle);
-        return 0;
-    };
-    at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_metadata", task);
+    fa_profile::RunAiCpu(
+        "ascendc_fa_metadata",
+        {"950/FA4/ComputeFAMetadata",
+         FA_DFX_IN({kv_name, cache_seqlens}, {"cu_seqlens_q", cu_seqlens_q}, {"seqused_q", seqused_q}),
+         FA_DFX_OUT(metadata, runtime), write},
+        [current_handle, args]() mutable { fa_aicpu::fa_metadata_950_v4_launch(&args, sizeof(args), current_handle); });
     c10_npu::NPUCachingAllocator::recordStream(metadata.storage().data_ptr(), current);
     c10_npu::NPUCachingAllocator::recordStream(cache_seqlens.storage().data_ptr(), current);
     if (cu_seqlens_q.has_value()) {
@@ -114,7 +118,12 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     args.maskType = normalized_causal ? 1 : (local ? 2 : 0);
     args.windowSizeLeft = window_left;
     args.windowSizeRight = window_right;
-    return GetSchedulerMetadataImpl(args, kv_lengths, cu_seqlens_q, seqused_q);
+    return GetSchedulerMetadataImpl(
+        args, kv_lengths, cu_seqlens_q, seqused_q, {}, use_cache_seqlens ? "seqused_k" : "cu_seqlens_k",
+        FA_DFX_ATTRS({"max_seqlen_q", max_seqlen_q}, {"max_seqlen_k", max_seqlen_k}, {"nheads", num_heads_q},
+                     {"nheads_kv", num_heads_kv}, {"headdim", headdim}, {"headdim_v", headdim_v}, {"causal", causal},
+                     {"window_size_left", window_left}, {"window_size_right", window_right}, {"num_splits", num_splits},
+                     {"quant_mode", args.quantMode}));
 }
 
 // ---------------------------------------------------------------------------
@@ -310,22 +319,24 @@ std::vector<at::Tensor> mha_combine(at::Tensor out_partial, at::Tensor lse_parti
 
     const bool is_fp16 = (out_type == at::kHalf);
     const bool is_bf16 = (out_type == at::kBFloat16);
-    auto launch_combine = [args, is_fp16, is_bf16]() -> int {
-        if (is_fp16) {
-            launch_combine_fp16(args);
-        } else if (is_bf16) {
-            launch_combine_bf16(args);
-        } else {
-            launch_combine_fp32(args);
-        }
-        return 0;
-    };
-    at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_combine", launch_combine);
+    fa_profile::RunAiCore(
+        "ascendc_fa_combine", args.aclStream, args.launchBlockDim,
+        {FA_DFX_IN(out_partial, lse_partial, virtual_batch_idx), FA_DFX_OUT(out, return_lse ? &lse_out : nullptr)},
+        [args, is_fp16, is_bf16] {
+            if (is_fp16) {
+                launch_combine_fp16(args);
+            } else if (is_bf16) {
+                launch_combine_bf16(args);
+            } else {
+                launch_combine_fp32(args);
+            }
+        });
     return {out, lse_out};
 }
 
 PYBIND11_MODULE(flash_attn_npu_4_950, m)
 {
+    fa_profile::RegisterProfilingCallback();
     m.doc() = "FlashAttention v4 — Ascend 950 backend";
     m.def("fwd", &mha_fwd, "Forward pass, with KV-cache (Ascend 950)", py::arg("q"), py::arg("k"), py::arg("v"),
           py::arg("qv"), py::arg("out"), py::arg("cu_seqlens_q"), py::arg("cu_seqlens_k"), py::arg("seqused_q"),

@@ -1,5 +1,7 @@
 // Copyright (c) 2026, Minghua Shen.
 
+#include "../../profiling/fa_profiled_command.hpp"
+#include "../../profiling/fa_dispatch_profile.hpp"
 #include <torch/extension.h>
 #include "../attention_window.h"
 
@@ -95,7 +97,7 @@ namespace fa_bridge {
 static_assert(sizeof(std::function<int()>) == 32, "cross-frontend std::function ABI");
 void run_op_api_v2(const char* op_name, const std::function<int()>& func)
 {
-    at_npu::native::OpCommand::RunOpApiV2(op_name, func);
+    fa_profile::DispatchProfile::RunOpApiV2(op_name, func);
 }
 } // namespace fa_bridge
 
@@ -126,8 +128,9 @@ static FwdMaskDerivation DeriveFwdMask(bool causal, int64_t window_left, int64_t
 
 // Submit on the caller's stream so metadata is ordered relative to inputs and
 // same-stream consumers. Cross-stream consumers require an explicit dependency.
+template <typename Writer>
 static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor& seqlensK,
-                                           const std::optional<at::Tensor>& cuSeqlensQ)
+                                           const std::optional<at::Tensor>& cuSeqlensQ, Writer&& write)
 {
     const int64_t bytes = static_cast<int64_t>(fa_metadata::MetadataBytes(args.maskType != 0));
     at::Tensor meta = at::empty({bytes}, at::device(at::kPrivateUse1).dtype(at::kByte));
@@ -137,11 +140,11 @@ static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor
     aclrtStream curHandle = currentStream.stream(false);
 
     FAMetadataArgs metaArgs = args;
-    auto metadata_task = [curHandle, metaArgs]() mutable -> int {
-        fa_aicpu::fa_metadata_v2_launch(&metaArgs, sizeof(metaArgs), curHandle);
-        return 0;
-    };
-    at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_metadata_v2", metadata_task);
+    fa_profile::RunAiCpu(
+        "ascendc_fa_metadata_v2",
+        {"910/FA2/ComputeFAMetadataV2", FA_DFX_IN({"cache_seqlens", seqlensK}, {"cu_seqlens_q", cuSeqlensQ}),
+         FA_DFX_OUT(meta), write},
+        [curHandle, metaArgs]() mutable { fa_aicpu::fa_metadata_v2_launch(&metaArgs, sizeof(metaArgs), curHandle); });
 
     c10_npu::NPUCachingAllocator::recordStream(meta.storage().data_ptr(), currentStream);
     c10_npu::NPUCachingAllocator::recordStream(seqlensK.storage().data_ptr(), currentStream);
@@ -653,11 +656,19 @@ std::vector<at::Tensor> mha_fwd_kvcache(
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tilingDevice = tilingDevice;
     fwd_args.alibiSlopesDevice = alibi.ptr;
-    auto launch_fa_infer = [fwd_args]() -> int {
-        launch_fwd(fwd_args);
-        return 0;
-    };
-    at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_infer", launch_fa_infer);
+    fa_profile::RunAiCore("ascendc_fa_infer", fwd_args.aclStream, fwd_args.blockDim,
+                          {"910/FA2/fwd_kvcache",
+                           FA_DFX_IN({"q", q}, {"k_cache", kcache}, {"v_cache", vcache}, mask_gpu_tensor,
+                                     {"block_table", block_table}, {seqlens_k_ ? "cache_seqlens" : nullptr, seqlens_k},
+                                     {"k", appendKV ? fa_profile::Tensor(k_) : nullptr},
+                                     {"v", appendKV ? fa_profile::Tensor(v_) : nullptr},
+                                     {"alibi_slopes", alibi_slopes_}, {"scheduler_metadata", scheduler_metadata_}),
+                           FA_DFX_OUT(out, softmaxlse),
+                           FA_DFX_ATTRS({"causal", is_causal},
+                                        {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
+                                        {"softmax_scale", softmax_scale}, {"softcap", softcap},
+                                        {"num_splits", fa_profile::When(paged_KV, num_splits)})},
+                          [fwd_args] { launch_fwd(fwd_args); });
     return {out, softmaxlse};
 }
 
@@ -928,11 +939,16 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tilingDevice = tilingDevice;
     fwd_args.alibiSlopesDevice = alibi.ptr;
-    auto launch_fa_infer = [fwd_args]() -> int {
-        launch_fwd(fwd_args);
-        return 0;
-    };
-    at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_infer", launch_fa_infer);
+    fa_profile::RunAiCore("ascendc_fa_infer", fwd_args.aclStream, fwd_args.blockDim,
+                          {"910/FA2/fwd",
+                           FA_DFX_IN({"q", q}, {"k", k}, {"v", v}, mask_gpu_tensor, {"alibi_slopes", alibi_slopes_},
+                                     drop_mask_npu_tensor, {"scheduler_metadata", scheduler_metadata_}),
+                           FA_DFX_OUT(out, softmaxlse),
+                           FA_DFX_ATTRS({"causal", is_causal},
+                                        {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
+                                        {"softmax_scale", softmax_scale}, {"softcap", softcap},
+                                        {"dropout_p", p_dropout}, {"return_attn_probs", return_softmax})},
+                          [fwd_args] { launch_fwd(fwd_args); });
 
     return {out, softmaxlse, p, rng_state};
 }
@@ -1259,11 +1275,20 @@ std::vector<at::Tensor> mha_varlen_fwd(
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tilingDevice = tilingDevice;
     fwd_args.alibiSlopesDevice = alibi.ptr;
-    auto launch_fa_infer = [fwd_args]() -> int {
-        launch_fwd(fwd_args);
-        return 0;
-    };
-    at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_infer", launch_fa_infer);
+    fa_profile::RunAiCore(
+        "ascendc_fa_infer", fwd_args.aclStream, fwd_args.blockDim,
+        {"910/FA2/varlen_fwd",
+         FA_DFX_IN({"q", q}, {"k", k}, {"v", v}, mask_gpu_tensor, {"block_table", block_table},
+                   {"cu_seqlens_q", cu_seqlens_q},
+                   {paged_KV && seqused_k_ ? "seqused_k" : "cu_seqlens_k", paged_KV ? &seqlens_k : &cu_seqlens_k,
+                    paged_KV && !seqused_k_ ? "seqlens_k" : nullptr},
+                   {"alibi_slopes", alibi_slopes_}, drop_mask_npu_tensor, {"scheduler_metadata", scheduler_metadata_}),
+         FA_DFX_OUT(out, softmaxlse),
+         FA_DFX_ATTRS(
+             {"causal", is_causal}, {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
+             {"softmax_scale", softmax_scale}, {"softcap", softcap}, {"dropout_p", p_dropout},
+             {"return_attn_probs", return_softmax}, {"max_seqlen_q", max_seqlen_q}, {"max_seqlen_k", max_seqlen_k})},
+        [fwd_args] { launch_fwd(fwd_args); });
 
     if constexpr (SaveDropoutMask) {
         return {out, softmaxlse, p, rng_state, drop_mask_npu_tensor};
@@ -1419,7 +1444,7 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
         auto result = launch_fag_general(dout, q, k, v, out, softmax_lse, dq, dk, dv, seqlens_q, seqlens_k,
                                          max_seqlen_q, max_seqlen_k, softmax_scale, softcap, local_is_causal,
                                          local_window_size_left, local_window_size_right, deterministic, p_dropout,
-                                         rng_state, alibi.ptr, alibi.batchStride);
+                                         rng_state, alibi.ptr, alibi.batchStride, fa_profile::Tensor(alibi_slopes_));
         if (return_softmax_d) {
             result[3] = makeSoftmaxD();
         } else {
@@ -1452,7 +1477,7 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
         const auto blocks = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAiv();
         const auto batch = static_cast<uint32_t>(bwdBatch);
         const auto rows = static_cast<uint32_t>(max_seqlen_q);
-        auto launch = [=]() -> int {
+        auto launch = [=] {
             auto qPtr = static_cast<uint8_t*>(q.data_ptr());
             auto kPtr = static_cast<uint8_t*>(k.data_ptr());
             auto vPtr = static_cast<uint8_t*>(v.data_ptr());
@@ -1464,9 +1489,15 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
             auto dvPtr = static_cast<uint8_t*>(dv.data_ptr());
             launch_varlen_bwd_tiny_det(blocks, aclStream, local_is_causal, qPtr, kPtr, vPtr, doutPtr, outPtr, lsePtr,
                                        dqPtr, dkPtr, dvPtr, rows, nheads, batch, softmax_scale);
-            return 0;
         };
-        at_npu::native::OpCommand::RunOpApiV2("ascendc_fag_varlen_tiny_det", launch);
+        fa_profile::RunAiCore(
+            "ascendc_fag_varlen_tiny_det", aclStream, blocks,
+            {"910/FA2/FAGVarlenTinyDet",
+             FA_DFX_IN({"q", q}, {"k", k}, {"v", v}, {"dout", dout}, {"out", out}, {"softmax_lse", softmax_lse}),
+             FA_DFX_OUT(dq, dk, dv),
+             FA_DFX_ATTRS({"batch_size", batch}, {"seqlen", rows}, {"num_heads", nheads},
+                          {"softmax_scale", softmax_scale}, {"causal", local_is_causal})},
+            launch);
         return makeResult();
     }
 
@@ -1643,7 +1674,11 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     vb_args.dvDevice = dvDevice;
     vb_args.workspaceDevice = workspaceDevice;
     vb_args.tilingDevice = tilingDevice;
-    launch_varlen_bwd_dispatch(vb_args);
+    fa_profile::RunDispatch(aclStream, blockDim,
+                            FA_DFX_IN(doutPacked, qPacked, kPacked, vPacked, outPacked, mask_gpu_tensor,
+                                      softmax_lse_kernel, seqlenq_gpu_tensor, seqlenk_gpu_tensor, alibi_slopes_,
+                                      drop_mask_npu_tensor),
+                            FA_DFX_OUT(dqPacked, dkPacked, dvPacked), [&] { launch_varlen_bwd_dispatch(vb_args); });
 
     if (!dq.is_same(dqPacked)) {
         dq.copy_(dqPacked);
@@ -1736,7 +1771,7 @@ mha_bwd(const at::Tensor& dout,                   // batch_size x seqlen_q x num
     AlibiSlopes alibi = set_params_alibi(alibi_slopes_, qsizes[0], qsizes[2]);
     return launch_fag_general(dout, q, k, v, out, softmax_lse, dq, dk, dv, std::nullopt, std::nullopt, qsizes[1],
                               ksizes[1], scale, softcap, is_causal, window_size_left, window_size_right, deterministic,
-                              p_dropout, rng_state, alibi.ptr, alibi.batchStride);
+                              p_dropout, rng_state, alibi.ptr, alibi.batchStride, fa_profile::Tensor(alibi_slopes_));
 }
 
 at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int64_t max_seqlen_k, int64_t num_heads_q,
@@ -1797,7 +1832,15 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     args.scaleValue = scaleValue;
     args.softcapValue = static_cast<float>(softcap);
     args.alibiSlopesBatchStride = alibi_slopes_batch_stride;
-    return GetSchedulerMetadataImpl(args, cache_seqlens, cu_seqlens_q);
+    return GetSchedulerMetadataImpl(
+        args, cache_seqlens, cu_seqlens_q,
+        FA_DFX_ATTRS({"batch_size", batch_size}, {"max_seqlen_q", max_seqlen_q}, {"max_seqlen_k", max_seqlen_k},
+                     {"num_heads_q", num_heads_q}, {"num_heads_kv", num_heads_kv}, {"headdim", headdim},
+                     {"headdim_v", headdim_v}, {"num_splits", num_splits}, {"causal", causal},
+                     {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
+                     {"page_size", page_size},
+                     {"softmax_scale", softmax_scale.value_or(1.0 / std::sqrt(static_cast<double>(headdim)))},
+                     {"softcap", softcap}));
 }
 
 namespace {
@@ -1873,6 +1916,7 @@ at::Tensor eager_packed_attention(at::Tensor q, const at::Tensor& k, const at::T
 
 PYBIND11_MODULE(flash_attn_npu, m)
 {
+    fa_profile::RegisterProfilingCallback();
     m.doc() = "FlashAttention";
     m.def("fwd", &mha_fwd, "Forward pass");
     m.def("bwd", &mha_bwd, "Backward pass");

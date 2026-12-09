@@ -10,6 +10,7 @@
  * Modified by Minghua Shen, 2026.
  */
 
+#include "../../profiling/fa_profiled_command.hpp"
 #include "../attention_window.h"
 #include <cmath>
 #include <cstring>
@@ -461,14 +462,20 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
     // never name the ASC dtype types (unavailable to the host frontend for
     // torch >= 2.14 builds).
     const bool is_bf16 = q.dtype() == at::kBFloat16;
-    if (fag_tiling_data.d512Partial != 0) {
-        TORCH_CHECK(!deterministic, "Ascend950 v4 bwd: d512Partial requires non-deterministic path");
-        launch_fag_d512_partial(launch_args);
-    } else {
-        // The v4 backward never selects the planned schedule (its autogen TUs
-        // do not instantiate LaunchPlanned), hence columnPlanKind = 0.
-        fag_bwd::launch_fag_backward_950(launch_args, 0U, is_mla, deterministic, launch_single_vec, is_bf16);
-    }
+    fa_profile::LaunchAiCore(
+        stream, launch_cores,
+        {FA_DFX_IN(dout, q, k, v, out, mask_npu_tensor, softmax_lse, cu_q_device, cu_k_device, seqused_q_, seqused_k_),
+         FA_DFX_OUT(dq, dk, dv)},
+        [&] {
+            if (fag_tiling_data.d512Partial != 0) {
+                TORCH_CHECK(!deterministic, "Ascend950 v4 bwd: d512Partial requires non-deterministic path");
+                launch_fag_d512_partial(launch_args);
+            } else {
+                // The v4 backward never selects the planned schedule (its autogen TUs
+                // do not instantiate LaunchPlanned), hence columnPlanKind = 0.
+                fag_bwd::launch_fag_backward_950(launch_args, 0U, is_mla, deterministic, launch_single_vec, is_bf16);
+            }
+        });
 
     at::Tensor softmax_d = is_varlen ? at::empty({num_heads, q.size(0)}, q.options().dtype(at::kFloat))
                                      : at::empty({batch_size, num_heads, q_seqlen}, q.options().dtype(at::kFloat));

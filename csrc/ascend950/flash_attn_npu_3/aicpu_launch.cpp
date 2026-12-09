@@ -21,4 +21,11 @@ void fa_tiling_probe_launch(void* args, unsigned long size, void* stream)
 {
     ComputeFAGTilingProbe<<<1, nullptr, static_cast<aclrtStream>(stream)>>>(args, size);
 }
+
+// This ASC TU uses the CANN SDK's runtime header, which declares the HostArgs launcher.
+aclError fa_tiling_probe_launch_with_host_args(aclrtFuncHandle function, aclrtStream stream, void* args,
+                                               std::size_t size)
+{
+    return aclrtLaunchKernelWithHostArgs(function, 1, stream, nullptr, args, size, nullptr, 0);
+}
 } // namespace fa_aicpu

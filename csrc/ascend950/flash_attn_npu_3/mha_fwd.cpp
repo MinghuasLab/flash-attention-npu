@@ -22,6 +22,7 @@
 #include <c10/core/Device.h>
 #include <torch/extension.h>
 
+#include "../../profiling/fa_profiled_command.hpp"
 #include "acl/acl.h"
 #include "fwd_dispatch.hpp"
 #include "tiling.cpp"
@@ -581,14 +582,23 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
          paged_KV ? static_cast<uint64_t>(k.stride(1)) : 0U, paged_KV ? static_cast<uint64_t>(v.stride(1)) : 0U,
          paged_KV ? static_cast<uint64_t>(k.stride(2)) : 0U, paged_KV ? static_cast<uint64_t>(v.stride(2)) : 0U,
          is_varlen_q ? static_cast<uint64_t>(q.size(0)) : 0U}};
-    auto launch_fa_infer = [fwdArgs, seqused_q_, seqused_k_, q_descale_, k_descale_, v_descale_]() -> int {
-        launch_fwd(fwdArgs);
-        return 0;
-    };
     // RunOpApiV2 keeps the kernel launch inside a torch_npu op context so it can
     // be captured by NPUGraph; an explicit aclrtSynchronizeStream here would
     // fail graph capture with a device error.
-    at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_infer", launch_fa_infer);
+    fa_profile::RunAiCore(
+        "ascendc_fa_infer", fwdArgs.stream, fwdArgs.block_dim,
+        {quantMode == 1 ? "950/FA3/FAInferDnQuant" : "950/FA3/FAInfer",
+         FA_DFX_IN({"q", q}, {"k", k}, {"v", v}, mask_npu_tensor, {"page_table", page_table},
+                   {"cu_seqlens_q", cu_seqlens_q}, {"cu_seqlens_k", cu_seqlens_k}, {"seqused_q", seqused_q_},
+                   {"seqused_k", seqlens_k}, {"scheduler_metadata", scheduler_metadata_}, {"q_descale", q_descale_},
+                   {"k_descale", k_descale_}, {"v_descale", v_descale_}),
+         FA_DFX_OUT(out, return_softmax_lse ? &softmaxlse : nullptr),
+         FA_DFX_ATTRS({"causal", is_causal},
+                      {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
+                      {"softmax_scale", softmax_scale}, {"softcap", softcap}, {"num_splits", num_splits},
+                      {"max_seqlen_q", max_seqlen_q_}, {"max_seqlen_k", max_seqlen_k_},
+                      {"return_softmax_lse", return_softmax_lse})},
+        [fwdArgs, seqused_q_, seqused_k_, q_descale_, k_descale_, v_descale_] { launch_fwd(fwdArgs); });
 
     return {out, softmaxlse};
 }
