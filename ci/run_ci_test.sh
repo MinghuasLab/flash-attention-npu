@@ -16,6 +16,7 @@
 #   CI_MODE                     quick|full
 #   CI_RUN_EXAMPLE_ST           true|false
 #   CI_TEST_WORKERS             xdist -n (默认 2)
+#   CI_TEST_REPEAT_COUNT        pytest-repeat --count (空或 0 表示不重复)
 #   CI_QUICK_SAMPLE             quick 每函数采样数 (默认 30)
 #   CI_RANDOM_SEED              采样 seed (默认 0, 可复现)
 #   CI_TEST_DIRECT_FILE         指定文件时只跑该文件; 指定目录时同样按文件扫描
@@ -100,6 +101,15 @@ python3 -c "import xdist" 2>/dev/null || pip install pytest-xdist --quiet
 
 MODE="${CI_MODE:-quick}"
 TEST_WORKERS="${CI_TEST_WORKERS:-2}"
+REPEAT_ARG=""
+repeat_count="${CI_TEST_REPEAT_COUNT:-}"
+if [ -n "$repeat_count" ] && [ "$repeat_count" != "0" ]; then
+  if ! [[ "$repeat_count" =~ ^[1-9][0-9]*$ ]]; then
+    die "invalid CI_TEST_REPEAT_COUNT=$repeat_count (positive integer, or empty/0 to disable)"
+  fi
+  python3 -c "import pytest_repeat" 2>/dev/null || pip install 'pytest-repeat==0.9.4' --quiet
+  REPEAT_ARG="--count=${repeat_count}"
+fi
 # quick 模式: 每个测试函数随机采样至多 CI_QUICK_SAMPLE 个 item (固定 seed 可复现,
 # 采样逻辑在 tests/conftest.py; CI_RANDOM_SEED 改 seed 可换一组子集)
 export CI_RANDOM_SEED="${CI_RANDOM_SEED:-0}"
@@ -139,14 +149,14 @@ timing_total() {
 
 # top 3 nonzero phases from timing string
 timing_top_phases() {
-  printf '%s\n' $1 | sed 's/s$//' \
+  printf '%s\n' "$1" | tr ' ' '\n' | sed 's/s$//' \
     | awk -F= '$1 != "total" && $2+0 > 0 {printf "%s=%.1fs\n", $1, $2}' \
     | sort -t= -k2 -rn | head -3 | awk '{printf "%s%s", sep, $0; sep = " "}'
 }
 
 # csv tail for one timing summary, 12 phase seconds then quoted event tags
 timing_csv_fields() {
-  printf '%s\n' $1 \
+  printf '%s\n' "$1" | tr ' ' '\n' \
     | awk -F= 'BEGIN{split("rand h2d pack cache index postprocess forward backward ref golden compare other", o, " ")}
         NF < 2 {next}
         $2 ~ /^[0-9]+(\.[0-9]+)?s?$/ {v[$1] = $2 + 0; next}
@@ -214,7 +224,8 @@ run_pytest() {
   export CI_PROGRESS_FILE="$progress_file"
   (
     local total=0 done=0 passed=0 failed=0 skipped=0 events_seen=0 last_line=0
-    local started_at="$(date +%s)" running="" running_since=0
+    local started_at running="" running_since=0
+    started_at="$(date +%s)"
     local last_progress=$(( $(date +%s) - 20 ))
     local kind value duration encoded details nodeid timing dur_s
     local log_total log_pass log_fail log_skip now
@@ -280,15 +291,15 @@ run_pytest() {
         local log_size=0
         [ -f "$logfile" ] && log_size="$(stat -c%s "$logfile" 2>/dev/null || echo 0)"
         if [ "$total" -gt 0 ] 2>/dev/null; then
-          local overall_seg=""
+          local overall_done="" pct="" overall_seg=""
           if [ "${OVERALL_TOTAL:-0}" -gt 0 ] 2>/dev/null; then
-            local overall_done=$(( ${OVERALL_BASE:-0} + done ))
-            local pct=$(( overall_done * 100 / OVERALL_TOTAL ))
-            overall_seg="overall $overall_done/$OVERALL_TOTAL (${pct}%) | "
+            overall_done=$(( ${OVERALL_BASE:-0} + done ))
+            pct=$(( overall_done * 100 / OVERALL_TOTAL ))
           fi
           local overall_fail=$(( ${CUM_F_FAIL:-0} + failed ))
+          overall_seg="overall ${overall_done}/${OVERALL_TOTAL-} (${pct}%) fail=${overall_fail} | "
           printf '[progress] %sgroup %s/%s %s: %s/%s | %ss\n' \
-            "overall $overall_done/$OVERALL_TOTAL (${pct}%) fail=$overall_fail | " \
+            "$overall_seg" \
             "${FILE_IDX:-?}" "${FILE_TOT:-1}" "${short##*/}" \
             "$done" "$total" "$((now - started_at))"
           if [ -n "$running" ]; then
@@ -316,6 +327,7 @@ run_pytest() {
   set +e
   # shellcheck disable=SC2086
   python3 -m pytest $target -vs -n "$TEST_WORKERS" --dist=loadscope \
+    $REPEAT_ARG \
     -p ci.pytest_ci_reporter $SAMPLE_ARG "$@" >"$logfile" 2>&1
   local rc=$?
   sleep 1
@@ -370,8 +382,6 @@ run_pytest_scanned() {
   # Group files by imported flash_attn version to avoid aicpu fold
   local common_files=() v2_files=() v3_files=() v4_files=()
   local skipped_files=() collect_failed_files=()
-  local runnable_common=() runnable_v2=() runnable_v3=() runnable_v4=()
-  local common_count=0 v2_count=0 v3_count=0 v4_count=0
 
   for file in "${files[@]}"; do
     local has_v2=0 has_v3=0 has_v4=0
@@ -428,7 +438,7 @@ run_pytest_scanned() {
         *) skipped_files+=("$file") ;;
       esac
     done
-    group_counts[$gi]=$gtotal
+    group_counts[gi]=$gtotal
     if [ "$gtotal" -gt 0 ]; then
       group_runnable+=("$gi")
     fi
@@ -451,7 +461,7 @@ run_pytest_scanned() {
 
   local overall_total=0
   for gi in "${group_runnable[@]}"; do
-    overall_total=$((overall_total + group_counts[$gi]))
+    overall_total=$((overall_total + group_counts[gi]))
   done
 
   local group_idx=0 group_tot=${#group_runnable[@]}
@@ -510,7 +520,7 @@ print_final_summary() {
   emit "[CI-test] ============ $TOTAL_P passed, $TOTAL_F failed, $TOTAL_S skipped in ${wall}s ($verdict) ============"
 }
 
-log "running pytest (mode=$MODE workers=$TEST_WORKERS sample=${SAMPLE_ARG:-<none>})"
+log "running pytest (mode=$MODE workers=$TEST_WORKERS repeat=${REPEAT_ARG:-<off>} sample=${SAMPLE_ARG:-<none>})"
 
 # Direct mode: run only the file. Directory: scan then run per file.
 if [ -n "${CI_TEST_DIRECT_FILE:-}" ] && [ ! -d "${CI_TEST_DIRECT_FILE:-}" ]; then

@@ -104,6 +104,7 @@ RUN python3 -m pip install --no-cache-dir \
       packaging \
       psutil \
       pytest \
+      pytest-repeat==0.9.4 \
       numpy
 
 # 6. (已移除 import 校验) 镜像构建环境无 NPU 硬件, torch_npu import 会因缺
