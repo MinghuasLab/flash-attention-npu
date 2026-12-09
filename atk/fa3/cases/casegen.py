@@ -8,10 +8,10 @@ from atk.case_generator.generator.base_generator import CaseGenerator
 from atk.case_generator.generator.generate_types import GENERATOR_REGISTRY
 from atk.configs.case_config import CaseConfig, InputCaseConfig
 
-from specs import API_TYPE, GENERATOR, ROOT, VERSION, APIS, input_names, shapes
+from specs import API_TYPE, ROOT, VERSION, APIS, input_names, shapes
 
 
-@GENERATOR_REGISTRY.register(GENERATOR)
+@GENERATOR_REGISTRY.register("flash_fa3_cases")
 class FlashCases(CaseGenerator):
     def __init__(self, config):
         super().__init__(config)
