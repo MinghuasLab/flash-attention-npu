@@ -58,10 +58,13 @@ def test_paged_swa_inferred_kv_length_ignores_unused_capacity(layout, num_pages)
     torch.testing.assert_close(lse.reshape(512), expected_lse, rtol=0, atol=1e-6)
 
 
+def _fd_word(tiling, word):
+    return tiling.cpu().view(torch.int32)[word].item()
+
+
 def _assert_950_flashdecode_metadata(tiling):
     # Ascend950 FAInferStaticTilingData uint32 fields: FD flag, combine tasks, partial tasks.
-    tiling_words = tiling.cpu().view(torch.int32)
-    flash_decode, combine_tasks, partial_tasks = tiling_words[[24, 28, 260]].tolist()
+    flash_decode, combine_tasks, partial_tasks = [_fd_word(tiling, word) for word in (24, 28, 260)]
     assert flash_decode == 1
     assert partial_tasks > combine_tasks > 0
 
@@ -364,7 +367,7 @@ def test_950_static_metadata_reuse_with_packed_padding():
         v = torch.full_like(k, 99)
         v[:2] = 1
         v[k_start:] = 7
-        out, lse = flash_attn_varlen_func(
+        out, lse, *_ = flash_attn_varlen_func(
             q,
             k,
             v,
@@ -1800,21 +1803,29 @@ def test_950_flashdecode_with_empty_batches_matches_active_sequence():
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("num_splits", [0, 2, 4])
 @pytest.mark.parametrize(
-    "q_len, kv_len, heads, kv_heads, head_size",
+    "q_len, kv_len, heads, kv_heads, head_size, auto_fd",
     [
-        (16, 4096, 8, 2, 128),
-        (1, 8192, 8, 1, 128),
-        (8, 2048, 16, 4, 64),
-        (16, 2048, 8, 2, 512),
+        (16, 4096, 8, 2, 128, True),
+        (1, 8192, 8, 1, 128, True),
+        # Several Q rows per base task. The auto planner gates these harder
+        # (fwd_tiling_policy.h: FdMultiRowSplitCount) and leaves this one
+        # unsplit: 8 base tasks of 16 KV tiles already run in one wave, and on
+        # the host path splitting them measures the same latency as the
+        # round-robin baseline (75-80us, launch bound), so the combine pass
+        # cannot pay for itself. An explicit num_splits still forces the split.
+        (8, 2048, 16, 4, 64, False),
+        (16, 2048, 8, 2, 512, True),
     ],
 )
 def test_950_flashdecode_metadata_is_storage_agnostic(
-    q_len, kv_len, heads, kv_heads, head_size, num_splits, causal
+    q_len, kv_len, heads, kv_heads, head_size, auto_fd, num_splits, causal
 ):
     """The FD plan only depends on used lengths, heads and num_splits.
 
     Paged vs dense KV and BSND/TND Q storage are forward-side choices, so the
-    standalone metadata must select FlashDecode for both.
+    standalone metadata must select FlashDecode for both. `auto_fd` records the
+    plan the shared Host/AICPU auto scheduler picks for num_splits == 0; the
+    metadata must reproduce it, otherwise forward and metadata disagree.
     """
     metadata = get_scheduler_metadata(
         max_seqlen_q=q_len,
@@ -1826,6 +1837,9 @@ def test_950_flashdecode_metadata_is_storage_agnostic(
         causal=causal,
         seqused_k=_int32_npu([kv_len] * 2),
     )
+    if num_splits == 0 and not auto_fd:
+        assert _fd_word(metadata, 24) == 0
+        return
     _assert_950_flashdecode_metadata(metadata)
 
 
@@ -1836,7 +1850,7 @@ def test_950_flashdecode_metadata_rejects_ineligible_shapes():
     def fd_flag(**kwargs):
         args = dict(max_seqlen_q=16, max_seqlen_k=4096, num_splits=0, **common)
         args.update(kwargs)
-        return get_scheduler_metadata(**args).cpu().view(torch.int32)[591].item()
+        return _fd_word(get_scheduler_metadata(**args), 24)
 
     assert fd_flag() == 1
     # An explicit num_splits == 1 is a hard veto.

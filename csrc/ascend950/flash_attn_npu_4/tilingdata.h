@@ -148,7 +148,7 @@ struct FAInferStaticTilingData {
     uint64_t pvOutSize;
     uint64_t UpdateSize;
     uint64_t workSpaceSize;
-    uint64_t padding2;
+    uint64_t fdTailSplit;
     int64_t preToken = 0;
     int64_t nextToken = 0;
     int32_t sparseMode = 0;
@@ -243,9 +243,17 @@ struct FAInferStaticTilingData {
     {
         return uniformBatchTaskCount;
     }
-    uint64_t get_padding2() const
+    uint64_t get_fdTailSplit() const
     {
-        return padding2;
+        return fdTailSplit;
+    }
+    uint32_t get_tailSplitFlag() const
+    {
+        return static_cast<uint32_t>(fdTailSplit >> 32);
+    }
+    uint32_t get_headTaskNum() const
+    {
+        return static_cast<uint32_t>(fdTailSplit & 0xFFFFFFFFULL);
     }
     uint64_t get_splitLseTotalSize() const
     {
@@ -337,9 +345,13 @@ struct FAInferStaticTilingData {
     {
         uniformBatchTaskCount = value;
     }
-    void set_padding2(uint64_t value)
+    void set_fdTailSplit(uint64_t value)
     {
-        padding2 = value;
+        fdTailSplit = value;
+    }
+    void set_tailSplit(uint32_t headTaskNum, uint32_t tailSplitFlag)
+    {
+        fdTailSplit = (static_cast<uint64_t>(tailSplitFlag) << 32) | static_cast<uint64_t>(headTaskNum);
     }
     void set_sparseMode(int32_t value)
     {

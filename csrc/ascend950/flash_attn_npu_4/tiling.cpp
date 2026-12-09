@@ -171,6 +171,7 @@ void FAInferTiling::FillBasicTilingData(FAInferTilingData& faTilingData)
     faTilingData.set_sparseMode(faInfo_.sparseMode);
     faTilingData.set_cacheLayout(0U);
     faTilingData.set_flashDecodeFlag(faInfo_.flashDecodeFlag ? 1U : 0U);
+    faTilingData.set_tailSplit(0U, 0U);
     faTilingData.splitMode = faInfo_.numSplits == 0U ? 0U : (faInfo_.numSplits == 1U ? 1U : 2U);
     faTilingData.requestedNumSplits = faInfo_.numSplits;
     faTilingData.set_preToken(static_cast<int64_t>(faInfo_.preToken));
@@ -374,6 +375,95 @@ void FillFdCombineCoreSchedules(FAInferTilingData& tiling)
         }
     }
 }
+
+// Shared tail of both FD schedules: the partial regions and the combine
+// metadata depend only on what the schedule above filled in, so the auto split
+// and the tail-only split end here.
+void FinalizeFdWorkspace(FAInferTilingData& tiling, const std::vector<FdBaseTaskHost>& bases, uint32_t embeddingSizeV)
+{
+    FillFdCombineCoreSchedules(tiling);
+    uint32_t maxFdRows = 0U;
+    for (const auto& base : bases) {
+        maxFdRows = std::max(maxFdRows, base.rowNum);
+    }
+    tiling.fdRowCapacity = static_cast<uint32_t>(AlignUpU64(maxFdRows, 8U));
+    tiling.fdLseSubStride = tiling.quantMode == 1
+                                ? static_cast<uint32_t>(AlignUpU64(tiling.fdRowCapacity, 32U) / 2U)
+                                : static_cast<uint32_t>(AlignUpU64((tiling.fdRowCapacity + 1U) / 2U, 8U));
+
+    // The Ascend950 FD pipeline keeps QK, softmax, PV and rescale buffers
+    // on chip. Its GM workspace only needs the partial LSE and O regions.
+    tiling.set_qkOutSize(0U);
+    tiling.set_smOnlineOutSize(0U);
+    tiling.set_pvOutSize(0U);
+    tiling.set_UpdateSize(0U);
+    tiling.fdPartialLseOffset = 0U;
+    const uint64_t partialLseSize =
+        static_cast<uint64_t>(tiling.fdPartialCapacity) * 2U * tiling.fdLseSubStride * sizeof(float);
+    tiling.fdPartialOOffset = AlignUpU64(tiling.fdPartialLseOffset + partialLseSize, FD_WORKSPACE_ALIGNMENT);
+    const uint64_t partialOSize =
+        static_cast<uint64_t>(tiling.fdPartialCapacity) * tiling.fdRowCapacity * embeddingSizeV * sizeof(float);
+    tiling.fdWorkspaceEnd = tiling.fdPartialOOffset + partialOSize;
+    tiling.workSpaceSize = tiling.fdWorkspaceEnd;
+}
+
+bool FillTailSplitTilingData(FAInferTilingData& tiling, const std::vector<FdBaseTaskHost>& bases, uint32_t coreNum,
+                             uint32_t embeddingSizeV)
+{
+    const auto layout = fa950_plan::PlanTailSplit(static_cast<uint32_t>(bases.size()), coreNum, bases);
+    if (layout.enabled == 0U) {
+        return false;
+    }
+    if (layout.headTaskNum + layout.tailTaskNum != bases.size()) {
+        return false;
+    }
+
+    uint32_t partialStart = 0U;
+    for (uint32_t tail = 0U; tail < layout.tailTaskNum; ++tail) {
+        uint32_t firstCore = 0U;
+        uint32_t coreCount = 0U;
+        fa950_plan::TailSplitGroup(layout, tail, &firstCore, &coreCount);
+        const uint32_t base = layout.headTaskNum + tail;
+        // partialId = partialStart + coreIdx - firstCore, so the group must own
+        // a contiguous, ordered core range (TailSplitGroup guarantees it).
+        tiling.fdCombineSchedules[tail] = {static_cast<int32_t>(base), static_cast<int32_t>(firstCore),
+                                           static_cast<int32_t>(partialStart), static_cast<int32_t>(coreCount)};
+        const auto& info = bases[base];
+        tiling.fdCombineTaskInfo[tail] = {info.batchIdx, info.qStart, info.qRows, info.qHeadStart, info.rowNum};
+        partialStart += coreCount;
+    }
+    tiling.fdCombineTaskNum = layout.tailTaskNum;
+    tiling.fdPartialCapacity = partialStart;
+    tiling.fdPartialTaskNum = partialStart;
+    tiling.fdActiveCoreNum = layout.coreNum;
+
+    uint32_t combineRows = 0U;
+    for (uint32_t tail = 0U; tail < layout.tailTaskNum; ++tail) {
+        combineRows += tiling.fdCombineTaskInfo[tail].rowNum;
+    }
+    tiling.fdCombineRowNum = combineRows;
+
+    // KV slices cut the tile count, not the tile size, so the kernel clamps the
+    // range against the per-task kv loop count exactly like the auto schedule.
+    for (uint32_t core = 0U; core < layout.coreNum; ++core) {
+        uint32_t tail = 0U;
+        uint32_t slice = 0U;
+        uint32_t sliceCount = 0U;
+        if (!fa950_plan::TailSplitSliceOf(layout, core, &tail, &slice, &sliceCount)) {
+            continue;
+        }
+        const uint32_t base = layout.headTaskNum + tail;
+        const uint32_t kvTiles = bases[base].kvTiles;
+        const uint32_t begin = static_cast<uint32_t>(static_cast<uint64_t>(kvTiles) * slice / sliceCount);
+        const uint32_t end = static_cast<uint32_t>(static_cast<uint64_t>(kvTiles) * (slice + 1U) / sliceCount);
+        tiling.fdDecodeSchedules[core] = {static_cast<int32_t>(base), static_cast<int32_t>(base + 1U),
+                                          static_cast<int32_t>(begin), static_cast<int32_t>(end)};
+    }
+
+    tiling.set_tailSplit(layout.headTaskNum, 1U);
+    FinalizeFdWorkspace(tiling, bases, embeddingSizeV);
+    return true;
+}
 } // namespace
 
 void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
@@ -436,7 +526,17 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
     }
 
     tiling.fdBaseTaskNum = static_cast<uint32_t>(bases.size());
-    if (bases.empty() || cfdMax < 2U || bases.size() > MAX_FD_COMBINE_TASK_NUM) {
+    if (bases.empty() || cfdMax < 2U) {
+        tiling.flashDecodeFlag = 0U;
+        return;
+    }
+
+    if (faInfo_.numSplits == 0U && !quantized && faInfo_.maskType != MaskType::MASK_BAND &&
+        FillTailSplitTilingData(tiling, bases, blockNum_, faInfo_.embeddingSizeV)) {
+        return;
+    }
+
+    if (bases.size() > MAX_FD_COMBINE_TASK_NUM) {
         tiling.flashDecodeFlag = 0U;
         return;
     }
@@ -556,30 +656,7 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
     tiling.fdCombineTaskNum = combineCount;
     tiling.fdPartialTaskNum = partialStart;
     tiling.fdCombineRowNum = combineRows;
-    FillFdCombineCoreSchedules(tiling);
-    uint32_t maxFdRows = 0U;
-    for (const auto& base : bases) {
-        maxFdRows = std::max(maxFdRows, base.rowNum);
-    }
-    tiling.fdRowCapacity = static_cast<uint32_t>(AlignUpU64(maxFdRows, 8U));
-    tiling.fdLseSubStride = tiling.quantMode == 1
-                                ? static_cast<uint32_t>(AlignUpU64(tiling.fdRowCapacity, 32U) / 2U)
-                                : static_cast<uint32_t>(AlignUpU64((tiling.fdRowCapacity + 1U) / 2U, 8U));
-
-    // The Ascend950 FD pipeline keeps QK, softmax, PV and rescale buffers
-    // on chip. Its GM workspace only needs the partial LSE and O regions.
-    tiling.set_qkOutSize(0U);
-    tiling.set_smOnlineOutSize(0U);
-    tiling.set_pvOutSize(0U);
-    tiling.set_UpdateSize(0U);
-    tiling.fdPartialLseOffset = 0U;
-    const uint64_t partialLseSize =
-        static_cast<uint64_t>(tiling.fdPartialCapacity) * 2U * tiling.fdLseSubStride * sizeof(float);
-    tiling.fdPartialOOffset = AlignUpU64(tiling.fdPartialLseOffset + partialLseSize, FD_WORKSPACE_ALIGNMENT);
-    const uint64_t partialOSize =
-        static_cast<uint64_t>(tiling.fdPartialCapacity) * tiling.fdRowCapacity * faInfo_.embeddingSizeV * sizeof(float);
-    tiling.fdWorkspaceEnd = tiling.fdPartialOOffset + partialOSize;
-    tiling.workSpaceSize = tiling.fdWorkspaceEnd;
+    FinalizeFdWorkspace(tiling, bases, faInfo_.embeddingSizeV);
 }
 
 void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)

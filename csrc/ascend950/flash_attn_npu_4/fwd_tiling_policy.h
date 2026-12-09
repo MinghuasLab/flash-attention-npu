@@ -161,5 +161,264 @@ inline uint32_t FdAutoSplit(uint32_t baseNum, uint32_t coreNum, uint32_t kvTiles
     return singleRowDecode ? FdSplitCount(baseNum, coreNum, kvTiles, rowNum, splitCap)
                            : FdMultiRowSplitCount(baseNum, coreNum, kvTiles, rowNum, splitCap);
 }
+
+struct TailSplitLayout {
+    uint32_t enabled;      // 0: keep round-robin, 1: split the remainder
+    uint32_t headTaskNum;  // base tasks covered by the untouched round-robin head
+    uint32_t tailTaskNum;  // split remainder, 1 .. coreNum - 1
+    uint32_t coreNum;      // cores that own a remainder slice (sum of tailCores)
+    uint32_t tailCores[MAX_FD_ACTIVE_CORE_NUM];
+};
+
+// Split the remainder over the cores
+inline void TailSplitGroup(const TailSplitLayout& layout, uint32_t tail, uint32_t* firstCore, uint32_t* coreCount)
+{
+    uint32_t first = 0U;
+    for (uint32_t i = 0U; i < tail && i < MAX_FD_ACTIVE_CORE_NUM; ++i) {
+        first += layout.tailCores[i];
+    }
+    *firstCore = first;
+    *coreCount = tail < MAX_FD_ACTIVE_CORE_NUM ? layout.tailCores[tail] : 0U;
+}
+
+// Which remainder task a core works on, and which slice of it
+inline bool TailSplitSliceOf(const TailSplitLayout& layout, uint32_t core, uint32_t* tailIndex, uint32_t* sliceIndex,
+                             uint32_t* sliceCount)
+{
+    for (uint32_t tail = 0U; tail < layout.tailTaskNum; ++tail) {
+        uint32_t firstCore = 0U;
+        uint32_t coreCount = 0U;
+        TailSplitGroup(layout, tail, &firstCore, &coreCount);
+        if (core >= firstCore && core < firstCore + coreCount) {
+            *tailIndex = tail;
+            *sliceIndex = core - firstCore;
+            *sliceCount = coreCount;
+            return true;
+        }
+    }
+    return false;
+}
+
+class TailSplitAccumulator {
+public:
+    // Two-pass form: the caller counted the tasks first.
+    TailSplitAccumulator(uint32_t totalTasks, uint32_t coreNum) : coreNum_(coreNum)
+    {
+        Clear();
+        Resolve(totalTasks);
+    }
+
+    explicit TailSplitAccumulator(uint32_t coreNum) : coreNum_(coreNum)
+    {
+        Clear();
+        deferred_ = true;
+    }
+
+    // `task` is the global base task id (kernel walk order).
+    void Add(uint32_t task, uint32_t kvTiles, uint32_t rowNum)
+    {
+        if (coreNum_ < 2U || coreNum_ > MAX_FD_ACTIVE_CORE_NUM) {
+            return;
+        }
+        const uint64_t cost = static_cast<uint64_t>(kvTiles) * rowNum;
+        rrLoad_[task % coreNum_] += cost;
+        if (deferred_) {
+            const uint32_t slot = task % MAX_FD_ACTIVE_CORE_NUM;
+            ringTiles_[slot] = kvTiles;
+            ringRows_[slot] = rowNum;
+            return;
+        }
+        if (tailTasks_ == 0U) {
+            return;
+        }
+        if (task < headTasks_) {
+            headLoad_[task % coreNum_] += cost;
+        }
+        if (task >= headTasks_ && task - headTasks_ < MAX_FD_ACTIVE_CORE_NUM) {
+            const uint32_t tail = task - headTasks_;
+            tailTiles_[tail] = kvTiles;
+            tailRows_[tail] = rowNum;
+        }
+    }
+
+    // End of the single stream: resolve the remainder out of the running
+    // round-robin load, so the head load is what the head tasks left behind.
+    void Finish(uint32_t totalTasks)
+    {
+        Resolve(totalTasks);
+        if (!deferred_ || tailTasks_ == 0U) {
+            return;
+        }
+        for (uint32_t core = 0U; core < coreNum_; ++core) {
+            headLoad_[core] = rrLoad_[core];
+        }
+        for (uint32_t tail = 0U; tail < tailTasks_; ++tail) {
+            const uint32_t task = headTasks_ + tail;
+            const uint32_t slot = task % MAX_FD_ACTIVE_CORE_NUM;
+            tailTiles_[tail] = ringTiles_[slot];
+            tailRows_[tail] = ringRows_[slot];
+            headLoad_[task % coreNum_] -= static_cast<uint64_t>(ringTiles_[slot]) * ringRows_[slot];
+        }
+    }
+
+    // Where a remainder task's base-task record can be read back after Finish.
+    // Valid until the caller streams more tasks (it is the same ring).
+    uint32_t RingSlot(uint32_t task) const
+    {
+        return task % MAX_FD_ACTIVE_CORE_NUM;
+    }
+
+    TailSplitLayout Decide() const
+    {
+        TailSplitLayout none{};
+        none.coreNum = coreNum_;
+        if (tailTasks_ == 0U) {
+            return none;
+        }
+        uint64_t maxKvTiles = 0U;
+        for (uint32_t tail = 0U; tail < tailTasks_; ++tail) {
+            maxKvTiles = std::max<uint64_t>(maxKvTiles, tailTiles_[tail]);
+        }
+        if (maxKvTiles < FD_MIN_AUTO_KV_TILES) {
+            return none;
+        }
+        TailSplitLayout layout{};
+        layout.enabled = 1U;
+        layout.headTaskNum = headTasks_;
+        layout.tailTaskNum = tailTasks_;
+        if (!AllocateCores(&layout)) {
+            return none;
+        }
+
+        uint64_t splitLoad[MAX_FD_ACTIVE_CORE_NUM] = {0U};
+        const uint32_t totalCores = layout.coreNum;
+        for (uint32_t core = 0U; core < totalCores; ++core) {
+            splitLoad[core] = headLoad_[core];
+        }
+        for (uint32_t tail = 0U; tail < tailTasks_; ++tail) {
+            uint32_t firstCore = 0U;
+            uint32_t coreCount = 0U;
+            TailSplitGroup(layout, tail, &firstCore, &coreCount);
+            const uint64_t tiles = tailTiles_[tail];
+            const uint64_t rows = tailRows_[tail];
+            for (uint32_t slice = 0U; slice < coreCount; ++slice) {
+                const uint64_t begin = tiles * slice / coreCount;
+                const uint64_t end = tiles * (slice + 1U) / coreCount;
+                splitLoad[firstCore + slice] += (end - begin) * rows;
+            }
+        }
+        uint64_t rrMakespan = 0U;
+        uint64_t splitMakespan = 0U;
+        for (uint32_t core = 0U; core < coreNum_; ++core) {
+            rrMakespan = std::max(rrMakespan, rrLoad_[core]);
+            if (core < totalCores) {
+                splitMakespan = std::max(splitMakespan, splitLoad[core]);
+            }
+        }
+        if (splitMakespan * 100U >= rrMakespan * (100U - FD_MIN_GAIN_PERCENT)) {
+            return none;
+        }
+        return layout;
+    }
+
+private:
+    void Clear()
+    {
+        totalTasks_ = 0U;
+        headTasks_ = 0U;
+        tailTasks_ = 0U;
+        for (uint32_t i = 0U; i < MAX_FD_ACTIVE_CORE_NUM; ++i) {
+            rrLoad_[i] = 0U;
+            headLoad_[i] = 0U;
+            tailTiles_[i] = 0U;
+            tailRows_[i] = 0U;
+            ringTiles_[i] = 0U;
+            ringRows_[i] = 0U;
+        }
+    }
+
+    void Resolve(uint32_t totalTasks)
+    {
+        totalTasks_ = totalTasks;
+        tailTasks_ = 0U;
+        headTasks_ = 0U;
+        // The per-core decode schedule is indexed by core id, so the split only
+        // makes sense while every core still owns a slot in it.
+        if (coreNum_ >= 2U && coreNum_ <= MAX_FD_ACTIVE_CORE_NUM && totalTasks_ > coreNum_) {
+            tailTasks_ = totalTasks_ % coreNum_;
+            // A single remainder task is the common case, but never exceed the
+            // limits the combine side already enforces.
+            if (tailTasks_ > MAX_FD_COMBINE_TASK_NUM) {
+                tailTasks_ = 0U;
+            }
+            headTasks_ = totalTasks_ - tailTasks_;
+        }
+    }
+
+    bool AllocateCores(TailSplitLayout* layout) const
+    {
+        uint32_t cores[MAX_FD_ACTIVE_CORE_NUM] = {0U};
+        uint32_t assigned = 0U;
+        for (uint32_t tail = 0U; tail < tailTasks_; ++tail) {
+            if (tailTiles_[tail] == 0U) {
+                return false;
+            }
+            cores[tail] = 1U;
+            ++assigned;
+        }
+        while (assigned < coreNum_) {
+            uint32_t best = MAX_FD_ACTIVE_CORE_NUM;
+            for (uint32_t tail = 0U; tail < tailTasks_; ++tail) {
+                if (cores[tail] >= tailTiles_[tail]) {
+                    continue;
+                }
+                if (best == MAX_FD_ACTIVE_CORE_NUM) {
+                    best = tail;
+                    continue;
+                }
+                const uint64_t bestLoad = static_cast<uint64_t>(tailTiles_[best]) * tailRows_[best];
+                const uint64_t load = static_cast<uint64_t>(tailTiles_[tail]) * tailRows_[tail];
+                // load/tailCores > bestLoad/bestCores, compared exactly.
+                if (load * cores[best] > bestLoad * cores[tail]) {
+                    best = tail;
+                }
+            }
+            if (best == MAX_FD_ACTIVE_CORE_NUM) {
+                break; // Every remainder task already has one core per KV tile.
+            }
+            ++cores[best];
+            ++assigned;
+        }
+        layout->coreNum = assigned;
+        for (uint32_t tail = 0U; tail < tailTasks_; ++tail) {
+            layout->tailCores[tail] = cores[tail];
+        }
+        return true;
+    }
+
+    uint32_t coreNum_;
+    uint32_t totalTasks_;
+    uint32_t headTasks_;
+    uint32_t tailTasks_;
+    bool deferred_{false};
+    uint64_t rrLoad_[MAX_FD_ACTIVE_CORE_NUM];
+    uint64_t headLoad_[MAX_FD_ACTIVE_CORE_NUM];
+    uint32_t tailTiles_[MAX_FD_ACTIVE_CORE_NUM];
+    uint32_t tailRows_[MAX_FD_ACTIVE_CORE_NUM];
+    // Single-pass ring: the last MAX_FD_ACTIVE_CORE_NUM tasks, by task id.
+    uint32_t ringTiles_[MAX_FD_ACTIVE_CORE_NUM];
+    uint32_t ringRows_[MAX_FD_ACTIVE_CORE_NUM];
+};
+
+// Convenience wrapper for callers that already own the base task vector.
+template <class BaseTaskVec>
+inline TailSplitLayout PlanTailSplit(uint32_t totalTasks, uint32_t coreNum, const BaseTaskVec& bases)
+{
+    TailSplitAccumulator acc(totalTasks, coreNum);
+    for (uint32_t task = 0U; task < totalTasks; ++task) {
+        acc.Add(task, bases[task].kvTiles, static_cast<uint32_t>(bases[task].rowNum));
+    }
+    return acc.Decide();
+}
 } // namespace fa950_plan
 #endif

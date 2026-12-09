@@ -201,8 +201,13 @@ class FAIKernel950 {
         gLse.SetGlobalBuffer((__gm__ float*)params.lse);
         AscendC::GlobalTensor<float> gPartialLse;
         AscendC::GlobalTensor<float> gPartialO;
-        flashDecodeFlag_ = faiTilingData->flashDecodeFlag != 0U && runtimeTilingData->allowFlashDecode != 0U;
-        if (flashDecodeFlag_) {
+        const uint64_t tailSplitWord = faiTilingData->fdTailSplit;
+        tailSplitFlag_ = static_cast<uint32_t>(tailSplitWord >> 32) != 0U &&
+                         runtimeTilingData->allowFlashDecode != 0U;
+        headTaskNum_ = tailSplitFlag_ != 0U ? static_cast<uint32_t>(tailSplitWord & 0xFFFFFFFFULL) : 0U;
+        flashDecodeFlag_ = faiTilingData->flashDecodeFlag != 0U && runtimeTilingData->allowFlashDecode != 0U &&
+                           tailSplitFlag_ == 0U;
+        if (flashDecodeFlag_ != 0U || tailSplitFlag_ != 0U) {
             gPartialLse.SetGlobalBuffer((__gm__ float*)(params.workSpace + faiTilingData->fdPartialLseOffset));
             gPartialO.SetGlobalBuffer((__gm__ float*)(params.workSpace + faiTilingData->fdPartialOOffset));
         }
@@ -283,6 +288,15 @@ class FAIKernel950 {
 
         uint32_t coreIdx = AscendC::GetBlockIdx();
         uint32_t coreNum = AscendC::GetBlockNum();
+        // The tail schedule is planned on the Host for a fixed core count: the
+        // round-robin head ends exactly on a task boundary and every planned
+        // slice has a core to run it. If the launched grid disagrees, keep the
+        // plain round-robin launch instead of leaving planned partials
+        // unwritten (this also covers a hand-written tiling blob).
+        if (tailSplitFlag_ != 0U && ((headTaskNum_ % coreNum) != 0U || faiTilingData->fdActiveCoreNum > coreNum)) {
+            tailSplitFlag_ = 0U;
+            flashDecodeFlag_ = 0U;
+        }
 
         InitSyncFlags<4, 4, 4>();
 #ifdef __DAV_CUBE__
@@ -403,6 +417,12 @@ class FAIKernel950 {
         int32_t fdBaseTaskEnd = -1;
         int32_t fdFirstKvTileStart = -1;
         int32_t fdLastKvTileEnd = -1;
+        if (tailSplitFlag_ != 0U) {
+            // The head keeps plain round-robin (taskBegin = coreIdx, taskStep =
+            // coreNum) over the first headTaskNum base tasks; every core then
+            // appends its sliced remainder task before the combine pass.
+            taskEnd = headTaskNum_;
+        }
         if (flashDecodeFlag_ != 0U) {
             // Split ranges and partial outputs are indexed by the FD base
             // tasks. Empty batches can leave only a few active heads even
@@ -478,6 +498,9 @@ class FAIKernel950 {
         uint64_t l0BStagesIssued = 0U;
         fa950_task::Task task{};
         uint32_t headOffset = 0U;
+        // Tail-only schedule: each core runs exactly one extra sliced task after
+        // finishing its round-robin head.
+        bool tailLaunched = false;
         for (uint32_t taskIdx = taskBegin; taskIdx < taskEnd;) {
             if (headOffset == 0U) {
                 while (taskIdx >= curTotalTaskNum) {
@@ -729,7 +752,7 @@ class FAIKernel950 {
             if (!emptySpan) {
                 kvSplitStart = kvStart;
                 kvSplitEnd = kvSLoopNum;
-                if (flashDecodeFlag_ != 0U) {
+                if (flashDecodeFlag_ != 0U || fdBaseTaskStart >= 0) {
                     if (taskIdx == static_cast<uint32_t>(fdBaseTaskStart)) {
                         kvSplitStart = static_cast<uint32_t>(fdFirstKvTileStart);
                     }
@@ -1041,7 +1064,7 @@ class FAIKernel950 {
                         fmRowsPerHead, pvTask.qSBlockSize, pvTask.qNBlockSize, pvTask.lseHeadStride, pvTask.strideO,
                         pvTask.oHeadStride, swaDelStartRow, swaDelEndRow, swaQSeqlen, swaQSTileStart, gPartialO,
                         gPartialLse, pvTask.writePartial && !IsDN, pvTask.partialId, fdRowCapacity_, fdLseSubStride_,
-                        1.0f, d512, flashDecodeFlag_ == 0U);
+                        1.0f, d512, flashDecodeFlag_ == 0U && fdBaseTaskStart < 0);
 
 #endif
                     ++pvIssued;
@@ -1063,6 +1086,22 @@ class FAIKernel950 {
             if (lastUnit) {
                 headOffset = 0U;
                 taskIdx += taskStep;
+                if (tailSplitFlag_ != 0U && !tailLaunched && taskIdx >= taskEnd &&
+                    coreIdx < faiTilingData->fdActiveCoreNum) {
+                    // Switch to this core's slice of the remainder task. The
+                    // slice is a one-task schedule, so the partial range and
+                    // the writePartial/partialId lookup above work unchanged;
+                    // only the task range comes from fdDecodeSchedules.
+                    const __gm__ FdDecodeSchedule& tailSchedule = faiTilingData->fdDecodeSchedules[coreIdx];
+                    fdBaseTaskStart = tailSchedule.baseTaskStart;
+                    fdBaseTaskEnd = tailSchedule.baseTaskEnd;
+                    fdFirstKvTileStart = tailSchedule.firstKvTileStart;
+                    fdLastKvTileEnd = tailSchedule.lastKvTileEnd;
+                    taskIdx = static_cast<uint32_t>(fdBaseTaskStart);
+                    taskEnd = static_cast<uint32_t>(fdBaseTaskEnd);
+                    taskStep = 1U;
+                    tailLaunched = true;
+                }
             } else {
                 headOffset += qNBlockSize;
             }
@@ -1070,7 +1109,7 @@ class FAIKernel950 {
         ReleaseSyncFlags<4, 4, 4>();
         constexpr bool packedQ = qFormat == Format::TND;
         if constexpr (!IsDN && maskCategory != MaskCategory::MASK_SWA) {
-            if (flashDecodeFlag_ != 0U) {
+            if (flashDecodeFlag_ != 0U || tailSplitFlag_ != 0U) {
                 // All launched AIC/AIV blocks join after their partial DMAs
                 // complete. Reuse the main kernel's UB only after this barrier.
                 AscendC::PipeBarrier<PIPE_ALL>();
@@ -1242,6 +1281,14 @@ class FAIKernel950 {
     uint32_t blockSize_;
     uint32_t numBlocks_;
     uint32_t flashDecodeFlag_;
+    // Set for the tail-only schedule: the head keeps round-robin and only the
+    // remainder base tasks are sliced. flashDecodeFlag_ stays 0 in that mode so
+    // every full-FlashDecode path keeps its meaning, but the partial/combine
+    // plumbing (workspace, combine pass) is shared.
+    uint32_t tailSplitFlag_;
+    // Number of base tasks handled by the plain round-robin head when
+    // tailSplitFlag_ is set (low 32 bits of the packed fdTailSplit word).
+    uint32_t headTaskNum_;
     uint32_t fdCombineTaskNum_;
     uint32_t fdRowCapacity_;
     uint32_t fdLseSubStride_;
