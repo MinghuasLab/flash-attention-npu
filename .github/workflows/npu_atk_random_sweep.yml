@@ -6,19 +6,33 @@ on:
   workflow_dispatch:
     inputs:
       flavor:
-        description: 'ATK flavor (currently 910v3)'
+        description: 'ATK flavor. all runs every flavor this arch supports. fa2 is 910 only.'
         required: false
-        default: '910v3'
-        type: string
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - fa2
+          - fa3
+          - fa4
+      arch:
+        description: 'NPU arch. both runs 910 and 950. Schedule always uses both.'
+        required: false
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - '910'
+          - '950'
       seed:
         description: 'Master seed (blank = random)'
         required: false
         default: ''
         type: string
       count:
-        description: 'Total cases'
+        description: 'Total cases per flavor (blank = sampling.json full counts)'
         required: false
-        default: '2000'
+        default: ''
         type: string
       ref:
         description: 'Operator branch to test'
@@ -35,97 +49,149 @@ concurrency:
 
 jobs:
   atk-random:
-    name: ATK random sweep (910B)
-    runs-on: ${{ fromJSON('["self-hosted", "linux", "arm64", "npu", "flash-attention-npu"]') }}
-    timeout-minutes: 240
+    name: ATK full sweep (${{ matrix.arch_label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: "910"
+            arch_label: aarch64-910B
+            runs_on: '["self-hosted", "linux", "arm64", "npu", "flash-attention-npu"]'
+            docker_image: fa-npu-ci:910b-cann9.1-torch2.9
+            build_npu: "910"
+            flavors: fa2 fa3 fa4
+          - arch: "950"
+            arch_label: x86_64-950
+            runs_on: '["self-hosted", "linux", "x64", "npu", "flash-attention-npu"]'
+            docker_image: fa-npu-ci:950-cann9.1-torch2.9
+            build_npu: "950"
+            flavors: fa3 fa4
+    runs-on: ${{ fromJSON(matrix.runs_on) }}
+    timeout-minutes: 720
     env:
-      CI_DOCKER_IMAGE: fa-npu-ci:910b-cann9.1-torch2.9
-      CI_CONTAINER_SCOPE: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-atk
-      ATK_WORKSPACE: /tmp/atk-random-${{ github.run_id }}-${{ github.run_attempt }}
-      CI_HELPERS_DIR: ${{ github.workspace }}/atk-ci-helpers
+      CI_DOCKER_IMAGE: ${{ matrix.docker_image }}
+      FLASH_ATTN_BUILD_NPU: ${{ matrix.build_npu }}
+      ATK_FLAVORS: ${{ matrix.flavors }}
+      CI_CONTAINER_SCOPE: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.arch }}
+      ATK_WORKSPACE: /tmp/atk-random-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
+      CI_HELPERS_DIR: ${{ github.workspace }}/operator
     steps:
-      - name: Check out CI helpers
+      - name: Check out operator
         uses: actions/checkout@v4
         with:
-          path: atk-ci-helpers
+          # workflow_dispatch can target a branch, tag, or SHA. The runner
+          # checkout accepts all three; the in-container clone only understood
+          # origin/<ref> and exited 128 when GitHub was unreachable.
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+          path: operator
           persist-credentials: false
+          submodules: false
 
-      - name: Clone ATK harness
-        shell: bash
-        run: |
-          set -euo pipefail
-          source "$CI_HELPERS_DIR/ci/docker_proxy.sh"
-          git_proxy_init /home/FA_NPU_CI_DATA
-          mkdir -p "$ATK_WORKSPACE"
-          git clone --depth 1 https://gitcode.com/QieShi09/ATK-FOR-FA910v3.git "$ATK_WORKSPACE/harness"
-          git -C "$ATK_WORKSPACE/harness" rev-parse HEAD
+      - name: Initialize required CATLASS submodule
+        run: bash "$CI_HELPERS_DIR/ci/init_submodules.sh" "$CI_HELPERS_DIR"
 
       - name: Run ATK sweep
         id: sweep
         shell: bash
         env:
-          ATK_FLAVOR: ${{ inputs.flavor || '910v3' }}
+          ATK_FLAVOR: ${{ inputs.flavor || 'all' }}
+          ATK_ARCH: ${{ github.event_name == 'workflow_dispatch' && inputs.arch || 'both' }}
           ATK_SEED: ${{ inputs.seed }}
-          ATK_COUNT: ${{ inputs.count || '2000' }}
+          ATK_COUNT: ${{ inputs.count }}
           ATK_REF: ${{ inputs.ref || 'main' }}
         run: |
           set -euo pipefail
-          source "$CI_HELPERS_DIR/ci/docker_proxy.sh"
-          git_proxy_init /home/FA_NPU_CI_DATA
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] &&
+            [ "$ATK_ARCH" != both ] && [ "$ATK_ARCH" != "$FLASH_ATTN_BUILD_NPU" ]; then
+            echo "skip ${FLASH_ATTN_BUILD_NPU}; dispatch selected ${ATK_ARCH}"
+            exit 0
+          fi
+          if [ "$FLASH_ATTN_BUILD_NPU" = 950 ] && [ "$ATK_FLAVOR" = fa2 ]; then
+            echo "fa2 has no 950 backend" >&2
+            exit 2
+          fi
+          unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy || true
+          unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 || true
           test -x /usr/local/bin/npu-smi
           docker image inspect "$CI_DOCKER_IMAGE" >/dev/null
-          entry_args=()
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            entry_args=("$ATK_FLAVOR" --count "$ATK_COUNT" --ref "$ATK_REF")
-            if [ -n "$ATK_SEED" ]; then
-              entry_args+=(--seed "$ATK_SEED")
-            fi
+          test -f "$CI_HELPERS_DIR/atk/ci.sh"
+          mkdir -p "$ATK_WORKSPACE"
+          flavors="$ATK_FLAVORS"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$ATK_FLAVOR" != all ]; then
+            flavors="$ATK_FLAVOR"
           fi
-          mount_args=()
-          for path in /usr/local/dcmi /etc/ascend_install.info; do
-            if [ -e "$path" ]; then
-              mount_args+=(-v "$path:$path:ro")
+          status=0
+          for flavor in $flavors; do
+            entry_args=(
+              "$flavor"
+              --repo /ws/operator
+              --out "/ws/atk-out/$flavor"
+              --seed-log /ws/atk-out/seed_history.log
+            )
+            if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+              entry_args+=(--ref "$ATK_REF")
+              if [ -n "$ATK_COUNT" ]; then
+                entry_args+=(--count "$ATK_COUNT")
+              fi
+              if [ -n "$ATK_SEED" ]; then
+                entry_args+=(--seed "$ATK_SEED")
+              fi
+            fi
+            mount_args=()
+            for path in /usr/local/dcmi /etc/ascend_install.info; do
+              if [ -e "$path" ]; then
+                mount_args+=(-v "$path:$path:ro")
+              fi
+            done
+            if ! docker run --rm \
+              --label "com.flash-attention-npu.ci.scope=$CI_CONTAINER_SCOPE" \
+              -e FLASH_ATTN_BUILD_NPU="$FLASH_ATTN_BUILD_NPU" \
+              --privileged \
+              --network host \
+              --ipc host \
+              "${mount_args[@]}" \
+              -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
+              -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+              -v "$CI_HELPERS_DIR:/ws/operator" \
+              -v "$ATK_WORKSPACE:/ws/atk-out" \
+              -w /ws/operator/atk \
+              "$CI_DOCKER_IMAGE" \
+              bash -lc 'set -euo pipefail;
+                unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy || true;
+                unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 || true;
+                if [ -f /usr/local/Ascend/ascend-toolkit/set_env.sh ]; then
+                  source /usr/local/Ascend/ascend-toolkit/set_env.sh;
+                elif [ -f /usr/local/Ascend/cann/set_env.sh ]; then
+                  source /usr/local/Ascend/cann/set_env.sh;
+                else
+                  echo "CANN set_env.sh not found" >&2;
+                  exit 1;
+                fi;
+                git config --global --add safe.directory /ws/operator;
+                bash /ws/operator/atk/ci.sh "$@"' \
+              bash "${entry_args[@]}"; then
+              status=1
             fi
           done
-          docker run --rm \
-            --label "com.flash-attention-npu.ci.scope=$CI_CONTAINER_SCOPE" \
-            --privileged \
-            --network host \
-            --ipc host \
-            "${GIT_PROXY_DOCKER_ARGS[@]}" \
-            "${mount_args[@]}" \
-            -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
-            -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-            -v "$ATK_WORKSPACE/harness:/ws/harness" \
-            -w /ws/harness \
-            "$CI_DOCKER_IMAGE" \
-            bash -lc 'set -euo pipefail;
-              source /usr/local/Ascend/ascend-toolkit/set_env.sh;
-              bash /ws/harness/ci.sh "$@"' \
-            bash "${entry_args[@]}"
+          exit "$status"
 
       - name: Make ATK results readable
         if: always() && steps.sweep.outcome != 'skipped'
         shell: bash
         run: |
           set -euo pipefail
-          if [ -d "$ATK_WORKSPACE/harness" ] && docker image inspect "$CI_DOCKER_IMAGE" >/dev/null 2>&1; then
-            docker run --rm -v "$ATK_WORKSPACE/harness:/ws/harness" "$CI_DOCKER_IMAGE" \
-              bash -c 'for run_dir in /ws/harness/*/runs; do
-                [ -d "$run_dir" ] || continue
-                find "$run_dir" -type d -name repo -prune -o -type d -exec chmod a+rx {} +
-                find "$run_dir" -type d -name repo -prune -o -type f -exec chmod a+r {} +
-              done'
+          if [ -d "$ATK_WORKSPACE" ] && docker image inspect "$CI_DOCKER_IMAGE" >/dev/null 2>&1; then
+            docker run --rm -v "$ATK_WORKSPACE:/ws/atk-out" "$CI_DOCKER_IMAGE" \
+              bash -c 'find /ws/atk-out -type d -exec chmod a+rx {} +
+                       find /ws/atk-out -type f -exec chmod a+r {} +'
           fi
 
       - name: Upload ATK results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: atk-random-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ env.ATK_WORKSPACE }}/harness/**/runs/
-            !${{ env.ATK_WORKSPACE }}/harness/**/runs/**/repo/**
+          name: atk-full-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.ATK_WORKSPACE }}
           retention-days: 90
           if-no-files-found: ${{ steps.sweep.outcome == 'success' && 'error' || 'warn' }}
 
@@ -138,6 +204,7 @@ jobs:
             bash "$CI_HELPERS_DIR/ci/cleanup_ci_containers.sh"
           fi
           if [ -d "$ATK_WORKSPACE" ]; then
-            docker run --rm -v "$ATK_WORKSPACE:/ws" "$CI_DOCKER_IMAGE" rm -rf /ws/harness
+            docker run --rm -v "$ATK_WORKSPACE:/ws" "$CI_DOCKER_IMAGE" \
+              bash -c 'find /ws -mindepth 1 -delete'
             rmdir "$ATK_WORKSPACE"
           fi
