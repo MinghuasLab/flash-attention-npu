@@ -122,17 +122,17 @@ def get_build_npu():
 BUILD_NPU = get_build_npu()
 # FLASH_ATTN_ENABLE_MSSANITIZER: 使能 Ascend msSanitizer 内存异常检测。
 # 开启后：
-#  - 910 (dav-2201)：编译追加 "-g --cce-enable-sanitizer"，链接追加 "--cce-enable-sanitizer"（静态插桩）；
+#  - 910 (dav-2201)：编译追加 "--cce-enable-sanitizer"，链接追加 "--cce-enable-sanitizer"（静态插桩）；
 #  - 950 (dav-3510)：CANN 9.1.0 未提供 sanitizer stub（libsanitizer_stub_dav-c310），无法静态插桩，
-#                    追加 "-g -fno-jump-tables"，内存检测需配合 mssanitizer 运行时注入：
+#                    追加 "-fno-jump-tables"，内存检测需配合 mssanitizer 运行时注入：
 #                    mssanitizer --tool=memcheck -- python -m pytest ...
 # 910 / 950 均须通过 mssanitizer --tool=memcheck -- python -m pytest ... 启动。
 # 静态插桩也依赖检测运行时初始化，不能直接运行插桩后的二进制。
 # FLASH_ATTN_MSSANITIZER_MODE=auto（默认：910 static / 950 runtime）、static、runtime。
 # 910 图捕获须使用 runtime 或普通构建；静态插桩会触发 AssignGlobalHead 107030。
 # runtime 仅准备运行时插桩产物，是否覆盖图内 kernel 仍须检查工具日志和越界对照。
-# "-g" 用于异常报告输出文件名/行号/调用栈；静态插桩可检测越界访问、多核踩踏、非对齐访问等。
-# 仅用于调试定位，会显著增大二进制并降低性能。建议通过 bdist_wheel 独立产出检测版，
+# 不追加 "-g"。静态插桩可检测越界访问、多核踩踏、非对齐访问，但异常报告没有文件名/行号/调用栈。
+# 检测构建会显著增大二进制并降低性能。建议通过 bdist_wheel 独立产出检测版，
 # 避免覆盖正常版本（editable 安装下正常 .so 位于 flash_attn_npu/ 目录内）。
 ENABLE_MSSANITIZER = os.getenv("FLASH_ATTN_ENABLE_MSSANITIZER", "FALSE") == "TRUE"
 
@@ -485,32 +485,23 @@ class BishengBuildExt(build_ext):
             *host_include_flags,
         ]
         if use_ms_static:
-            # msSanitizer 静态插桩：-g 生成定位信息（异常报告输出文件名/行号/调用栈），
-            # --cce-enable-sanitizer 开启内存异常检测插桩。
-            device_compile_common += ["-g", "--cce-enable-sanitizer"]
+            # --cce-enable-sanitizer 开启内存异常检测插桩。不追加 -g。
+            device_compile_common += ["--cce-enable-sanitizer"]
             print(
-                f"[mssanitizer] {ext_name}: 已启用静态插桩 -g --cce-enable-sanitizer；"
+                f"[mssanitizer] {ext_name}: 已启用静态插桩 --cce-enable-sanitizer；"
                 f"必须通过检测运行时启动：mssanitizer --tool=memcheck -- python -m pytest ...；"
                 f"图捕获检测请使用 FLASH_ATTN_MSSANITIZER_MODE=runtime 重新构建"
             )
         elif ENABLE_MSSANITIZER:
-            # Runtime instrumentation: retain symbols and avoid jump tables.
+            # Runtime instrumentation: avoid jump tables, without -g.
             # Do not link static stubs, which cannot initialize during capture.
-            device_compile_common += ["-g", "-fno-jump-tables"]
+            device_compile_common += ["-fno-jump-tables"]
             print(
-                f"[mssanitizer] {ext_name}: 运行时插桩模式，已追加 -g -fno-jump-tables；"
+                f"[mssanitizer] {ext_name}: 运行时插桩模式，已追加 -fno-jump-tables；"
                 f"内存检测请用：mssanitizer --tool=memcheck -- python -m pytest ...；"
                 f"图回放成功不代表图内 kernel 已被检测，请核对检测日志与越界对照"
             )
 
-        if ENABLE_MSSANITIZER:
-            # Keep debug information on the host side as well, as before host and
-            # device code were compiled separately. Coverage boundary: static
-            # --cce-enable-sanitizer instruments ASC (device) code only and the
-            # plain C++ host frontend has no counterpart for it, so the host TUs
-            # (tensor marshalling, tiling math) keep -g symbols only; host-side
-            # memory checking stays a job for the runtime mode (mssanitizer).
-            host_compile_common.insert(2, "-g")
         self._toolchains[ext_name] = {
             "device": (compiler, device_compile_common, link_arch_flags, link_flags),
             "host": (compiler, host_compile_common, link_arch_flags, link_flags),

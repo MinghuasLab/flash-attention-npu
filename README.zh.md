@@ -137,7 +137,7 @@ FLASH_ATTN_ENABLE_MSSANITIZER=TRUE FLASH_ATTN_MSSANITIZER_MODE=runtime \
 python -m pytest -q -s tests/test_flash_attn_npu_v3_graph.py
 ```
 
-`FLASH_ATTN_MSSANITIZER_MODE` 支持 `auto`（默认：910 static、950 runtime）、`static`（仅 910）和 `runtime`（`-g -fno-jump-tables`，不链接静态桩），仅在 `FLASH_ATTN_ENABLE_MSSANITIZER=TRUE` 时生效。
+`FLASH_ATTN_MSSANITIZER_MODE` 支持 `auto`（默认：910 static、950 runtime）、`static`（仅 910）和 `runtime`（`-fno-jump-tables`，不链接静态桩），仅在 `FLASH_ATTN_ENABLE_MSSANITIZER=TRUE` 时生效。
 
 ## 使用方法
 
