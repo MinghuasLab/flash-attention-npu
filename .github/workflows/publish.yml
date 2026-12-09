@@ -135,22 +135,34 @@ jobs:
           if [ -n "$CI_DOCKER_CPUS" ]; then
             docker_cpu_args+=(--cpus="$CI_DOCKER_CPUS")
           fi
+          # Drop what earlier jobs left behind. The workspace persists across
+          # jobs, and the build output is root-owned, so it is removed as root.
+          # A failed removal leaves stale objects from another matrix row:
+          # fail the job rather than build a wheel on top of them.
           docker run --rm "${docker_cpu_args[@]}" --user 0:0 --entrypoint bash -v "$PWD:/workspace" "$MATRIX_IMAGE" \
-            -c 'chmod -R a+rwX /workspace 2>/dev/null || true'
+            -c 'rm -rf /workspace/build /workspace/dist || exit 1; chmod -R a+rwX /workspace 2>/dev/null || true'
           git config --global --add safe.directory "$PWD"
           # The resolved proxy config stays in place after checkout: a per-job
           # set/unset cycle races between concurrent matrix jobs on one host.
+          # proxy.conf is shared with ci/docker_proxy.sh: surrounding whitespace
+          # is ignored and a blank value disables the proxy.
           proxy_file="${PROXY_CONFIG_FILE:-${GOLDEN_CACHE_HOST_DIR:-/home/FA_NPU_CI_DATA}/proxy.conf}"
+          proxy_keys='GIT_PROXY|HTTPS_PROXY|HTTP_PROXY|https_proxy|http_proxy'
+          git_proxy=""
           if [ -f "$proxy_file" ]; then
-            git_proxy="$(sed -n 's/^\(GIT_PROXY\|HTTPS_PROXY\|HTTP_PROXY\|https_proxy\|http_proxy\)=//p' \
-              "$proxy_file" | tail -n1)"
+            git_proxy="$(sed -n -E "s/^[[:space:]]*($proxy_keys)[[:space:]]*=[[:space:]]*//p" "$proxy_file" \
+              | tail -n1 | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+            proxy_status="no usable proxy key in $proxy_file"
           else
-            git_proxy=""
+            proxy_status="no proxy config at $proxy_file"
           fi
           if [ -n "$git_proxy" ]; then
             git config --global http.https://github.com.proxy "$git_proxy"
+            proxy_display="$(printf '%s' "$git_proxy" | sed -E 's#://[^/@]+@#://***@#')"
+            echo "checkout proxy for github.com: $proxy_display (from $proxy_file)"
           else
             git config --global --unset-all http.https://github.com.proxy 2>/dev/null || true
+            echo "::warning::$proxy_status; github.com checkout connects directly"
           fi
 
       - uses: actions/checkout@v4
@@ -207,6 +219,10 @@ jobs:
             -e FLASH_ATTN_SKIP_SUBMODULE_INIT=1 \
             "$CI_DOCKER_IMAGE" bash ci/build_release_wheel.sh
 
+      # Best-effort: the wheel is already built, so failing to relax
+      # permissions must not discard it. A wheel that cannot be read then
+      # fails loudly at the upload step (root's umask normally leaves it
+      # world-readable).
       - name: Restore workspace permissions
         if: always()
         env:
@@ -217,7 +233,7 @@ jobs:
             docker_cpu_args+=(--cpus="$CI_DOCKER_CPUS")
           fi
           docker run --rm "${docker_cpu_args[@]}" --user 0:0 -v "$PWD:/workspace" "$MATRIX_IMAGE" \
-            bash -c 'chmod -R a+rwX /workspace'
+            bash -c 'chmod -R a+rwX /workspace' || echo "warning: could not relax workspace permissions"
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
@@ -229,7 +245,12 @@ jobs:
 
       - name: Clean up release containers
         if: always()
-        run: bash ci/cleanup_ci_containers.sh
+        run: |
+          if [ -f ci/cleanup_ci_containers.sh ]; then
+            bash ci/cleanup_ci_containers.sh
+          else
+            echo "cleanup script not found; skipping cleanup"
+          fi
 
   verify_wheels:
     name: Verify wheel artifacts

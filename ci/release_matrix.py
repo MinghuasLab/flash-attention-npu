@@ -188,7 +188,12 @@ def load_matrix(path: Path, matrix_filter: str = "") -> list[dict[str, str]]:
             continue
         rows.append(row)
     if not rows:
-        raise ValueError(f"no release combinations selected from {path}")
+        hint = (
+            "; rows matching the filter may be commented out in the matrix file"
+            if matrix_filter
+            else ""
+        )
+        raise ValueError(f"no release combinations selected from {path}{hint}")
     return rows
 
 

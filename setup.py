@@ -5,6 +5,7 @@ import os
 import glob
 import importlib.util
 import re
+import shutil
 import sys
 import sysconfig
 from packaging.version import parse
@@ -1059,7 +1060,7 @@ class CachedWheelsCommand(_bdist_wheel):
             archive_basename = f"{self.wheel_dist_name}-{impl_tag}-{abi_tag}-{plat_tag}"
 
             wheel_path = os.path.join(self.dist_dir, archive_basename + ".whl")
-            os.rename(wheel_filename, wheel_path)
+            shutil.move(wheel_filename, wheel_path)
         except (OSError, urllib.error.HTTPError, urllib.error.URLError) as error:
             print(
                 f"Precompiled wheel unavailable ({error}); attempted {wheel_url}. "
