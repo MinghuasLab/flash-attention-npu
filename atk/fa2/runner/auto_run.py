@@ -16,21 +16,46 @@ import time
 from specs import REPORT, RUNNER
 
 
+_BUS_ID = re.compile(r"^[0-9a-fA-F:.]+$")
+
+
+def _table_row(line):
+    if not line.startswith("|"):
+        return None
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
 def idle_devices(output):
-    """Require explicit no-process status, healthy card, and zero AICore use."""
+    """Require explicit no-process status, healthy card, and zero AICore use.
+
+    npu-smi 25.7 prints "| id | name | OK |" and a following row with a blank
+    id column: "| | | bus-id | util ... |". Older tables put the id on both rows.
+    """
     no_process = {int(x) for x in re.findall(r"No running processes found in NPU\s+(\d+)", output)}
     healthy = set()
     idle = set()
     current = None
     for line in output.splitlines():
-        head = re.match(r"\|\s*(\d+)\s+\S+\s*\|\s*OK\s*\|", line)
-        if head:
-            current = int(head.group(1))
+        cells = _table_row(line)
+        if cells is None:
+            continue
+        legacy_head = re.match(r"\|\s*(\d+)\s+\S+\s*\|\s*OK\s*\|", line)
+        if (cells[0].isdigit() and "OK" in cells) or legacy_head:
+            current = int(cells[0] if cells[0].isdigit() else legacy_head.group(1))
             healthy.add(current)
-        elif current is not None:
-            detail = re.match(r"\|\s*\d+\s*\|\s*[0-9a-fA-F:.]+\s*\|\s*(\d+)\s+", line)
-            if detail and int(detail.group(1)) == 0:
-                idle.add(current)
+            continue
+        if current is None:
+            continue
+        util = None
+        if len(cells) >= 4 and cells[0] == "" and _BUS_ID.fullmatch(cells[2] or ""):
+            util = cells[3].split()[0] if cells[3] else ""
+        elif len(cells) >= 3 and cells[0].isdigit() and _BUS_ID.fullmatch(cells[1] or ""):
+            util = cells[2].split()[0] if cells[2] else ""
+        if util is None:
+            continue
+        if util.isdigit() and int(util) == 0:
+            idle.add(current)
+        current = None
     return sorted(no_process & healthy & idle)
 
 
