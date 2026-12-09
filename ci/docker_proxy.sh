@@ -34,6 +34,36 @@ git_proxy_clear_http_env() {
   unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy NO_PROXY no_proxy
 }
 
+# A configured proxy that accepts nothing still makes git exit 128 after a long
+# timeout. Probe GitHub and keep the first proxy that answers.
+git_proxy_probe() {
+  local proxy="$1"
+  [ -n "$proxy" ] || return 1
+  if ! command -v curl >/dev/null 2>&1; then
+    return 0
+  fi
+  curl -fsS -o /dev/null --connect-timeout 2 --max-time 5 \
+    -x "$proxy" https://github.com/
+}
+
+git_proxy_pick() {
+  local candidate seen=" "
+  GIT_PROXY_URL=""
+  for candidate in "$@"; do
+    [ -n "$candidate" ] || continue
+    case "$seen" in
+      *" $candidate "*) continue ;;
+    esac
+    seen="$seen$candidate "
+    if git_proxy_probe "$candidate"; then
+      GIT_PROXY_URL="$candidate"
+      return 0
+    fi
+    printf '[git-proxy] unreachable %s\n' "$candidate" >&2
+  done
+  return 1
+}
+
 git_proxy_append_url() {
   local file="$1" url="$2" proxy="$3"
   printf '[http "%s"]\n\tproxy = %s\n' "$url" "$proxy" >> "$file"
@@ -65,6 +95,7 @@ git_proxy_init() {
   local config_file="${PROXY_CONFIG_FILE:-$data_dir/proxy.conf}"
   local host_ips=""
   local proxy_value=""
+  local proxy_key_seen=0
   local whitelist_value="$GIT_PROXY_DEFAULT_WHITELIST"
   local whitelist_set=0
   local config_key config_value
@@ -92,6 +123,7 @@ git_proxy_init() {
       case "$config_key" in
         GIT_PROXY|HTTPS_PROXY|HTTP_PROXY|https_proxy|http_proxy)
           proxy_value="$config_value"
+          proxy_key_seen=1
           ;;
         GIT_PROXY_WHITELIST|PROXY_WHITELIST)
           whitelist_value="$config_value"
@@ -101,13 +133,29 @@ git_proxy_init() {
     done < "$config_file"
   fi
 
-  [ "${CI_GIT_PROXY+x}" = x ] && proxy_value="$CI_GIT_PROXY"
+  if [ "${CI_GIT_PROXY+x}" = x ]; then
+    proxy_value="$CI_GIT_PROXY"
+    proxy_key_seen=1
+  fi
   if [ "${CI_GIT_PROXY_WHITELIST+x}" = x ]; then
     whitelist_value="$CI_GIT_PROXY_WHITELIST"
     whitelist_set=1
   fi
 
-  GIT_PROXY_URL="$proxy_value"
+  # An explicit blank GIT_PROXY disables the proxy. Otherwise probe the
+  # configured URL, then the local ports these runners actually listen on.
+  # Hardcoding only two host IPs left every other machine on a direct route
+  # that times out, and git then exits 128.
+  if [ "$proxy_key_seen" = 1 ] && [ -z "$proxy_value" ]; then
+    GIT_PROXY_URL=""
+  else
+    git_proxy_pick \
+      "$proxy_value" \
+      "http://127.0.0.1:1080" \
+      "http://127.0.0.1:17890" \
+      "http://127.0.0.1:18790" \
+      || GIT_PROXY_URL=""
+  fi
   if [ "$whitelist_set" = 1 ]; then
     GIT_PROXY_WHITELIST="$whitelist_value"
   else
