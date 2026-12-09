@@ -7,9 +7,15 @@
 // directly.
 #pragma once
 
+#include <cstddef>
+
+#include "acl/acl_rt.h"
+
 namespace fa_aicpu {
 // ComputeFAMetadata<<<1, nullptr, aicpu_stream>>>(args, size)
 void fa_metadata_950_v3_launch(void* args, unsigned long size, void* aicpu_stream);
 // ComputeFAGTilingProbe<<<1, nullptr, stream>>>(args, size) — backward tiling probe
 void fa_tiling_probe_launch(void* args, unsigned long size, void* stream);
+aclError fa_tiling_probe_launch_with_host_args(aclrtFuncHandle function, aclrtStream stream, void* args,
+                                               std::size_t size);
 } // namespace fa_aicpu

@@ -1,5 +1,7 @@
 // Copyright (c) 2026, Minghua Shen.
 
+#include "../../profiling/fa_profiled_command.hpp"
+#include "../../profiling/fa_dispatch_profile.hpp"
 #include <torch/extension.h>
 #include "../attention_window.h"
 
@@ -64,14 +66,15 @@ namespace fa_bridge {
 static_assert(sizeof(std::function<int()>) == 32, "cross-frontend std::function ABI");
 void run_op_api_v2(const char* op_name, const std::function<int()>& func)
 {
-    at_npu::native::OpCommand::RunOpApiV2(op_name, func);
+    fa_profile::DispatchProfile::RunOpApiV2(op_name, func);
 }
 } // namespace fa_bridge
 
 #define ACL_CHECK(expr) TORCH_CHECK((expr) == ACL_SUCCESS, #expr " failed")
 
+template <typename Writer>
 static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor& seqlensK,
-                                           const std::optional<at::Tensor>& seqlensQ)
+                                           const std::optional<at::Tensor>& seqlensQ, Writer&& write)
 {
     const int64_t bytes = static_cast<int64_t>(fa_metadata::MetadataBytes(false));
     at::Tensor meta = at::empty({bytes}, at::device(at::kPrivateUse1).dtype(at::kByte));
@@ -83,11 +86,11 @@ static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor
     // Submit on the caller's stream so metadata is ordered relative to inputs and
     // same-stream consumers. Cross-stream consumers require an explicit dependency.
     FAMetadataArgs metaArgs = args;
-    auto metadata_task = [curHandle, metaArgs]() mutable -> int {
-        fa_aicpu::fa_metadata_v4_launch(&metaArgs, sizeof(metaArgs), curHandle);
-        return 0;
-    };
-    at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_metadata", metadata_task);
+    fa_profile::RunAiCpu(
+        "ascendc_fa_metadata",
+        {"910/FA4/ComputeFAMetadataV4", FA_DFX_IN({"seqused_k", seqlensK}, {"seqlens_q", seqlensQ}), FA_DFX_OUT(meta),
+         write},
+        [curHandle, metaArgs]() mutable { fa_aicpu::fa_metadata_v4_launch(&metaArgs, sizeof(metaArgs), curHandle); });
 
     c10_npu::NPUCachingAllocator::recordStream(meta.storage().data_ptr(), currentStream);
     c10_npu::NPUCachingAllocator::recordStream(seqlensK.storage().data_ptr(), currentStream);
@@ -504,16 +507,19 @@ std::vector<at::Tensor> mha_fwd(
             ACL_CHECK(aclrtCreateEventExWithFlag(&rtEvents.runtimeDone, event_flags));
         }
 
-        auto write_runtime_task = [curHandle = aclStream, rtHandle, inputReady = rtEvents.inputReady,
-                                   runtimeDone = rtEvents.runtimeDone, fwdRuntimeArgs]() mutable -> int {
-            ACL_CHECK(aclrtRecordEvent(inputReady, curHandle));
-            ACL_CHECK(aclrtStreamWaitEvent(rtHandle, inputReady));
-            fa_aicpu::fa_write_runtime_launch(&fwdRuntimeArgs, sizeof(fwdRuntimeArgs), rtHandle);
-            ACL_CHECK(aclrtRecordEvent(runtimeDone, rtHandle));
-            ACL_CHECK(aclrtStreamWaitEvent(curHandle, runtimeDone));
-            return 0;
-        };
-        at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_write_runtime", write_runtime_task);
+        fa_profile::RunAiCpu("ascendc_fa_write_runtime",
+                             {"910/FA4/WriteFARuntime", FA_DFX_IN(), FA_DFX_OUT(runtime_gpu_tensor),
+                              FA_DFX_ATTRS({"causal", is_causal},
+                                           {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
+                                           {"softmax_scale", softmax_scale}, {"softcap", softcap})},
+                             [curHandle = aclStream, rtHandle, inputReady = rtEvents.inputReady,
+                              runtimeDone = rtEvents.runtimeDone, fwdRuntimeArgs]() mutable {
+                                 ACL_CHECK(aclrtRecordEvent(inputReady, curHandle));
+                                 ACL_CHECK(aclrtStreamWaitEvent(rtHandle, inputReady));
+                                 fa_aicpu::fa_write_runtime_launch(&fwdRuntimeArgs, sizeof(fwdRuntimeArgs), rtHandle);
+                                 ACL_CHECK(aclrtRecordEvent(runtimeDone, rtHandle));
+                                 ACL_CHECK(aclrtStreamWaitEvent(curHandle, runtimeDone));
+                             });
         c10_npu::NPUCachingAllocator::recordStream(runtime_gpu_tensor.storage().data_ptr(), rtStream);
     } else {
         at::Tensor tiling_cpu_tensor =
@@ -756,18 +762,31 @@ std::vector<at::Tensor> mha_fwd(
     // from reading uninitialized tiling on the first call in a fresh process.
     // seqlenk_gpu_tensor is captured by value to keep it alive for the deferred
     // task (the lambda outlives the local tensor scope).
-    auto launch_fa_infer = [fwd_args, seqlenk_gpu_tensor, learnable_sink_hold]() -> int {
-        (void)learnable_sink_hold;
-        if (fwd_args.layout == FaiKenel::inputLayout::TND) {
-            launch_fwd<FaiKenel::inputLayout::TND>(fwd_args);
-        } else if (fwd_args.layout == FaiKenel::inputLayout::BNSD) {
-            launch_fwd<FaiKenel::inputLayout::BNSD>(fwd_args);
-        } else {
-            launch_fwd<FaiKenel::inputLayout::BSND>(fwd_args);
-        }
-        return 0;
-    };
-    at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_infer", launch_fa_infer);
+    fa_profile::RunAiCore(
+        "ascendc_fa_infer", fwd_args.aclStream, fwd_args.launchBlockDim,
+        {"910/FA4/FAInfer",
+         FA_DFX_IN({"q", q}, {"k", k}, {"v", v}, mask_gpu_tensor, {"page_table", block_table},
+                   {"cu_seqlens_q", is_varlen_q ? &seqlenq_gpu_tensor : nullptr, "q_seq"},
+                   {is_varlen_kv ? "cu_seqlens_k" : (seqused_k_ ? "seqused_k" : nullptr), seqlenk_gpu_tensor, "kv_seq"},
+                   {"seqused_q", seqused_q_}, {"seqused_k", is_varlen_kv ? fa_profile::Tensor(seqused_k_) : nullptr},
+                   {"qv", has_q_v ? fa_profile::Tensor(q_v_) : nullptr}, {"learnable_sink", learnable_sink_hold},
+                   {"scheduler_metadata", use_explicit_metadata ? fa_profile::Tensor(scheduler_metadata_) : nullptr}),
+         FA_DFX_OUT(out, softmaxlse),
+         FA_DFX_ATTRS({"causal", is_causal},
+                      {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
+                      {"softmax_scale", softmax_scale}, {"softcap", softcap},
+                      {"max_seqlen_q", is_varlen_q ? max_seqlen_q_ : std::nullopt}, {"max_seqlen_k", max_seqlen_k_},
+                      {"num_splits", fa_profile::When(paged_KV && is_varlen_q && !mlaDecodeGemvShape, num_splits)})},
+        [fwd_args, seqlenk_gpu_tensor, learnable_sink_hold] {
+            (void)learnable_sink_hold;
+            if (fwd_args.layout == FaiKenel::inputLayout::TND) {
+                launch_fwd<FaiKenel::inputLayout::TND>(fwd_args);
+            } else if (fwd_args.layout == FaiKenel::inputLayout::BNSD) {
+                launch_fwd<FaiKenel::inputLayout::BNSD>(fwd_args);
+            } else {
+                launch_fwd<FaiKenel::inputLayout::BSND>(fwd_args);
+            }
+        });
     return {out, softmaxlse};
 }
 
@@ -830,8 +849,12 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     args.isVarlenKv = 0U; // cache_seqlens is always per-batch (python-normalized)
     args.numSplits = static_cast<uint32_t>(num_splits);
     args.isLocal = is_local_meta ? 1U : 0U;
-    return GetSchedulerMetadataImpl(args, cache_seqlens,
-                                    seqlens_q.defined() ? std::optional<at::Tensor>(seqlens_q) : std::nullopt);
+    return GetSchedulerMetadataImpl(
+        args, cache_seqlens, seqlens_q.defined() ? std::optional<at::Tensor>(seqlens_q) : std::nullopt,
+        FA_DFX_ATTRS({"max_seqlen_q", max_seqlen_q}, {"max_seqlen_k", max_seqlen_k}, {"nheads", num_heads_q},
+                     {"nheads_kv", num_heads_kv}, {"headdim", headdim}, {"headdim_v", headdim_v}, {"causal", causal},
+                     {"window_size_left", window_left}, {"window_size_right", window_right},
+                     {"num_splits", num_splits}));
 }
 
 std::vector<at::Tensor> mha_bwd(
@@ -1229,14 +1252,18 @@ std::vector<at::Tensor> mha_bwd(
     bwd_args.dvDevice = dvDevice;
     bwd_args.workspaceDevice = workspaceDevice;
     bwd_args.tilingDevice = tilingDevice;
-    // Keep v3/v4 on the same CATLASS backward route.
-    if (is_varlen_q) {
-        launch_bwd<TND>(bwd_args);
-    } else if (is_bnsd) {
-        launch_bwd<BNSD>(bwd_args);
-    } else {
-        launch_bwd<BSND>(bwd_args);
-    }
+    fa_profile::RunDispatch(aclStream, blockDim,
+                            FA_DFX_IN(dout, q, k, v, out, mask_gpu_tensor, softmax_lse, seqlenq_gpu_tensor,
+                                      seqlenk_gpu_tensor, seqused_q_, seqused_k_),
+                            FA_DFX_OUT(dq, dk, dv), [&] {
+                                if (is_varlen_q) {
+                                    launch_bwd<TND>(bwd_args);
+                                } else if (is_bnsd) {
+                                    launch_bwd<BNSD>(bwd_args);
+                                } else {
+                                    launch_bwd<BSND>(bwd_args);
+                                }
+                            });
 
     auto opts = q.options();
     auto softmax_d = torch::empty({batch_size, nheads, max_seqlen_q}, opts.dtype(at::kFloat));
@@ -1440,22 +1467,24 @@ std::vector<at::Tensor> mha_combine(at::Tensor out_partial, at::Tensor lse_parti
 
     const bool is_fp16 = (out_type == at::kHalf);
     const bool is_bf16 = (out_type == at::kBFloat16);
-    auto launch_combine = [args, is_fp16, is_bf16]() -> int {
-        if (is_fp16) {
-            launch_combine_fp16(args);
-        } else if (is_bf16) {
-            launch_combine_bf16(args);
-        } else {
-            launch_combine_fp32(args);
-        }
-        return 0;
-    };
-    at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_combine", launch_combine);
+    fa_profile::RunAiCore(
+        "ascendc_fa_combine", args.aclStream, args.launchBlockDim,
+        {FA_DFX_IN(out_partial, lse_partial, virtual_batch_idx), FA_DFX_OUT(out, return_lse ? &lse_out : nullptr)},
+        [args, is_fp16, is_bf16] {
+            if (is_fp16) {
+                launch_combine_fp16(args);
+            } else if (is_bf16) {
+                launch_combine_bf16(args);
+            } else {
+                launch_combine_fp32(args);
+            }
+        });
     return {out, lse_out};
 }
 
 PYBIND11_MODULE(flash_attn_npu_4, m)
 {
+    fa_profile::RegisterProfilingCallback();
     m.doc() = "FlashAttention";
     m.def("_clear_device_mask_cache", &ClearDeviceTriuMaskCache);
     py::module_::import("atexit").attr("register")(m.attr("_clear_device_mask_cache"));
@@ -1466,7 +1495,11 @@ PYBIND11_MODULE(flash_attn_npu_4, m)
           py::arg("max_seqlen_k"), py::arg("softmax_scale"), py::arg("is_causal"), py::arg("window_size_left"),
           py::arg("window_size_right"), py::arg("softcap"), py::arg("deterministic"), py::arg("sm_margin"),
           py::arg("layout"), py::arg("original_qk_gt_v") = false);
-    m.def("get_scheduler_metadata", &get_scheduler_metadata, "Precompute scheduler metadata (tiling) on AICPU");
+    m.def("get_scheduler_metadata", &get_scheduler_metadata, "Precompute scheduler metadata (tiling) on AICPU",
+          py::arg("batch_size"), py::arg("max_seqlen_q"), py::arg("max_seqlen_k"), py::arg("num_heads_q"),
+          py::arg("num_heads_kv"), py::arg("headdim"), py::arg("headdim_v"), py::arg("cache_seqlens"),
+          py::arg("cu_seqlens_q"), py::arg("causal"), py::arg("window_left"), py::arg("window_right"),
+          py::arg("num_splits"), py::arg("pack_gqa"), py::arg("sm_margin"), py::arg("seqused_q"));
     m.def("fwd_combine", &mha_combine, "Combine split attention partial outputs", py::arg("out_partial"),
           py::arg("lse_partial"), py::arg("out") = py::none(), py::arg("out_dtype") = py::none(),
           py::arg("cu_seqlens") = py::none(), py::arg("seqused") = py::none(),

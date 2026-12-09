@@ -1,5 +1,6 @@
 // Copyright (c) 2026, Minghua Shen.
 
+#include "../../profiling/fa_dispatch_profile.hpp"
 #include "fag_general_host.hpp"
 #include "../attention_window.h"
 
@@ -35,15 +36,14 @@ at::Tensor ReplayFagDropoutMask(const std::optional<at::Tensor>& rng_state, int6
                                                 {mask_bits}, p_dropout, seed_offset[0], seed_offset[1], false, false);
 }
 
-std::vector<at::Tensor> launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor& k,
-                                           const at::Tensor& v, const at::Tensor& out, const at::Tensor& softmax_lse,
-                                           at::Tensor& dq, at::Tensor& dk, at::Tensor& dv,
-                                           const std::optional<at::Tensor>& cu_seqlens_q,
-                                           const std::optional<at::Tensor>& cu_seqlens_k, int64_t max_seqlen_q,
-                                           int64_t max_seqlen_k, float softmax_scale, float softcap, bool is_causal,
-                                           int64_t window_size_left, int64_t window_size_right, bool deterministic,
-                                           float p_dropout, const std::optional<at::Tensor>& rng_state,
-                                           uint8_t* alibi_slopes_ptr, int64_t alibi_slopes_batch_stride)
+std::vector<at::Tensor>
+launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+                   const at::Tensor& out, const at::Tensor& softmax_lse, at::Tensor& dq, at::Tensor& dk, at::Tensor& dv,
+                   const std::optional<at::Tensor>& cu_seqlens_q, const std::optional<at::Tensor>& cu_seqlens_k,
+                   int64_t max_seqlen_q, int64_t max_seqlen_k, float softmax_scale, float softcap, bool is_causal,
+                   int64_t window_size_left, int64_t window_size_right, bool deterministic, float p_dropout,
+                   const std::optional<at::Tensor>& rng_state, uint8_t* alibi_slopes_ptr,
+                   int64_t alibi_slopes_batch_stride, const at::Tensor* alibi_slopes)
 {
     const c10::OptionalDeviceGuard device_guard(device_of(q));
     auto aclStream = c10_npu::getCurrentNPUStream().stream(false);
@@ -315,11 +315,16 @@ std::vector<at::Tensor> launch_fag_general(const at::Tensor& dout, const at::Ten
     gen_args.workspaceDevice = workspaceDevice;
     gen_args.tilingDevice = tilingDevice;
 
-    if (is_varlen_q) {
-        launch_fag_general_dispatch<TND>(is_bf16, gen_args);
-    } else {
-        launch_fag_general_dispatch<BSND>(is_bf16, gen_args);
-    }
+    fa_profile::RunDispatch(aclStream, blockDim,
+                            FA_DFX_IN(dout, q, k, v, out, mask_gpu_tensor, softmax_lse, seqlenq_gpu_tensor,
+                                      seqlenk_gpu_tensor, drop_mask_npu_tensor, alibi_slopes),
+                            FA_DFX_OUT(dq, dk, dv), [&] {
+                                if (is_varlen_q) {
+                                    launch_fag_general_dispatch<TND>(is_bf16, gen_args);
+                                } else {
+                                    launch_fag_general_dispatch<BSND>(is_bf16, gen_args);
+                                }
+                            });
 
     auto opts = q.options();
     auto softmax_d = torch::empty({batch_size, nheads, max_seqlen_q}, opts.dtype(at::kFloat));
