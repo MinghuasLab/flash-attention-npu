@@ -253,8 +253,7 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
         AscendC::PipeBarrier<PIPE_V>();
     }
 
-    __aicore__ inline __aicore__ inline void ApplySoftcap(uint32_t sUbOffset, uint32_t rowNumCurLoop,
-                                                          uint32_t columnNumRound)
+    __aicore__ inline void ApplySoftcap(uint32_t sUbOffset, uint32_t rowNumCurLoop, uint32_t columnNumRound)
     {
         uint32_t repeatTimes = CeilDiv(rowNumCurLoop * columnNumRound, FLOAT_VECTOR_SIZE);
         AscendC::UnaryRepeatParams repeatParams(1, 1, 8, 8);
