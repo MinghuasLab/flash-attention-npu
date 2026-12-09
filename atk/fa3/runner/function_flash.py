@@ -17,14 +17,13 @@ from atk.tasks.post_process.base_compare import BaseAccuracyCompare
 
 from execution import case_dir, run_npu, save_tensor, write_json
 from reference import compute_reference, dual_metrics
-from specs import ACCURACY, API_TYPE
 
 
 def get_spec(case_config):
     return json.loads(next(x.range_values for x in case_config.inputs if x.name == "case_spec"))
 
 
-@register(API_TYPE)
+@register("flash_fa3")
 class FlashApi(BaseApi):
     def __call__(self, input_data, with_output=False):
         spec = get_spec(self.task_result.case_config)
@@ -66,7 +65,7 @@ class FlashApi(BaseApi):
         return output if with_output else None
 
 
-@ACCURACY_REGISTRY.register(ACCURACY)
+@ACCURACY_REGISTRY.register("flash_fa3_dual")
 class FlashCompare(BaseAccuracyCompare):
     def compute_accuracy_result(self, local_output, remote_output, data_file):
         raise NotImplementedError("The case comparator keeps named outputs and their shapes")
