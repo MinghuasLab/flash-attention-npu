@@ -202,6 +202,9 @@ void FAInferTiling::FillBasicTilingData(FAInferTilingData& faTilingData)
 
     faTilingData.set_innerPrec(0);
     faTilingData.set_actSeqAval(0);
+    // Same helper the metadata kernel uses, so both cannot disagree.
+    faTilingData.set_taskOrderMode(fa950_task::TaskOrderMode(static_cast<uint32_t>(faInfo_.maskType), faInfo_.kvHeads,
+                                                             faInfo_.maxKvSeqlen, faInfo_.embeddingSize));
     faTilingData.set_qBaseTile(qBaseTile_);
     faTilingData.set_kvBaseTile(kvBaseTile_);
     faTilingData.set_qkL1TileM(qkL1TileM_);
@@ -509,15 +512,14 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
         // MAX_FD_COMBINE_TASK_NUM for wide batches, and it lets each split read
         // whole KV heads contiguously instead of one head per task. FP8 keeps
         // the classic per-Q-tile grid of the quant kernel.
-        const auto taskShape =
-            quantized ? fa950_task::FdShape(qLen, groupSize, faInfo_.kvHeads, fdRowCap, quantized)
-                      : fa950_task::DecodeShape(qLen, groupSize, faInfo_.kvHeads, tiling.qBaseTile,
-                                                tiling.headGroupBudget, faInfo_.batch, blockNum_,
-                                                faInfo_.layout != FwdLayout::TND,
-                                                faInfo_.maxKvSeqlen <= tiling.kvBaseTile);
+        const auto taskShape = quantized ? fa950_task::FdShape(qLen, groupSize, faInfo_.kvHeads, fdRowCap, quantized)
+                                         : fa950_task::DecodeShape(qLen, groupSize, faInfo_.kvHeads, tiling.qBaseTile,
+                                                                   tiling.headGroupBudget, faInfo_.batch, blockNum_,
+                                                                   faInfo_.layout != FwdLayout::TND,
+                                                                   faInfo_.maxKvSeqlen <= tiling.kvBaseTile);
         for (uint32_t taskIdx = 0; taskIdx < taskShape.totalTasks; ++taskIdx) {
-            const auto task = fa950_task::Decode(taskShape, taskIdx, groupSize, faInfo_.kvHeads,
-                                                 faInfo_.maskType == MaskType::NO_MASK);
+            const auto task =
+                fa950_task::Decode(taskShape, taskIdx, groupSize, faInfo_.kvHeads, tiling.get_taskOrderMode());
             const uint32_t qStart = task.qTileIndex * tiling.qBaseTile;
             const uint32_t qRows = std::min(tiling.qBaseTile, qLen - qStart);
             bases.push_back(

@@ -151,8 +151,8 @@ inline uint32_t FdMultiRowSplitCount(uint32_t baseNum, uint32_t coreNum, uint32_
         }
         return std::min<uint32_t>(2U, splitCap < 1U ? 1U : splitCap);
     }
-    return FdModelSplit(baseNum, coreNum, kvTiles, rowNum,
-                        kvTiles < FD_SINGLE_WAVE_KV_TILES && baseNum <= coreNum, splitCap);
+    return FdModelSplit(baseNum, coreNum, kvTiles, rowNum, kvTiles < FD_SINGLE_WAVE_KV_TILES && baseNum <= coreNum,
+                        splitCap);
 }
 
 inline uint32_t FdAutoSplit(uint32_t baseNum, uint32_t coreNum, uint32_t kvTiles, uint32_t rowNum, bool singleRowDecode,
@@ -163,10 +163,10 @@ inline uint32_t FdAutoSplit(uint32_t baseNum, uint32_t coreNum, uint32_t kvTiles
 }
 
 struct TailSplitLayout {
-    uint32_t enabled;      // 0: keep round-robin, 1: split the remainder
-    uint32_t headTaskNum;  // base tasks covered by the untouched round-robin head
-    uint32_t tailTaskNum;  // split remainder, 1 .. coreNum - 1
-    uint32_t coreNum;      // cores that own a remainder slice (sum of tailCores)
+    uint32_t enabled;     // 0: keep round-robin, 1: split the remainder
+    uint32_t headTaskNum; // base tasks covered by the untouched round-robin head
+    uint32_t tailTaskNum; // split remainder, 1 .. coreNum - 1
+    uint32_t coreNum;     // cores that own a remainder slice (sum of tailCores)
     uint32_t tailCores[MAX_FD_ACTIVE_CORE_NUM];
 };
 
@@ -200,7 +200,7 @@ inline bool TailSplitSliceOf(const TailSplitLayout& layout, uint32_t core, uint3
 }
 
 class TailSplitAccumulator {
-public:
+  public:
     // Two-pass form: the caller counted the tasks first.
     TailSplitAccumulator(uint32_t totalTasks, uint32_t coreNum) : coreNum_(coreNum)
     {
@@ -321,7 +321,7 @@ public:
         return layout;
     }
 
-private:
+  private:
     void Clear()
     {
         totalTasks_ = 0U;

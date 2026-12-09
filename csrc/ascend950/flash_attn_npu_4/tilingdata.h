@@ -182,6 +182,10 @@ struct FAInferStaticTilingData {
     coreNode coreInfo[25];
     splitNode splitInfo[25];
 
+    // Task walk order; see fa950_task::Decode. Appended after the legacy arrays so
+    // that every pre-existing offset keeps its value.
+    uint32_t taskOrderMode = 0U;
+
     // Getter functions
     uint32_t get_numHeads() const
     {
@@ -392,6 +396,16 @@ struct FAInferStaticTilingData {
     void set_needCoreNum(uint32_t value)
     {
         needCoreNum = value;
+    }
+
+    void set_taskOrderMode(uint32_t value)
+    {
+        taskOrderMode = value;
+    }
+
+    uint32_t get_taskOrderMode() const
+    {
+        return taskOrderMode;
     }
     void set_flashDecodeFlag(uint32_t value)
     {

@@ -251,16 +251,47 @@ struct Task {
     uint32_t qTileIndex, firstHead, heads;
 };
 
-FA950_TASK_INLINE Task Decode(const Shape& shape, uint32_t index, uint32_t group, uint32_t kvHeads,
-                              bool qTileMajor = false)
+// Task walk over one batch, stateless in the tile index:
+//   bit0 S-major: all Q tiles of head 0, then head 1, ... (head-major otherwise)
+//   bit1 ALT_S:   odd heads walk their Q tiles backwards, cancelling the inter-core
+//                 skew that the round-robin task assignment gives a causal walk
+constexpr uint32_t TASK_ORDER_S_MAJOR = 1U;
+constexpr uint32_t TASK_ORDER_ALT_S = 2U;
+
+// KV bytes (K+V) above which S-major pays off; measured crossover 1.5x the 128 MB L2.
+constexpr uint64_t TASK_ORDER_MIN_KV_BYTES = 192ULL << 20;
+
+// maskType: 0 = none, 1 = causal, 2 = band.
+FA950_TASK_INLINE uint32_t TaskOrderMode(uint32_t maskType, uint32_t kvHeads, uint32_t maxKvSeqlen,
+                                         uint32_t embeddingSize)
 {
+    const bool wide = 4ULL * kvHeads * maxKvSeqlen * embeddingSize >= TASK_ORDER_MIN_KV_BYTES;
+    if (maskType == 0U) {
+        return TASK_ORDER_S_MAJOR;
+    }
+    return maskType == 1U && wide ? TASK_ORDER_S_MAJOR | TASK_ORDER_ALT_S : 0U;
+}
+
+// One div/mod pair serves both walks: the stride is the fast axis of the chosen
+// order (head-major: heads per Q tile, S-major: Q tiles per head) and the two
+// quotients are swapped instead of dividing twice.
+FA950_TASK_INLINE Task Decode(const Shape& shape, uint32_t index, uint32_t group, uint32_t kvHeads,
+                              uint32_t orderMode = 0U)
+{
+    const bool qFirst = (orderMode & TASK_ORDER_S_MAJOR) != 0U && shape.fullBlocks > 1U;
+    const uint32_t stride = qFirst ? shape.fullBlocks : shape.fullHeadTasks;
+    const uint32_t major = index / stride;
+    const uint32_t minor = index - major * stride;
+    uint32_t headIndex = qFirst ? major : minor;
+    uint32_t qTileIndex = qFirst ? minor : major;
+    // ALT_S: odd heads walk their Q tiles backwards to cancel the round-robin skew.
+    if ((orderMode & TASK_ORDER_ALT_S) != 0U && (headIndex & 1U) != 0U) {
+        qTileIndex = shape.fullBlocks - 1U - qTileIndex;
+    }
     const bool tail = index >= shape.fullTasks;
-    const bool qFirst = qTileMajor && shape.fullBlocks > 1U;
-    const uint32_t qTileIndex =
-        tail ? shape.fullBlocks : (qFirst ? index % shape.fullBlocks : index / shape.fullHeadTasks);
+    headIndex = tail ? index - shape.fullTasks : headIndex;
+    qTileIndex = tail ? shape.fullBlocks : qTileIndex;
     const uint32_t tile = tail ? shape.headsPerTailTask : shape.headsPerFullTask;
-    const uint32_t headIndex =
-        tail ? index - shape.fullTasks : (qFirst ? index / shape.fullBlocks : index % shape.fullHeadTasks);
     if (tile > group) {
         const uint32_t first = headIndex * tile;
         const uint32_t remaining = kvHeads * group - first;

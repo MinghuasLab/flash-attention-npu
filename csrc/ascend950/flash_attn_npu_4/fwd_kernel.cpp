@@ -202,11 +202,10 @@ class FAIKernel950 {
         AscendC::GlobalTensor<float> gPartialLse;
         AscendC::GlobalTensor<float> gPartialO;
         const uint64_t tailSplitWord = faiTilingData->fdTailSplit;
-        tailSplitFlag_ = static_cast<uint32_t>(tailSplitWord >> 32) != 0U &&
-                         runtimeTilingData->allowFlashDecode != 0U;
+        tailSplitFlag_ = static_cast<uint32_t>(tailSplitWord >> 32) != 0U && runtimeTilingData->allowFlashDecode != 0U;
         headTaskNum_ = tailSplitFlag_ != 0U ? static_cast<uint32_t>(tailSplitWord & 0xFFFFFFFFULL) : 0U;
-        flashDecodeFlag_ = faiTilingData->flashDecodeFlag != 0U && runtimeTilingData->allowFlashDecode != 0U &&
-                           tailSplitFlag_ == 0U;
+        flashDecodeFlag_ =
+            faiTilingData->flashDecodeFlag != 0U && runtimeTilingData->allowFlashDecode != 0U && tailSplitFlag_ == 0U;
         if (flashDecodeFlag_ != 0U || tailSplitFlag_ != 0U) {
             gPartialLse.SetGlobalBuffer((__gm__ float*)(params.workSpace + faiTilingData->fdPartialLseOffset));
             gPartialO.SetGlobalBuffer((__gm__ float*)(params.workSpace + faiTilingData->fdPartialOOffset));
@@ -236,6 +235,7 @@ class FAIKernel950 {
         kvBaseTile_ = faiTilingData->kvBaseTile;
         // whether actual seqlen is provided
         actSeqAval_ = faiTilingData->actSeqAval;
+        taskOrderMode_ = faiTilingData->taskOrderMode;
         // aligned seqlen q & kv
         qSeqlenAligned_ = faiTilingData->qSeqlenAligned;
         kvSeqlenAligned_ = faiTilingData->kvSeqlenAligned;
@@ -405,9 +405,8 @@ class FAIKernel950 {
         // base tasks, so the split and unsplit launches must enumerate them with
         // the same call: one base task is one unit the split schedule may cut.
         auto buildTaskShape = [&](uint32_t qLen) __aicore__ -> fa950_task::Shape {
-            return fa950_task::DecodeShape(qLen, groupSize, kvHeads_, qBaseTile_, headGroupBudget,
-                                           faiTilingData->batch, coreNum, qFormat != Format::TND,
-                                           faiTilingData->maxKvSeqlen <= kvBaseTile_);
+            return fa950_task::DecodeShape(qLen, groupSize, kvHeads_, qBaseTile_, headGroupBudget, faiTilingData->batch,
+                                           coreNum, qFormat != Format::TND, faiTilingData->maxKvSeqlen <= kvBaseTile_);
         };
         auto taskShape = buildTaskShape(static_cast<uint32_t>(qSeqlen));
         uint32_t taskBegin = coreIdx;
@@ -552,8 +551,11 @@ class FAIKernel950 {
                     kvSeqlen = GetKvSeqLen(curBatch, gActualKvseqlen, gSeqUsedKv);
                     cachedBatch = curBatch;
                 }
-                task = fa950_task::Decode(taskShape, taskIdx - preTotalTaskNum, groupSize, kvHeads_,
-                                          maskCategory == MaskCategory::NO_MASK);
+                // NO_MASK always walks S-major, so fold it to a constant there: a
+                // runtime mode kept the tile index map from being specialised.
+                constexpr bool kNoMask = maskCategory == MaskCategory::NO_MASK;
+                const uint32_t orderMode = kNoMask ? fa950_task::TASK_ORDER_S_MAJOR : taskOrderMode_;
+                task = fa950_task::Decode(taskShape, taskIdx - preTotalTaskNum, groupSize, kvHeads_, orderMode);
             }
             const uint32_t qSTileIdx = task.qTileIndex;
             const uint32_t qNStartIdx = task.firstHead + headOffset;
@@ -1296,6 +1298,7 @@ class FAIKernel950 {
     uint32_t qBaseTile_;
     uint32_t kvBaseTile_;
     uint32_t actSeqAval_;
+    uint32_t taskOrderMode_ = 0U;
 
     int64_t qSeqlenAligned_;
     int64_t kvSeqlenAligned_;
