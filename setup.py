@@ -376,15 +376,12 @@ class BishengBuildExt(build_ext):
         )
         abi_flag = f"-D_GLIBCXX_USE_CXX11_ABI={1 if torch_abi else 0}"
 
+        cann_version = parse(torch_npu.utils.get_cann_version())
         compile_arch_flags = [
             "-x",
             "asc",
             f"--npu-arch={npu_arch}",
-            *(
-                ["--cce-auto-infer-kernel-type=false"]
-                if parse(torch_npu.utils.get_cann_version()) >= parse("9.0.0")
-                else []
-            ),
+            *(["--cce-auto-infer-kernel-type=false"] if cann_version >= parse("9.0.0") else []),
             *extra_defines,
         ]
         # At link time only the target arch is needed (for device-code linking).
@@ -483,6 +480,10 @@ class BishengBuildExt(build_ext):
             # headers (kernel_tiling.h, kernel_common.hpp, ...).
             f"-include{os.path.join(ext_src_dir, 'host_compat.hpp')}",
             *host_include_flags,
+            # CANN 9.0+ can attach tensor ranges with aclprofStr2Id /
+            # aclprofRangePushEx / aclprofRangePop. Earlier toolkits report
+            # through the Msprof software node instead.
+            *(["-DFA_PROFILE_RANGE_API=1"] if cann_version >= parse("9.0.0") else []),
         ]
         if use_ms_static:
             # --cce-enable-sanitizer 开启内存异常检测插桩。不追加 -g。

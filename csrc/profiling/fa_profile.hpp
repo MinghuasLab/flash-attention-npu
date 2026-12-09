@@ -39,6 +39,13 @@
 #include "profiling/aprof_pub.h"
 #include "torch_npu/csrc/core/npu/NPUFormat.h"
 
+// setup.py sets this from the toolkit version. CANN 8.5 exports
+// aclprofRangeStart/Stop only; aclprofStr2Id, aclprofRangePushEx and
+// aclprofRangePop are present from CANN 9.0.
+#ifndef FA_PROFILE_RANGE_API
+#define FA_PROFILE_RANGE_API 0
+#endif
+
 // Some torch_npu releases include their bundled ACL header first, hiding the
 // CANN header's tensor definitions and, in older releases, the range declarations.
 // Use the CANN header's documented guard and frozen version-1 ABI.
@@ -71,11 +78,13 @@ struct aclprofEventAttributes {
     } message;
 };
 
+#if FA_PROFILE_RANGE_API
 extern "C" {
 MSVP_PROF_API uint64_t aclprofStr2Id(const char* message);
 MSVP_PROF_API aclError aclprofRangePushEx(aclprofEventAttributes* attr);
 MSVP_PROF_API aclError aclprofRangePop();
 }
+#endif
 #endif
 
 namespace fa_profile __attribute__((visibility("hidden"))) {
@@ -366,12 +375,15 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
                 if ((active & kShapes) == 0) {
                     return;
                 }
-                if (software_node || (active & kTaskL0TensorEvents) != 0) {
+                // CANN before 9.0 has no range-push API. Report the same descriptors
+                // through the software node, which libmsprofiler already exports.
+                if (!FA_PROFILE_RANGE_API || software_node || (active & kTaskL0TensorEvents) != 0) {
                     task_l0_profile_ = profile;
                     task_l0_begin_ = MsprofSysCycleTime();
                     return;
                 }
 
+#if FA_PROFILE_RANGE_API
                 // Let CANN attach the descriptors to the node created by the
                 // actual runtime launch on this stream and host thread.
                 const uint64_t name = aclprofStr2Id("Refer_to_kernelName");
@@ -392,6 +404,7 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
                 attributes_.messageType = kTensorInfoMessage;
                 attributes_.message.tensorInfo = &info_;
                 pushed_ = aclprofRangePushEx(&attributes_) == ACL_SUCCESS;
+#endif
             }
 
             LaunchRange(const LaunchRange&) = delete;
@@ -408,18 +421,22 @@ namespace fa_profile __attribute__((visibility("hidden"))) {
                     task_l0_profile_->ReportTaskL0(task_l0_begin_);
                     task_l0_begin_ = 0;
                 }
+#if FA_PROFILE_RANGE_API
                 if (pushed_) {
                     (void)aclprofRangePop();
                     pushed_ = false;
                 }
+#endif
             }
 
           private:
-            aclprofTensorInfo info_;
-            aclprofEventAttributes attributes_;
+#if FA_PROFILE_RANGE_API
+            aclprofTensorInfo info_{};
+            aclprofEventAttributes attributes_{};
+            bool pushed_ = false;
+#endif
             const TensorInfo* task_l0_profile_ = nullptr;
             uint64_t task_l0_begin_ = 0;
-            bool pushed_ = false;
         };
 
         template <typename Launch>
