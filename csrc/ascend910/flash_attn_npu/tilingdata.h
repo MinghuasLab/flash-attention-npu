@@ -80,7 +80,8 @@ struct FAInferTilingData {
     uint32_t fusedTailHeadTile;
     uint32_t fusedTailHeadBlocks;
     uint32_t fusedTotalTasks;
-
+    // Core count used to construct fused task geometry, independent of launch size.
+    uint32_t shapeCoreNum;
     uint32_t get_numHeads() const
     {
         return numHeads;

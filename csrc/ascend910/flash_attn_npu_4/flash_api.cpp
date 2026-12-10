@@ -599,7 +599,11 @@ std::vector<at::Tensor> mha_fwd(
         uint32_t numTasks = static_cast<uint32_t>(batch_size * num_heads_k);
         bool isLongSeq = (static_cast<double>(numTasks) <= 0.8 * blockDim) &&
                          (maxKVSeqlenCalc >= static_cast<int64_t>(blockDim) * 512);
-        bool isShortSeq = (static_cast<double>(numTasks) <= 0.4 * blockDim) && (maxKVSeqlenCalc >= 1024);
+        // FD only pays off once KV is long enough to amortize the split/combine
+        // overhead. Measured on 910B4 decode (q <= 8): at KV=1024/2048 the FD path
+        // is ~1.7x slower than the non-FD path; the crossover is around KV=4096
+        // (FD clearly wins from 8K upwards).
+        bool isShortSeq = (static_cast<double>(numTasks) <= 0.4 * blockDim) && (maxKVSeqlenCalc >= 4096);
         flashDecodeFlag = (num_splits != 1) && !is_local && (maxQSeqlenCalc * groupSize <= 128) &&
                           (maxQSeqlenCalc <= 16) && (maxKVSeqlenCalc >= 1024) && (minQSeqlenCalc > 0) &&
                           (isLongSeq || isShortSeq);
@@ -623,7 +627,13 @@ std::vector<at::Tensor> mha_fwd(
             if (needCoreNum != 0) {
                 launchBlockDim = needCoreNum;
             }
+        } else if (totalTaskNum > 0U) {
+            // Non-FD: one task per AICore, so idle cores need not be launched.
+            launchBlockDim = std::min(blockDim, totalTaskNum);
         }
+        // Fused task geometry is built from the full core count; keep that
+        // independent of the (possibly shrunken) launch size.
+        tiling_cpu_ptr->shapeCoreNum = blockDim;
 
         uint64_t WORKSPACE_BLOCK_SIZE_DB = 128 * 512;
         uint64_t PRELANCH_NUM = 3;
