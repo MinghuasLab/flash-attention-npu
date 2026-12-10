@@ -129,8 +129,7 @@ __aicore__ inline uint32_t GetStackSeqTile(bool isNewBlock, uint32_t kvSIdx, uin
                                            uint32_t kvStackLen = MAX_KV_STACK_LEN)
 {
     if (isNewBlock) {
-        return (kvSIdxLocal + 1 > kvLoopNumTotalNew - 1U) ? (kvNewSeqlen - kvSIdxLocal * kvStackLen)
-                                                          : kvStackLen;
+        return (kvSIdxLocal + 1 > kvLoopNumTotalNew - 1U) ? (kvNewSeqlen - kvSIdxLocal * kvStackLen) : kvStackLen;
     }
     if (kvSIdx + 1 > kvSLoopNumTotalOld - 1U) {
         return AscendC::Std::min(noSkipKvS, (int64_t)kvSeqlenOld) - kvSIdx * kvStackLen;

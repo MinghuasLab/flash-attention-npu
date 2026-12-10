@@ -422,8 +422,8 @@ class FAInferKernel {
         // geometry is published by Host/AICPU; TND (varlen q / seqused_q) publishes
         // no shape and each batch derives its own from that batch's Q length, so the
         // flag is what enables fusion, not the published task count.
-        fusedTask = (fATilingData->fusedTask != 0U) && !PAGED_CACHE_FLAG && (kvNewSeqlen == 0U) &&
-                    !FLASH_DECODE_FLAG && !mlaDecodePerf;
+        fusedTask = (fATilingData->fusedTask != 0U) && !PAGED_CACHE_FLAG && (kvNewSeqlen == 0U) && !FLASH_DECODE_FLAG &&
+                    !mlaDecodePerf;
         taskCoreNum = coreNum;
 
         totalQTokens = 0;

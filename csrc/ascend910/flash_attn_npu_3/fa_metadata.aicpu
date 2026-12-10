@@ -33,9 +33,7 @@ inline uint32_t CeilDiv(uint32_t a, uint32_t b)
 
 inline uint32_t GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize, bool mlaDecodePerf)
 {
-    uint32_t qNBlockTile = (qSeqlen != 0)
-        ? (Q_TILE_CEIL / qSeqlen) / N_SPLIT_HELPER * N_SPLIT_HELPER
-        : Q_TILE_CEIL;
+    uint32_t qNBlockTile = (qSeqlen != 0) ? (Q_TILE_CEIL / qSeqlen) / N_SPLIT_HELPER * N_SPLIT_HELPER : Q_TILE_CEIL;
     qNBlockTile = qNBlockTile < groupSize ? qNBlockTile : groupSize;
     if (mlaDecodePerf) {
         qNBlockTile = qNBlockTile < MlaDecodePerf::kQnTileCap ? qNBlockTile : MlaDecodePerf::kQnTileCap;
@@ -43,16 +41,16 @@ inline uint32_t GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize, bool mlaDec
     qNBlockTile = qNBlockTile < 1u ? 1u : qNBlockTile;
     return qNBlockTile;
 }
-}
+} // namespace
 
-__global__ __aicpu__ uint32_t ComputeFAMetadataV3(void *args)
+__global__ __aicpu__ uint32_t ComputeFAMetadataV3(void* args)
 {
-    FAMetadataArgs *metaArgs = reinterpret_cast<FAMetadataArgs *>(args);
+    FAMetadataArgs* metaArgs = reinterpret_cast<FAMetadataArgs*>(args);
     const bool hasMask = metaArgs->maskType != 0;
-    FAInferTilingData *tilingData = reinterpret_cast<FAInferTilingData *>(
-        metaArgs->metaOutAddr + fa_metadata::TilingOffset(hasMask));
-    const int32_t *seqlensQ = reinterpret_cast<const int32_t *>(metaArgs->seqlensQAddr);
-    const int32_t *cacheSeqlens = reinterpret_cast<const int32_t *>(metaArgs->cacheSeqlensAddr);
+    FAInferTilingData* tilingData =
+        reinterpret_cast<FAInferTilingData*>(metaArgs->metaOutAddr + fa_metadata::TilingOffset(hasMask));
+    const int32_t* seqlensQ = reinterpret_cast<const int32_t*>(metaArgs->seqlensQAddr);
+    const int32_t* cacheSeqlens = reinterpret_cast<const int32_t*>(metaArgs->cacheSeqlensAddr);
 
     std::memset(tilingData, 0, sizeof(FAInferTilingData));
 
@@ -130,11 +128,10 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV3(void *args)
         const uint32_t curQSBlockNum = CeilDiv(qSeqlen, Q_TILE_CEIL);
         uint32_t curTaskNum = curQNBlockNum * curQSBlockNum;
         if (fusedTask) {
-            curTaskNum = perBatchShape
-                ? fa_fused::MakeTaskShape(qSeqlen, metaArgs->numHeads, metaArgs->numHeadsK, metaArgs->batch,
-                                          metaArgs->blockDim, false)
-                      .totalTasks
-                : fusedShape.totalTasks;
+            curTaskNum = perBatchShape ? fa_fused::MakeTaskShape(qSeqlen, metaArgs->numHeads, metaArgs->numHeadsK,
+                                                                 metaArgs->batch, metaArgs->blockDim, false)
+                                             .totalTasks
+                                       : fusedShape.totalTasks;
         }
 
         if (batchIdx == 0) {
@@ -151,33 +148,32 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV3(void *args)
     tilingData->firstBatchTaskNum = firstBatchTaskNum;
     tilingData->totalTaskNum = totalTaskNum;
 
-        const uint32_t bd = metaArgs->blockDim;
-        const uint32_t numTasks = metaArgs->batch * metaArgs->numHeadsK;
-        const bool isLongSeq = (static_cast<double>(numTasks) <= 0.8 * bd) && (maxKvSeqlen >= bd * 512u);
-        const bool isShortSeq = (static_cast<double>(numTasks) <= 0.4 * bd) && (maxKvSeqlen >= 1024u);
-        const bool fdFlag = ((metaArgs->pagedKV != 0u) && (metaArgs->isVarlen != 0u) ||
-                             (mlaDecodePerf && (metaArgs->numSplits != 1u))) &&
-            (metaArgs->maskType != MASK_TYPE_BAND) &&
-            (maxQ * groupSize <= 128u) && (maxQ <= 16u) &&
-            (maxKvSeqlen >= 1024u) && (minQ > 0u) && (isLongSeq || isShortSeq);
-        tilingData->flashDecodeFlag = fdFlag ? 1u : 0u;
-        if (fdFlag) {
-            fa_split::SplitContext ctx{};
-            ctx.batch_size = static_cast<int32_t>(metaArgs->batch);
-            ctx.num_heads = static_cast<int32_t>(metaArgs->numHeads);
-            ctx.num_heads_k = static_cast<int32_t>(metaArgs->numHeadsK);
-            ctx.seqlen_q = static_cast<int32_t>(metaArgs->maxQSeqlen);
-            ctx.head_size_v = static_cast<int32_t>(metaArgs->embeddingSizeV);
-            ctx.seqlens_q_cpu = seqlensQ;
-            ctx.seqlens_k_cpu = cacheSeqlens;
-            ctx.blockDim = bd;
-            ctx.num_splits = static_cast<int32_t>(metaArgs->numSplits);
-            ctx.kvNewSeqlen = static_cast<int32_t>(metaArgs->kvNewSeqlen);
-            ctx.mlaDecodePerf = mlaDecodePerf;
-            fa_split::splitBN2S1GS2(tilingData, ctx);
-            tilingData->workSpaceSize = fa_metadata::WorkSpaceSize(static_cast<uint64_t>(bd))
-                + tilingData->splitLseTotalSize + tilingData->splitOTotalSize;
-        }
+    const uint32_t bd = metaArgs->blockDim;
+    const uint32_t numTasks = metaArgs->batch * metaArgs->numHeadsK;
+    const bool isLongSeq = (static_cast<double>(numTasks) <= 0.8 * bd) && (maxKvSeqlen >= bd * 512u);
+    const bool isShortSeq = (static_cast<double>(numTasks) <= 0.4 * bd) && (maxKvSeqlen >= 1024u);
+    const bool fdFlag =
+        ((metaArgs->pagedKV != 0u) && (metaArgs->isVarlen != 0u) || (mlaDecodePerf && (metaArgs->numSplits != 1u))) &&
+        (metaArgs->maskType != MASK_TYPE_BAND) && (maxQ * groupSize <= 128u) && (maxQ <= 16u) &&
+        (maxKvSeqlen >= 1024u) && (minQ > 0u) && (isLongSeq || isShortSeq);
+    tilingData->flashDecodeFlag = fdFlag ? 1u : 0u;
+    if (fdFlag) {
+        fa_split::SplitContext ctx{};
+        ctx.batch_size = static_cast<int32_t>(metaArgs->batch);
+        ctx.num_heads = static_cast<int32_t>(metaArgs->numHeads);
+        ctx.num_heads_k = static_cast<int32_t>(metaArgs->numHeadsK);
+        ctx.seqlen_q = static_cast<int32_t>(metaArgs->maxQSeqlen);
+        ctx.head_size_v = static_cast<int32_t>(metaArgs->embeddingSizeV);
+        ctx.seqlens_q_cpu = seqlensQ;
+        ctx.seqlens_k_cpu = cacheSeqlens;
+        ctx.blockDim = bd;
+        ctx.num_splits = static_cast<int32_t>(metaArgs->numSplits);
+        ctx.kvNewSeqlen = static_cast<int32_t>(metaArgs->kvNewSeqlen);
+        ctx.mlaDecodePerf = mlaDecodePerf;
+        fa_split::splitBN2S1GS2(tilingData, ctx);
+        tilingData->workSpaceSize = fa_metadata::WorkSpaceSize(static_cast<uint64_t>(bd)) +
+                                    tilingData->splitLseTotalSize + tilingData->splitOTotalSize;
+    }
 
     AscendC::DataStoreBarrier();
     return 0;

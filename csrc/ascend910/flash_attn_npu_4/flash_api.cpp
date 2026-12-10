@@ -480,14 +480,13 @@ std::vector<at::Tensor> mha_fwd(
             const uint32_t qNBlockTile = fa_split::GetQNBlockTile(1U, groupSize, true);
             const uint32_t qNBlocks = (groupSize + qNBlockTile - 1U) / qNBlockTile;
             const uint32_t kvStackLen = MlaDecodePerf::kKvStackLen;
-            const uint32_t kvBlocks =
-                (static_cast<uint32_t>(declared_k) + kvStackLen - 1U) / kvStackLen;
+            const uint32_t kvBlocks = (static_cast<uint32_t>(declared_k) + kvStackLen - 1U) / kvStackLen;
             uint32_t kvSegments = 1U;
             if (num_splits != 1) {
                 kvSegments = num_splits > 1 ? std::min<uint32_t>(num_splits, kvBlocks) : kvBlocks;
             }
-            const uint32_t tasks = static_cast<uint32_t>(batch_size) * static_cast<uint32_t>(num_heads_k) *
-                                   qNBlocks * kvSegments;
+            const uint32_t tasks =
+                static_cast<uint32_t>(batch_size) * static_cast<uint32_t>(num_heads_k) * qNBlocks * kvSegments;
             launchBlockDim = std::max(1U, std::min(blockDim, tasks));
         }
 
@@ -646,8 +645,7 @@ std::vector<at::Tensor> mha_fwd(
                             "splitLseTotalSize must be a multiple of sizeof(float)");
                 at::Tensor lse_init = at::full({static_cast<int64_t>(splitLseTotalSize / sizeof(float))},
                                                -std::numeric_limits<float>::infinity(), float_opts);
-                workspace_tensor
-                    .narrow(/*dim=*/0, static_cast<int64_t>(0), static_cast<int64_t>(splitLseTotalSize))
+                workspace_tensor.narrow(/*dim=*/0, static_cast<int64_t>(0), static_cast<int64_t>(splitLseTotalSize))
                     .copy_(lse_init.view(at::kByte));
             }
             if (splitOTotalSize > 0) {
@@ -655,8 +653,7 @@ std::vector<at::Tensor> mha_fwd(
                             "splitOTotalSize must be a multiple of sizeof(float)");
                 at::Tensor o_init = at::zeros({static_cast<int64_t>(splitOTotalSize / sizeof(float))}, float_opts);
                 workspace_tensor
-                    .narrow(/*dim=*/0, static_cast<int64_t>(splitLseTotalSize),
-                            static_cast<int64_t>(splitOTotalSize))
+                    .narrow(/*dim=*/0, static_cast<int64_t>(splitLseTotalSize), static_cast<int64_t>(splitOTotalSize))
                     .copy_(o_init.view(at::kByte));
             }
         }

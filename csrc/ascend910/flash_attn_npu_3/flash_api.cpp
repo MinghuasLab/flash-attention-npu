@@ -515,18 +515,16 @@ std::vector<at::Tensor> mha_fwd(
             const uint32_t groupSize = static_cast<uint32_t>(num_heads / num_heads_k);
             const uint32_t qNBlockTile = fa_split::GetQNBlockTile(1U, groupSize, true);
             const uint32_t qNBlocks = (groupSize + qNBlockTile - 1U) / qNBlockTile;
-            const int64_t kvLen =
-                paged_KV ? static_cast<int64_t>(max_num_blocks_per_seq) * page_block_size
-                         : (is_varlen_q ? k.size(0) : (is_bnsd ? k.size(2) : k.size(1)));
+            const int64_t kvLen = paged_KV ? static_cast<int64_t>(max_num_blocks_per_seq) * page_block_size
+                                           : (is_varlen_q ? k.size(0) : (is_bnsd ? k.size(2) : k.size(1)));
             const uint32_t kvBlocks =
-                (static_cast<uint32_t>(kvLen) + fa_split::DECODE_KV_STACK_LEN - 1U) /
-                fa_split::DECODE_KV_STACK_LEN;
+                (static_cast<uint32_t>(kvLen) + fa_split::DECODE_KV_STACK_LEN - 1U) / fa_split::DECODE_KV_STACK_LEN;
             uint32_t kvSegments = 1U;
             if (num_splits != 1) {
                 kvSegments = num_splits > 1 ? std::min<uint32_t>(num_splits, kvBlocks) : kvBlocks;
             }
-            const uint32_t tasks = static_cast<uint32_t>(batch_size) * static_cast<uint32_t>(num_heads_k) *
-                                   qNBlocks * kvSegments;
+            const uint32_t tasks =
+                static_cast<uint32_t>(batch_size) * static_cast<uint32_t>(num_heads_k) * qNBlocks * kvSegments;
             launchBlockDim = std::max(1U, std::min(blockDim, tasks));
         }
     } else {
@@ -650,9 +648,8 @@ std::vector<at::Tensor> mha_fwd(
         const bool genericFdLayout = paged_KV && is_varlen_q;
         const bool mlaFdLayout = mlaDecodePerfShape && (num_splits != 1);
         const bool fdLayout = genericFdLayout || mlaFdLayout;
-        flashDecodeFlag =
-            fdLayout && !is_local && (maxQSeqlenCalc * groupSize <= 128) && (maxQSeqlenCalc <= 16) &&
-            (maxKVSeqlenCalc >= 1024) && (minQSeqlenCalc > 0) && (isLongSeq || isShortSeq);
+        flashDecodeFlag = fdLayout && !is_local && (maxQSeqlenCalc * groupSize <= 128) && (maxQSeqlenCalc <= 16) &&
+                          (maxKVSeqlenCalc >= 1024) && (minQSeqlenCalc > 0) && (isLongSeq || isShortSeq);
         tiling_cpu_ptr->set_flashDecodeFlag(flashDecodeFlag ? 1U : 0U);
         tiling_cpu_ptr->set_numSplits(num_splits > 0 ? static_cast<uint32_t>(num_splits) : 1U);
 
@@ -697,9 +694,7 @@ std::vector<at::Tensor> mha_fwd(
                             "splitLseTotalSize must be a multiple of sizeof(float)");
                 at::Tensor lse_init = at::full({static_cast<int64_t>(splitLseTotalSize / sizeof(float))},
                                                -std::numeric_limits<float>::infinity(), float_opts);
-                workspace_tensor
-                    .narrow(/*dim=*/0, /*start=*/0,
-                            static_cast<int64_t>(splitLseTotalSize))
+                workspace_tensor.narrow(/*dim=*/0, /*start=*/0, static_cast<int64_t>(splitLseTotalSize))
                     .copy_(lse_init.view(at::kByte));
             }
             if (splitOTotalSize > 0) {
@@ -707,8 +702,7 @@ std::vector<at::Tensor> mha_fwd(
                             "splitOTotalSize must be a multiple of sizeof(float)");
                 at::Tensor o_init = at::zeros({static_cast<int64_t>(splitOTotalSize / sizeof(float))}, float_opts);
                 workspace_tensor
-                    .narrow(/*dim=*/0, static_cast<int64_t>(splitLseTotalSize),
-                            static_cast<int64_t>(splitOTotalSize))
+                    .narrow(/*dim=*/0, static_cast<int64_t>(splitLseTotalSize), static_cast<int64_t>(splitOTotalSize))
                     .copy_(o_init.view(at::kByte));
             }
         }

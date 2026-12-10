@@ -399,8 +399,7 @@ class FAInferKernel {
         embedRound = RoundUp(embed, FaiKenel::BLOCK_SIZE);
         embedRoundV = RoundUp(embedV, FaiKenel::BLOCK_SIZE);
         groupSize = qHeads / kvHeads;
-        fusedTask = (fATilingData->fusedTask != 0U) && !PAGED_CACHE_FLAG && (flashDecodeFlag == 0U) &&
-                    !mlaDecodePerf;
+        fusedTask = (fATilingData->fusedTask != 0U) && !PAGED_CACHE_FLAG && (flashDecodeFlag == 0U) && !mlaDecodePerf;
 
         totalQTokens = 0;
         if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
@@ -1118,8 +1117,7 @@ class FAInferKernel {
                 LayoutP layOutP(rowNum, desc.stackSeqTile, stackSeqTilePad);
                 LayoutMask layOutMask(COMP_TRIU_MASK_DIM_LEN, COMP_TRIU_MASK_DIM_LEN);
                 uint64_t gmOffsetP = gmOffsetS;
-                uint32_t kvSStartIdx =
-                    isAppendBlock ? kvSeqlenOld + kvSIdxLocal * kvStackLen : kvSIdx * kvStackLen;
+                uint32_t kvSStartIdx = isAppendBlock ? kvSeqlenOld + kvSIdxLocal * kvStackLen : kvSIdx * kvStackLen;
                 uint32_t kvSEndIdx = kvSStartIdx + desc.stackSeqTile;
                 if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_CAUSAL) {
                     const int64_t triUp = causalTriUp;
@@ -1174,11 +1172,9 @@ class FAInferKernel {
                         bool isLastNoMaskStackTile =
                             notNextMask || (windowSizeRightStartLen >= kvSeqlen) || (windowSizeRightStartLen < 0);
                         uint32_t kvSeqlenLimit = isLastNoMaskStackTile ? kvSeqlen : windowSizeRightStartLen;
-                        uint32_t alignedKvSeqlenLimit = isLastNoMaskStackTile
-                                                            ? RoundUp(kvSeqlenLimit, kvStackLen)
-                                                            : RoundDown(kvSeqlenLimit, kvStackLen);
-                        uint32_t noMaskStackSeqNum =
-                            (alignedKvSeqlenLimit - kvStart * kvStackLen) / kvStackLen;
+                        uint32_t alignedKvSeqlenLimit = isLastNoMaskStackTile ? RoundUp(kvSeqlenLimit, kvStackLen)
+                                                                              : RoundDown(kvSeqlenLimit, kvStackLen);
+                        uint32_t noMaskStackSeqNum = (alignedKvSeqlenLimit - kvStart * kvStackLen) / kvStackLen;
                         epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], layOutP, layOutS, actualBlockShapeQK,
                                               desc.firstStack, (stackSeqCount == noMaskStackSeqNum - 1), qSBlockSize,
                                               qNBlockSize, curStackTileMod, desc.taskStateSlot, qkReady,

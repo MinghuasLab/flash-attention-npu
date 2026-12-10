@@ -16,8 +16,8 @@ constexpr uint32_t kVHeadDim = 512;
 constexpr uint32_t kQnTileCap = 16;
 constexpr uint32_t kKvStackLen = 384;
 
-static inline bool MatchesShape(int64_t seqlenQ, int64_t qHeads, int64_t kvHeads, int64_t qHeadDim,
-                                int64_t kHeadDim, int64_t vHeadDim)
+static inline bool MatchesShape(int64_t seqlenQ, int64_t qHeads, int64_t kvHeads, int64_t qHeadDim, int64_t kHeadDim,
+                                int64_t vHeadDim)
 {
     return seqlenQ == kSeqlenQ && qHeads == kQHeads && kvHeads == kKvHeads && qHeadDim == kQHeadDim &&
            kHeadDim == kKHeadDim && vHeadDim == kVHeadDim;
