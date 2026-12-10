@@ -37,6 +37,30 @@ FA950_TASK_INLINE uint32_t LegacyHeadTile(uint32_t rows, uint32_t group, uint32_
     return tile > 0U ? tile : 1U;
 }
 
+// Use wider head tiles for small-Q decode to avoid repeating a full KV sweep
+// for every query head. Odd tiles are useful only for a one-row decode when
+// they do not increase the number of head tasks.
+FA950_TASK_INLINE uint32_t HeadTile(uint32_t rows, uint32_t group, uint32_t qTile, bool allowOddHeadTile)
+{
+    uint32_t tile = rows == 0U ? 128U : (128U / rows) / 2U * 2U;
+    if (qTile < 128U && rows != 0U) {
+        const uint32_t capacity = qTile / rows;
+        tile = Min(tile, capacity);
+    }
+    tile = Min(tile, group);
+    if (tile > 2U) {
+        const uint32_t even = tile / 2U * 2U;
+        if (rows == 1U && allowOddHeadTile) {
+            if (CeilDiv(group, tile) >= CeilDiv(group, even)) {
+                tile = even;
+            }
+        } else {
+            tile = even;
+        }
+    }
+    return tile > 0U ? tile : 1U;
+}
+
 struct Task {
     uint32_t qStart, qRows, headStart, heads;
 };
@@ -72,13 +96,13 @@ FA950_TASK_INLINE Shape MakeShape(uint32_t q, uint32_t heads, uint32_t kvHeads, 
     const uint32_t group = heads / kvHeads;
     Shape s{};
     s.fullBlocks = quantized ? CeilDiv(q, qTile) : q / qTile;
-    s.fullHeadTile = quantized ? LegacyHeadTile(q, group, qTile) : 1U;
-    // Non-quantised full blocks always run one head per task, so the task count
-    // is exactly `heads`; skip the (equal) HeadTasks division on this hot path.
-    s.fullHeadTasks = quantized ? HeadTasks(heads, group, s.fullHeadTile) : heads;
+    s.fullHeadTile = quantized ? LegacyHeadTile(q, group, qTile) : HeadTile(q, group, qTile, true);
+    s.fullHeadTasks = HeadTasks(heads, group, s.fullHeadTile);
     s.fullTasks = s.fullBlocks * s.fullHeadTasks;
     s.tailRows = quantized ? 0U : q % qTile;
-    s.tailHeadTile = s.tailRows ? LegacyHeadTile(s.tailRows, group, qTile) : 1U;
+    s.tailHeadTile =
+        s.tailRows ? (quantized ? LegacyHeadTile(s.tailRows, group, qTile) : HeadTile(s.tailRows, group, qTile, true))
+                   : 1U;
     // On 950, serial segment GEMMs can outweigh vector fusion for a long-Q
     // tail. Keep cross-group fusion for short Q; GQA tails still merge within
     // their KV group. Cross-group fusion merges *distinct* KV heads, so for

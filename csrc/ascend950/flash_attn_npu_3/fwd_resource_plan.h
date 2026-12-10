@@ -179,6 +179,38 @@ FA950_PLAN_INLINE constexpr uint32_t QueryTileForTasks(uint32_t d, uint32_t dv, 
     return dv > 128U && fullQ128Tasks < uint64_t(cores) * 4U ? 64U : QueryTile(d, dv, maxQ);
 }
 
+// Place alternating L1 copies in separate 256 KiB banks to reduce concurrent
+// MTE1 reads and MTE2 writes contending for the same bank. Fall back to the
+// legacy contiguous layout when the split layout does not fit.
+constexpr uint32_t L1_BANK_BYTES = 256U * 1024U;
+constexpr uint32_t L1_MAX_COPIES = 4U;
+struct L1Plan {
+    uint32_t off[4][L1_MAX_COPIES]; // Q, K, P, V
+    uint32_t end;
+};
+
+FA950_PLAN_INLINE L1Plan MakeL1Plan(uint32_t qSlot, uint32_t qN, uint32_t kSlot, uint32_t kN, uint32_t pSlot,
+                                    uint32_t pN, uint32_t vSlot, uint32_t vN, uint32_t l1Bytes)
+{
+    const uint32_t slot[4] = {qSlot, kSlot, pSlot, vSlot};
+    const uint32_t num[4] = {qN, kN, pN, vN};
+    L1Plan plan{};
+    for (uint32_t bank = L1_BANK_BYTES;; bank = 0U) {
+        uint32_t cur[2] = {0U, bank};
+        for (uint32_t t = 0U; t < 4U; ++t) {
+            for (uint32_t i = 0U; i < num[t] && i < L1_MAX_COPIES; ++i) {
+                const uint32_t lane = bank != 0U && (i & 1U) != 0U ? 1U : 0U;
+                plan.off[t][i] = cur[lane];
+                cur[lane] += slot[t];
+            }
+        }
+        plan.end = cur[0] > cur[1] ? cur[0] : cur[1];
+        if (bank == 0U || (cur[0] <= bank && plan.end <= l1Bytes)) {
+            return plan;
+        }
+    }
+}
+
 static_assert(MakeUbPlanD512().s == 0U && MakeUbPlanD512().p == 65536U && MakeUbPlanD512().lo == 82176U &&
                   MakeUbPlanD512().go == 114944U && MakeUbPlanD512().lm == 246016U && MakeUbPlanD512().dm == 248064U &&
                   MakeUbPlanD512().gl == 249088U && MakeUbPlanD512().lse == 250112U &&

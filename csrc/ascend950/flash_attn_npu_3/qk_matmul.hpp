@@ -99,6 +99,8 @@ enum class CacheLayout : uint8_t {
 #endif
 ////////////////////////////////////////////////////////////////////
 #include "fused_copy.hpp"
+#include "fwd_resource_plan.h"
+#include "fwd_resource.hpp"
 
 namespace Catlass::Gemm::Block {
 struct BlockMmadQKTileHelper {
@@ -156,7 +158,8 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
     static constexpr uint32_t C0_ELEMS = 16;
 
     template <class Resource>
-    __aicore__ inline BlockMmadTla(Resource& resource, BlockMmadQKTileHelper& BlockMmadQKTileHelper)
+    __aicore__ inline BlockMmadTla(Resource& resource, BlockMmadQKTileHelper& BlockMmadQKTileHelper,
+                                   const fa950_plan::L1Plan& l1Plan)
     {
         l1ATileM = BlockMmadQKTileHelper.qkL1TileM;
         l1BTileN = BlockMmadQKTileHelper.qkL1TileN;
@@ -165,19 +168,7 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         l1ABufNum = BlockMmadQKTileHelper.qL1BufNum;
         l1BBufNum = BlockMmadQKTileHelper.kL1BufNum;
 
-        for (uint32_t i = 0; i < l1ABufNum; i++) {
-            l1ATensor[i] =
-                resource.l1Buf.template GetBufferByByte<ElementA>(l1ATileM * l1ATileK * sizeof(ElementA) * i);
-        }
-        for (uint32_t i = 0; i < l1BBufNum; i++) {
-            l1BTensor[i] = resource.l1Buf.template GetBufferByByte<ElementB>(
-                l1ATileM * l1ATileK * sizeof(ElementA) * l1ABufNum + l1BTileK * l1BTileN * sizeof(ElementB) * i);
-        }
-        for (uint32_t i = 0; i < L0_STAGES; i++) {
-            l0ATensor[i] = resource.l0ABuf.template GetBufferByByte<ElementA>(L0A_PINGPONG_BUF_SIZE * i);
-            l0BTensor[i] = resource.l0BBuf.template GetBufferByByte<ElementB>(L0B_PINGPONG_BUF_SIZE * i);
-            l0CTensor[i] = resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(L0C_PINGPONG_BUF_SIZE * i);
-        }
+        l1Plan_ = l1Plan;
     }
 
     // Destructor
@@ -214,7 +205,7 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         uint32_t embedPhysical = RoundUp(embed, C0_ELEMS);
         uint32_t rowNum = actualOriShape[0];
         auto l1ALayoutTla = MakeCustomLayout(rowNum, embedPhysical, qSBlockSize);
-        auto l1ATensorTla = tla::MakeTensor(l1ATensor[0][qL1Offset], l1ALayoutTla, Arch::PositionL1{});
+        auto l1ATensorTla = tla::MakeTensor(GetL1ATensor(0)[qL1Offset], l1ALayoutTla, Arch::PositionL1{});
 
         if (firstSegment)
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
@@ -225,7 +216,7 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                                                 tla::MakeStride(tla::get<0>(gATensor.stride()), tla::Int<1>{}));
             auto gmQTensorTla = tla::MakeTensor(gATensor.data(), gmQLayoutTla, Arch::PositionGM{});
             auto l1QLayoutTla = MakeCustomLayout(rowNum, embedPhysical, 1U);
-            auto l1QTensorTla = tla::MakeTensor(l1ATensor[0][qL1Offset], l1QLayoutTla, Arch::PositionL1{});
+            auto l1QTensorTla = tla::MakeTensor(GetL1ATensor(0)[qL1Offset], l1QLayoutTla, Arch::PositionL1{});
             auto l1QTile = GetTile(l1QTensorTla, tla::MakeCoord(0, 0), tla::MakeShape(qSBlockSize, embed));
             copyGmToL1A(l1QTile, gmQTensorTla);
         } else {
@@ -329,7 +320,7 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         // Must match loadQGM: the multi-ND copy stores adjacent Q heads
         // qSBlockSize rows apart in L1.
         auto l1ALayoutTla = MakeCustomLayout(rowNum, embedPhysical, qSBlockSize);
-        auto l1ATensorTla = tla::MakeTensor(l1ATensor[0][qL1Offset], l1ALayoutTla, Arch::PositionL1{});
+        auto l1ATensorTla = tla::MakeTensor(GetL1ATensor(0)[qL1Offset], l1ALayoutTla, Arch::PositionL1{});
 
         // P full base tile already on L1
         uint32_t mL0LoopNum = CeilDiv(rowNum, L0_TILE_M);
@@ -349,9 +340,9 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
             uint32_t l0CBufId = l0CLoopCounter % L0_STAGES;
             uint32_t l0CEventId = l0CBufId;
             auto l0CLayoutTla = tla::MakeLayoutL0C(rowNum, l0TileNAct);
-            auto l0CTensorTla = tla::MakeTensor(l0CTensor[l0CBufId], l0CLayoutTla, Arch::PositionL0C{});
+            auto l0CTensorTla = tla::MakeTensor(GetL0CTensor(l0CBufId), l0CLayoutTla, Arch::PositionL0C{});
             auto l1BLayoutTla = tla::MakeLayout<ElementB, LayoutTagL1B>(embedPhysical, l0TileNAct);
-            auto l1BTensorTla = tla::MakeTensor(l1BTensor[l1BBufId], l1BLayoutTla, Arch::PositionL1{});
+            auto l1BTensorTla = tla::MakeTensor(GetL1BTensor(l1BBufId), l1BLayoutTla, Arch::PositionL1{});
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventId);
             auto l1BTensorTlaTile = GetTile(l1BTensorTla, tla::MakeCoord(0, 0), tla::MakeShape(embed, l0TileNAct));
             if constexpr (PAGED_CACHE_FLAG_) {
@@ -496,13 +487,13 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                     auto l1BTensorTlaTile = GetTile(l1BTensorTla, tla::MakeCoord(kL0Itr * L0_TILE_K, 0),
                                                     tla::MakeShape(l0TileKAct, l0TileNAct));
                     auto l0BLayoutTla = tla::MakeLayout<ElementB, LayoutTagL0B>(l0TileKAct, l0TileNAct);
-                    auto l0BTensorTla = tla::MakeTensor(l0BTensor[l0BBufId], l0BLayoutTla, Arch::PositionL0B{});
+                    auto l0BTensorTla = tla::MakeTensor(GetL0BTensor(l0BBufId), l0BLayoutTla, Arch::PositionL0B{});
 
                     auto l1ATensorTlaTile =
                         GetTile(l1ATensorTla, tla::MakeCoord(mL0Itr * L0_TILE_M, kL0Itr * L0_TILE_K),
                                 tla::MakeShape(l0TileMAct, l0TileKAct));
                     auto l0ALayoutTla = tla::MakeLayout<ElementA, LayoutTagL0A>(l0TileMAct, l0TileKAct);
-                    auto l0ATensorTla = tla::MakeTensor(l0ATensor[l0ABufId], l0ALayoutTla, Arch::PositionL0A{});
+                    auto l0ATensorTla = tla::MakeTensor(GetL0ATensor(l0ABufId), l0ALayoutTla, Arch::PositionL0A{});
 
                     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventId);
                     copyL1ToL0A(l0ATensorTla, l1ATensorTlaTile);
@@ -574,13 +565,34 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
 
   protected:
     // Data members
-    AscendC::LocalTensor<ElementA> l1ATensor[MAX_L1_STAGES];
-    AscendC::LocalTensor<ElementB> l1BTensor[MAX_L1_STAGES];
-    AscendC::LocalTensor<ElementA> l0ATensor[L0_STAGES];
-    AscendC::LocalTensor<ElementB> l0BTensor[L0_STAGES];
-    AscendC::LocalTensor<ElementAccumulator> l0CTensor[L0_STAGES];
 
     TileMmad tileMmad;
+    fa950_plan::L1Plan l1Plan_;
+    __aicore__ inline AscendC::LocalTensor<ElementA> GetL1ATensor(uint32_t index) const
+    {
+        Arch::StatelessTensorBuffer950<AscendC::TPosition::A1, ArchTag::L1_SIZE> buffer;
+        return buffer.template GetBufferByByte<ElementA>(l1Plan_.off[0][index]);
+    }
+    __aicore__ inline AscendC::LocalTensor<ElementB> GetL1BTensor(uint32_t index) const
+    {
+        Arch::StatelessTensorBuffer950<AscendC::TPosition::A1, ArchTag::L1_SIZE> buffer;
+        return buffer.template GetBufferByByte<ElementB>(l1Plan_.off[1][index]);
+    }
+    __aicore__ inline AscendC::LocalTensor<ElementA> GetL0ATensor(uint32_t index) const
+    {
+        Arch::StatelessTensorBuffer950<AscendC::TPosition::A2, ArchTag::L0A_SIZE> buffer;
+        return buffer.template GetBufferByByte<ElementA>(L0A_PINGPONG_BUF_SIZE * index);
+    }
+    __aicore__ inline AscendC::LocalTensor<ElementB> GetL0BTensor(uint32_t index) const
+    {
+        Arch::StatelessTensorBuffer950<AscendC::TPosition::B2, ArchTag::L0B_SIZE> buffer;
+        return buffer.template GetBufferByByte<ElementB>(L0B_PINGPONG_BUF_SIZE * index);
+    }
+    __aicore__ inline AscendC::LocalTensor<ElementAccumulator> GetL0CTensor(uint32_t index) const
+    {
+        Arch::StatelessTensorBuffer950<AscendC::TPosition::CO1, ArchTag::L0C_SIZE> buffer;
+        return buffer.template GetBufferByByte<ElementAccumulator>(L0C_PINGPONG_BUF_SIZE * index);
+    }
     CopyL1ToL0A copyL1ToL0A;
     CopyL1ToL0B copyL1ToL0B;
 
