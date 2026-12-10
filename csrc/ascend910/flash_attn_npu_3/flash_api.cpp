@@ -460,6 +460,7 @@ std::vector<at::Tensor> mha_fwd(
 
     const bool mlaDecodePerfShape =
         MlaDecodePerf::MatchesShape(seqlen_q, num_heads, num_heads_k, head_size_og, k.size(-1), head_size_v);
+    TORCH_CHECK(has_q_v || !mlaDecodePerfShape, "MLA decode performance shape requires q_v");
 
     if (scheduler_metadata_.has_value()) {
         auto schedMd = scheduler_metadata_.value();
