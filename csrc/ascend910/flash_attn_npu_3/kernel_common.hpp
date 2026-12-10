@@ -64,6 +64,12 @@ enum class MaskType : uint32_t {
     NO_MASK = 0,
     MASK_CAUSAL = 1,
     MASK_BAND = 2,
+    // User-supplied tree mask (TND forward only). Runtime maskType comparisons in
+    // the scheduler/kernel treat it exactly like NO_MASK for task enumeration
+    // (full tile walk; never enters the causal == 1U / band == 2U fast paths and
+    // is not MASK_SWA), while the MASK_TREE kernel specialization applies the
+    // int8 [total_q, max_seqlen_k] device mask in the softmax epilogue.
+    MASK_TREE = 3,
     MASK_SWA = 4
 };
 

@@ -182,6 +182,15 @@ class FAInferKernel {
         maskType = fATilingData->maskType;
         windowSizeLeft = fATilingData->windowSizeLeft;
         windowSizeRight = fATilingData->windowSizeRight;
+        if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_TREE) {
+            // Custom tree mask: 1-byte keep rows [total_q, maskRowStride] (P-B:
+            // host uploads at::eq(mask,0) as bool/int8, 32B-aligned row stride;
+            // the kernel casts staged int8 rows to half in UB). The runtime
+            // tiling maskType stays on its NO_MASK-style full-enumeration path;
+            // only this template specialization applies the mask.
+            gTreeMask.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(params.mask));
+            treeMaskStride = params.tiling.maskRowStride;
+        }
         scaleValue = params.tiling.scaleValue;
         softcapValue = params.tiling.softcapValue;
         maxQSeqlen = fATilingData->maxQSeqlen;
@@ -396,6 +405,9 @@ class FAInferKernel {
         epilogueOnlineSoftmax.init(resource, scaleValue, softcapValue);
         if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_SWA) {
             epilogueOnlineSoftmax.InitArithMask(resource);
+        }
+        if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_TREE) {
+            epilogueOnlineSoftmax.InitTreeMask(resource);
         }
         epilogueRescaleO.init(resource);
 
@@ -678,6 +690,9 @@ class FAInferKernel {
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
         if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_SWA) {
             epilogueOnlineSoftmax.ReleaseArithMaskEvents();
+        }
+        if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_TREE) {
+            epilogueOnlineSoftmax.ReleaseTreeMaskEvents();
         }
 #endif
         AscendC::PipeBarrier<PIPE_ALL>();
@@ -1082,6 +1097,14 @@ class FAInferKernel {
                 causalLastNoMaskTile = kvStartOld + (causalTriUp + 1U - kvSeqlenOld) / kvStackLen - 1U;
             }
         }
+        // MASK_TREE: global mask row of this tile's first query token. S-tile rows
+        // are (head block, token) packed with period qSBlockSize, so row r maps to
+        // mask row treeMaskTokenBase + (r % qSBlockSize).
+        uint64_t treeMaskTokenBase = 0;
+        if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_TREE) {
+            treeMaskTokenBase =
+                static_cast<uint64_t>(prevQSeqlenSum) + static_cast<uint64_t>(qSBlockIdx) * curQSBlockTile;
+        }
 #endif
         for (uint32_t kvSIdx = kvStart; kvSIdx < kvEnd + pipelineDrain; ++kvSIdx) {
             if (kvSIdx < kvEnd) {
@@ -1239,6 +1262,22 @@ class FAInferKernel {
                             FLASH_DECODE_FLAG ? isSplitKV : false, startsWithMaskTile, startsWithMaskThenNomaskFlag);
                         startsWithMaskTile = false;
                     }
+                } else if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_TREE) {
+                    // Full tile enumeration (no causal/band shortcut); the custom
+                    // mask is applied inside the softmax epilogue between
+                    // ScaleS/Softcap and the row max/exp.
+                    if constexpr (FLASH_DECODE_FLAG) {
+                        epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], layOutP, layOutS, actualBlockShapeQK,
+                                              softmaxTaskPlan, desc.firstStack, qSBlockSize, curStackTileMod,
+                                              desc.taskStateSlot, qkReady, softmaxPingPongFlag, gTreeMask,
+                                              treeMaskTokenBase, kvSStartIdx * sizeof(uint8_t), treeMaskStride,
+                                              isSplitKV);
+                    } else {
+                        epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], layOutP, layOutS, actualBlockShapeQK,
+                                              softmaxTaskPlan, desc.firstStack, qSBlockSize, curStackTileMod,
+                                              desc.taskStateSlot, qkReady, softmaxPingPongFlag, gTreeMask,
+                                              treeMaskTokenBase, kvSStartIdx * sizeof(uint8_t), treeMaskStride, false);
+                    }
                 } else {
                     if constexpr (FLASH_DECODE_FLAG) {
                         epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], layOutP, layOutS, actualBlockShapeQK,
@@ -1374,6 +1413,9 @@ class FAInferKernel {
     uint32_t maxQSeqlen;
     uint32_t maxKvSeqlen;
     uint32_t kvStackLen = MAX_KV_STACK_LEN;
+    // MASK_TREE: custom int8 device mask tensor and its (32B-aligned) row stride.
+    AscendC::GlobalTensor<uint8_t> gTreeMask;
+    uint64_t treeMaskStride = 0;
     // Append-KV: per-batch new length (0 = disabled) and cache capacity.
     uint32_t kvNewSeqlen;
     uint32_t kvCacheSeqlen;

@@ -72,6 +72,11 @@ struct FwdLaunchArgs {
     uint8_t* sequsedQDevice;  // per-batch used Q lengths; nullptr when absent
     uint8_t* sequsedKVDevice; // per-batch used KV lengths; nullptr when absent
     uint8_t* qvDevice;
+    // MASK_TREE (TND-only custom attn_mask): true selects the FaiKenel::MaskType::
+    // MASK_TREE kernel specialization; treeMaskRowStride is the int8 mask's row
+    // stride in bytes (host guarantees 32B alignment). Unused otherwise.
+    bool hasTreeMask;
+    uint64_t treeMaskRowStride;
 };
 
 // Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs

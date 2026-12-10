@@ -299,6 +299,7 @@ def _flash_attn_forward(
     pack_gqa: Optional[bool] = None,
     sm_margin: int = 0,
     layout: int = _LAYOUT_BSND,
+    attn_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     is_varlen_q = cu_seqlens_q is not None
     if is_varlen_q:
@@ -311,6 +312,41 @@ def _flash_attn_forward(
         batch_size, seqlen_q, _, _ = q.shape
     _check_fwd_dimension(batch_size, "batch_size")
     _check_fwd_dimension(seqlen_q, "max_seqlen_q" if is_varlen_q else "seqlen_q")
+
+    if attn_mask is not None:
+        # Custom tree mask: TND (varlen packed) forward only. 1 = blocked, 0 =
+        # visible, int8 [total_q, max_seqlen_k] on the same NPU device. It is the
+        # final effective mask and cannot be combined with causal/window_size.
+        if not is_varlen_q:
+            raise RuntimeError(
+                "flash_attn_npu_3: attn_mask is only supported with the TND (varlen packed) "
+                f"layout (cu_seqlens_q required); got layout={layout}"
+            )
+        if causal or window_size_left >= 0 or window_size_right >= 0:
+            raise RuntimeError(
+                "flash_attn_npu_3: attn_mask is the final effective mask and cannot be "
+                "combined with causal or window_size"
+            )
+        if k_new is not None or v_new is not None:
+            raise RuntimeError(
+                "flash_attn_npu_3: attn_mask does not support append-KV (k_new/v_new)"
+            )
+        if attn_mask.dim() != 2:
+            raise RuntimeError(
+                f"flash_attn_npu_3: attn_mask must be 2-dimensional [total_q, max_seqlen_k]; got {attn_mask.dim()}"
+            )
+        if attn_mask.dtype != torch.int8:
+            raise RuntimeError(
+                f"flash_attn_npu_3: attn_mask must have dtype torch.int8; got {attn_mask.dtype}"
+            )
+        if not attn_mask.is_contiguous():
+            raise RuntimeError("flash_attn_npu_3: attn_mask must be contiguous")
+        if attn_mask.device.type != "npu" or attn_mask.device != q.device:
+            raise RuntimeError(
+                "flash_attn_npu_3: attn_mask must be a contiguous torch.int8 NPU tensor on the "
+                f"same device as q; got {attn_mask.device} vs q on {q.device}"
+            )
+        attn_mask = attn_mask.contiguous()
 
     q, k, v = _prepare_forward_qkv(
         q, k, v, page_table, append_kv=k_new is not None or v_new is not None
@@ -362,6 +398,7 @@ def _flash_attn_forward(
         pack_gqa,
         sm_margin,
         layout,
+        attn_mask,
     )
 
     return out, softmax_lse
@@ -404,6 +441,7 @@ def _flash_attn_forward_fake(
     pack_gqa: Optional[bool] = None,
     sm_margin: int = 0,
     layout: int = _LAYOUT_BSND,
+    attn_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Symbolic fake implementation of flash attention forward.
@@ -1009,6 +1047,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         deterministic=False,
         sm_margin=0,
         return_softmax=False,
+        attn_mask=None,
     ):
         _validate_varlen_query(q, cu_seqlens_q)
         # The packed varlen query (cu_seqlens_q present) is always TND, never BNSD.
@@ -1092,6 +1131,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             pack_gqa=pack_gqa,
             sm_margin=sm_margin,
             layout=layout,
+            attn_mask=attn_mask,
         )
         # ctx.save_for_backward(q, k, v, out_padded, softmax_lse, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k)
         ctx.save_for_backward(
@@ -1344,7 +1384,14 @@ def flash_attn_varlen_func(
     deterministic=False,
     sm_margin=0,
     return_attn_probs=False,
+    attn_mask=None,
 ):
+    """Varlen (packed TND) forward. ``attn_mask`` is the optional custom mask:
+    contiguous int8 ``[total_q, max_seqlen_k]`` on the same NPU device, where
+    1 = blocked and 0 = visible. GQA groups share the token mask (no head
+    dimension). It is the final effective mask and cannot be combined with
+    ``causal``/``window_size``. Custom masking is forward-only.
+    """
     return FlashAttnVarlenFunc.apply(
         q,
         k,
@@ -1369,6 +1416,7 @@ def flash_attn_varlen_func(
         deterministic,
         sm_margin,
         return_attn_probs,
+        attn_mask,
     )
 
 
@@ -1472,6 +1520,7 @@ def flash_attn_with_kvcache(
     pack_gqa=None,  # Can be tuned for speed
     sm_margin=0,  # Can be tuned if some SMs are used for communication
     return_softmax_lse=False,
+    attn_mask=None,
 ):
     """
     If k and v are not None, k_cache and v_cache will be updated *inplace* with the new values from
@@ -1580,6 +1629,13 @@ def flash_attn_with_kvcache(
     """
     assert k_cache.stride(-1) == 1, "k_cache must have contiguous last dimension"
     assert v_cache.stride(-1) == 1, "v_cache must have contiguous last dimension"
+    if attn_mask is not None and cu_seqlens_q is None:
+        # TND-only transparent passthrough: without cu_seqlens_q the layout is
+        # BSND/BNSD, which has no custom-mask support.
+        raise RuntimeError(
+            "flash_attn_npu_3: attn_mask on flash_attn_with_kvcache is only supported "
+            "with the TND layout (cu_seqlens_q required); BSND/BNSD have no custom mask"
+        )
     if softmax_scale is None:
         softmax_scale = (q.shape[-1] + (qv.shape[-1] if qv is not None else 0)) ** (-0.5)
     if cache_seqlens is not None and isinstance(cache_seqlens, int):
@@ -1644,6 +1700,7 @@ def flash_attn_with_kvcache(
         pack_gqa=pack_gqa,
         sm_margin=sm_margin,
         layout=layout,
+        attn_mask=attn_mask,
     )
     return (out, softmax_lse) if return_softmax_lse else out
 

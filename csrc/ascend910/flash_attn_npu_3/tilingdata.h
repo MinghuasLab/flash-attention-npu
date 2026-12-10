@@ -395,6 +395,10 @@ struct FAInferTilingParams {
     // TND LSE is (num_heads, q.size(0)). q.size(0) may exceed cu_seqlens_q[-1];
     // the extra tail is unused storage and this stride keeps head rows apart.
     uint64_t totalQTokens;
+    // MASK_TREE only: row stride in bytes of the int8 [total_q, max_seqlen_k]
+    // device mask. Guaranteed 32B-aligned (the host pads the mask width when
+    // needed) so the epilogue can use aligned 32B MTE2 block copies. 0 = unused.
+    uint64_t maskRowStride;
 };
 
 #endif
