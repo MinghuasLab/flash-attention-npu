@@ -352,16 +352,9 @@ def reference(case, **kwargs):
 
 
 def check_quantized_lse(actual, expected):
-    """Bound LSE rounding independently of the unchanged BF16 output check.
-
-    E4M3 RNE has at most 1/16 relative error for normal probabilities. Its
-    log-sum error is bounded by -log(1-1/16) < 0.065. The fast-path denominator
-    guard bounds the additional subnormal contribution; 0.07 leaves room for
-    it. The relative term covers FP16 score rounding. NaN and infinity classes
-    must match exactly. This is for the approximate MX forward path only.
-    """
+    """Compare the FP32 log-sum-exp independently of P quantization."""
     torch.testing.assert_close(
-        actual.float(), expected.float(), atol=0.07, rtol=2**-11, equal_nan=False
+        actual.float(), expected.float(), atol=2e-5, rtol=2e-6, equal_nan=False
     )
 
 

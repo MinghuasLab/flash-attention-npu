@@ -17,10 +17,12 @@ from functools import lru_cache
 from pathlib import Path
 from dataclasses import dataclass
 import catlass.tla as tla
+from catlass.core_api import VectorSSA
 
 # Reuse a decorator factory. Creating it during lowering captures that call
 # stack in the current CATLASS release until cyclic GC runs.
 _device_helper = tla.jit()
+_HAS_VECTOR_BITCAST = hasattr(VectorSSA, "bitcast")
 
 
 @dataclass(frozen=True)
@@ -658,18 +660,25 @@ class VectorEmit:
         if any(isinstance(x, tuple) for x in values):
             if len(values) != 2 or e.op not in cmp or not all(isinstance(x, tuple) for x in values):
                 raise NotImplementedError("wide cross-axis vector arithmetic")
-            a, b = values
-            eq = f'tla.bitwise_and(tla.cmp({a[1]}, {b[1]}, mode="eq"), tla.cmp({a[0]}, {b[0]}, mode="eq"))'
-            gt = f'tla.bitwise_or(tla.cmp({a[1]}, {b[1]}, mode="gt"), tla.bitwise_and(tla.cmp({a[1]}, {b[1]}, mode="eq"), tla.cmp({a[0]}.bitcast(tla.UInt32), {b[0]}.bitcast(tla.UInt32), mode="gt")))'
-            lt = f'tla.bitwise_or(tla.cmp({a[1]}, {b[1]}, mode="lt"), tla.bitwise_and(tla.cmp({a[1]}, {b[1]}, mode="eq"), tla.cmp({a[0]}.bitcast(tla.UInt32), {b[0]}.bitcast(tla.UInt32), mode="lt")))'
-            source = {
-                "==": eq,
-                "!=": f"tla.bitwise_not({eq})",
-                ">": gt,
-                "<": lt,
-                ">=": f"tla.bitwise_not({lt})",
-                "<=": f"tla.bitwise_not({gt})",
-            }[e.op]
+            (a_lo, a_hi), (b_lo, b_hi) = values
+            high_eq = f'tla.cmp({a_hi}, {b_hi}, mode="eq")'
+            if e.op in ("==", "!="):
+                low_eq = f'tla.cmp({a_lo}, {b_lo}, mode="eq")'
+                source = f"tla.bitwise_and({high_eq}, {low_eq})"
+            else:
+                if _HAS_VECTOR_BITCAST:
+                    a_lo, b_lo = (f"{lo}.bitcast(tla.UInt32)" for lo in (a_lo, b_lo))
+                else:
+                    # Flipping the sign bit preserves unsigned low-word order
+                    # under CATLASS 2.1's signed vector comparison.
+                    sign_bit = "tla.full(-2147483648, dtype=tla.Int32)"
+                    a_lo, b_lo = (f"tla.bitwise_xor({lo}, {sign_bit})" for lo in (a_lo, b_lo))
+                mode = "lt" if e.op in ("<", ">=") else "gt"
+                high = f'tla.cmp({a_hi}, {b_hi}, mode="{mode}")'
+                low = f'tla.cmp({a_lo}, {b_lo}, mode="{mode}")'
+                source = f"tla.bitwise_or({high}, tla.bitwise_and({high_eq}, {low}))"
+            if e.op in ("!=", ">=", "<="):
+                source = f"tla.bitwise_not({source})"
         elif e.op in cmp:
             source = f'tla.cmp({values[0]}, {values[1]}, mode="{cmp[e.op]}")'
         elif e.op == "select":

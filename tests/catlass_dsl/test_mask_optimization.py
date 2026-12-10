@@ -158,6 +158,48 @@ def test_comparison_narrowing_requires_independent_bounds(guarded):
 
 
 @tla.jit
+def _wide_order_mask(b, h, q, k, info, aux, scalars):
+    return aux[0][q] <= aux[1][k]
+
+
+@pytest.mark.npu
+def test_vector_mask_preserves_wide_order(device, monkeypatch):
+    edges = torch.tensor(
+        [-(2**32), -1, 0, 1, 2**31 - 1, 2**31, 2**32 - 1, 2**32],
+        dtype=torch.int64,
+    )
+    query = edges.repeat(16)
+    key = edges.roll(1).repeat(16)
+    aux = (query.to(device), key.to(device))
+    cpu, inputs, _, _, _ = make_inputs(
+        device, torch.bfloat16, sq=128, sk=128, heads=1, kh=1, q_lengths=(128,), k_lengths=(128,)
+    )
+    blocks = compute_block_sparsity(128, 128, 1, 1, 128, 128, _wide_order_mask, aux, device)
+    plans = []
+    build = attention_kernel._separable_plan
+
+    def track_plan(*args):
+        plan = build(*args)
+        plans.append(plan)
+        return plan
+
+    monkeypatch.setattr(attention_kernel, "_separable_plan", track_plan)
+    out, lse = flash_attn_func(
+        *inputs,
+        mask_mod=MaskMod(_wide_order_mask),
+        aux_tensors=aux,
+        block_sparse_tensors=blocks,
+        return_lse=True,
+    )
+    assert any(plan is not None for plan in plans)
+
+    def reference(b, h, q, k, info, aux, scalars):
+        return aux[0][q] <= aux[1][k]
+
+    check_attention(cpu, inputs, out, lse, mask_mod=reference, aux_tensors=(query, key))
+
+
+@tla.jit
 def _mapped_mask(b, h, q, k, info, aux, scalars):
     query = aux[0][q]
     key = aux[1][k]

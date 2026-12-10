@@ -2,6 +2,23 @@
 
 Run these examples in order in a Python file on Ascend 950. Later examples reuse the imports, callbacks, and tensors defined earlier.
 
+## Installation
+
+Use Python 3.10–3.13 with PyTorch 2.9 or newer and a matching `torch_npu`.
+Install one of the CATLASS wheels below and source the matching CANN
+`set_env.sh` before running the examples.
+
+| Wheel | Minimum CANN | FP16/BF16 and mask | MXFP8 forward | FA4 cross-process cache |
+| --- | --- | --- | --- | --- |
+| `ascend-catlass-dsl==2.1.0` | 9.1.0 | Yes | Requires 2.2 or newer | Requires 2.2 or newer |
+| `ascend-catlass-dsl==2.2.0` or `ascend-catlass-dsl==2.2.1` | 9.2.0 | Yes | Yes | Yes |
+| `ascend-catlass==2.3.0` | 9.2.0 | Yes | Yes | Yes |
+
+Install `ascend-catlass==2.3.0` for CATLASS 2.3 (2.1.0/2.2.x use
+`ascend-catlass-dsl`). With 2.1.0 or 2.2.0, run `python -m catlass.bc_compile`
+after sourcing CANN to initialize the bitcode cache for the selected toolchain.
+Use `tla.pipes` for the pipe constants in custom TLA callbacks.
+
 ## Fixed-length attention with a custom mask
 
 ```python
@@ -182,7 +199,13 @@ assert lse.dtype == torch.float32
 
 MXFP8 supports score/mask callbacks, GQA/MQA, causal/window masks, softcap,
 full/partial sparse blocks, and `torch.compile` for forward inference.
-Output is BF16 and LSE is FP32. Fully masked rows produce zero output and
+Scaled QK scores, online softmax statistics, PV accumulation and LSE use
+FP32 in every pipeline. PV uses E4M3FN probabilities with dynamic E8M0
+scales per 32 elements. Normalization uses the FP32 sum of probabilities
+before quantization. Performance changes must preserve these precision
+choices.
+
+Output is BF16. Fully masked rows produce zero output and
 `-inf` LSE. MXFP8 backward and the separate
 `torch.nn.attention.flex_attention` frontend are not supported.
 
@@ -197,7 +220,7 @@ Different sequence lengths reuse a cached kernel when the compilation
 specialization remains the same; changes to alignment, layout, callbacks,
 or execution strategy can require another compilation.
 
-To reuse compiled kernels across processes with CATLASS 2.2, set these
+To reuse compiled kernels across processes with CATLASS 2.2 or 2.3, set these
 variables before importing FA4:
 
 ```bash
@@ -208,6 +231,9 @@ export FLASH_ATTENTION_CATLASS_DSL_CACHE_DIR=/path/to/attention-cache
 Persistent caching is disabled by default. The cache directory is optional
 and defaults to `/tmp/$USER/flash_attention_catlass_dsl_cache` under the
 platform temporary directory.
+
+Each CATLASS version, launch ABI, and compiler toolchain has its own cache
+namespace. The first launch after upgrading compiles into the new namespace.
 
 To clear the cache:
 

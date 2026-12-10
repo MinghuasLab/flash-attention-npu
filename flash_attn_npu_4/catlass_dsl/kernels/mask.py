@@ -191,8 +191,8 @@ def mask_kernel(
                             if kb < nk:
                                 pi[row * partial_columns + kb] = kind
             tla.pipe_barrier(tla.pipes.ALL)
-        tla.cross_core_set_flag(classification_done, tla.arch.MTE2)
-        tla.cross_core_wait_flag(classification_done, tla.arch.MTE2)
+        tla.cross_core_set_flag(classification_done, tla.pipes.MTE2)
+        tla.cross_core_wait_flag(classification_done, tla.pipes.MTE2)
         tla.pipe_barrier(tla.pipes.ALL)
         for output_row in tla.range(
             tla.arch.block_idx(), batches * heads * nq, tla.arch.block_num()

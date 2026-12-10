@@ -189,7 +189,6 @@ def local_window(left=None, right=None):
     @tla.jit
     def simt(b, h, q, k, info, aux, scalars):
         center = q + info[1] - info[0]
-        # Keep bounded predicates symbolic for MXFP8 range tracing and repair.
         if tla.const_expr(left is not None and right is not None):
             keep = (center - k <= left) & (k - center <= right)
         elif tla.const_expr(left is not None):

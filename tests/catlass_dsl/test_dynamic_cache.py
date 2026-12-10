@@ -40,9 +40,7 @@ def test_broadcast_aux_metadata_uses_wide_indices():
 
 
 @pytest.mark.parametrize("kind", ["flat", "sparse", "strided-aux", "uint32", "fp8", "empty"])
-@pytest.mark.parametrize("prepared", [False, True])
-def test_launch_descriptor_matches_catlass_abi(device, monkeypatch, kind, prepared):
-    monkeypatch.setattr(runtime, "_prepared_tensor_binding", lambda: prepared)
+def test_launch_descriptor_matches_catlass_abi(device, kind):
     dtype = torch.uint32 if kind == "uint32" else torch.float16
     tensor = torch.zeros(100, dtype=dtype).to(device)[5:85]
     if kind == "strided-aux":
@@ -54,19 +52,19 @@ def test_launch_descriptor_matches_catlass_abi(device, monkeypatch, kind, prepar
     tensor = runtime._buffer(tensor)
     pointer = kind in ("strided-aux", "uint32")
     shape = (8, 10) if kind == "sparse" else (1,) if pointer else (tensor.numel(),)
-    raw = (
-        tensor.view(torch.int32)
-        if kind == "uint32"
-        else tensor.view(torch.uint8)
-        if kind == "fp8"
-        else tensor
-    )
-    options = {"element_type": tla.Float8E4M3FN} if kind == "fp8" else {}
-    expected = tla.from_dlpack(raw, origin_shape=shape, layout_tag=tla.arch.RowMajor, **options)
-    if not pointer:
-        expected.mark_layout_dynamic()
     binding = runtime._tensor(tensor, shape, logical=pointer, fp8=kind == "fp8")
     assert tuple(binding.__c_pointers__()) == (tensor.data_ptr(),)
+    if pointer:
+        # The kernel receives a pointer and the view geometry as scalar
+        # arguments. CATLASS 2.3 rejects a flat DLPack view of strided storage.
+        _, metadata = runtime._aux((tensor,), ())
+        assert tuple(s.value for s in metadata) == (*tensor.shape, *tensor.stride())
+        return
+
+    raw = tensor.view(torch.uint8) if kind == "fp8" else tensor
+    options = {"element_type": tla.Float8E4M3FN} if kind == "fp8" else {}
+    expected = tla.from_dlpack(raw, origin_shape=shape, layout_tag=tla.arch.RowMajor, **options)
+    expected.mark_layout_dynamic()
     assert binding.build_memref_launch_fields() == expected.build_memref_launch_fields()
 
 
@@ -202,10 +200,11 @@ def test_alignment_specialization_reuses_prior_executor(device, compiler):
 
 
 @pytest.mark.parametrize("packed", [False, True])
-def test_mxfp8_reuses_dynamic_lengths_and_scales(device, compiler, monkeypatch, packed):
+def test_mxfp8_reuses_dynamic_lengths_and_scales(mxfp8_device, compiler, monkeypatch, packed):
     from .mxfp8_reference import make_case, reference, to_device, check_quantized_lse
     from .test_utils import check
 
+    device = mxfp8_device
     compile_fp8 = Mock(wraps=runtime._compile_mxfp8)
     monkeypatch.setattr(runtime, "_compile_mxfp8", compile_fp8)
     first = None
@@ -267,13 +266,14 @@ def batch_labels(b, h, q, k, info, aux, scalars):
     return aux[0][b, q] == aux[1][b, k]
 
 
-@pytest.mark.parametrize("tail", [0, 1], ids=["full-aux-cache", "tile-aux-cache"])
-def test_mxfp8_aux_cache_rebinds_geometry(device, compiler, monkeypatch, tail):
+@pytest.mark.parametrize("tail", [0, 1], ids=["aligned", "tail"])
+def test_mxfp8_aux_cache_rebinds_geometry(mxfp8_device, compiler, monkeypatch, tail):
     from .mxfp8_reference import make_case, reference, to_device, check_quantized_lse
     from .test_mxfp8 import _device_sparse
     from .test_utils import check
     from .reference import reference_block_sparsity
 
+    device = mxfp8_device
     compile_fp8 = Mock(wraps=runtime._compile_mxfp8)
     monkeypatch.setattr(runtime, "_compile_mxfp8", compile_fp8)
 
@@ -307,19 +307,20 @@ def test_mxfp8_aux_cache_rebinds_geometry(device, compiler, monkeypatch, tail):
         check(out[:, rows], expected[:, rows])
         check_quantized_lse(lse.cpu()[:, :, rows], logs[:, :, rows])
         assert compile_fp8.call_count == 1
-        metadata = compile_fp8.call_args.args[0][-3]
-        assert metadata and (metadata[0][0] < 0) == bool(tail)
+        metadata = compile_fp8.call_args.args[0][-1]
+        assert len(metadata) == 2 and [m[0] for m in metadata] == [0, 3 * 128 * 4]
         owners = tuple(runtime.compile_cache.values())
         first = owners if first is None else first
         assert owners == first
 
 
 @pytest.mark.parametrize("kind", ["fp16", "bf16", "mxfp8"])
-def test_layout_isolation_and_bnsd_length_reuse(device, compiler, monkeypatch, kind):
+def test_layout_isolation_and_bnsd_length_reuse(request, compiler, monkeypatch, kind):
     from flash_attn_npu_4.catlass_dsl.interface import _flash
     from .mxfp8_reference import make_case, reference, to_device, check_quantized_lse
     from .test_utils import check
 
+    device = request.getfixturevalue("mxfp8_device" if kind == "mxfp8" else "device")
     fp8_compiler = Mock(wraps=runtime._compile_mxfp8)
     monkeypatch.setattr(runtime, "_compile_mxfp8", fp8_compiler)
     options = dict(

@@ -49,3 +49,16 @@ def device():
     if device_count < 1:
         pytest.skip("Ascend NPU unavailable")
     return torch.device("npu:0")
+
+
+@pytest.fixture(scope="module")
+def requires_mxfp8():
+    from flash_attn_npu_4.catlass_dsl.utils import catlass_version
+
+    if catlass_version()[0] < (2, 2):
+        pytest.skip("MXFP8 kernels require CATLASS >=2.2")
+
+
+@pytest.fixture(scope="module")
+def mxfp8_device(device, requires_mxfp8):
+    return device

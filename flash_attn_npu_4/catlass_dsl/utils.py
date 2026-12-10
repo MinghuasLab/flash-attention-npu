@@ -7,7 +7,9 @@ are initialized only when a DSL API is requested or a Flex call is dispatched.
 """
 
 import importlib
+from functools import lru_cache
 from importlib import metadata
+from pathlib import Path
 import re
 import sys
 
@@ -17,8 +19,9 @@ _RUNTIME_CHECKED = False
 _BACKEND_READY = False
 
 _INSTALL = (
-    " Install matching PyTorch/torch_npu and ascend-catlass-dsl>=2.1 wheels "
-    "for Python 3.10–3.13, then source the CANN environment. "
+    " Install matching PyTorch/torch_npu and a CATLASS wheel "
+    "(ascend-catlass-dsl for 2.1/2.2, ascend-catlass for 2.3.0) "
+    "for Python 3.10–3.13, then source the matching CANN environment. "
     "See flash_attn_npu_4/catlass_dsl/README.md for installation commands."
 )
 
@@ -50,12 +53,48 @@ def _release(distribution):
         value = metadata.version(distribution)
     except metadata.PackageNotFoundError as exc:
         raise ImportError(f"FA4 requires {distribution}." + _INSTALL) from exc
-    match = re.match(r"^(\d+)\.(\d+)", value)
+    return _parse_release(distribution, value)
+
+
+def _parse_release(name, value):
+    match = re.match(r"^(\d+)\.(\d+)", value) if isinstance(value, str) else None
     if match is None:
         raise ImportError(
-            f"Cannot determine the FA4 runtime version of {distribution}: {value!r}." + _INSTALL
+            f"Cannot determine the FA4 runtime version of {name}: {value!r}." + _INSTALL
         )
     return tuple(map(int, match.groups())), value
+
+
+@lru_cache(maxsize=1)
+def catlass_version():
+    """Return the release and full version of the CATLASS code being used."""
+    try:
+        catlass = importlib.import_module("catlass")
+    except (ImportError, OSError, RuntimeError) as exc:
+        raise ImportError("FA4 cannot import CATLASS." + _INSTALL) from exc
+
+    version = getattr(catlass, "__version__", None)
+    if version and version != "0.0.0":
+        return _parse_release("CATLASS", version)
+
+    # A compatibility package can coexist with the wheel that owns catlass.
+    # In a source checkout even that wheel may be shadowed on sys.path.
+    module_file = Path(catlass.__file__).resolve() if catlass.__file__ else None
+    for name in ("ascend-catlass", "ascend-catlass-dsl"):
+        try:
+            distribution = metadata.distribution(name)
+        except metadata.PackageNotFoundError:
+            continue
+        for file in distribution.files or ():
+            if str(file) == "catlass/__init__.py" and file.locate().resolve() == module_file:
+                return _parse_release(name, distribution.version)
+    raise ImportError("Cannot determine the version of the loaded CATLASS module." + _INSTALL)
+
+
+def require_mxfp8_runtime():
+    release, version = catlass_version()
+    if release < (2, 2):
+        raise NotImplementedError(f"FA4 MXFP8 requires CATLASS >=2.2; found {version}." + _INSTALL)
 
 
 def check_runtime():
@@ -71,19 +110,13 @@ def check_runtime():
             f"FA4 requires matching PyTorch/torch_npu major.minor versions; "
             f"found torch {torch_version} and torch_npu {npu_version}." + _INSTALL
         )
-    catlass_release, catlass_version = _release("ascend-catlass-dsl")
+    catlass_release, version = catlass_version()
     if catlass_release < (2, 1):
-        raise ImportError(
-            f"FA4 requires ascend-catlass-dsl>=2.1; found {catlass_version}." + _INSTALL
-        )
+        raise ImportError(f"FA4 requires CATLASS >=2.1; found {version}." + _INSTALL)
     try:
         importlib.import_module("catlass.tla")
     except (ImportError, OSError, RuntimeError) as exc:
-        raise ImportError(
-            "FA4 cannot import catlass.tla. Install a built ascend-catlass-dsl>=2.1 "
-            "package and source the matching CANN environment. "
-            "See flash_attn_npu_4/catlass_dsl/README.md."
-        ) from exc
+        raise ImportError("FA4 cannot import catlass.tla." + _INSTALL) from exc
     try:
         importlib.import_module("torch_npu")
     except (ImportError, OSError, RuntimeError) as exc:

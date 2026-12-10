@@ -10,7 +10,7 @@ import catlass.tla as tla
 
 
 @tla.jit
-def vector_signal(flag, pipe: tla.Constexpr = tla.arch.MTE3):
+def vector_signal(flag, pipe: tla.Constexpr = tla.pipes.MTE3):
     if tla.arch.sub_block_idx() == 0:
         tla.cross_core_set_flag(flag, pipe, aiv_id=0)
     else:
@@ -18,7 +18,7 @@ def vector_signal(flag, pipe: tla.Constexpr = tla.arch.MTE3):
 
 
 @tla.jit
-def vector_wait(flag, pipe: tla.Constexpr = tla.arch.VECTOR):
+def vector_wait(flag, pipe: tla.Constexpr = tla.pipes.VECTOR):
     if tla.arch.sub_block_idx() == 0:
         tla.cross_core_wait_flag(flag, pipe, aiv_id=0)
     else:
@@ -26,13 +26,13 @@ def vector_wait(flag, pipe: tla.Constexpr = tla.arch.VECTOR):
 
 
 @tla.jit
-def cube_wait(flag, pipe: tla.Constexpr = tla.arch.MTE1):
+def cube_wait(flag, pipe: tla.Constexpr = tla.pipes.MTE1):
     tla.cross_core_wait_flag(flag, pipe, aiv_id=0)
     tla.cross_core_wait_flag(flag, pipe, aiv_id=1)
 
 
 @tla.jit
-def cube_signal(flag, pipe: tla.Constexpr = tla.arch.FIX):
+def cube_signal(flag, pipe: tla.Constexpr = tla.pipes.FIX):
     tla.cross_core_set_flag(flag, pipe, aiv_id=0)
     tla.cross_core_set_flag(flag, pipe, aiv_id=1)
 
@@ -110,6 +110,7 @@ def store_output(mem, base, stride, rows, acc_ptr, out_ptr, scale, stored):
             converted = value.to(
                 dtype,
                 tla.params.CastParams(
+                    sat_mode=tla.params.SatMode.NOSAT,
                     round_mode=tla.params.RoundMode.CAST_ROUND,
                     reg_slot=tla.params.RegSlot.ZERO,
                 ),
@@ -166,8 +167,8 @@ def pipeline_load_rows(
             tla.wait_flag(free1)
         if tla.const_expr(ragged):
             if rows < 128:
-                tla.cross_core_set_flag(tail_free, tla.arch.MTE2, aiv_id=0)
-                tla.cross_core_set_flag(tail_free, tla.arch.MTE2, aiv_id=1)
+                tla.cross_core_set_flag(tail_free, tla.pipes.MTE2, aiv_id=0)
+                tla.cross_core_set_flag(tail_free, tla.pipes.MTE2, aiv_id=1)
     if tla.const_expr(ragged):
         with tla.vector():
             if rows < 128:
