@@ -43,6 +43,7 @@ class FAInferKernel {
   public:
     bool hasSeqUsedQ = false;
     bool hasSeqUsedKv = false;
+    bool mlaDecodePerf = false;
     using ArchTag = typename BlockMmadQK::ArchTag;
     using L1TileShape = typename BlockMmadQK::L1TileShape;
     using ElementQ = typename BlockMmadQK::ElementA;
@@ -290,6 +291,8 @@ class FAInferKernel {
 
         uint32_t coreIdx = AscendC::GetBlockIdx();
         uint32_t coreNum = AscendC::GetBlockNum();
+        mlaDecodePerf = fATilingData->mlaDecodePerf != 0U;
+        kvStackLen = (FLASH_DECODE_FLAG && mlaDecodePerf) ? MlaDecodePerf::kKvStackLen : MAX_KV_STACK_LEN;
 #ifdef __DAV_C220_CUBE__
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
@@ -314,7 +317,7 @@ class FAInferKernel {
         groupSize = qHeads / kvHeads;
         const bool compactDecodeL1 =
             !FLASH_DECODE_FLAG && embed == 512U && embedV == 512U && kvNewSeqlen == 0U && maxQSeqlen * groupSize <= 64U;
-        kvStackLen = MAX_KV_STACK_LEN;
+        const bool useCompactDecodeL1 = mlaDecodePerf || compactDecodeL1;
         uint32_t kDynNum = NUM_256;
         uint32_t nDynNum = L1_D512_KV_TILE;
         uint32_t qL1DynNum = RoundUp(embedQK, FaiKenel::BLOCK_SIZE);
@@ -340,6 +343,13 @@ class FAInferKernel {
             vL1Stages = 1U;
             vSegLen = kvStackLen;
             vSliceWidth = embedV;
+        } else if (mlaDecodePerf) {
+            const uint32_t qNBlockTile = GetQNBlockTile(maxQSeqlen, groupSize, true);
+            qL1Rows = RoundUp(qNBlockTile * maxQSeqlen, FaiKenel::BLOCK_SIZE);
+            pL1Rows = qL1Rows;
+            pL1Stages = 1U;
+            vL1Stages = DOUBLE_BUFFER;
+            kPVDynNum = kvStackLen;
         } else if (compactDecodeL1) {
             qL1Rows = 64U;
             pL1Rows = 64U;
@@ -362,11 +372,14 @@ class FAInferKernel {
         // Append-KV QK writeback staging (ND copy of the new-K sub-tile), placed after
         // the QK/PV shared K/P region and the PV V region (the K and P tiles share one
         // L1 region across the QK/PV phases, so it must not be counted twice).
-        uint32_t pBufOffset = compactDecodeL1 ? (L1_QK_SIZE + qkKPoolSize) : L1_QK_SIZE;
+        uint32_t pBufOffset = useCompactDecodeL1 ? (L1_QK_SIZE + qkKPoolSize) : L1_QK_SIZE;
         uint32_t vBufOffset = pBufOffset + kPVPoolSize;
-        uint32_t ndCopyL1Offset = compactDecodeL1 ? (vBufOffset + vPoolSize) : (L1_QK_SIZE + kPVPoolSize + vPoolSize);
+        uint32_t ndCopyL1Offset =
+            useCompactDecodeL1 ? (vBufOffset + vPoolSize) : (L1_QK_SIZE + kPVPoolSize + vPoolSize);
         blockMmadQK.init(resource, nDynNum, kDynNum, qL1Rows, qL1DynNum, kvStackLen, 0, ndCopyL1Offset);
-        if (compactDecodeL1) {
+        if (mlaDecodePerf) {
+            blockMmadPV.initCompactDecode(resource, pL1Rows, kvStackLen, pBufOffset, vBufOffset);
+        } else if (compactDecodeL1) {
             blockMmadPV.initCompactDecode(resource, pL1Rows, kvStackLen, pBufOffset, vBufOffset);
         } else {
             blockMmadPV.init(resource, nDynNum, kPVDynNum, kvStackLen, L1_QK_SIZE, vL1Stages, vSegLen, vSliceWidth,
@@ -409,7 +422,8 @@ class FAInferKernel {
         // geometry is published by Host/AICPU; TND (varlen q / seqused_q) publishes
         // no shape and each batch derives its own from that batch's Q length, so the
         // flag is what enables fusion, not the published task count.
-        fusedTask = (fATilingData->fusedTask != 0U) && !PAGED_CACHE_FLAG && (kvNewSeqlen == 0U) && !FLASH_DECODE_FLAG;
+        fusedTask = (fATilingData->fusedTask != 0U) && !PAGED_CACHE_FLAG && (kvNewSeqlen == 0U) &&
+                    !FLASH_DECODE_FLAG && !mlaDecodePerf;
         taskCoreNum = coreNum;
 
         totalQTokens = 0;
@@ -450,7 +464,7 @@ class FAInferKernel {
                     // Per batch KV length including the appended new KV, reused by every task
                     kvSeqlenCur += (kvNewSeqlen != 0U ? kvNewSeqlen : 0U);
 
-                    uint32_t curQNBlockTileTmp = GetQNBlockTile(qSeqlenCur, groupSize);
+                    uint32_t curQNBlockTileTmp = GetQNBlockTile(qSeqlenCur, groupSize, mlaDecodePerf);
                     uint32_t qNBlockNumPerGroupTmp = CeilDiv(groupSize, curQNBlockTileTmp);
                     uint32_t curQNBlockNumTmp = qNBlockNumPerGroupTmp * kvHeads;
                     uint32_t curQSBlockTileTmp = GetQSBlockTile(kvSeqlenCur);
@@ -568,7 +582,7 @@ class FAInferKernel {
                         // GetQSBlockTile is a constant independent of kvSeqlen so the kv
                         // length is resolved in the cachedBatch gate below, not here. If this
                         // function ever becomes kv dependent move the kv resolution back.
-                        uint32_t curQNBlockTileTmp = GetQNBlockTile(qSeqlenCur, groupSize);
+                        uint32_t curQNBlockTileTmp = GetQNBlockTile(qSeqlenCur, groupSize, mlaDecodePerf);
                         uint32_t qNBlockNumPerGroupTmp = CeilDiv(groupSize, curQNBlockTileTmp);
                         uint32_t curQNBlockNumTmp = qNBlockNumPerGroupTmp * kvHeads;
                         uint32_t curQSBlockTileTmp = GetQSBlockTile(kvSeqlenCur);
@@ -594,7 +608,7 @@ class FAInferKernel {
                                 fa_fused::MakeTaskShape(qSeqlenCur, qHeads, kvHeads, batch, taskCoreNum, false);
                         }
                     } else {
-                        uint32_t curQNBlockTileCur = GetQNBlockTile(qSeqlenCur, groupSize);
+                        uint32_t curQNBlockTileCur = GetQNBlockTile(qSeqlenCur, groupSize, mlaDecodePerf);
                         uint32_t qNBlockNumPerGroupCur = CeilDiv(groupSize, curQNBlockTileCur);
                         curQNBlockNumCur = qNBlockNumPerGroupCur * kvHeads;
                         curQSBlockNumCur = CeilDiv(qSeqlenCur, Q_TILE_CEIL);
@@ -801,7 +815,8 @@ class FAInferKernel {
             lseHeadStride = maxQSeqlen;
         }
 
-        uint32_t curQNBlockTile = fusedHeadTile != 0U ? fusedHeadTile : GetQNBlockTile(qSeqlen, groupSize);
+        uint32_t curQNBlockTile =
+            fusedHeadTile != 0U ? fusedHeadTile : GetQNBlockTile(qSeqlen, groupSize, mlaDecodePerf);
         uint32_t qNBlockNumPerGroup = CeilDiv(groupSize, curQNBlockTile);
         uint32_t curQSBlockTile = GetQSBlockTile(kvSeqlen);
         uint32_t curQSBlockNum = CeilDiv(qSeqlen, curQSBlockTile);
@@ -1483,15 +1498,15 @@ __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_A
     using CombineScale = Epilogue::Block::CombineScale<OType, LseType, SplitInfoType>;
     FAIKernelParams params{q,         k,      v,    mask, blockTables, actualQseqlen, actualKvseqlen,    o, lse,
                            workspace, tiling, kNew, vNew, seqUsedQ,    seqUsedKv,     kvSeqlenAllocated, qv};
-    // Select the specialization from device metadata.
-    if constexpr (PagedCacheFlag) {
-        if (reinterpret_cast<__gm__ FAInferTilingData*>(tiling.tilingDataAddr)->flashDecodeFlag != 0U) {
-            using FAInferKernelType = FAInferKernel<BlockMmadQK, BlockMmadPV, EpilogueOnlineSoftmax, EpilogueRescaleO,
-                                                    PagedCacheFlag, true, maskCategory, inLayout, CombineScale>;
-            FAInferKernelType flashAttnInfer;
-            flashAttnInfer(params);
-            return;
-        }
+    auto* fATilingData = reinterpret_cast<__gm__ FAInferTilingData*>(tiling.tilingDataAddr);
+    const bool mlaDecodePerf = fATilingData->mlaDecodePerf != 0U;
+    const bool useFlashDecode = (fATilingData->flashDecodeFlag != 0U) && (PagedCacheFlag || mlaDecodePerf);
+    if (useFlashDecode) {
+        using FAInferKernelType = FAInferKernel<BlockMmadQK, BlockMmadPV, EpilogueOnlineSoftmax, EpilogueRescaleO,
+                                                PagedCacheFlag, true, maskCategory, inLayout, CombineScale>;
+        FAInferKernelType flashAttnInfer;
+        flashAttnInfer(params);
+        return;
     }
     using FAInferKernelType = FAInferKernel<BlockMmadQK, BlockMmadPV, EpilogueOnlineSoftmax, EpilogueRescaleO,
                                             PagedCacheFlag, false, maskCategory, inLayout, CombineScale>;

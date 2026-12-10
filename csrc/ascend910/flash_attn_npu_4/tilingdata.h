@@ -3,6 +3,28 @@
 #ifndef FLASH_ATTENTION_REGULAR_H
 #define FLASH_ATTENTION_REGULAR_H
 
+#include <cstdint>
+
+namespace MlaDecodePerf {
+
+constexpr uint32_t kSeqlenQ = 1;
+constexpr uint32_t kQHeads = 32;
+constexpr uint32_t kKvHeads = 1;
+constexpr uint32_t kQHeadDim = 64;
+constexpr uint32_t kKHeadDim = 64;
+constexpr uint32_t kVHeadDim = 512;
+constexpr uint32_t kQnTileCap = 16;
+constexpr uint32_t kKvStackLen = 384;
+
+static inline bool MatchesShape(int64_t seqlenQ, int64_t qHeads, int64_t kvHeads, int64_t qHeadDim,
+                                int64_t kHeadDim, int64_t vHeadDim)
+{
+    return seqlenQ == kSeqlenQ && qHeads == kQHeads && kvHeads == kKvHeads && qHeadDim == kQHeadDim &&
+           kHeadDim == kKHeadDim && vHeadDim == kVHeadDim;
+}
+
+} // namespace MlaDecodePerf
+
 struct coreNode {
     int startBIdx;
     int startN1Idx;
@@ -43,7 +65,8 @@ struct FAInferStaticTilingData {
     uint64_t mm2OutSize;
     uint64_t UpdateSize;
     uint64_t workSpaceSize;
-    uint64_t padding1;
+    uint32_t mlaDecodePerf;
+    uint32_t reserved0;
     uint64_t padding2;
     // fuseTask reuses the former padding3 slot, so the struct size is unchanged.
     uint32_t fusedTask;
@@ -123,9 +146,9 @@ struct FAInferStaticTilingData {
     {
         return workSpaceSize;
     }
-    uint64_t get_padding1() const
+    uint32_t get_mlaDecodePerf() const
     {
-        return padding1;
+        return mlaDecodePerf;
     }
     uint64_t get_padding2() const
     {
@@ -252,9 +275,9 @@ struct FAInferStaticTilingData {
     {
         workSpaceSize = value;
     }
-    void set_padding1(uint64_t value)
+    void set_mlaDecodePerf(uint32_t value)
     {
-        padding1 = value;
+        mlaDecodePerf = value != 0U ? 1U : 0U;
     }
     void set_padding2(uint64_t value)
     {

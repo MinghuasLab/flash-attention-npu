@@ -5,6 +5,26 @@
 
 #include <cstdint>
 
+namespace MlaDecodePerf {
+
+constexpr uint32_t kSeqlenQ = 1;
+constexpr uint32_t kQHeads = 32;
+constexpr uint32_t kKvHeads = 1;
+constexpr uint32_t kQHeadDim = 64;
+constexpr uint32_t kKHeadDim = 64;
+constexpr uint32_t kVHeadDim = 512;
+constexpr uint32_t kQnTileCap = 16;
+constexpr uint32_t kKvStackLen = 384;
+
+static inline bool MatchesShape(int64_t seqlenQ, int64_t qHeads, int64_t kvHeads, int64_t qHeadDim,
+                                int64_t kHeadDim, int64_t vHeadDim)
+{
+    return seqlenQ == kSeqlenQ && qHeads == kQHeads && kvHeads == kKvHeads && qHeadDim == kQHeadDim &&
+           kHeadDim == kKHeadDim && vHeadDim == kVHeadDim;
+}
+
+} // namespace MlaDecodePerf
+
 struct coreNode {
     int startBIdx;
     int startN1Idx;
@@ -48,7 +68,8 @@ struct FAInferTilingData {
     uint64_t mm2OutSize;
     uint64_t UpdateSize;
     uint64_t workSpaceSize;
-    uint64_t padding1;
+    uint32_t mlaDecodePerf;
+    uint32_t reserved0;
     uint64_t padding2;
     // P0 (G2)：吸收式 MLA decode gemv 每 batch KV 切分预算，由宿主下沉；2376 字节 ABI 不变。
     // kernel 据此在设备侧重算 (batch, split) task 表，使 task 数不再受 coreInfo[25] 截断。
@@ -154,9 +175,9 @@ struct FAInferTilingData {
     {
         return workSpaceSize;
     }
-    uint64_t get_padding1() const
+    uint32_t get_mlaDecodePerf() const
     {
-        return padding1;
+        return mlaDecodePerf;
     }
     uint64_t get_padding2() const
     {
@@ -316,9 +337,9 @@ struct FAInferTilingData {
     {
         workSpaceSize = value;
     }
-    void set_padding1(uint64_t value)
+    void set_mlaDecodePerf(uint32_t value)
     {
-        padding1 = value;
+        mlaDecodePerf = value != 0U ? 1U : 0U;
     }
     void set_padding2(uint64_t value)
     {

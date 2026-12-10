@@ -31,12 +31,15 @@ inline uint32_t CeilDiv(uint32_t a, uint32_t b)
     return (b == 0) ? 0 : (a + b - 1) / b;
 }
 
-inline uint32_t GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize)
+inline uint32_t GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize, bool mlaDecodePerf)
 {
     uint32_t qNBlockTile = (qSeqlen != 0)
         ? (Q_TILE_CEIL / qSeqlen) / N_SPLIT_HELPER * N_SPLIT_HELPER
         : Q_TILE_CEIL;
     qNBlockTile = qNBlockTile < groupSize ? qNBlockTile : groupSize;
+    if (mlaDecodePerf) {
+        qNBlockTile = qNBlockTile < MlaDecodePerf::kQnTileCap ? qNBlockTile : MlaDecodePerf::kQnTileCap;
+    }
     qNBlockTile = qNBlockTile < 1u ? 1u : qNBlockTile;
     return qNBlockTile;
 }
@@ -90,11 +93,13 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV3(void *args)
     tilingData->workSpaceSize = fa_metadata::WorkSpaceSize(blockDim);
 
     const uint32_t groupSize = (metaArgs->numHeadsK == 0) ? 1u : (metaArgs->numHeads / metaArgs->numHeadsK);
+    const bool mlaDecodePerf = metaArgs->mlaDecodePerf != 0U;
+    tilingData->set_mlaDecodePerf(mlaDecodePerf ? 1U : 0U);
     // Non-paged grouped-head scheduling. The geometry is per batch: fixed layout
     // (every batch shares one Q length) publishes it once; TND (varlen q /
     // seqused_q) publishes no shape and the AICore derives each batch's from its
     // own Q length with the varlen variant of MakeTaskShape.
-    const bool fusedTask = (metaArgs->pagedKV == 0u) && (metaArgs->kvNewSeqlen == 0u);
+    const bool fusedTask = (metaArgs->pagedKV == 0u) && (metaArgs->kvNewSeqlen == 0u) && !mlaDecodePerf;
     const bool perBatchShape = fusedTask && (seqlensQ != nullptr);
     tilingData->fusedTask = fusedTask ? 1U : 0U;
     fa_fused::TaskShape fusedShape{};
@@ -119,7 +124,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV3(void *args)
         if (seqlensQ != nullptr) {
             qSeqlen = static_cast<uint32_t>(seqlensQ[batchIdx]);
         }
-        const uint32_t curQNBlockTile = GetQNBlockTile(qSeqlen, groupSize);
+        const uint32_t curQNBlockTile = GetQNBlockTile(qSeqlen, groupSize, mlaDecodePerf);
         const uint32_t qNBlockNumPerGroup = CeilDiv(groupSize, curQNBlockTile);
         const uint32_t curQNBlockNum = qNBlockNumPerGroup * metaArgs->numHeadsK;
         const uint32_t curQSBlockNum = CeilDiv(qSeqlen, Q_TILE_CEIL);
@@ -150,7 +155,8 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV3(void *args)
         const uint32_t numTasks = metaArgs->batch * metaArgs->numHeadsK;
         const bool isLongSeq = (static_cast<double>(numTasks) <= 0.8 * bd) && (maxKvSeqlen >= bd * 512u);
         const bool isShortSeq = (static_cast<double>(numTasks) <= 0.4 * bd) && (maxKvSeqlen >= 1024u);
-        const bool fdFlag = (metaArgs->pagedKV != 0) && (metaArgs->isVarlen != 0) &&
+        const bool fdFlag = ((metaArgs->pagedKV != 0u) && (metaArgs->isVarlen != 0u) ||
+                             (mlaDecodePerf && (metaArgs->numSplits != 1u))) &&
             (metaArgs->maskType != MASK_TYPE_BAND) &&
             (maxQ * groupSize <= 128u) && (maxQ <= 16u) &&
             (maxKvSeqlen >= 1024u) && (minQ > 0u) && (isLongSeq || isShortSeq);
@@ -167,6 +173,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV3(void *args)
             ctx.blockDim = bd;
             ctx.num_splits = static_cast<int32_t>(metaArgs->numSplits);
             ctx.kvNewSeqlen = static_cast<int32_t>(metaArgs->kvNewSeqlen);
+            ctx.mlaDecodePerf = mlaDecodePerf;
             fa_split::splitBN2S1GS2(tilingData, ctx);
             tilingData->workSpaceSize = fa_metadata::WorkSpaceSize(static_cast<uint64_t>(bd))
                 + tilingData->splitLseTotalSize + tilingData->splitOTotalSize;

@@ -103,13 +103,6 @@ static FwdMaskDerivation DeriveFwdMask(bool causal, int64_t window_left, int64_t
     return derived;
 }
 
-static bool IsMlaDecodeGemvShape(bool hasQv, int64_t numHeads, int64_t numHeadsK, int64_t headSizeOg, int64_t headSizeV,
-                                 bool pagedKv, bool isLocal, bool isCausal, int64_t seqlenQ)
-{
-    return hasQv && (numHeads <= 32) && (numHeadsK == 1) && (headSizeV == 512) && (headSizeOg + headSizeV == 576) &&
-           !pagedKv && !isLocal && !isCausal && (seqlenQ == 1);
-}
-
 template <typename Writer>
 static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor& seqlensK,
                                            const std::optional<at::Tensor>& seqlensQ, Writer&& write)
@@ -448,7 +441,6 @@ std::vector<at::Tensor> mha_fwd(
     uint8_t* tilingDevice = nullptr;
     uint8_t* maskDevice = nullptr;
     bool flashDecodeFlag = false;
-    bool mlaDecodeGemv = false;
     bool is_local = false;
     bool has_softcap = (softcap > 0.0f);
 
@@ -466,9 +458,10 @@ std::vector<at::Tensor> mha_fwd(
         return {out, softmaxlse};
     }
 
-    const bool gemvShapeEarly = IsMlaDecodeGemvShape(has_q_v, num_heads, num_heads_k, head_size_og, head_size_v,
-                                                     paged_KV, is_local, is_causal, seqlen_q);
-    if (scheduler_metadata_.has_value() && !gemvShapeEarly) {
+    const bool mlaDecodePerfShape =
+        MlaDecodePerf::MatchesShape(seqlen_q, num_heads, num_heads_k, head_size_og, k.size(-1), head_size_v);
+
+    if (scheduler_metadata_.has_value()) {
         auto schedMd = scheduler_metadata_.value();
         TORCH_CHECK(schedMd.dtype() == at::kByte, "scheduler_metadata must be a byte tensor");
         TORCH_CHECK(schedMd.is_contiguous(), "scheduler_metadata must be contiguous");
@@ -503,7 +496,7 @@ std::vector<at::Tensor> mha_fwd(
         }
         int64_t wsBase = static_cast<int64_t>(fa_metadata::WorkSpaceSize(blockDim));
         int64_t wsSplit = 0;
-        if (paged_KV && is_varlen_q && !is_local) {
+        if (((paged_KV && is_varlen_q) || mlaDecodePerfShape) && !is_local) {
             // FD has at most 128 rows per (batch, KV head), and each internal
             // core boundary adds at most 128 partial rows. Independently, each
             // core has at most two partial Q/head tiles. Bound both without
@@ -517,11 +510,30 @@ std::vector<at::Tensor> mha_fwd(
         }
         workspace_tensor = at::empty({wsBase + wsSplit}, at::device(at::kPrivateUse1).dtype(at::kByte));
         launchBlockDim = blockDim;
+        if (mlaDecodePerfShape && !is_local) {
+            const uint32_t groupSize = static_cast<uint32_t>(num_heads / num_heads_k);
+            const uint32_t qNBlockTile = fa_split::GetQNBlockTile(1U, groupSize, true);
+            const uint32_t qNBlocks = (groupSize + qNBlockTile - 1U) / qNBlockTile;
+            const int64_t kvLen =
+                paged_KV ? static_cast<int64_t>(max_num_blocks_per_seq) * page_block_size
+                         : (is_varlen_q ? k.size(0) : (is_bnsd ? k.size(2) : k.size(1)));
+            const uint32_t kvBlocks =
+                (static_cast<uint32_t>(kvLen) + fa_split::DECODE_KV_STACK_LEN - 1U) /
+                fa_split::DECODE_KV_STACK_LEN;
+            uint32_t kvSegments = 1U;
+            if (num_splits != 1) {
+                kvSegments = num_splits > 1 ? std::min<uint32_t>(num_splits, kvBlocks) : kvBlocks;
+            }
+            const uint32_t tasks = static_cast<uint32_t>(batch_size) * static_cast<uint32_t>(num_heads_k) *
+                                   qNBlocks * kvSegments;
+            launchBlockDim = std::max(1U, std::min(blockDim, tasks));
+        }
     } else {
         at::Tensor tiling_cpu_tensor =
             at::empty({static_cast<int64_t>(sizeof(FAInferTilingData))}, at::device(c10::kCPU).dtype(at::kByte));
         FAInferTilingData* tiling_cpu_ptr = reinterpret_cast<FAInferTilingData*>(tiling_cpu_tensor.data_ptr<uint8_t>());
         std::memset(tiling_cpu_ptr, 0, sizeof(FAInferTilingData));
+        tiling_cpu_ptr->set_mlaDecodePerf(mlaDecodePerfShape ? 1U : 0U);
 
         at::Tensor seqlenk_cpu_tensor = seqlens_k.to(at::Device(at::kCPU));
         int32_t* seqlens_k_cpu = static_cast<int32_t*>(seqlenk_cpu_tensor.data_ptr());
@@ -582,7 +594,7 @@ std::vector<at::Tensor> mha_fwd(
         // kernel through the tiling. TND (cu_seqlens_q / seqused_q) has per-batch Q
         // lengths: nothing is published and the kernel derives the shape of each
         // batch with the varlen variant of MakeTaskShape (same rule V2 uses).
-        const bool fusedTask = !paged_KV && !appendKV;
+        const bool fusedTask = !paged_KV && !appendKV && !mlaDecodePerfShape;
         const bool perBatchShape = fusedTask && is_varlen_q;
         fa_fused::TaskShape fusedShape{};
         if (fusedTask && !perBatchShape) {
@@ -598,7 +610,7 @@ std::vector<at::Tensor> mha_fwd(
                 qSeqlen = *(seqlens_q_cpu + batchIdx);
             }
             uint64_t kvSeqlen = *(seqlens_k_cpu + batchIdx);
-            uint64_t curQNBlockTile = fa_split::GetQNBlockTile(qSeqlen, groupSize);
+            uint64_t curQNBlockTile = fa_split::GetQNBlockTile(qSeqlen, groupSize, mlaDecodePerfShape);
             uint64_t qNBlockNumPerGroup = (groupSize + curQNBlockTile - 1) / curQNBlockTile;
             uint64_t curQNBlockNum = qNBlockNumPerGroup * num_heads_k;
             uint64_t curQSBlockTile = fa_split::GetQSBlockTile(kvSeqlen);
@@ -634,20 +646,12 @@ std::vector<at::Tensor> mha_fwd(
         const bool isLongSeq = (static_cast<double>(numTasks) <= 0.8 * blockDim) &&
                                (maxKVSeqlenCalc >= static_cast<int64_t>(blockDim) * 512);
         const bool isShortSeq = (static_cast<double>(numTasks) <= 0.4 * blockDim) && (maxKVSeqlenCalc >= 1024);
-        // Absorbed-MLA decode kernel (128-token KV tiles), chosen by shape.
-        const bool mlaDecodeGemvShape = IsMlaDecodeGemvShape(has_q_v, num_heads, num_heads_k, head_size_og, head_size_v,
-                                                             paged_KV, is_local, is_causal, seqlen_q);
-        mlaDecodeGemv = mlaDecodeGemvShape;
-        TORCH_CHECK(num_splits <= 1 || (paged_KV && is_varlen_q) || mlaDecodeGemv,
-                    "NPU FlashAttention num_splits>1 currently requires paged KV cache and varlen-q (TND) layout");
+        const bool genericFdLayout = paged_KV && is_varlen_q;
+        const bool mlaFdLayout = mlaDecodePerfShape && (num_splits != 1);
+        const bool fdLayout = genericFdLayout || mlaFdLayout;
         flashDecodeFlag =
-            (paged_KV && is_varlen_q && !is_local && (maxQSeqlenCalc * groupSize <= 128) && (maxQSeqlenCalc <= 16) &&
-             (maxKVSeqlenCalc >= 1024) && (minQSeqlenCalc > 0) && (isLongSeq || isShortSeq));
-        if (mlaDecodeGemv) {
-            // The dedicated kernel has its own KV split; generic FD geometry
-            // does not apply.
-            flashDecodeFlag = false;
-        }
+            fdLayout && !is_local && (maxQSeqlenCalc * groupSize <= 128) && (maxQSeqlenCalc <= 16) &&
+            (maxKVSeqlenCalc >= 1024) && (minQSeqlenCalc > 0) && (isLongSeq || isShortSeq);
         tiling_cpu_ptr->set_flashDecodeFlag(flashDecodeFlag ? 1U : 0U);
         tiling_cpu_ptr->set_numSplits(num_splits > 0 ? static_cast<uint32_t>(num_splits) : 1U);
 
@@ -662,12 +666,8 @@ std::vector<at::Tensor> mha_fwd(
         splitCtx.blockDim = blockDim;
         splitCtx.num_splits = static_cast<int32_t>(num_splits);
         splitCtx.kvNewSeqlen = appendKV ? static_cast<int32_t>(kvNewSeqlen) : 0;
-        if (mlaDecodeGemv) {
-            // One task per core: a contiguous run of 128-token KV segments.
-            fa_split::splitKvForGemvDecode(tiling_cpu_ptr, splitCtx);
-            auto needCoreNum = tiling_cpu_ptr->get_needCoreNum();
-            launchBlockDim = (needCoreNum != 0) ? needCoreNum : 1U;
-        } else if (flashDecodeFlag) {
+        splitCtx.mlaDecodePerf = mlaDecodePerfShape;
+        if (flashDecodeFlag) {
             fa_split::splitBN2S1GS2(tiling_cpu_ptr, splitCtx);
             auto needCoreNum = tiling_cpu_ptr->get_needCoreNum();
             if (needCoreNum != 0) {
@@ -683,16 +683,13 @@ std::vector<at::Tensor> mha_fwd(
         uint64_t UpdateSize = static_cast<uint64_t>(blockDim) * WORKSPACE_BLOCK_SIZE_DB * 4 * PRELANCH_NUM;
         uint64_t splitLseTotalSize = tiling_cpu_ptr->get_splitLseTotalSize();
         uint64_t splitOTotalSize = tiling_cpu_ptr->get_splitOTotalSize();
-        // The gemv kernel keeps scratch tables at the workspace front; its FD
-        // partials live past them; generic path keeps partials at offset 0.
-        uint64_t partialBase = mlaDecodeGemv ? (mm1OutSize + smOnlineOutSize + mm2OutSize + UpdateSize) : 0U;
         int64_t workSpaceSize = static_cast<int64_t>(mm1OutSize + smOnlineOutSize + mm2OutSize + UpdateSize +
                                                      splitLseTotalSize + splitOTotalSize);
 
         workspace_tensor = at::empty({workSpaceSize}, at::device(at::kPrivateUse1).dtype(at::kByte));
         // Empty FD splits (split \cap window == ∅) never write partials; init like FA GPU
         // (Oaccum=0, LSEaccum=-inf) so CombineScale ignores them.
-        if ((flashDecodeFlag || mlaDecodeGemv) && (splitLseTotalSize > 0 || splitOTotalSize > 0)) {
+        if (flashDecodeFlag && (splitLseTotalSize > 0 || splitOTotalSize > 0)) {
             auto float_opts = workspace_tensor.options().dtype(at::kFloat);
             if (splitLseTotalSize > 0) {
                 TORCH_CHECK(splitLseTotalSize % sizeof(float) == 0,
@@ -700,7 +697,7 @@ std::vector<at::Tensor> mha_fwd(
                 at::Tensor lse_init = at::full({static_cast<int64_t>(splitLseTotalSize / sizeof(float))},
                                                -std::numeric_limits<float>::infinity(), float_opts);
                 workspace_tensor
-                    .narrow(/*dim=*/0, /*start=*/static_cast<int64_t>(partialBase),
+                    .narrow(/*dim=*/0, /*start=*/0,
                             static_cast<int64_t>(splitLseTotalSize))
                     .copy_(lse_init.view(at::kByte));
             }
@@ -709,7 +706,7 @@ std::vector<at::Tensor> mha_fwd(
                             "splitOTotalSize must be a multiple of sizeof(float)");
                 at::Tensor o_init = at::zeros({static_cast<int64_t>(splitOTotalSize / sizeof(float))}, float_opts);
                 workspace_tensor
-                    .narrow(/*dim=*/0, static_cast<int64_t>(partialBase + splitLseTotalSize),
+                    .narrow(/*dim=*/0, static_cast<int64_t>(splitLseTotalSize),
                             static_cast<int64_t>(splitOTotalSize))
                     .copy_(o_init.view(at::kByte));
             }
@@ -786,7 +783,6 @@ std::vector<at::Tensor> mha_fwd(
     fwd_args.sequsedQDevice = seqused_q_.has_value() ? static_cast<uint8_t*>(seqused_q_.value().data_ptr()) : nullptr;
     fwd_args.sequsedKVDevice = seqused_k_.has_value() ? static_cast<uint8_t*>(seqused_k_.value().data_ptr()) : nullptr;
     fwd_args.qvDevice = has_q_v ? static_cast<uint8_t*>(q_v_.value().data_ptr()) : nullptr;
-    fwd_args.mlaDecodeGemv = mlaDecodeGemv;
     fwd_args.qDevice = qDevice;
     fwd_args.kDevice = kDevice;
     fwd_args.vDevice = vDevice;
@@ -821,13 +817,13 @@ std::vector<at::Tensor> mha_fwd(
                    {"qv", has_q_v ? fa_profile::Tensor(q_v_) : nullptr},
                    {"k_new", appendKV ? fa_profile::Tensor(k_new_) : nullptr},
                    {"v_new", appendKV ? fa_profile::Tensor(v_new_) : nullptr},
-                   {"scheduler_metadata", !gemvShapeEarly ? fa_profile::Tensor(scheduler_metadata_) : nullptr}),
+                   {"scheduler_metadata", fa_profile::Tensor(scheduler_metadata_)}),
          FA_DFX_OUT(out, softmaxlse),
          FA_DFX_ATTRS({"causal", is_causal},
                       {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
                       {"softmax_scale", softmax_scale}, {"softcap", softcap},
                       {"max_seqlen_q", is_varlen_q ? max_seqlen_q_ : std::nullopt}, {"max_seqlen_k", max_seqlen_k_},
-                      {"num_splits", fa_profile::When(paged_KV && !mlaDecodeGemv, num_splits)})},
+                      {"num_splits", fa_profile::When((paged_KV && is_varlen_q) || mlaDecodePerfShape, num_splits)})},
         [fwd_args, layout] {
             switch (layout) {
             case 0:
@@ -870,8 +866,11 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     TORCH_CHECK(num_splits >= 0 && num_splits <= static_cast<int64_t>(blockDim),
                 "NPU FlashAttention supports num_splits in [0, ", blockDim,
                 "] (0 = auto; upper bound = number of AI cores). ");
-    TORCH_CHECK(num_splits <= 1 || (page_size.has_value() && is_varlen_q),
-                "NPU FlashAttention num_splits>1 currently requires paged KV cache and varlen-q (TND) layout");
+    const bool mlaDecodePerfShape =
+        MlaDecodePerf::MatchesShape(max_seqlen_q, num_heads_q, num_heads_kv, headdim, headdim, headdim_v);
+    TORCH_CHECK(num_splits <= 1 || (page_size.has_value() && is_varlen_q) || mlaDecodePerfShape,
+                "NPU FlashAttention num_splits>1 currently requires paged KV cache and varlen-q (TND) layout, "
+                "except for the MLA decode performance shape");
     FwdMaskDerivation maskDer = DeriveFwdMask(causal, window_size_left, window_size_right, max_seqlen_q, max_seqlen_k);
     FAMetadataArgs args{};
     args.seqlensQAddr = is_varlen_q ? reinterpret_cast<uint64_t>(seqlensQDev) : 0ULL;
@@ -882,6 +881,7 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     args.numHeadsK = static_cast<uint32_t>(num_heads_kv);
     args.embeddingSize = static_cast<uint32_t>(headdim);
     args.embeddingSizeV = static_cast<uint32_t>(headdim_v);
+    args.mlaDecodePerf = mlaDecodePerfShape ? 1U : 0U;
     args.numBlocks = 0;
     args.blockSize = ps;
     args.maxNumBlocksPerBatch = page_size.has_value() ? ((static_cast<uint32_t>(max_seqlen_k) + ps - 1) / ps) : 0;

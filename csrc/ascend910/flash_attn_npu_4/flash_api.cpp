@@ -100,15 +100,6 @@ static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor
     return meta;
 }
 
-// MLA absorbed decode: 1 q token/seq, 1 KV head, latent v=512, rope=64;
-// paged KV, windows and causal masks keep the generic FAInfer path.
-inline bool IsMlaDecodeGemvShape(bool has_q_v, int64_t num_heads, int64_t num_heads_k, int64_t head_size_og,
-                                 int64_t head_size_v, bool paged_KV, bool is_local, bool is_causal, int64_t seqlen_q)
-{
-    return has_q_v && num_heads <= 32 && num_heads_k == 1 && head_size_v == 512 && head_size_og + head_size_v == 576 &&
-           !paged_KV && !is_local && !is_causal && seqlen_q == 1;
-}
-
 std::vector<at::Tensor> mha_fwd(
     at::Tensor q, // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_q
     at::Tensor
@@ -372,9 +363,9 @@ std::vector<at::Tensor> mha_fwd(
         return {out, softmaxlse};
     }
 
-    const bool mlaDecodeGemvShape = IsMlaDecodeGemvShape(has_q_v, num_heads, num_heads_k, head_size_og, head_size_v,
-                                                         paged_KV, is_local, is_causal, seqlen_q);
-    const bool use_explicit_metadata = scheduler_metadata_.has_value() && !mlaDecodeGemvShape;
+    const bool mlaDecodePerfShape =
+        MlaDecodePerf::MatchesShape(seqlen_q, num_heads, num_heads_k, head_size_og, k.size(-1), head_size_v);
+    const bool use_explicit_metadata = scheduler_metadata_.has_value();
     int32_t* seqlens_q_cpu = nullptr;
     at::Tensor seqlens_q_cpu_tensor;
     at::Tensor seqlens_k_cpu_tensor;
@@ -483,6 +474,21 @@ std::vector<at::Tensor> mha_fwd(
         const int64_t wsSplit = partialRowsUpper * (static_cast<int64_t>(head_size_v) + 1) * sizeof(float);
         workspace_tensor = at::empty({wsBase + wsSplit}, at::device(at::kPrivateUse1).dtype(at::kByte));
         launchBlockDim = blockDim;
+        if (mlaDecodePerfShape && !is_local) {
+            const uint32_t groupSize = static_cast<uint32_t>(num_heads / num_heads_k);
+            const uint32_t qNBlockTile = fa_split::GetQNBlockTile(1U, groupSize, true);
+            const uint32_t qNBlocks = (groupSize + qNBlockTile - 1U) / qNBlockTile;
+            const uint32_t kvStackLen = MlaDecodePerf::kKvStackLen;
+            const uint32_t kvBlocks =
+                (static_cast<uint32_t>(declared_k) + kvStackLen - 1U) / kvStackLen;
+            uint32_t kvSegments = 1U;
+            if (num_splits != 1) {
+                kvSegments = num_splits > 1 ? std::min<uint32_t>(num_splits, kvBlocks) : kvBlocks;
+            }
+            const uint32_t tasks = static_cast<uint32_t>(batch_size) * static_cast<uint32_t>(num_heads_k) *
+                                   qNBlocks * kvSegments;
+            launchBlockDim = std::max(1U, std::min(blockDim, tasks));
+        }
 
         // Write the per-call runtime data asynchronously via AICPU so the
         // explicit-metadata forward stays capture-safe (a synchronous H2D memcpy
@@ -527,6 +533,7 @@ std::vector<at::Tensor> mha_fwd(
         FAInferStaticTilingData* tiling_cpu_ptr =
             reinterpret_cast<FAInferStaticTilingData*>(tiling_cpu_tensor.data_ptr<uint8_t>());
         std::memset(tiling_cpu_ptr, 0, sizeof(FAInferStaticTilingData));
+        tiling_cpu_ptr->set_mlaDecodePerf(mlaDecodePerfShape ? 1U : 0U);
 
         tiling_cpu_ptr->set_batch(static_cast<uint32_t>(batch_size));
         tiling_cpu_ptr->set_numHeads(static_cast<uint32_t>(num_heads));
@@ -540,7 +547,7 @@ std::vector<at::Tensor> mha_fwd(
 
         uint32_t totalTaskNum = 0;
         uint32_t groupSize = num_heads / num_heads_k;
-        const bool fusedTask = !paged_KV;
+        const bool fusedTask = !paged_KV && !mlaDecodePerfShape;
         fa_fused::TaskShape fusedShape{};
         if (fusedTask && seqlens_q_cpu == nullptr) {
             fusedShape = fa_fused::MakeTaskShape(seqlen_q, num_heads, num_heads_k, batch_size, blockDim, true);
@@ -562,7 +569,7 @@ std::vector<at::Tensor> mha_fwd(
                                  : fusedShape.totalTasks;
             } else {
                 uint64_t kvSeqlen = *(seqlens_k_cpu + batchIdx);
-                uint64_t curQNBlockTile = fa_split::GetQNBlockTile(qSeqlen, groupSize);
+                uint64_t curQNBlockTile = fa_split::GetQNBlockTile(qSeqlen, groupSize, mlaDecodePerfShape);
                 uint64_t qNBlockNumPerGroup = (groupSize + curQNBlockTile - 1) / curQNBlockTile;
                 uint64_t curQNBlockNum = qNBlockNumPerGroup * num_heads_k;
                 uint64_t curQSBlockTile = fa_split::GetQSBlockTile(kvSeqlen);
@@ -609,17 +616,8 @@ std::vector<at::Tensor> mha_fwd(
         splitCtx.seqlens_k_cpu = seqlens_k_cpu;
         splitCtx.blockDim = blockDim;
         splitCtx.num_splits = static_cast<int32_t>(num_splits);
-        if (mlaDecodeGemvShape) {
-            // The gemv kernel splits the KV cache into 128-token tiles itself;
-            // generic flash-decode tiling does not apply and would fight it.
-            flashDecodeFlag = false;
-            tiling_cpu_ptr->set_flashDecodeFlag(0U);
-            fa_split::splitKvForGemvDecode(tiling_cpu_ptr, splitCtx);
-            auto needCoreNum = tiling_cpu_ptr->get_needCoreNum();
-            if (needCoreNum != 0) {
-                launchBlockDim = needCoreNum;
-            }
-        } else if (flashDecodeFlag) {
+        splitCtx.mlaDecodePerf = mlaDecodePerfShape;
+        if (flashDecodeFlag) {
             fa_split::splitBN2S1GS2(tiling_cpu_ptr, splitCtx);
             auto needCoreNum = tiling_cpu_ptr->get_needCoreNum();
             if (needCoreNum != 0) {
@@ -635,17 +633,12 @@ std::vector<at::Tensor> mha_fwd(
         uint64_t UpdateSize = static_cast<uint64_t>(blockDim) * WORKSPACE_BLOCK_SIZE_DB * 4 * PRELANCH_NUM;
         uint64_t splitLseTotalSize = tiling_cpu_ptr->get_splitLseTotalSize();
         uint64_t splitOTotalSize = tiling_cpu_ptr->get_splitOTotalSize();
-        // The gemv kernel keeps scratch tables at the workspace front; its FD
-        // partials live past them; generic path keeps partials at offset 0.
-        uint64_t partialBase = mlaDecodeGemvShape ? (mm1OutSize + smOnlineOutSize + mm2OutSize + UpdateSize) : 0U;
         int64_t workSpaceSize = static_cast<int64_t>(mm1OutSize + smOnlineOutSize + mm2OutSize + UpdateSize +
                                                      splitLseTotalSize + splitOTotalSize);
 
         workspace_tensor = at::empty({workSpaceSize}, at::device(at::kPrivateUse1).dtype(at::kByte));
         // Empty FD splits never write partials; init like FA GPU (O=0, LSE=-inf).
-        // The gemv path shares this contract for its split batches (its gate
-        // is cleared for it, so test the gemv gate separately).
-        if ((flashDecodeFlag || mlaDecodeGemvShape) && (splitLseTotalSize > 0 || splitOTotalSize > 0)) {
+        if (flashDecodeFlag && (splitLseTotalSize > 0 || splitOTotalSize > 0)) {
             auto float_opts = workspace_tensor.options().dtype(at::kFloat);
             if (splitLseTotalSize > 0) {
                 TORCH_CHECK(splitLseTotalSize % sizeof(float) == 0,
@@ -653,7 +646,7 @@ std::vector<at::Tensor> mha_fwd(
                 at::Tensor lse_init = at::full({static_cast<int64_t>(splitLseTotalSize / sizeof(float))},
                                                -std::numeric_limits<float>::infinity(), float_opts);
                 workspace_tensor
-                    .narrow(/*dim=*/0, static_cast<int64_t>(partialBase), static_cast<int64_t>(splitLseTotalSize))
+                    .narrow(/*dim=*/0, static_cast<int64_t>(0), static_cast<int64_t>(splitLseTotalSize))
                     .copy_(lse_init.view(at::kByte));
             }
             if (splitOTotalSize > 0) {
@@ -661,7 +654,7 @@ std::vector<at::Tensor> mha_fwd(
                             "splitOTotalSize must be a multiple of sizeof(float)");
                 at::Tensor o_init = at::zeros({static_cast<int64_t>(splitOTotalSize / sizeof(float))}, float_opts);
                 workspace_tensor
-                    .narrow(/*dim=*/0, static_cast<int64_t>(partialBase + splitLseTotalSize),
+                    .narrow(/*dim=*/0, static_cast<int64_t>(splitLseTotalSize),
                             static_cast<int64_t>(splitOTotalSize))
                     .copy_(o_init.view(at::kByte));
             }
@@ -732,7 +725,6 @@ std::vector<at::Tensor> mha_fwd(
     fwd_args.is_local = is_local;
     fwd_args.flashDecodeFlag = flashDecodeFlag;
     fwd_args.has_softcap = has_softcap;
-    fwd_args.mlaDecodeGemv = mlaDecodeGemvShape;
     fwd_args.layout = is_bnsd_layout ? FaiKenel::inputLayout::BNSD
                                      : (is_tnd_layout ? FaiKenel::inputLayout::TND : FaiKenel::inputLayout::BSND);
     fwd_args.kv_seqlen_allocated = kv_seqlen_allocated;
@@ -776,7 +768,7 @@ std::vector<at::Tensor> mha_fwd(
                       {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
                       {"softmax_scale", softmax_scale}, {"softcap", softcap},
                       {"max_seqlen_q", is_varlen_q ? max_seqlen_q_ : std::nullopt}, {"max_seqlen_k", max_seqlen_k_},
-                      {"num_splits", fa_profile::When(paged_KV && is_varlen_q && !mlaDecodeGemvShape, num_splits)})},
+                      {"num_splits", fa_profile::When((paged_KV && is_varlen_q) || mlaDecodePerfShape, num_splits)})},
         [fwd_args, seqlenk_gpu_tensor, learnable_sink_hold] {
             (void)learnable_sink_hold;
             if (fwd_args.layout == FaiKenel::inputLayout::TND) {
@@ -807,6 +799,8 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     const uint32_t block_dim = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
     TORCH_CHECK(num_splits >= 0 && num_splits <= static_cast<int64_t>(block_dim), "num_splits must be in [0, ",
                 block_dim, "]");
+    const bool mlaDecodePerfShape =
+        MlaDecodePerf::MatchesShape(max_seqlen_q, num_heads_q, num_heads_kv, headdim, headdim, headdim_v);
 
     const bool is_varlen_q = cu_seqlens_q.has_value() || seqused_q.has_value();
     // Per-batch Q lengths fed to the AICPU tile derivation: use the caller's
@@ -843,6 +837,7 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     args.numHeadsK = static_cast<uint32_t>(num_heads_kv);
     args.embeddingSize = static_cast<uint32_t>(headdim);
     args.embeddingSizeV = static_cast<uint32_t>(headdim_v);
+    args.mlaDecodePerf = mlaDecodePerfShape ? 1U : 0U;
     args.maxQSeqlen = static_cast<uint32_t>(max_seqlen_q);
     args.blockDim = block_dim;
     args.isVarlen = is_varlen_q ? 1U : 0U;
