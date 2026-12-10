@@ -170,6 +170,8 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
     }
     tilingData->maxQSeqlen = maxQSeqlen;
     tilingData->maxKvSeqlen = maxKvSeqlen;
+    tilingData->taskOrderMode =
+        fa950_task::TaskOrderMode(metaArgs->maskType, metaArgs->numHeadsK, maxKvSeqlen, metaArgs->embeddingSize);
     tilingData->firstBatchTaskNum = firstBatchTaskNum;
     tilingData->totalTaskNum = totalTaskNum;
 

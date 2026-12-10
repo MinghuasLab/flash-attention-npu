@@ -163,6 +163,8 @@ void FAInferTiling::FillBasicTilingData(FAInferTilingData& faTilingData)
     faTilingData.set_maxKvSeqlen(faInfo_.maxKvSeqlen);
 
     faTilingData.set_maskType(static_cast<uint32_t>(faInfo_.maskType));
+    faTilingData.taskOrderMode = fa950_task::TaskOrderMode(static_cast<uint32_t>(faInfo_.maskType), faInfo_.kvHeads,
+                                                           faInfo_.maxKvSeqlen, faInfo_.embeddingSize);
 
     faTilingData.set_sparseMode(faInfo_.sparseMode);
     faTilingData.set_cacheLayout(0U);

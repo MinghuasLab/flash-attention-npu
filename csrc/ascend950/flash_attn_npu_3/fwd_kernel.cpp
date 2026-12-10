@@ -206,6 +206,7 @@ class FAIKernel950 {
         // base tile info
         qBaseTile_ = faiTilingData->qBaseTile;
         kvBaseTile_ = faiTilingData->kvBaseTile;
+        taskOrderMode_ = faiTilingData->taskOrderMode;
         // whether actual seqlen is provided
         actSeqAval_ = faiTilingData->actSeqAval;
         // aligned seqlen q & kv
@@ -340,7 +341,6 @@ class FAIKernel950 {
             kvHeadStrideV = params.storage.valueHeadStride;
         }
 
-        uint32_t embedVRound = RoundUp(embedV_, 16);
         uint32_t groupSize = qHeads_ / kvHeads_;
         // Exact D512 (Dq=Dk=Dv=512): single-slot Q/K/V L1, LO128/GO512 UB plan,
         // positional causal/SWA mask and four-piece PV delivery. Every branch
@@ -494,8 +494,9 @@ class FAIKernel950 {
                 qRowStart = qSTileIdx * qBaseTile_;
                 qRowsInTask = qSeqlen - qRowStart > qBaseTile_ ? qBaseTile_ : qSeqlen - qRowStart;
             } else {
-                const fa950_task::Task geometry = fa950_task::Decode(
-                    taskShape, taskIdxCurBatch, static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_, qBaseTile_);
+                const fa950_task::Task geometry =
+                    fa950_task::Decode(taskShape, taskIdxCurBatch, static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_,
+                                       qBaseTile_, taskOrderMode_);
                 kvHeadIdx = geometry.headStart / groupSize;
                 qNStartIdx = geometry.headStart;
                 qNBlockSize = geometry.heads;
@@ -938,8 +939,8 @@ class FAIKernel950 {
 #ifdef __DAV_CUBE__
                     uint32_t l1PBufId = pipelineTileSeqNow % pL1BufNum_;
                     // D512 LO holds one 128-column piece; use the delayed tile's rows.
-                    auto ubOTmpLayoutTla =
-                        tla::MakeLayout<ElementOTmp, LayoutOTmp>(pvDesc.rowNumRound, d512 ? 128U : embedVRound);
+                    auto ubOTmpLayoutTla = tla::MakeLayout<ElementOTmp, LayoutOTmp>(
+                        pvDesc.rowNumRound, d512 ? 128U : EpilogueRescaleO::OtmpCols(ubPlan.goBytes, embedV_));
                     auto ubOTmpTensorTla =
                         tla::MakeTensor(ubOTmpTensor[ubOTmpBufId], ubOTmpLayoutTla, Arch::PositionUB{});
                     uint32_t softmaxReadyFlagId = l1PBufId + UB_S_OTMP_BUF_STAGES;
@@ -1219,6 +1220,7 @@ class FAIKernel950 {
     uint32_t fdLseSubStride_;
 
     uint32_t qBaseTile_;
+    uint32_t taskOrderMode_ = 0U;
     uint32_t kvBaseTile_;
     uint32_t actSeqAval_;
 

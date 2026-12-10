@@ -46,6 +46,20 @@ struct Shape {
     uint32_t tailRows, tailHeadTile, tailHeadTasks, totalTasks;
 };
 
+constexpr uint32_t TASK_ORDER_S_MAJOR = 1U;
+constexpr uint32_t TASK_ORDER_ALT_S = 2U;
+constexpr uint64_t TASK_ORDER_MIN_KV_BYTES = 192ULL << 20;
+
+FA950_TASK_INLINE uint32_t TaskOrderMode(uint32_t maskType, uint32_t kvHeads, uint32_t maxKvSeqlen,
+                                         uint32_t embeddingSize)
+{
+    const bool wide = 4ULL * kvHeads * maxKvSeqlen * embeddingSize >= TASK_ORDER_MIN_KV_BYTES;
+    if (maskType == 0U) {
+        return TASK_ORDER_S_MAJOR;
+    }
+    return maskType == 1U && wide ? TASK_ORDER_S_MAJOR | TASK_ORDER_ALT_S : 0U;
+}
+
 FA950_TASK_INLINE uint32_t HeadTasks(uint32_t heads, uint32_t group, uint32_t tile)
 {
     return tile > group ? CeilDiv(heads, tile) : (heads / group) * CeilDiv(group, tile);
@@ -112,14 +126,19 @@ FA950_TASK_INLINE Shape MakeShape(uint32_t q, uint32_t heads, uint32_t kvHeads, 
 }
 
 FA950_TASK_INLINE Task Decode(const Shape& s, uint32_t index, uint32_t q, uint32_t heads, uint32_t kvHeads,
-                              uint32_t qTile)
+                              uint32_t qTile, uint32_t orderMode = 0U)
 {
     const uint32_t group = heads / kvHeads;
     const bool tail = index >= s.fullTasks;
     const uint32_t tile = tail ? s.tailHeadTile : s.fullHeadTile;
-    const uint32_t headTask = tail ? index - s.fullTasks : index % s.fullHeadTasks;
+    const bool qFirst = (orderMode & TASK_ORDER_S_MAJOR) != 0U && s.fullBlocks > 1U;
+    const uint32_t headTask = tail ? index - s.fullTasks : (qFirst ? index / s.fullBlocks : index % s.fullHeadTasks);
+    uint32_t qBlock = tail ? s.fullBlocks : (qFirst ? index % s.fullBlocks : index / s.fullHeadTasks);
+    if (!tail && (orderMode & TASK_ORDER_ALT_S) != 0U && (headTask & 1U) != 0U) {
+        qBlock = s.fullBlocks - 1U - qBlock;
+    }
     Task t{};
-    t.qStart = (tail ? s.fullBlocks : index / s.fullHeadTasks) * qTile;
+    t.qStart = qBlock * qTile;
     t.qRows = Min(qTile, q - t.qStart);
     if (tile > group) {
         t.headStart = headTask * tile;
