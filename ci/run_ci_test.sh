@@ -6,7 +6,8 @@
 #   1. NPU 可用性自检
 #   2. python setup.py install (复用阶段1 build/ 产物, 快速安装)
 #   3. import 校验
-#   4. 扫描 tests/ 下可跑的 test_*.py, 按文件 pytest
+#   4. 扫描 tests/ 下的 test_*.py, 按 flash_attn 版本分组后直接 pytest。
+#      每个进程只导入一次 torch_npu。组内收集失败才退回逐文件探测。
 #      (quick 每测试函数随机采样至多 N 个, full 全量)
 #
 # 由 ci/run_ci_container.sh 阶段2通过 docker run 调用 (绑卡 + 加锁)。
@@ -27,11 +28,19 @@
 
 set -euo pipefail
 
+# 测试可以 source 本文件只取函数。正式执行 (bash ci/run_ci_test.sh) 不走这条路径。
+_ci_test_sourced=0
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then
+  _ci_test_sourced=1
+fi
+
 REPO_ROOT="$(pwd)"
 DEVICE="${CI_CONTAINER_DEVICE:-0}"
 
 # git safe.directory (容器内 root 操作宿主机 runner 用户的目录, 会触发 dubious ownership)
-git config --global --add safe.directory "$REPO_ROOT"
+if [ "$_ci_test_sourced" != 1 ]; then
+  git config --global --add safe.directory "$REPO_ROOT"
+fi
 
 log() { printf '[CI-test] %s\n' "$*"; }
 die() { printf '[CI-test][ERROR] %s\n' "$*" >&2; exit 1; }
@@ -68,9 +77,10 @@ log "repo=$REPO_ROOT device=$DEVICE mode=${CI_MODE:-quick}"
 log "ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-<unset>}"
 log "test phase start: $(date '+%Y-%m-%d %H:%M:%S')"
 
-# ---------- 1. NPU 自检 (需要卡) ----------
-command -v python3 >/dev/null 2>&1 || die "python3 not found in container"
-python3 - <<'PY' || die "torch_npu not functional inside container (check --privileged / driver mount)"
+if [ "$_ci_test_sourced" != 1 ]; then
+  # ---------- 1. NPU 自检 (需要卡) ----------
+  command -v python3 >/dev/null 2>&1 || die "python3 not found in container"
+  python3 - <<'PY' || die "torch_npu not functional inside container (check --privileged / driver mount)"
 import torch
 import torch_npu
 print("torch:", torch.__version__)
@@ -79,25 +89,28 @@ print("torch_npu device_count:", torch_npu.npu.device_count())
 assert torch_npu.npu.device_count() >= 1, "device_count==0; --privileged or driver mount missing?"
 PY
 
-# ---------- 2. 安装 (复用 build/ 产物, 不重新编译) ----------
-export ASCEND_TOOLKIT_HOME="${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}"
-log "python setup.py install --skip-build (reuse build/ artifacts)"
-python3 setup.py install --skip-build
+  # ---------- 2. 安装 (复用 build/ 产物, 不重新编译) ----------
+  export ASCEND_TOOLKIT_HOME="${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}"
+  log "python setup.py install --skip-build (reuse build/ artifacts)"
+  python3 setup.py install --skip-build
 
-log "import check"
-python3 - <<'PY'
+  log "import check"
+  python3 - <<'PY'
 import flash_attn_npu_3
 print("flash_attn_npu_3", flash_attn_npu_3.__version__)
 PY
+fi
 
-# ---------- 3. 按文件 pytest ----------
-if [ "${CI_RUN_EXAMPLE_ST:-true}" != "true" ]; then
+# ---------- 3. 按版本分组 pytest ----------
+if [ "$_ci_test_sourced" != 1 ] && [ "${CI_RUN_EXAMPLE_ST:-true}" != "true" ]; then
   log "CI_RUN_EXAMPLE_ST!=true, skip tests"
   exit 0
 fi
 
-command -v pytest >/dev/null 2>&1 || pip install pytest --quiet
-python3 -c "import xdist" 2>/dev/null || pip install pytest-xdist --quiet
+if [ "$_ci_test_sourced" != 1 ]; then
+  command -v pytest >/dev/null 2>&1 || pip install pytest --quiet
+  python3 -c "import xdist" 2>/dev/null || pip install pytest-xdist --quiet
+fi
 
 MODE="${CI_MODE:-quick}"
 TEST_WORKERS="${CI_TEST_WORKERS:-2}"
@@ -107,7 +120,9 @@ if [ -n "$repeat_count" ] && [ "$repeat_count" != "0" ]; then
   if ! [[ "$repeat_count" =~ ^[1-9][0-9]*$ ]]; then
     die "invalid CI_TEST_REPEAT_COUNT=$repeat_count (positive integer, or empty/0 to disable)"
   fi
-  python3 -c "import pytest_repeat" 2>/dev/null || pip install 'pytest-repeat==0.9.4' --quiet
+  if [ "$_ci_test_sourced" != 1 ]; then
+    python3 -c "import pytest_repeat" 2>/dev/null || pip install 'pytest-repeat==0.9.4' --quiet
+  fi
   REPEAT_ARG="--count=${repeat_count}"
 fi
 # quick 模式: 每个测试函数随机采样至多 CI_QUICK_SAMPLE 个 item (固定 seed 可复现,
@@ -292,12 +307,12 @@ run_pytest() {
         [ -f "$logfile" ] && log_size="$(stat -c%s "$logfile" 2>/dev/null || echo 0)"
         if [ "$total" -gt 0 ] 2>/dev/null; then
           local overall_done="" pct="" overall_seg=""
+          local overall_fail=$(( ${CUM_F_FAIL:-0} + failed ))
           if [ "${OVERALL_TOTAL:-0}" -gt 0 ] 2>/dev/null; then
             overall_done=$(( ${OVERALL_BASE:-0} + done ))
             pct=$(( overall_done * 100 / OVERALL_TOTAL ))
+            overall_seg="overall ${overall_done}/${OVERALL_TOTAL} (${pct}%) fail=${overall_fail} | "
           fi
-          local overall_fail=$(( ${CUM_F_FAIL:-0} + failed ))
-          overall_seg="overall ${overall_done}/${OVERALL_TOTAL-} (${pct}%) fail=${overall_fail} | "
           printf '[progress] %sgroup %s/%s %s: %s/%s | %ss\n' \
             "$overall_seg" \
             "${FILE_IDX:-?}" "${FILE_TOT:-1}" "${short##*/}" \
@@ -334,7 +349,17 @@ run_pytest() {
   kill "$watcher_pid" 2>/dev/null || true
   wait "$watcher_pid" 2>/dev/null || true
   set -e
-  if [ $rc -ne 0 ]; then
+  PYTEST_RC=$rc
+  # Exit 5 means the group collected nothing. Exit 2 during a grouped run is a
+  # collection error; the caller probes file by file and records the bad file.
+  local record_failure=0
+  if [ "$rc" -ne 0 ]; then
+    record_failure=1
+  fi
+  if [ "${PYTEST_DEFER_COLLECT_ERROR:-0}" = 1 ] && { [ "$rc" -eq 2 ] || [ "$rc" -eq 5 ]; }; then
+    record_failure=0
+  fi
+  if [ "$record_failure" -eq 1 ]; then
     printf 'first failure detail:\n'
     print_first_failure "$logfile"
     append_failed_nodeids "$logfile" "$target"
@@ -344,11 +369,42 @@ run_pytest() {
 
 
 
-# Discover test files, probe with collect-only, run per file, skip means no runnable cases
+# Discover test files and group them. Case counts come from one collect-only
+# pytest per version group, not one process per file.
 pytest_log_name() {
   local rel="${1#./}"
   rel="${rel%.py}"
   printf '%s\n' "${rel//\//_}.log"
+}
+
+# Helper modules named test_*.py have no tests. Skipping them here avoids
+# importing torch_npu just to discover that.
+file_defines_tests() {
+  grep -Eq '^[[:space:]]*(async[[:space:]]+)?def[[:space:]]+test_|def[[:space:]]+pytest_generate_tests' "$1"
+}
+
+format_duration() {
+  local seconds="$1"
+  if [ "$seconds" -ge 60 ]; then
+    printf '%dm%ds\n' $((seconds / 60)) $((seconds % 60))
+  else
+    printf '%ds\n' "$seconds"
+  fi
+}
+
+# Collect one group in a single pytest process. REPEAT_ARG is included so the
+# count matches the items the following run will execute.
+collect_group() {
+  local collect_log="$1"
+  shift
+  local rc=0 start
+  start="$(date +%s)"
+  # shellcheck disable=SC2086
+  python3 -m pytest "$@" --collect-only -q $REPEAT_ARG $SAMPLE_ARG >"$collect_log" 2>&1 || rc=$?
+  COLLECT_SECONDS=$(( $(date +%s) - start ))
+  COLLECT_RC=$rc
+  COLLECTED_COUNT="$(grep -c '::' "$collect_log" 2>/dev/null || true)"
+  COLLECTED_COUNT="${COLLECTED_COUNT:-0}"
 }
 
 file_is_runnable() {
@@ -368,7 +424,7 @@ file_is_runnable() {
 
 run_pytest_scanned() {
   local root="$1"; shift
-  local files=() file collect_log logfile probe_rc
+  local files=() file
   while IFS= read -r file; do
     [ -n "$file" ] && files+=("$file")
   done < <(find "$root" -type f -name 'test_*.py' | sort)
@@ -379,11 +435,20 @@ run_pytest_scanned() {
   fi
   log "scan $root: discovered ${#files[@]} test file(s): ${files[*]}"
 
-  # Group files by imported flash_attn version to avoid aicpu fold
+  # Group files by imported flash_attn version to avoid aicpu fold.
+  # Each group is collected once, then run. A per-file collect is used only
+  # when that single group collection fails.
   local common_files=() v2_files=() v3_files=() v4_files=()
   local skipped_files=() collect_failed_files=()
+  local filter_start filter_seconds
+  filter_start="$(date +%s)"
 
   for file in "${files[@]}"; do
+    if ! file_defines_tests "$file"; then
+      skipped_files+=("$file")
+      log "no test definitions, skip: $file"
+      continue
+    fi
     local has_v2=0 has_v3=0 has_v4=0
     grep -q "flash_attn_npu_4" "$file" 2>/dev/null && has_v4=1
     grep -q "flash_attn_npu_3" "$file" 2>/dev/null && has_v3=1
@@ -402,99 +467,145 @@ run_pytest_scanned() {
     fi
   done
 
-  # Probe collect-only per group, count total cases
   local group_names=()
   local group_files_str=()
-  local group_counts=()
-  local group_runnable=()
-
+  local gname gfiles
+  local -a bucket=()
   for gname in common v2 v3 v4; do
-    local gfiles=""
     case "$gname" in
-      common) gfiles="${common_files[*]}" ;;
-      v2)     gfiles="${v2_files[*]}" ;;
-      v3)     gfiles="${v3_files[*]}" ;;
-      v4)     gfiles="${v4_files[*]}" ;;
+      common) bucket=("${common_files[@]+"${common_files[@]}"}") ;;
+      v2)     bucket=("${v2_files[@]+"${v2_files[@]}"}") ;;
+      v3)     bucket=("${v3_files[@]+"${v3_files[@]}"}") ;;
+      v4)     bucket=("${v4_files[@]+"${v4_files[@]}"}") ;;
     esac
-    [ -z "$gfiles" ] && continue
+    [ "${#bucket[@]}" -eq 0 ] && continue
     group_names+=("$gname")
-    group_files_str+=("$gfiles")
-    group_counts+=(0)
-    local gi=$(( ${#group_names[@]} - 1 ))
-    local gtotal=0
-    for file in $gfiles; do
-      collect_log="$RUN_LOG_DIR/collect_$(pytest_log_name "$file")"
-      probe_rc=0
-      # shellcheck disable=SC2086
-      file_is_runnable "$file" "$collect_log" $SAMPLE_ARG "$@" || probe_rc=$?
-      case "$probe_rc" in
-        0) gtotal=$((gtotal + COLLECTED_COUNT)) ;;
-        2)
-          collect_failed_files+=("$file")
-          log "collect failed: $file"
-          tail -n 20 "$collect_log" 2>/dev/null | sed 's/^/    /'
-          echo "[COLLECT-FAILED] $file" >> "$FAILED_FILE"
-          ;;
-        *) skipped_files+=("$file") ;;
-      esac
-    done
-    group_counts[gi]=$gtotal
-    if [ "$gtotal" -gt 0 ]; then
-      group_runnable+=("$gi")
+    group_files_str+=("${bucket[*]}")
+  done
+
+  filter_seconds=$(( $(date +%s) - filter_start ))
+  TOTAL_FILES_DISC=${#files[@]}
+  TOTAL_FILES_RAN=0
+  TOTAL_FILES_SKIP=${#skipped_files[@]}
+  TOTAL_FILES_CF=0
+  log "groups: common=${#common_files[@]} v2=${#v2_files[@]} v3=${#v3_files[@]} v4=${#v4_files[@]} skip=${#skipped_files[@]} (source filter ${filter_seconds}s)"
+
+  local -a run_names=() run_files=() run_counts=()
+  local gi gcount collect_log probe_rc probe_start probe_seconds
+  local -a runnable=()
+  COLLECT_PHASE_SECONDS=0
+  COLLECT_PHASE_CASES=0
+  COLLECT_PHASE_GROUPS=0
+
+  for gi in "${!group_names[@]}"; do
+    gname="${group_names[$gi]}"
+    gfiles="${group_files_str[$gi]}"
+    [ -z "$gfiles" ] && continue
+    collect_log="$RUN_LOG_DIR/collect_${gname}_group.log"
+    # shellcheck disable=SC2086
+    collect_group "$collect_log" $gfiles "$@"
+    gcount=$COLLECTED_COUNT
+    COLLECT_PHASE_SECONDS=$((COLLECT_PHASE_SECONDS + COLLECT_SECONDS))
+    COLLECT_PHASE_GROUPS=$((COLLECT_PHASE_GROUPS + 1))
+    log "collect ${gname}_group: ${gcount} cases in $(format_duration "$COLLECT_SECONDS") (rc=$COLLECT_RC)"
+    if [ "$COLLECT_RC" -eq 2 ]; then
+      log "group $gname collection failed; probing files individually"
+      runnable=()
+      gcount=0
+      probe_start="$(date +%s)"
+      for file in $gfiles; do
+        collect_log="$RUN_LOG_DIR/collect_$(pytest_log_name "$file")"
+        probe_rc=0
+        # shellcheck disable=SC2086
+        file_is_runnable "$file" "$collect_log" $REPEAT_ARG $SAMPLE_ARG "$@" || probe_rc=$?
+        case "$probe_rc" in
+          0)
+            runnable+=("$file")
+            gcount=$((gcount + COLLECTED_COUNT))
+            ;;
+          2)
+            collect_failed_files+=("$file")
+            log "collect failed: $file"
+            tail -n 20 "$collect_log" 2>/dev/null | sed 's/^/    /'
+            echo "[COLLECT-FAILED] $file" >> "$FAILED_FILE"
+            ;;
+          *) skipped_files+=("$file") ;;
+        esac
+      done
+      probe_seconds=$(( $(date +%s) - probe_start ))
+      COLLECT_PHASE_SECONDS=$((COLLECT_PHASE_SECONDS + probe_seconds))
+      log "collect ${gname}_group fallback: ${#runnable[@]} files, ${gcount} cases in $(format_duration "$probe_seconds")"
+      if [ "${#runnable[@]}" -eq 0 ]; then
+        gfiles=""
+      else
+        gfiles="${runnable[*]}"
+      fi
+    elif [ "$COLLECT_RC" -ne 0 ] && [ "$COLLECT_RC" -ne 5 ]; then
+      log "collect ${gname}_group unexpected rc=$COLLECT_RC"
+      echo "[COLLECT-FAILED] ${gname}_group" >> "$FAILED_FILE"
+      gfiles=""
+      gcount=0
+    fi
+    if [ -n "$gfiles" ] && [ "$gcount" -gt 0 ]; then
+      run_names+=("$gname")
+      run_files+=("$gfiles")
+      run_counts+=("$gcount")
+      COLLECT_PHASE_CASES=$((COLLECT_PHASE_CASES + gcount))
+    else
+      log "collect ${gname}_group: no cases to run"
     fi
   done
-
-  local total_run=0
-  for gi in "${group_runnable[@]+"${group_runnable[@]}"}"; do
-    total_run=$((total_run + 1))
-  done
-  TOTAL_FILES_RAN=$total_run
   TOTAL_FILES_SKIP=${#skipped_files[@]}
   TOTAL_FILES_CF=${#collect_failed_files[@]}
-  TOTAL_FILES_DISC=${#files[@]}
+  log "collect phase: ${COLLECT_PHASE_GROUPS} groups, ${COLLECT_PHASE_CASES} cases, $(format_duration "$COLLECT_PHASE_SECONDS")"
 
-  log "groups: common=${#common_files[@]} v2=${#v2_files[@]} v3=${#v3_files[@]} v4=${#v4_files[@]} skip=${#skipped_files[@]}"
-
-  if [ "${#group_runnable[@]}" -eq 0 ]; then
-    return
-  fi
-
-  local overall_total=0
-  for gi in "${group_runnable[@]}"; do
-    overall_total=$((overall_total + group_counts[gi]))
-  done
-
-  local group_idx=0 group_tot=${#group_runnable[@]}
+  local group_idx=0 group_tot=${#run_names[@]}
   local cum_p=0 cum_f=0 cum_s=0 overall_base=0
+  local rc logfile file_start file_dur dur_h short
+  OVERALL_TOTAL=$COLLECT_PHASE_CASES
 
-  for gi in "${group_runnable[@]}"; do
+  for gi in "${!run_names[@]}"; do
     group_idx=$((group_idx + 1))
-    local gname="${group_names[$gi]}"
-    local gfiles="${group_files_str[$gi]}"
-    [ -z "$gfiles" ] && continue
+    gname="${run_names[$gi]}"
+    gfiles="${run_files[$gi]}"
+    gcount="${run_counts[$gi]}"
     logfile="$RUN_LOG_DIR/${gname}_group.log"
-    local short="${gname}_group"
+    short="${gname}_group"
     FILE_IDX="$group_idx"; FILE_TOT="$group_tot"; FILE_NAME="$short"
-    FILE_CASES="${group_counts[$gi]}"
-    OVERALL_TOTAL="$overall_total"; OVERALL_BASE="$overall_base"; CUM_F_FAIL="$cum_f"
-    local file_start file_dur dur_h
+    FILE_CASES="$gcount"
+    OVERALL_BASE="$overall_base"
+    CUM_F_FAIL="$cum_f"
     file_start="$(date +%s)"
+    PYTEST_DEFER_COLLECT_ERROR=1
     run_pytest "$gfiles" "$logfile" "$@"
+    rc=$PYTEST_RC
+    unset PYTEST_DEFER_COLLECT_ERROR
     file_dur=$(( $(date +%s) - file_start ))
-    unset FILE_IDX FILE_TOT FILE_NAME FILE_CASES OVERALL_TOTAL OVERALL_BASE CUM_F_FAIL
+    unset FILE_IDX FILE_TOT FILE_NAME FILE_CASES CUM_F_FAIL
+    if [ "$file_dur" -ge 60 ]; then
+      dur_h="$(format_duration "$file_dur")"
+    else
+      dur_h="${file_dur}s"
+    fi
+    if [ "$rc" -eq 5 ]; then
+      log "$group_idx/$group_tot $short collected no tests ($dur_h)"
+      continue
+    fi
+    if [ "$rc" -eq 2 ]; then
+      log "$group_idx/$group_tot $short failed during run ($dur_h)"
+      echo "[COLLECT-FAILED] ${gname}_group" >> "$FAILED_FILE"
+      continue
+    fi
     tally_finished_run "$LOG_DIR/pytest_progress.events" "$logfile"
     cum_p=$((cum_p + TALLY_P))
     cum_f=$((cum_f + TALLY_F))
     cum_s=$((cum_s + TALLY_S))
     overall_base=$((cum_p + cum_f + cum_s))
-    if [ "$file_dur" -ge 60 ]; then
-      dur_h="$((file_dur / 60))m$((file_dur % 60))s"
-    else
-      dur_h="${file_dur}s"
-    fi
-    log "$group_idx/$group_tot $short done: pass=$TALLY_P fail=$TALLY_F skip=$TALLY_S ($dur_h) | overall $overall_base/$overall_total"
+    TOTAL_FILES_RAN=$((TOTAL_FILES_RAN + 1))
+    log "$group_idx/$group_tot $short done: pass=$TALLY_P fail=$TALLY_F skip=$TALLY_S ($dur_h) | overall $overall_base/$OVERALL_TOTAL"
     SUMMARY_ROWS+=("$short|$TALLY_P|$TALLY_F|$TALLY_S|$dur_h")
   done
+  unset OVERALL_TOTAL OVERALL_BASE
   TOTAL_P=$cum_p; TOTAL_F=$cum_f; TOTAL_S=$cum_s
 }
 
@@ -512,6 +623,9 @@ print_final_summary() {
   done
   printf -v row '%-34s %6s %6s %6s %8s' "TOTAL" "$TOTAL_P" "$TOTAL_F" "$TOTAL_S" "${wall}s"; emit "$row"
   emit "[CI-test] files: ran=$TOTAL_FILES_RAN skip=$TOTAL_FILES_SKIP collect-failed=$TOTAL_FILES_CF discovered=$TOTAL_FILES_DISC"
+  if [ -n "${COLLECT_PHASE_SECONDS:-}" ]; then
+    emit "[CI-test] collect: ${COLLECT_PHASE_CASES:-0} cases in $(format_duration "$COLLECT_PHASE_SECONDS") across ${COLLECT_PHASE_GROUPS:-0} groups"
+  fi
   if [ "$VERBOSE" = "true" ] && [ -s "$SLOW_CASES_FILE" ]; then
     emit "[CI-test] slowest cases:"
     top5_slow_lines | while IFS= read -r line; do emit "$line"; done
@@ -520,9 +634,13 @@ print_final_summary() {
   emit "[CI-test] ============ $TOTAL_P passed, $TOTAL_F failed, $TOTAL_S skipped in ${wall}s ($verdict) ============"
 }
 
+if [ "$_ci_test_sourced" = 1 ]; then
+  return 0
+fi
+
 log "running pytest (mode=$MODE workers=$TEST_WORKERS repeat=${REPEAT_ARG:-<off>} sample=${SAMPLE_ARG:-<none>})"
 
-# Direct mode: run only the file. Directory: scan then run per file.
+# Direct mode: run only the file. Directory: one pytest per version group.
 if [ -n "${CI_TEST_DIRECT_FILE:-}" ] && [ ! -d "${CI_TEST_DIRECT_FILE:-}" ]; then
   log "single file (no scan): $CI_TEST_DIRECT_FILE"
   run_pytest "$CI_TEST_DIRECT_FILE" "$RUN_LOG_DIR/direct.log" ${CI_TEST_DIRECT_FILTER:+-k "$CI_TEST_DIRECT_FILTER"}
