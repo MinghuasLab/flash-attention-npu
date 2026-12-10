@@ -477,7 +477,7 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
             uint32_t nLoopCounter = GetCurLoopCounter(nL0Itr, nL0LoopNum, nL0Itr);
             // l0C nbuffer chunked only in n loop
             uint32_t l0CLoopCounter = pipelineTileSeq;
-            uint32_t l0CBufId = l0CLoopCounter % L0_STAGES;
+            uint32_t l0CBufId = (l0CLoopCounter + nL0Itr) % L0_STAGES;
             uint32_t l0CEventId = l0CBufId + 2;
             auto l0CLayoutTla = tla::MakeLayoutL0C(rowNum, l0TileNPhysical);
             auto l0CTensorTla = tla::MakeTensor(GetL0CTensor(l0CBufId), l0CLayoutTla, Arch::PositionL0C{});
@@ -509,21 +509,23 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                     auto l0ACur = GetL0ATensor(l0ABufId);
                     auto l0ATensorTla = tla::MakeTensor(l0ACur, l0ALayoutTla, Arch::PositionL0A{});
 
-                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventId);
-                    if constexpr (!ENABLE_DN_ || FULL_QUANT_FP8) {
-                        copyL1ToL0A(l0ATensorTla, l1ATensorTlaTile);
-                    } else {
-                        AscendC::LoadData2DParamsV2 loadData2DParamsA;
-                        loadData2DParamsA.mStartPosition = 0;
-                        loadData2DParamsA.kStartPosition = 0;
-                        loadData2DParamsA.ifTranspose = 1;
-                        loadData2DParamsA.mStep = RoundUp(l0TileKAct, 16) / 16;
-                        loadData2DParamsA.kStep = RoundUp(l0TileMAct, 16) / 16;
-                        loadData2DParamsA.srcStride = RoundUp(l0TileKAct, 16) / 16;
-                        loadData2DParamsA.dstStride = RoundUp(l0TileMAct, 16) / 16;
-                        AscendC::LoadData(l0ACur, l1ATensorTla.data(), loadData2DParamsA);
+                    if (!singleTile || nL0Itr == 0) {
+                        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventId);
+                        if constexpr (!ENABLE_DN_ || FULL_QUANT_FP8) {
+                            copyL1ToL0A(l0ATensorTla, l1ATensorTlaTile);
+                        } else {
+                            AscendC::LoadData2DParamsV2 loadData2DParamsA;
+                            loadData2DParamsA.mStartPosition = 0;
+                            loadData2DParamsA.kStartPosition = 0;
+                            loadData2DParamsA.ifTranspose = 1;
+                            loadData2DParamsA.mStep = RoundUp(l0TileKAct, 16) / 16;
+                            loadData2DParamsA.kStep = RoundUp(l0TileMAct, 16) / 16;
+                            loadData2DParamsA.srcStride = RoundUp(l0TileKAct, 16) / 16;
+                            loadData2DParamsA.dstStride = RoundUp(l0TileMAct, 16) / 16;
+                            AscendC::LoadData(l0ACur, l1ATensorTla.data(), loadData2DParamsA);
+                        }
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0AEventId);
                     }
-                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0AEventId);
                     // reverse crossCoreSync for P
                     if ((mL0Itr == mL0LoopNum - 1) && (nL0Itr == nL0LoopNum - 1) && (kL0Itr == kL0LoopNum - 1)) {
                         if (!Segmented || lastSegment) {
@@ -547,7 +549,10 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                     if ((mL0Itr == mL0LoopNum - 1) && (nL0Itr == nL0LoopNum - 1) && (kL0Itr == kL0LoopNum - 1)) {
                         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventId);
                     }
-
+                    if (singleTile && nL0Itr > 0) {
+                        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventId);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0AEventId);
+                    }
                     bool initMmad = (kL0Itr == 0);
                     uint32_t l0TileMAligned = RoundUp(l0TileMAct, 16);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0AEventId);

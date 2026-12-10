@@ -26,8 +26,7 @@ template <typename Writer>
 static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor& cache_seqlens,
                                            const std::optional<at::Tensor>& cu_seqlens_q,
                                            const std::optional<at::Tensor>& seqused_q, const at::Tensor& runtime,
-                                           const at::Tensor& launch_cu_seqlens_k,
-                                           const char* kv_name, Writer&& write)
+                                           const at::Tensor& launch_cu_seqlens_k, const char* kv_name, Writer&& write)
 {
     auto metadata =
         at::empty({static_cast<int64_t>(fa_metadata::MetadataBytes(false))}, cache_seqlens.options().dtype(at::kByte));
