@@ -421,19 +421,21 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         // P full base tile already on L1
         uint32_t mL0LoopNum = CeilDiv(rowNum, L0_TILE_M);
         uint32_t nL0LoopNum = CeilDiv(embed, L0_TILE_N);
+        const uint32_t l0TileNStep = RoundUp(CeilDiv(embed, nL0LoopNum), C0_ELEMS);
         uint32_t kL0LoopNum = CeilDiv(curBaseTileSize, L0_TILE_K);
+        const bool singleTile = mL0LoopNum == 1U && kL0LoopNum == 1U;
         // while splitting the base tile OTmp to 2 AIVs,
         // the order of the elements in each column is expected to be preserved,
         // which means a column in l0C cannot be chunked and processed by dualMode FixPipe seperately.
         // therefore, FixPipe won't launch until each portion(chunked only by columns, based on nbuffer strategy)
         // of the base tile is ready on l0C
         for (uint32_t nL0Itr = 0; nL0Itr < nL0LoopNum; nL0Itr++) {
-            uint32_t l0TileNAct = (nL0Itr == nL0LoopNum - 1) ? (embed - nL0Itr * L0_TILE_N) : L0_TILE_N;
+            uint32_t l0TileNAct = (nL0Itr == nL0LoopNum - 1) ? (embed - nL0Itr * l0TileNStep) : l0TileNStep;
             uint32_t l0TileNPhysical = RoundUp(l0TileNAct, C0_ELEMS);
             uint32_t nLoopCounter = GetCurLoopCounter(nL0Itr, nL0LoopNum, nL0Itr);
             // l0C nbuffer chunked only in n loop
             uint32_t l0CLoopCounter = pipelineTileSeq;
-            uint32_t l0CBufId = l0CLoopCounter % L0_STAGES;
+            uint32_t l0CBufId = (l0CLoopCounter + nL0Itr) % L0_STAGES;
             uint32_t l0CEventId = l0CBufId + 2;
             auto l0CLayoutTla = tla::MakeLayoutL0C(rowNum, l0TileNPhysical);
             auto l0CTensorTla = tla::MakeTensor(GetL0CTensor(l0CBufId), l0CLayoutTla, Arch::PositionL0C{});
@@ -462,25 +464,27 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                     auto l0ALayoutTla = tla::MakeLayout<ElementA, LayoutTagL0A>(l0TileMAct, l0TileKPhysical);
                     auto l0ATensorTla = tla::MakeTensor(GetL0ATensor(l0ABufId), l0ALayoutTla, Arch::PositionL0A{});
 
-                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventId);
-                    if constexpr (!ENABLE_DN_ || FULL_QUANT_FP8) {
-                        copyL1ToL0A(l0ATensorTla, l1ATensorTlaTile);
-                    } else {
-                        AscendC::LoadData2DParamsV2 loadData2DParamsA;
-                        loadData2DParamsA.mStartPosition = 0;
-                        loadData2DParamsA.kStartPosition = 0;
-                        loadData2DParamsA.ifTranspose = 1;
-                        loadData2DParamsA.mStep = RoundUp(l0TileKAct, 16) / 16;
-                        loadData2DParamsA.kStep = RoundUp(l0TileMAct, 16) / 16;
-                        loadData2DParamsA.srcStride = RoundUp(l0TileKAct, 16) / 16;
-                        loadData2DParamsA.dstStride = RoundUp(l0TileMAct, 16) / 16;
-                        AscendC::LoadData(GetL0ATensor(l0ABufId), l1ATensorTla.data(), loadData2DParamsA);
+                    if (!singleTile || nL0Itr == 0U) {
+                        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventId);
+                        if constexpr (!ENABLE_DN_ || FULL_QUANT_FP8) {
+                            copyL1ToL0A(l0ATensorTla, l1ATensorTlaTile);
+                        } else {
+                            AscendC::LoadData2DParamsV2 loadData2DParamsA;
+                            loadData2DParamsA.mStartPosition = 0;
+                            loadData2DParamsA.kStartPosition = 0;
+                            loadData2DParamsA.ifTranspose = 1;
+                            loadData2DParamsA.mStep = RoundUp(l0TileKAct, 16) / 16;
+                            loadData2DParamsA.kStep = RoundUp(l0TileMAct, 16) / 16;
+                            loadData2DParamsA.srcStride = RoundUp(l0TileKAct, 16) / 16;
+                            loadData2DParamsA.dstStride = RoundUp(l0TileMAct, 16) / 16;
+                            AscendC::LoadData(GetL0ATensor(l0ABufId), l1ATensorTla.data(), loadData2DParamsA);
+                        }
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0AEventId);
                     }
-                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0AEventId);
 
                     // V must be resident before its first L0B consumption, but
                     // its DMA can overlap the independent P-to-L0A transfer.
-                    auto l1BTensorTlaTile = GetTile(l1BTensorTla, tla::MakeCoord(kvL0Offset, nL0Itr * L0_TILE_N),
+                    auto l1BTensorTlaTile = GetTile(l1BTensorTla, tla::MakeCoord(kvL0Offset, nL0Itr * l0TileNStep),
                                                     tla::MakeShape(l0TileKPhysical, l0TileNAct));
                     auto l0BLayoutTla = tla::MakeLayout<ElementB, LayoutTagL0B>(l0TileKPhysical, l0TileNAct);
                     auto l0BTensorTla = tla::MakeTensor(GetL0BTensor(l0BBufId), l0BLayoutTla, Arch::PositionL0B{});
@@ -500,6 +504,10 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                             SetCrossCoreSync<4, PIPE_MTE1>(softmaxReadyFlag);
                     }
 
+                    if (singleTile && nL0Itr > 0U) {
+                        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventId);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0AEventId);
+                    }
                     bool initMmad = (kL0Itr == 0);
                     uint32_t l0TileMAligned = RoundUp(l0TileMAct, 16);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0AEventId);
@@ -529,19 +537,19 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
             // valid rows in AIV0: [0, mFixPAligned8 / 2 - 1]
             // valid rows in AIV1: [mFixPAligned8 / 2, rowNum - 1]
             if (totalRows != 0U) {
-                CopyFusedSegmentToUB(ubCTensor, l0CTensorTla, rowOffset, rowNum, totalRows, nL0Itr * L0_TILE_N,
+                CopyFusedSegmentToUB(ubCTensor, l0CTensorTla, rowOffset, rowNum, totalRows, nL0Itr * l0TileNStep,
                                      l0TileNPhysical);
             } else if constexpr (!ENABLE_DN_) {
                 uint32_t mFixPAligned8 = RoundUp(rowNum, 8);
                 // D512 LO column offset is always 0; legacy buffers append
                 // pieces side by side in one embedV-wide LO.
                 auto ubCTensorTlaTile =
-                    GetTile(ubCTensor, tla::MakeCoord(0, d512PieceDelivery ? 0U : nL0Itr * L0_TILE_N),
+                    GetTile(ubCTensor, tla::MakeCoord(0, d512PieceDelivery ? 0U : nL0Itr * l0TileNStep),
                             tla::MakeShape(mFixPAligned8, l0TileNPhysical));
                 copyL0CToDst(ubCTensorTlaTile, l0CTensorTla);
             } else {
                 uint32_t mFixPAligned32 = RoundUp(rowNum, 32);
-                auto ubCTensorTlaTile = GetTile(ubCTensor, tla::MakeCoord(0, nL0Itr * L0_TILE_N),
+                auto ubCTensorTlaTile = GetTile(ubCTensor, tla::MakeCoord(0, nL0Itr * l0TileNStep),
                                                 tla::MakeShape(mFixPAligned32, l0TileNPhysical));
                 auto l0CTensorTlaTile =
                     GetTile(l0CTensorTla, tla::MakeCoord(0, 0), tla::MakeShape(mFixPAligned32, l0TileNPhysical));
