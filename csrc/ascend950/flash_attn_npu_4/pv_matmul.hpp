@@ -465,6 +465,7 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         static_assert(!singleTile || (L0_TILE_M >= fa950_task::MAX_Q_ROWS && L0_TILE_K >= fa950_task::KV_TILE));
         const uint32_t mL0LoopNum = singleTile ? 1U : CeilDiv(rowNum, L0_TILE_M);
         uint32_t nL0LoopNum = CeilDiv(embed, L0_TILE_N);
+        const uint32_t l0TileNStep = RoundUp(CeilDiv(embed, nL0LoopNum), C0_ELEMS);
         const uint32_t kL0LoopNum = singleTile ? 1U : CeilDiv(curBaseTileSize, L0_TILE_K);
         // while splitting the base tile OTmp to 2 AIVs,
         // the order of the elements in each column is expected to be preserved,
@@ -472,7 +473,7 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         // therefore, FixPipe won't launch until each portion(chunked only by columns, based on nbuffer strategy)
         // of the base tile is ready on l0C
         for (uint32_t nL0Itr = 0; nL0Itr < nL0LoopNum; nL0Itr++) {
-            uint32_t l0TileNAct = (nL0Itr == nL0LoopNum - 1) ? (embed - nL0Itr * L0_TILE_N) : L0_TILE_N;
+            uint32_t l0TileNAct = (nL0Itr == nL0LoopNum - 1) ? (embed - nL0Itr * l0TileNStep) : l0TileNStep;
             uint32_t l0TileNPhysical = RoundUp(l0TileNAct, C0_ELEMS);
             uint32_t nLoopCounter = GetCurLoopCounter(nL0Itr, nL0LoopNum, nL0Itr);
             // l0C nbuffer chunked only in n loop
@@ -533,7 +534,7 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                         }
                     }
 
-                    auto l1BTensorTlaTile = GetTile(l1BTensorTla, tla::MakeCoord(kvL0Offset, nL0Itr * L0_TILE_N),
+                    auto l1BTensorTlaTile = GetTile(l1BTensorTla, tla::MakeCoord(kvL0Offset, nL0Itr * l0TileNStep),
                                                     tla::MakeShape(l0TileKPhysical, l0TileNAct));
                     auto l0BLayoutTla = tla::MakeLayout<ElementB, LayoutTagL0B>(l0TileKPhysical, l0TileNAct);
                     auto l0BTensorTla = tla::MakeTensor(GetL0BTensor(l0BBufId), l0BLayoutTla, Arch::PositionL0B{});
@@ -581,19 +582,19 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
             // valid rows in AIV0: [0, mFixPAligned8 / 2 - 1]
             // valid rows in AIV1: [mFixPAligned8 / 2, rowNum - 1]
             if constexpr (Segmented) {
-                CopyFusedSegmentToUB(ubCTensor, l0CTensorTla, rowOffset, rowNum, totalRows, nL0Itr * L0_TILE_N,
+                CopyFusedSegmentToUB(ubCTensor, l0CTensorTla, rowOffset, rowNum, totalRows, nL0Itr * l0TileNStep,
                                      l0TileNPhysical);
             } else if constexpr (!ENABLE_DN_) {
                 uint32_t mFixPAligned8 = RoundUp(rowNum, 8);
                 // D512 LO column offset is always 0; legacy buffers append
                 // pieces side by side in one embedV-wide LO.
                 auto ubCTensorTlaTile =
-                    GetTile(ubCTensor, tla::MakeCoord(0, d512PieceDelivery ? 0U : nL0Itr * L0_TILE_N),
+                    GetTile(ubCTensor, tla::MakeCoord(0, d512PieceDelivery ? 0U : nL0Itr * l0TileNStep),
                             tla::MakeShape(mFixPAligned8, l0TileNPhysical));
                 copyL0CToDst(ubCTensorTlaTile, l0CTensorTla);
             } else {
                 uint32_t mFixPAligned32 = RoundUp(rowNum, 32);
-                auto ubCTensorTlaTile = GetTile(ubCTensor, tla::MakeCoord(0, nL0Itr * L0_TILE_N),
+                auto ubCTensorTlaTile = GetTile(ubCTensor, tla::MakeCoord(0, nL0Itr * l0TileNStep),
                                                 tla::MakeShape(mFixPAligned32, l0TileNPhysical));
                 auto l0CTensorTlaTile =
                     GetTile(l0CTensorTla, tla::MakeCoord(0, 0), tla::MakeShape(mFixPAligned32, l0TileNPhysical));

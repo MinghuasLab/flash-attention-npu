@@ -326,6 +326,7 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         const uint32_t mL0LoopNum = singleTile ? 1U : CeilDiv(rowNum, L0_TILE_M);
         const uint32_t nL0LoopNum = singleTile ? 1U : CeilDiv(curBaseTileSize, L0_TILE_N);
         uint32_t kL0LoopNum = CeilDiv(embed, L0_TILE_K);
+        const uint32_t l0TileKStep = RoundUp(CeilDiv(embed, kL0LoopNum), C0_ELEMS);
 
         // while splitting the base tile S to 2 AIVs,
         // the order of the elements in each column is expected to be preserved,
@@ -500,7 +501,7 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                 for (uint32_t kL0Itr = 0; kL0Itr < kL0LoopNum; kL0Itr++) {
                     uint32_t l0ALoopCounter = prefixSumL0AStages + GetCurLoopCounter(mL0Itr, kL0LoopNum, kL0Itr);
                     uint32_t l0BLoopCounter = prefixSumL0BStages + GetCurLoopCounter(nLoopCounter, kL0LoopNum, kL0Itr);
-                    uint32_t l0TileKAct = (kL0Itr == kL0LoopNum - 1) ? (embed - kL0Itr * L0_TILE_K) : L0_TILE_K;
+                    uint32_t l0TileKAct = (kL0Itr == kL0LoopNum - 1) ? (embed - kL0Itr * l0TileKStep) : l0TileKStep;
                     uint32_t l0ABufId = l0ALoopCounter % L0_STAGES;
                     uint32_t l0BBufId = l0BLoopCounter % L0_STAGES;
                     uint32_t l0AEventId = l0ABufId;
@@ -510,7 +511,7 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                     auto l0BLayoutTla = tla::MakeLayout<ElementB, LayoutTagL0B>(l0TileKAct, l0TileMAct);
                     auto l0BTensorTla = tla::MakeTensor(GetL0BTensor(l0BBufId), l0BLayoutTla, Arch::PositionL0B{});
                     auto l1ATensorTlaTile =
-                        GetTile(l1ATensorTla, tla::MakeCoord(kL0Itr * L0_TILE_K, mL0Itr * L0_TILE_M),
+                        GetTile(l1ATensorTla, tla::MakeCoord(kL0Itr * l0TileKStep, mL0Itr * L0_TILE_M),
                                 tla::MakeShape(l0TileKAct, l0TileMAct));
                     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventId);
                     copyL1ToL0B(l0BTensorTla, l1ATensorTlaTile);
@@ -521,7 +522,7 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                     }
                     auto l0ALayoutTla = tla::MakeLayout<ElementA, LayoutTagL0A>(l0TileNAct, l0TileKAct);
                     auto l0ATensorTla = tla::MakeTensor(GetL0ATensor(l0ABufId), l0ALayoutTla, Arch::PositionL0A{});
-                    auto l1BTensorTlaTile = GetTile(l1BTensorTla, tla::MakeCoord(0, kL0Itr * L0_TILE_K),
+                    auto l1BTensorTlaTile = GetTile(l1BTensorTla, tla::MakeCoord(0, kL0Itr * l0TileKStep),
                                                     tla::MakeShape(l0TileNAct, l0TileKAct));
 
                     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventId);
