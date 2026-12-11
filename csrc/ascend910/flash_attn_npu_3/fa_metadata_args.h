@@ -69,6 +69,7 @@ struct FAMetadataArgs {
     // Append-KV tiling fields (0 = append disabled), mirrored by ComputeFAMetadata.
     uint32_t kvNewSeqlen;
     uint32_t kvCacheSeqlen;
+    uint32_t mlaDecodePerf;
 };
 
 #endif

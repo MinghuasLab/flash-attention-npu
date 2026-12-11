@@ -25,26 +25,27 @@ inline uint32_t CeilDiv(uint32_t a, uint32_t b)
     return (b == 0) ? 0 : (a + b - 1) / b;
 }
 
-inline uint32_t GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize)
+inline uint32_t GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize, bool mlaDecodePerf)
 {
-    uint32_t qNBlockTile = (qSeqlen != 0)
-        ? (Q_TILE_CEIL / qSeqlen) / N_SPLIT_HELPER * N_SPLIT_HELPER
-        : Q_TILE_CEIL;
+    uint32_t qNBlockTile = (qSeqlen != 0) ? (Q_TILE_CEIL / qSeqlen) / N_SPLIT_HELPER * N_SPLIT_HELPER : Q_TILE_CEIL;
     qNBlockTile = qNBlockTile < groupSize ? qNBlockTile : groupSize;
+    if (mlaDecodePerf) {
+        qNBlockTile = qNBlockTile < MlaDecodePerf::kQnTileCap ? qNBlockTile : MlaDecodePerf::kQnTileCap;
+    }
     qNBlockTile = qNBlockTile < 1u ? 1u : qNBlockTile;
     return qNBlockTile;
 }
-}
+} // namespace
 
-__global__ __aicpu__ uint32_t ComputeFAMetadataV4(void *args)
+__global__ __aicpu__ uint32_t ComputeFAMetadataV4(void* args)
 {
-    FAMetadataArgs *metaArgs = reinterpret_cast<FAMetadataArgs *>(args);
-    FAInferStaticTilingData *tilingData = reinterpret_cast<FAInferStaticTilingData *>(
-        metaArgs->metaOutAddr + fa_metadata::TilingOffset(false));
-    const int32_t *seqlensQ = reinterpret_cast<const int32_t *>(metaArgs->seqlensQAddr);
-    const int32_t *cacheSeqlens = reinterpret_cast<const int32_t *>(metaArgs->cacheSeqlensAddr);
+    FAMetadataArgs* metaArgs = reinterpret_cast<FAMetadataArgs*>(args);
+    FAInferStaticTilingData* tilingData =
+        reinterpret_cast<FAInferStaticTilingData*>(metaArgs->metaOutAddr + fa_metadata::TilingOffset(false));
+    const int32_t* seqlensQ = reinterpret_cast<const int32_t*>(metaArgs->seqlensQAddr);
+    const int32_t* cacheSeqlens = reinterpret_cast<const int32_t*>(metaArgs->cacheSeqlensAddr);
 
-    uint8_t *tilingBytes = reinterpret_cast<uint8_t *>(tilingData);
+    uint8_t* tilingBytes = reinterpret_cast<uint8_t*>(tilingData);
     for (uint64_t i = 0; i < sizeof(FAInferStaticTilingData); ++i) {
         tilingBytes[i] = 0;
     }
@@ -76,6 +77,8 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV4(void *args)
     tilingData->workSpaceSize = fa_metadata::WorkSpaceSize(blockDim);
 
     const uint32_t groupSize = (metaArgs->numHeadsK == 0) ? 1u : (metaArgs->numHeads / metaArgs->numHeadsK);
+    const bool mlaDecodePerf = metaArgs->mlaDecodePerf != 0U;
+    tilingData->set_mlaDecodePerf(mlaDecodePerf ? 1U : 0U);
     uint32_t totalTaskNum = 0;
     uint32_t firstBatchTaskNum = 0;
     for (uint32_t batchIdx = 0; batchIdx < metaArgs->batch; ++batchIdx) {
@@ -83,7 +86,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV4(void *args)
         if (metaArgs->isVarlen != 0) {
             qSeqlen = static_cast<uint32_t>(seqlensQ[batchIdx]);
         }
-        const uint32_t curQNBlockTile = GetQNBlockTile(qSeqlen, groupSize);
+        const uint32_t curQNBlockTile = GetQNBlockTile(qSeqlen, groupSize, mlaDecodePerf);
         const uint32_t qNBlockNumPerGroup = CeilDiv(groupSize, curQNBlockTile);
         const uint32_t curQNBlockNum = qNBlockNumPerGroup * metaArgs->numHeadsK;
         const uint32_t curQSBlockTile = Q_TILE_CEIL;
@@ -105,8 +108,10 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV4(void *args)
             if (metaArgs->isVarlen != 0) {
                 qLen = static_cast<uint32_t>(seqlensQ[batchIdx]);
             }
-            if (qLen > maxQ) maxQ = qLen;
-            if (qLen < minQ) minQ = qLen;
+            if (qLen > maxQ)
+                maxQ = qLen;
+            if (qLen < minQ)
+                minQ = qLen;
         }
         const uint32_t bd = metaArgs->blockDim;
         const uint32_t numTasks = metaArgs->batch * metaArgs->numHeadsK;
@@ -117,9 +122,8 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV4(void *args)
         // combine of the empty prefix tiles is wrong (matches host !is_local).
         // Paged vs. dense KV and TND vs. BSND affect address calculation, not
         // whether a non-local KV sequence can be split across cores.
-        const bool fdFlag = (metaArgs->numSplits != 1u) && (metaArgs->isLocal == 0u) &&
-            (maxQ * groupSize <= 128u) && (maxQ <= 16u) && (maxKvSeqlen >= 1024u) &&
-            (minQ > 0u) && (isLongSeq || isShortSeq);
+        const bool fdFlag = (metaArgs->numSplits != 1u) && (metaArgs->isLocal == 0u) && (maxQ * groupSize <= 128u) &&
+                            (maxQ <= 16u) && (maxKvSeqlen >= 1024u) && (minQ > 0u) && (isLongSeq || isShortSeq);
         tilingData->flashDecodeFlag = fdFlag ? 1u : 0u;
         if (fdFlag) {
             fa_split::SplitContext ctx;
@@ -132,9 +136,10 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV4(void *args)
             ctx.seqlens_k_cpu = cacheSeqlens;
             ctx.blockDim = bd;
             ctx.num_splits = static_cast<int32_t>(metaArgs->numSplits);
+            ctx.mlaDecodePerf = mlaDecodePerf;
             fa_split::splitBN2S1GS2(tilingData, ctx);
-            tilingData->workSpaceSize = fa_metadata::WorkSpaceSize(static_cast<uint64_t>(bd))
-                + tilingData->splitLseTotalSize + tilingData->splitOTotalSize;
+            tilingData->workSpaceSize = fa_metadata::WorkSpaceSize(static_cast<uint64_t>(bd)) +
+                                        tilingData->splitLseTotalSize + tilingData->splitOTotalSize;
         }
     }
 
@@ -142,10 +147,10 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV4(void *args)
     return 0;
 }
 
-__global__ __aicpu__ uint32_t WriteFARuntime(void *args)
+__global__ __aicpu__ uint32_t WriteFARuntime(void* args)
 {
-    const auto *runtimeArgs = reinterpret_cast<const FARuntimeArgs *>(args);
-    auto *runtime = reinterpret_cast<FAInferRuntimeData *>(runtimeArgs->runtimeAddr);
+    const auto* runtimeArgs = reinterpret_cast<const FARuntimeArgs*>(args);
+    auto* runtime = reinterpret_cast<FAInferRuntimeData*>(runtimeArgs->runtimeAddr);
     *runtime = runtimeArgs->runtime;
     AscendC::DataStoreBarrier();
     return 0;

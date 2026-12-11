@@ -74,6 +74,7 @@ struct FAMetadataArgs {
     // rewrite. FD must stay off: SWA valid keys sit in the last KV stacks, and
     // split-KV combine of the empty prefix tiles is wrong. Matches host tiling.
     uint32_t isLocal;
+    uint32_t mlaDecodePerf;
 };
 
 // CPU-computed launch payload. AICPU writes only this small, private runtime

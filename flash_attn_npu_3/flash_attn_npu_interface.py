@@ -74,8 +74,10 @@ def _detect_layout(q, k, v, page_table, cu_seqlens_k, qv=None):
     if qv is not None:
         q_bnsd = _transposed_bnsd_view(q)
         qv_bnsd = _transposed_bnsd_view(qv)
-        if q_bnsd is not None and qv_bnsd is not None:
-            return _LAYOUT_BNSD, q_bnsd, k.transpose(1, 2), v.transpose(1, 2), qv_bnsd, True
+        k_bnsd = _transposed_bnsd_view(k)
+        v_bnsd = _transposed_bnsd_view(v)
+        if q_bnsd is not None and qv_bnsd is not None and k_bnsd is not None and v_bnsd is not None:
+            return _LAYOUT_BNSD, q_bnsd, k_bnsd, v_bnsd, qv_bnsd, True
         return _LAYOUT_BSND, q, k, v, qv, False
 
     q_bnsd = _transposed_bnsd_view(q)

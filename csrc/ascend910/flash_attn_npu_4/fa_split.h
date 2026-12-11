@@ -21,11 +21,14 @@ inline uint32_t FaMax(uint32_t a, uint32_t b)
     return a > b ? a : b;
 }
 
-inline uint32_t GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize)
+inline uint32_t GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize, bool mlaDecodePerf = false)
 {
     uint32_t qRowNumCeil = Q_TILE_CEIL;
     uint32_t qNBlockTile = (qSeqlen != 0) ? (qRowNumCeil / qSeqlen) / N_SPLIT_HELPER * N_SPLIT_HELPER : Q_TILE_CEIL;
     qNBlockTile = FaMin(qNBlockTile, groupSize);
+    if (mlaDecodePerf) {
+        qNBlockTile = FaMin(qNBlockTile, MlaDecodePerf::kQnTileCap);
+    }
     qNBlockTile = FaMax(qNBlockTile, static_cast<uint32_t>(1));
     return qNBlockTile;
 }
@@ -64,6 +67,7 @@ struct SplitContext {
     const int32_t* seqlens_k_cpu;
     uint32_t blockDim;
     int32_t num_splits;
+    bool mlaDecodePerf = false;
 };
 
 inline BatchParams getBatchParams(uint32_t bIdx, uint32_t groupSize, const SplitContext& ctx)
@@ -75,12 +79,12 @@ inline BatchParams getBatchParams(uint32_t bIdx, uint32_t groupSize, const Split
         p.qSeqlen = static_cast<uint32_t>(ctx.seqlen_q);
     }
     p.kvSeqlen = static_cast<uint32_t>(ctx.seqlens_k_cpu[bIdx]);
-    p.curQNBlockTile = GetQNBlockTile(p.qSeqlen, groupSize);
+    p.curQNBlockTile = GetQNBlockTile(p.qSeqlen, groupSize, ctx.mlaDecodePerf);
     p.qNBlockNumPerGroup = (groupSize + p.curQNBlockTile - 1) / p.curQNBlockTile;
     p.curQNBlockNum = p.qNBlockNumPerGroup * ctx.num_heads_k;
     p.curQSBlockTile = GetQSBlockTile(p.kvSeqlen);
     p.curQSBlockNum = (p.qSeqlen + p.curQSBlockTile - 1) / p.curQSBlockTile;
-    p.curKSBlockTile = GetKSBlockTile(p.kvSeqlen);
+    p.curKSBlockTile = ctx.mlaDecodePerf ? MlaDecodePerf::kKvStackLen : MAX_KV_STACK_LEN;
     p.curKSBlockNum = (p.kvSeqlen + p.curKSBlockTile - 1) / p.curKSBlockTile;
     return p;
 }
