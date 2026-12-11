@@ -43,6 +43,10 @@ using fa_window::NormalizeAttentionWindow;
 #include "fa_metadata_args.h"
 #include "device_triu_mask.h"
 #include "fa_split.h"
+static_assert(fa_metadata::WORKSPACE_BLOCK_SIZE_DB == KernelCommon::WORKSPACE_BLOCK_SIZE_DB,
+              "Host metadata and kernel FA4 workspace block sizes must match");
+static_assert(fa_split::MAX_KV_STACK_LEN == KernelCommon::MAX_KV_STACK_LEN,
+              "Host split and kernel FA4 KV stack lengths must match");
 #include "fwd_dispatch.hpp"
 #include "fag_tiling.cpp"
 #include "bwd_dispatch.hpp"
@@ -625,12 +629,10 @@ std::vector<at::Tensor> mha_fwd(
             }
         }
 
-        uint64_t WORKSPACE_BLOCK_SIZE_DB = 128 * 512;
-        uint64_t PRELANCH_NUM = 3;
-        uint64_t mm1OutSize = static_cast<uint64_t>(blockDim) * WORKSPACE_BLOCK_SIZE_DB * 4 * PRELANCH_NUM;
-        uint64_t smOnlineOutSize = static_cast<uint64_t>(blockDim) * WORKSPACE_BLOCK_SIZE_DB * 2 * PRELANCH_NUM;
-        uint64_t mm2OutSize = static_cast<uint64_t>(blockDim) * WORKSPACE_BLOCK_SIZE_DB * 4 * PRELANCH_NUM;
-        uint64_t UpdateSize = static_cast<uint64_t>(blockDim) * WORKSPACE_BLOCK_SIZE_DB * 4 * PRELANCH_NUM;
+        uint64_t mm1OutSize = fa_metadata::Mm1OutSize(blockDim);
+        uint64_t smOnlineOutSize = fa_metadata::SmOnlineOutSize(blockDim);
+        uint64_t mm2OutSize = fa_metadata::Mm2OutSize(blockDim);
+        uint64_t UpdateSize = fa_metadata::UpdateOutSize(blockDim);
         uint64_t splitLseTotalSize = tiling_cpu_ptr->get_splitLseTotalSize();
         uint64_t splitOTotalSize = tiling_cpu_ptr->get_splitOTotalSize();
         int64_t workSpaceSize = static_cast<int64_t>(mm1OutSize + smOnlineOutSize + mm2OutSize + UpdateSize +
