@@ -36,5 +36,3 @@ venv
 
 # compile-time generated file
 flash_attn_config.py
-/csrc/ascend*/flash_attn_npu*/autogen/*.cpp
-/csrc/ascend*/flash_attn_npu*/autogen/*.hpp

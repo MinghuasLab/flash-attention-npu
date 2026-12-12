@@ -21,7 +21,7 @@
 // include set (the heavy fwd_kernel_launch.hpp chain is no longer pulled in).
 #include "kernel_operator.h"
 
-#include "autogen/fwd_combo_decls.hpp"
+#include <autogen/fwd_combo_decls.hpp>
 
 template <typename DType, KernelCommon::FaiKenel::inputLayout kLayout>
 void launch_fwd_impl(const FwdLaunchArgs& a)

@@ -90,6 +90,14 @@ FLASH_ATTN_BUILD_NPU=910 python setup.py build_ext --inplace
 FLASH_ATTN_BUILD_NPU=950 python setup.py build_ext --inplace
 ```
 
+自动生成的源文件和头文件默认放在 `build/temp.*/generated/` 下。
+如果源码目录只读，请先确保 CATLASS 子模块已就绪，再指定可写的构建目录。
+请省略 `--inplace`，该选项会把编译好的扩展复制回源码目录。
+
+```bash
+FLASH_ATTN_SKIP_SUBMODULE_INIT=1 python setup.py build --build-base=/path/to/writable/build
+```
+
 ## 测试
 
 在已准备好的 NPU 环境中安装测试依赖：
