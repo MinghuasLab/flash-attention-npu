@@ -33,50 +33,18 @@ void LaunchColumnKernel(const LaunchArgs& a)
 }
 
 template <Layout L>
-bool TryLaunchBf16Columns(const LaunchArgs& a)
+void LaunchBf16Special(const LaunchArgs& a)
 {
-    using T = bfloat16_t;
-    if (a.shortFoldGqa) {
-        LaunchColumnKernel<T, L, true, false, 0, 0, false, 2>(a);
-        return true;
-    }
-    if (a.wideDenseSwizzle) {
-        LaunchColumnKernel<T, L, false, false, 0, 0, true>(a);
-        return true;
-    }
-    if (a.groupedDkInUb || a.fixedDetDim) {
-        detail::WithBool(a.isCausal, [&](auto masked) {
-            constexpr bool causal = decltype(masked)::value;
-            if (a.groupedDkInUb) {
-                if (a.groupedHeadCount == 1)
-                    LaunchColumnKernel<T, L, causal, false, 0, 1>(a);
-                else
-                    LaunchColumnKernel<T, L, causal, false, 0, 4>(a);
-            } else if (a.fixedDetDim == 128) {
-                LaunchColumnKernel<T, L, causal, false, 128>(a);
-            } else {
-                LaunchColumnKernel<T, L, causal, false, 256>(a);
-            }
-        });
-        return true;
-    }
-    return false;
+    if (a.shortFoldGqa)
+        return LaunchColumnKernel<bfloat16_t, L, true, false, 0, 0, false, 2>(a);
+    LaunchColumnKernel<bfloat16_t, L, false, false, 0, 0, true>(a);
 }
 
-template <typename T, Layout L>
-void LaunchDetColumns(const LaunchArgs& a)
+template <typename T, Layout L, bool Softcap, unsigned HeadDim, unsigned Group, unsigned PairGroups>
+void LaunchColumnPair(const LaunchArgs& a)
 {
-    if constexpr (L == Layout::TND) {
-        if (a.shortPair) {
-            return detail::WithBool(a.isCausal, [&](auto masked) {
-                LaunchColumnKernel<T, L, decltype(masked)::value, false, 0, 0, false, 4>(a);
-            });
-        }
-    }
     detail::WithBool(a.isCausal, [&](auto masked) {
-        detail::WithBool(a.isSoftcap, [&](auto softcap) {
-            LaunchColumnKernel<T, L, decltype(masked)::value, decltype(softcap)::value>(a);
-        });
+        LaunchColumnKernel<T, L, decltype(masked)::value, Softcap, HeadDim, Group, false, PairGroups>(a);
     });
 }
 } // namespace fag_bwd
