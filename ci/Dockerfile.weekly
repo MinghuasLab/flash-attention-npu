@@ -6,15 +6,27 @@ ARG CURRENT_IMAGE
 ARG BASE_IMAGE
 FROM ${CURRENT_IMAGE} AS tools
 RUN set -eu; \
+    mkdir /tmp/atk-wheel; \
+    if ! command -v atk >/dev/null; then \
+        rev=cd00f613923493e582bd747423b0024d5baa4092; \
+        git init -q /tmp/atk-source; \
+        cd /tmp/atk-source; \
+        git fetch --depth=1 https://gitcode.com/Ascend/ATK.git "$rev"; \
+        git checkout --detach FETCH_HEAD; \
+        test "$(git rev-parse HEAD)" = "$rev"; \
+        python3 setup.py bdist_wheel -d /tmp/atk-wheel; \
+        exit 0; \
+    fi; \
     site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("atk").locate_file(""))'); \
     test -d "$site/atk/case_generator"; \
-    mkdir /tmp/atk-package /tmp/atk-wheel; \
+    mkdir /tmp/atk-package; \
     cp -r "$site/atk" "$site"/[aA][tT][kK]-*.dist-info /tmp/atk-package/; \
     rm -f /tmp/atk-package/*.dist-info/direct_url.json; \
     python3 -m wheel pack /tmp/atk-package -d /tmp/atk-wheel
 
 FROM ${BASE_IMAGE}
 # Keep the base image's CANN entrypoint, paths and Python 3.12.
+ENV PIP_EXTRA_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
 RUN yum install -y git curl wget jq gcc-c++ make cmake && yum clean all
 COPY --from=tools /tmp/atk-wheel/ /tmp/atk-wheel/
 ARG TORCH_URL
