@@ -88,7 +88,9 @@ void launch_fwd_dtype(const FwdLaunchArgs& a)
     uint8_t* sequsedKVDevice = a.sequsedKVDevice;
     const int64_t kvSeqlenAllocated = a.kv_seqlen_allocated;
     uint8_t* qvDevice = a.qvDevice;
-    FWD_BOOL_SWITCH(paged_KV, IsPaged, {
+    // Both native entry points reject paged KV for BNSD.
+    FWD_BOOL_SWITCH(paged_KV, Paged, {
+        constexpr bool IsPaged = Paged && kLayout != FaiKenel::inputLayout::BNSD;
         FWD_MASK_SWITCH(is_local, is_causal, MaskType, {
             FWD_BOOL_SWITCH(has_softcap, HasSoftcap, { FWD_LAUNCH(DType, IsPaged, MaskType, LAYOUT, HasSoftcap); });
         });

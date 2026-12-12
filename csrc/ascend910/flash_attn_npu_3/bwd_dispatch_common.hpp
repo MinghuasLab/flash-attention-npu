@@ -53,7 +53,8 @@ static_assert(sizeof(std::function<int()>) == 32, "cross-frontend std::function 
 
 // Pick the headdim specialization at runtime. qk > v uses Mla192Dv128
 // (the host guarantees qk <= 192 and v <= 128). Equal widths, including
-// those padded up to 512, keep their own bucket.
+// those padded up to 512, keep their own bucket. Both APIs reject deterministic
+// backward above 256 before selecting a bucket.
 #define BWD_LAUNCH_HD(DTYPE, IS_MASK, IS_DTM, IS_SOFTCAP, ACTUAL_OUT)                                                  \
     do {                                                                                                               \
         if (qk_headdim_kernel > v_headdim_kernel) {                                                                    \
@@ -74,7 +75,7 @@ static_assert(sizeof(std::function<int()>) == 32, "cross-frontend std::function 
             BWD_KERNEL_LAUNCH(DTemplateType::Aligned256, DTYPE, IS_MASK, IS_DTM, IS_SOFTCAP, ACTUAL_OUT);              \
             break;                                                                                                     \
         case 512:                                                                                                      \
-            BWD_KERNEL_LAUNCH(DTemplateType::Aligned512, DTYPE, IS_MASK, IS_DTM, IS_SOFTCAP, ACTUAL_OUT);              \
+            BWD_KERNEL_LAUNCH(DTemplateType::Aligned512, DTYPE, IS_MASK, false, IS_SOFTCAP, ACTUAL_OUT);               \
             break;                                                                                                     \
         default:                                                                                                       \
             break;                                                                                                     \

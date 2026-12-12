@@ -45,7 +45,7 @@ using fa_window::NormalizeAttentionWindow;
 #include "fa_split.h"
 #include "fwd_dispatch.hpp"
 #include "fag_tiling.cpp"
-#include "bwd_dispatch.hpp"
+#include "../flash_attn_npu_3/bwd_dispatch.hpp"
 #include "combine_dispatch.hpp"
 #include <cmath>
 
@@ -57,7 +57,7 @@ using fa_window::NormalizeAttentionWindow;
 #include "aicpu_launch.hpp"
 
 // Host-side implementation of the torch-free OpCommand bridge declared in
-// the kernel-side dispatch headers; the v4 backward dispatch TUs (ASC) call
+// the kernel-side dispatch headers; the shared backward dispatch TUs (ASC) call
 // it.
 namespace fa_bridge {
 // Host-side mirror of the ASC-side pin: both toolchains compile against the

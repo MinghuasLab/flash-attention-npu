@@ -5,8 +5,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
 
-# Split v4 forward by dtype/layout and backward by dtype/layout/softcap.
-# The backward head-dim selection stays inside each softcap specialization.
+# FA4 uses the FA3 backward dispatch sources on Ascend 910.
+# Generate the private forward specializations here.
 
 # dtype key -> C++ type token
 DTYPE_MAP = {
@@ -51,27 +51,6 @@ def fwd_kernel(dtype_key: str, layout: tuple) -> "Kernel":
     )
 
 
-def bwd_kernel(dtype_key: str, layout: tuple, softcap: bool) -> "Kernel":
-    ctype = DTYPE_MAP[dtype_key]
-    layout_key, display, layout_token = layout
-    softcap_token = "true" if softcap else "false"
-    suffix = "_softcap" if softcap else ""
-    body = (
-        PRELUDE
-        + f"// v4 backward FAGGeneral dispatch for {display} with softcap={softcap_token}.\n\n"
-        + '#include "../bwd_dispatch_common.hpp"\n\n'
-        + f"template void bwd_dispatch_run<{ctype}, {layout_token}, {softcap_token}>"
-        "(const BwdLaunchArgs &);\n"
-    )
-    return Kernel(
-        family="bwd",
-        dtype=dtype_key,
-        layout=layout_key,
-        filename=f"bwd_dispatch_{dtype_key}_{layout_key}{suffix}.cpp",
-        content=body,
-    )
-
-
 @dataclass
 class Kernel:
     family: str
@@ -82,15 +61,7 @@ class Kernel:
 
 
 def get_all_kernels() -> List[Kernel]:
-    kernels: List[Kernel] = []
-    for dtype in DTYPE_MAP:
-        for layout in LAYOUTS:
-            kernels.append(fwd_kernel(dtype, layout))
-        for name in ("bsnd", "tnd", "bnsd"):
-            layout = (name, name.upper(), name.upper())
-            for softcap in (False, True):
-                kernels.append(bwd_kernel(dtype, layout, softcap))
-    return kernels
+    return [fwd_kernel(dtype, layout) for dtype in DTYPE_MAP for layout in LAYOUTS]
 
 
 def write_kernel(kernel: Kernel, output_dir: Path) -> None:
@@ -110,7 +81,7 @@ def main(output_dir: Optional[str]) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         prog="generate_kernels",
-        description="Generate the Ascend 910 FA4 forward and backward dispatch files.",
+        description="Generate the Ascend 910 FA4 forward dispatch files.",
     )
     parser.add_argument(
         "-o",
