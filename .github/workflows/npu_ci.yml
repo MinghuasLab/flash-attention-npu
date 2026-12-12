@@ -391,6 +391,10 @@ jobs:
           # docker 容器 (root) clone, 避免 runner 用户与残留 root 文件的权限冲突
           # clone 后: fetch base 分支最新, checkout base, merge PR head
           docker_ok=false
+          # Resolve once so all containers in this job use the same image during weekly updates.
+          CI_DOCKER_IMAGE=$(docker image inspect --format '{{.Id}}' "$CI_DOCKER_IMAGE")
+          echo "CI_DOCKER_IMAGE=$CI_DOCKER_IMAGE" >> "$GITHUB_ENV"
+          echo "Pinned CI image $CI_DOCKER_IMAGE"
           docker_cpu_args=()
           if [ -n "$CI_DOCKER_CPUS" ]; then
             docker_cpu_args+=(--cpus="$CI_DOCKER_CPUS")

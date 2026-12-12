@@ -1,27 +1,24 @@
-name: NPU CI 编译矩阵
+name: NPU CI 镜像更新
 
-# 多 CANN × torch/torch_npu 兼容编译矩阵。手动触发 (workflow_dispatch), 不跑每次 PR。
-# 在预构建的 fa-npu-ci:<name> 镜像里并发编译, 汇总 per-combo pass/fail。
-#
-# 双架构并行: 950 (x86_64) 和 910B (aarch64) 各跑一个 job, 同时执行。
-# 每个 job 用 ARCH_FILTER 和 NPU_FILTER 选择本机对应的 combo。
-#
-# 前置 (每台 runner 上一次性操作):
-#   1. 确保 clone 镜像存在 (两架构均由 build_matrix_images.sh 构建):
-#      - 950 机器:  fa-npu-ci:950-cann9.1-torch2.9
-#      - 910B 机器: fa-npu-ci:910b-cann9.1-torch2.9
-#   2. bash ci/build_matrix_images.sh   # 构建本机架构的 combo 镜像 (910B 和 950 均需)
-#
-# runner 标签:
-#   950 机器:  self-hosted, linux, x64, npu, flash-attention-npu
-#   910B 机器: self-hosted, linux, arm64, npu, flash-attention-npu
-# 状态检查名: NPU CI 编译矩阵 / <arch> 编译
-
+# Tags are local to each self-hosted Docker daemon. Keep the existing aliases
+# used by PR CI, full CI, benchmarks and ATK. Version metadata lives in labels.
 on:
+  schedule:
+    - cron: "17 16 * * 0"  # 每周一北京时间 00:17
   workflow_dispatch:
     inputs:
+      mode:
+        description: "validate 仅验证，update 验证并切换，rollback 恢复上一版，matrix 仅运行原编译矩阵"
+        type: choice
+        default: validate
+        options: [validate, update, rollback, matrix]
+      arch:
+        description: "目标 runner"
+        type: choice
+        default: both
+        options: [both, "910", "950"]
       max_jobs:
-        description: "并发容器数上限 (0=不限; 内存吃紧时调小, 如 3)"
+        description: "仅 matrix 模式使用的并发容器数上限 (0=不限)"
         required: false
         default: "0"
         type: string
@@ -29,9 +26,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: weekly-npu-ci-images
+  cancel-in-progress: false
+
 jobs:
   matrix_build:
-    name: ${{ matrix.arch_label }} 编译
+    name: ${{ matrix.arch_label }} · ${{ github.event_name == 'schedule' && 'update' || inputs.mode }}
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -48,7 +50,7 @@ jobs:
             runs_on: '["self-hosted", "linux", "arm64", "npu", "flash-attention-npu"]'
             clone_image: fa-npu-ci:910b-cann9.1-torch2.9
     runs-on: ${{ fromJSON(matrix.runs_on) }}
-    timeout-minutes: 360
+    timeout-minutes: 600
     env:
       CI_DOCKER_IMAGE: ${{ matrix.clone_image }}
       CI_DOCKER_CPUS: ${{ matrix.npu_filter == '950' && '16' || '' }}
@@ -57,8 +59,13 @@ jobs:
       NPU_FILTER: ${{ matrix.npu_filter }}
       MATRIX_FILE: ci/ci_build_matrix.tsv
       CI_CONTAINER_SCOPE: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.arch_label }}
+      CI_TEST_LOG_DIR_HOST: >-
+        /tmp/ci_test_logs/${{ github.run_id }}-${{ github.run_attempt }}-weekly-${{ matrix.arch_label }}
+      UPDATE_MODE: ${{ github.event_name == 'schedule' && 'update' || inputs.mode }}
     steps:
       - name: Clone repo (docker first 3x as root, then host 3x)
+        id: clone
+        if: github.event_name == 'schedule' || inputs.arch == 'both' || inputs.arch == matrix.npu_filter
         env:
           TARGET_SHA: ${{ github.sha }}
         run: |
@@ -184,19 +191,28 @@ jobs:
             done
           fi
 
-          ls -la ci/run_ci_matrix.sh
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
           git log --oneline -1
 
-      - name: Run matrix build (${{ matrix.arch_filter }})
-        run: |
-          set -euo pipefail
-          bash ci/run_ci_matrix.sh
+      - name: Run matrix build
+        if: steps.clone.outcome == 'success' && env.UPDATE_MODE == 'matrix'
+        run: bash ci/run_ci_matrix.sh
+
+      - name: Manage local CI image
+        if: steps.clone.outcome == 'success' && env.UPDATE_MODE != 'matrix'
+        run: bash ci/update_ci_image.sh "$UPDATE_MODE"
 
       - name: Clean up this job's CI containers
-        if: always()
-        run: |
-          if [ -f ci/cleanup_ci_containers.sh ]; then
-            bash ci/cleanup_ci_containers.sh
-          else
-            echo "cleanup script not found; skipping cleanup"
-          fi
+        if: always() && steps.clone.outcome == 'success'
+        run: bash ci/cleanup_ci_containers.sh
+
+      - name: Upload candidate test logs
+        if: >-
+          always() && steps.clone.outcome == 'success' &&
+          (env.UPDATE_MODE == 'update' || env.UPDATE_MODE == 'validate')
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekly-image-${{ matrix.arch_label }}
+          path: ${{ env.CI_TEST_LOG_DIR_HOST }}
+          if-no-files-found: ignore
+          retention-days: 7

@@ -113,7 +113,10 @@ jobs:
           unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy || true
           unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 || true
           test -x /usr/local/bin/npu-smi
-          docker image inspect "$CI_DOCKER_IMAGE" >/dev/null
+          # Resolve once so all containers in this job use the same image during weekly updates.
+          CI_DOCKER_IMAGE=$(docker image inspect --format '{{.Id}}' "$CI_DOCKER_IMAGE")
+          echo "CI_DOCKER_IMAGE=$CI_DOCKER_IMAGE" >> "$GITHUB_ENV"
+          echo "Pinned CI image $CI_DOCKER_IMAGE"
           test -f "$CI_HELPERS_DIR/atk/ci.sh"
           mkdir -p "$ATK_WORKSPACE"
           flavors="$ATK_FLAVORS"

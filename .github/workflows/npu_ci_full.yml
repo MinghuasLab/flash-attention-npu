@@ -341,6 +341,10 @@ jobs:
               -e GIT_CONFIG_VALUE_0=/tmp/ci-git-proxy.conf
             )
           fi
+          # Resolve once so all containers in this job use the same image during weekly updates.
+          CI_DOCKER_IMAGE=$(docker image inspect --format '{{.Id}}' "$CI_DOCKER_IMAGE")
+          echo "CI_DOCKER_IMAGE=$CI_DOCKER_IMAGE" >> "$GITHUB_ENV"
+          echo "Pinned CI image $CI_DOCKER_IMAGE"
           docker_cpu_args=()
           if [ -n "$CI_DOCKER_CPUS" ]; then
             docker_cpu_args+=(--cpus="$CI_DOCKER_CPUS")

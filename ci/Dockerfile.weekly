@@ -1,0 +1,36 @@
+# Copyright (c) 2026, Minghua Shen.
+
+# Keep the runner's Ascend ATK plugin and its package metadata, including
+# native extensions. The unrelated "atk" project on PyPI cannot replace it.
+ARG CURRENT_IMAGE
+ARG BASE_IMAGE
+FROM ${CURRENT_IMAGE} AS tools
+RUN set -eu; \
+    site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("atk").locate_file(""))'); \
+    test -d "$site/atk/case_generator"; \
+    mkdir /tmp/atk-package /tmp/atk-wheel; \
+    cp -r "$site/atk" "$site"/[aA][tT][kK]-*.dist-info /tmp/atk-package/; \
+    rm -f /tmp/atk-package/*.dist-info/direct_url.json; \
+    python3 -m wheel pack /tmp/atk-package -d /tmp/atk-wheel
+
+FROM ${BASE_IMAGE}
+# Keep the base image's CANN entrypoint, paths and Python 3.12.
+RUN yum install -y git curl wget jq gcc-c++ make cmake && yum clean all
+COPY --from=tools /tmp/atk-wheel/ /tmp/atk-wheel/
+ARG TORCH_URL
+ARG TORCH_NPU_URL
+RUN set -eu; \
+    python3 -c 'import sys; assert sys.version_info[:2] == (3, 12)'; \
+    command -v python >/dev/null || ln -s "$(command -v python3)" /usr/local/bin/python; \
+    python3 -m pip install --no-cache-dir --upgrade pip wheel 'setuptools<82'; \
+    url="${TORCH_NPU_URL%#*}"; \
+    whl="/tmp/${url##*/}"; \
+    curl -fsSL --speed-limit 16384 --speed-time 30 --max-time 300 -o "$whl" "$url" || \
+      curl -fsSL --max-time 300 -o "$whl" "https://mirrors.huaweicloud.com/repository/pypi/${url#https://files.pythonhosted.org/}"; \
+    echo "${TORCH_NPU_URL##*#sha256=}  $whl" | sha256sum --check; \
+    python3 -m pip install --no-cache-dir \
+        "${TORCH_URL}" "$whl" /tmp/atk-wheel/*.whl \
+        pybind11 einops packaging psutil pytest pytest-xdist pytest-repeat==0.9.4 numpy ninja; \
+    rm -rf /tmp/atk-wheel "$whl"; \
+    command -v atk; command -v python; command -v git
+WORKDIR /workspace/flash-attention-npu
