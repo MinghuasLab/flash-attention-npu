@@ -200,13 +200,12 @@ def validate(s, cores):
     return cost
 
 
-def _sample(api, case_id, attempt, cores):
+def _sample(api, case_id, attempt, cores, *, require_metadata=False):
     if api == "combine":
         return _sample_combine(case_id, attempt)
     if api == "scheduler":
-        sampled = _sample("kvcache", case_id, attempt, cores)
+        sampled = _sample("kvcache", case_id, attempt, cores, require_metadata=True)
         sampled["api"] = "scheduler"
-        sampled["metadata"] = True
         sampled["id"] = case_id
         sampled["seed"] = SPACE["seed"] + list(APIS).index("scheduler") * 100000 + case_id
         return sampled
@@ -214,6 +213,10 @@ def _sample(api, case_id, attempt, cores):
     seed = SPACE["seed"] + list(APIS).index(api) * 100000 + case_id
     rng = random.Random(seed + attempt * 1000000007)
     mode = _mode(api, n)
+    # Append and precomputed metadata are mutually exclusive. Choose the mode
+    # before sampling lengths, windows and splits, which all depend on it.
+    if require_metadata and mode == "append":
+        mode = "metadata"
     paged = mode == "paged" or (api == "kvcache" and mode in ("append", "metadata") and n % 2 == 1)
     layout = (
         "BNSD"
@@ -229,7 +232,7 @@ def _sample(api, case_id, attempt, cores):
     hk = rng.choice([i for i in range(1, h + 1) if h % i == 0])
     sq, sk = pick(rng, "q_length"), pick(rng, "kv_length")
     append = api == "kvcache" and mode == "append"
-    metadata = api == "kvcache" and mode == "metadata"
+    metadata = require_metadata or (api == "kvcache" and mode == "metadata")
     split = api == "kvcache" and paged and not append and n % 4 == 1
     # 910 split-KV is implemented only for paged cache with varlen-Q/TND.
     if split:
