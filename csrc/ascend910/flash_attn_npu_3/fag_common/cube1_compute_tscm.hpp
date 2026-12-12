@@ -36,7 +36,7 @@ Cube1ComputeTscm(const AscendC::GlobalTensor<ElementA>& left, const AscendC::Glo
                  AscendC::LoadData2dParams& commonLoadData2dParamsNoTranspose, AscendC::MmadParams& commonMadParams,
                  AscendC::FixpipeParamsV220& commonFixpipeParamsV220, uint32_t& ping_pong_flag_l0_a_,
                  uint32_t& ping_pong_flag_l0_b_, uint32_t& ping_pong_flag_l0_c_, const event_t eventIdMte1AToM,
-                 const event_t eventIdMte1BToM)
+                 const event_t eventIdMte1BToM, bool residentKey = false)
 {
     constexpr uint32_t SIZE_256 = 256;
     const int64_t aTensorOffset = InputOffset(leftStrides, dbParam, true);
@@ -86,11 +86,12 @@ Cube1ComputeTscm(const AscendC::GlobalTensor<ElementA>& left, const AscendC::Glo
         for (uint32_t n = 0; n < nLoops; n++) {
             subNSizeAct = n == (nLoops - 1) ? nTail : nSplitSize;
             const uint32_t subNSizeActAlign = CeilDiv(subNSizeAct, static_cast<uint32_t>(C0_SIZE)) * C0_SIZE;
-            const uint64_t bL1Offset = static_cast<uint64_t>(n) * nSplitSize * headDimAlign;
+            const uint64_t bL1Offset = static_cast<uint64_t>(n) * nSplitSize * (residentKey ? C0_SIZE : headDimAlign);
+            const uint32_t bFeatureStride = (residentKey ? dbParam.s2CvExtendAlign : subNSizeActAlign) * C0_SIZE;
             AscendC::LocalTensor<ElementA>* l0_b_tensor = ping_pong_flag_l0_b_ ? &l0_b_pong_tensor : &l0_b_ping_tensor;
             AscendC::LocalTensor<float>* l0_c_tensor = ping_pong_flag_l0_c_ ? &l0_c_pong_tensor : &l0_c_ping_tensor;
 
-            if (m == 0) {
+            if (m == 0 && !residentKey) {
                 Cube1CopyGmToL1(bL1Tensor[bL1Offset],
                                 right[bTensorOffset + static_cast<int64_t>(n) * nSplitSize * s2Stride], subNSizeAct,
                                 static_cast<uint32_t>(headDim), static_cast<uint32_t>(s2Stride));
@@ -104,7 +105,7 @@ Cube1ComputeTscm(const AscendC::GlobalTensor<ElementA>& left, const AscendC::Glo
             for (int32_t i = 0; i < static_cast<int32_t>(headDim / static_cast<int32_t>(C0_SIZE)); i++) {
                 AscendC::LoadData(
                     (*l0_b_tensor)[i * static_cast<int32_t>(subNSizeActAlign) * static_cast<int32_t>(C0_SIZE)],
-                    bL1Tensor[bL1Offset + static_cast<uint64_t>(i) * subNSizeActAlign * C0_SIZE],
+                    bL1Tensor[bL1Offset + static_cast<uint64_t>(i) * bFeatureStride],
                     commonLoadData2dParamsNoTranspose);
             }
             AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(eventIdMte1BToM);
@@ -204,12 +205,16 @@ __aicore__ inline void ComputeMM1Cube1Tscm(DBParams& dbParam)
     AscendC::SetFlag<AscendC::HardEvent::FIX_M>(0);
     AscendC::SetFlag<AscendC::HardEvent::FIX_M>(1);
 
-    // qk then dyv: L1 drained between the two gemms.
+    // Reuse the retained K tile when the KV head and tile match. Cube1 reads
+    // 128 rows at a time using the full 512-row feature stride.
+    const bool residentKey = dbParam.n2Idx == ownedKHead && dbParam.s2oIdx == ownedKTile;
+    auto keyL1 = residentKey ? resource.l1Buf.template GetBufferByByte<ElementA>(384 * 1024) : bL1Tensor;
+    // Drain the QK L1 reads before computing dO × Vᵀ.
     Cube1ComputeTscm(queryGm, keyGm, mm2WorkspaceGm, static_cast<int32_t>(d), dbParam, inputStrides.q, inputStrides.k,
-                     aL1Tensor, bL1Tensor, l0_a_ping_tensor, l0_a_pong_tensor, l0_b_ping_tensor, l0_b_pong_tensor,
+                     aL1Tensor, keyL1, l0_a_ping_tensor, l0_a_pong_tensor, l0_b_ping_tensor, l0_b_pong_tensor,
                      l0_c_ping_tensor, l0_c_pong_tensor, commonLoadData2dParamsNoTranspose, commonMadParams,
                      commonFixpipeParamsV220, ping_pong_flag_l0_a_, ping_pong_flag_l0_b_, ping_pong_flag_l0_c_,
-                     eventIdMte1AToM, eventIdMte1BToM);
+                     eventIdMte1AToM, eventIdMte1BToM, residentKey);
 
     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(eventIdMte1ToMte2);
     AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(eventIdMte1ToMte2);

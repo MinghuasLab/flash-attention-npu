@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -49,6 +50,27 @@ float CalculateMaskRatio(FAGTilingData& fagTilingData)
         return 1.0f;
     }
 }
+
+namespace {
+// Use the paired KV kernel's tiling for dense long-sequence GQA.
+void AdjustLongD128Tiling(const FAGInfo& info, FAGTilingData& tiling)
+{
+    if ((tiling.layoutType != BSND && tiling.layoutType != TND) || tiling.batch != 1 || tiling.isDeterministic ||
+        tiling.maskType != static_cast<uint32_t>(MaskType::NO_MASK) || tiling.qkHeadDim != 128 ||
+        tiling.vHeadDim != 128 || tiling.qSeqlen != 16384 || tiling.kvSeqlen != 16384 || tiling.qHeadNum != 128 ||
+        tiling.kvHeadNum != 32 || tiling.softcapValue != 0.0f || tiling.keepProb != 1.0f ||
+        info.qUsedLenList != nullptr || info.kvUsedLenList != nullptr) {
+        return;
+    }
+
+    tiling.s1CvInner = SAMEAB_S1_256;
+    tiling.s2CvInner = SAMEAB_S2_BASE;
+    if (std::getenv("FA3_D128_TILE_TRACE") != nullptr) {
+        std::fprintf(stderr, "FAG_TILE layout=%u q=%u kv=%u aic=%u\n", static_cast<unsigned>(tiling.layoutType),
+                     tiling.s1CvInner, tiling.s2CvInner, tiling.aicNum);
+    }
+}
+} // namespace
 
 void AdjustCvInner(FAGTilingData& fagTilingData)
 {
@@ -448,6 +470,7 @@ int64_t GetFAGTilingParam(const FAGInfo& fagInfo, uint32_t aicNum, uint32_t aivN
             fagTilingData.kvSeqlen = usedMaxKv;
         }
         AdjustCvInner(fagTilingData);
+        AdjustLongD128Tiling(fagInfo, fagTilingData);
         fagTilingData.qSeqlen = blobMaxQ;
         fagTilingData.kvSeqlen = blobMaxKv;
     }

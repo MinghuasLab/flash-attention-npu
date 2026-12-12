@@ -751,6 +751,10 @@ src_ascend910_v2 += glob.glob(
 src_ascend910_v3 = glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_3", "flash_api.cpp"), recursive=True
 )
+# Hand-written paired-KV dispatch for the long D128 backward path.
+src_ascend910_v3.append(
+    os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_3", "bwd_paired_kv.cpp")
+)
 # Ascend 910 v3 forward dispatch is split by dtype/layout. Backward dispatch
 # also splits softcap. The sources in autogen/ are generated from the same script.
 src_ascend910_v3 += glob.glob(

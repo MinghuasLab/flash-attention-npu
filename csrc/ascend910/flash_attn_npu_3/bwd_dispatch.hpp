@@ -37,6 +37,8 @@ struct BwdLaunchArgs {
     uint8_t* tilingDevice;
 };
 
+void launch_bwd_paired_kv(const BwdLaunchArgs& args, uint8_t* scoreWorkspace, bool isTnd);
+
 template <typename DType, uint32_t kInputLayout, bool HasSoftcap>
 void bwd_dispatch_run(const BwdLaunchArgs& a);
 

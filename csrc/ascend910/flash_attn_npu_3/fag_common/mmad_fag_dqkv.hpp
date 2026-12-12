@@ -211,6 +211,29 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
         fixInFlight = false;
     }
 
+#ifdef FAG_KV_OWNER_PAIR
+    CATLASS_DEVICE
+    void ReuseRightL1(bool reuse)
+    {
+        // Cube1 and the dK/dV GEMMs use the lower 384 KiB only.
+        useOwnedRightL1 = true;
+        reuseRightL1 = reuse;
+    }
+
+    CATLASS_DEVICE
+    void SetPairedA(AscendC::GlobalTensor<ElementA> next)
+    {
+        pairedA = next;
+        pairedAEnabled = true;
+    }
+
+    CATLASS_DEVICE
+    void ClearPairedA()
+    {
+        pairedAEnabled = false;
+    }
+#endif
+
     // tile AL1; B按N(D维)分L1BTileShape::N列段载入，D<=L1B.N时只有一段，与满载等价
     // sync=true: drain all L1/L0/FIX events before return (safe default).
     // sync=false: leave the last FIX_M in flight so the next call on this object
@@ -221,7 +244,7 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
                     AscendC::GlobalTensor<ElementB> gmBlockB, // dO: (M, N)
                     AscendC::GlobalTensor<ElementC> gmBlockC, // dk: (D, N)
                     LayoutA layoutA, LayoutB layoutB, LayoutC layoutC, GemmCoord actualShape, const bool enAtomic,
-                    uint32_t atomicRows = 0xffffffffU, const bool sync = true)
+                    uint32_t atomicRows = 0xffffffffU, const bool sync = true, const bool batchL0A = false)
     {
         if (!flagsReady) {
             SetFlag();
@@ -298,7 +321,7 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
         }
         // Single N-tile path reloads L1B, then waits the previous FIX_M.
         GemmNTile(gmBlockA, gmBlockB, gmBlockC, layoutA, layoutB, layoutC, actualShape, 0, actualN, enAtomic, true,
-                  skipFixWait);
+                  skipFixWait, batchL0A);
 
         if (sync) {
             WaitFlag();
@@ -315,7 +338,8 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
                    AscendC::GlobalTensor<ElementB> gmBlockB, // dO: (M, N)
                    AscendC::GlobalTensor<ElementC> gmBlockC, // dk: (D, N)
                    LayoutA layoutA, LayoutB layoutB, LayoutC layoutC, GemmCoord actualShape, uint32_t nBegin,
-                   uint32_t nAct, const bool enAtomic, const bool overlapFix, bool& skipFixWait)
+                   uint32_t nAct, const bool enAtomic, const bool overlapFix, bool& skipFixWait,
+                   const bool batchL0A = false)
     {
         uint32_t actualM = actualShape.m();
         uint32_t actualK = actualShape.k();
@@ -332,11 +356,27 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
         MatrixCoord BGMTileOffset{0, nBegin};
         auto gmBTile = gmBlockB[layoutB.GetOffset(BGMTileOffset)];
         auto layoutTileB = layoutB.GetTileLayout(MakeCoord(actualK, nAct));
-        if (overlapFix) {
+        auto rightL1 = l1BTensorList[0];
+#ifdef FAG_KV_OWNER_PAIR
+        if (useOwnedRightL1) {
+            constexpr uint32_t ownedOffset = 384 * 1024;
+            static_assert(ownedOffset + L1B_SIZE <= ArchTag::L1_SIZE);
+            rightL1 = resource.l1Buf.template GetBufferByByte<ElementB>(ownedOffset);
+        }
+        if (reuseRightL1) {
+            // Consecutive dQs use the same K tile. Consume the previous read
+            // release and keep the existing FIX dependency for the L0C slot.
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
+            if (skipFixWait) {
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CEventList[0]);
+            }
+        } else
+#endif
+            if (overlapFix) {
             // Wait the Init or previous-tile MTE1_MTE2. A Set here would be a second
             // signal on the same id. GM→L1 is issued before the in-flight FIX wait.
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
-            copyGmToL1B(l1BTensorList[0], gmBTile, layoutBInL1, layoutTileB);
+            copyGmToL1B(rightL1, gmBTile, layoutBInL1, layoutTileB);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[0]);
             if (skipFixWait) {
                 // SetAtomicNone is PIPE_S and is not ordered with an in-flight FIX store.
@@ -346,7 +386,7 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
         } else {
             // 覆盖写前等待上一N段的全部L1->L0B(MTE1)消费完成（首段消耗SetFlag预置标志）
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
-            copyGmToL1B(l1BTensorList[0], gmBTile, layoutBInL1, layoutTileB);
+            copyGmToL1B(rightL1, gmBTile, layoutBInL1, layoutTileB);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[0]);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[0]);
         }
@@ -359,6 +399,7 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
         // Prefetch next K-tile L1A while current L0/mad runs; also next m-tile k0
         // during fixpipe (cross-m).
         bool l1APrefetched = false;
+        const bool armK1MmadEarly = batchL0A && L1ATileShape::K == 256 && L0TileShape::K == 64 && actualK == 512;
 
         for (uint32_t mL1TileIdx = 0; mL1TileIdx < mL1TileCount; mL1TileIdx++) {
             uint32_t mAL1Actual =
@@ -373,6 +414,12 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
                 auto l1ATensor = l1ATensorList[l1AListId];
                 MatrixCoord AGMTileOffset{mL1TileIdx * L1ATileShape::M, kAL1TileIdx * L1ATileShape::K};
                 auto gmATile = gmBlockA[layoutA.GetOffset(AGMTileOffset)];
+#ifdef FAG_KV_OWNER_PAIR
+                if (pairedAEnabled && kAL1TileIdx == 1) {
+                    const MatrixCoord withinSecond{AGMTileOffset[0], 0};
+                    gmATile = pairedA[layoutA.GetOffset(withinSecond)];
+                }
+#endif
                 auto layoutTileAInGM = layoutA.GetTileLayout(MakeCoord(mAL1Actual, kAL1Actual));
 
                 if (!l1APrefetched) {
@@ -390,6 +437,11 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
                     uint32_t kL0Actual =
                         (kL0TileIdx < kL0TileCount - 1) ? L0TileShape::K : (kAL1Actual - kL0TileIdx * L0TileShape::K);
                     uint32_t kL0Round = RoundUp<L1AAlignHelper::K_ALIGNED>(kL0Actual);
+                    const bool k1MmadArmed = armK1MmadEarly && kAL1TileIdx == 0 && kL0TileIdx == 1;
+                    if (k1MmadArmed) {
+                        // Queue the MMAD wait early. MTE1 signals after both K1 operands reach L0.
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(mmadSyncEventId);
+                    }
                     // ================= L0A MTE1 =================
                     auto l0ATile = l0ATensorList[l0AListId]; // 修正：统一使用 l0AListId
                     LayoutAInL0 layoutAInL0 = LayoutAInL0::template MakeLayout<ElementA>(mAL1Round, kL0Round);
@@ -401,7 +453,24 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
                     if (kL0TileIdx == 0) {
                         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId]);
                     }
-                    copyL1ToL0A(l0ATile, l1ATile, layoutAInL0, layoutAInL1);
+                    if constexpr (std::is_same_v<LayoutAInL1, layout::nZ> && sizeof(ElementA) == 2 &&
+                                  L1ATileShape::K == 256 && L1ATileShape::M == 256 && L0TileShape::K == 64) {
+                        if (batchL0A) {
+                            // Transpose the 16×4 fractal tile one K column at a time.
+                            AscendC::LoadData2DParams copy{};
+                            copy.repeatTimes = 16;
+                            copy.srcStride = 16;
+                            copy.dstGap = 3;
+                            copy.ifTranspose = true;
+                            for (uint32_t k = 0; k < 4; ++k) {
+                                AscendC::LoadData(l0ATile[k * 256], l1ATile[k * 256], copy);
+                            }
+                        } else {
+                            copyL1ToL0A(l0ATile, l1ATile, layoutAInL0, layoutAInL1);
+                        }
+                    } else {
+                        copyL1ToL0A(l0ATile, l1ATile, layoutAInL0, layoutAInL1);
+                    }
                     // After L1A is latched into L0, prefetch next K-tile into the
                     // alternate L1A stage so MTE2 overlaps remaining L0/mad.
                     if (kL0TileIdx == 0 && (kAL1TileIdx + 1 < kL1TileCount) && (L1A_STAGES > 1)) {
@@ -411,6 +480,12 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
                                                    : (actualK - (kAL1TileIdx + 1) * L1ATileShape::K);
                         MatrixCoord nextAGM{mL1TileIdx * L1ATileShape::M, (kAL1TileIdx + 1) * L1ATileShape::K};
                         auto nextGmA = gmBlockA[layoutA.GetOffset(nextAGM)];
+#ifdef FAG_KV_OWNER_PAIR
+                        if (pairedAEnabled && kAL1TileIdx + 1 == 1) {
+                            const MatrixCoord withinSecond{nextAGM[0], 0};
+                            nextGmA = pairedA[layoutA.GetOffset(withinSecond)];
+                        }
+#endif
                         auto nextLayoutGm = layoutA.GetTileLayout(MakeCoord(mAL1Actual, nextKActual));
                         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[nextL1AId]);
                         copyGmToL1A(l1ATensorList[nextL1AId], nextGmA, layoutAInL1, nextLayoutGm);
@@ -426,9 +501,9 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
                     auto l0BTile = l0BTensorList[l0BListId]; // 修正：统一使用 l0BListId
                     LayoutBInL0 layoutBInL0 = LayoutBInL0::template MakeLayout<ElementB>(kL0Round, nAct);
 
-                    // 【核心修复】L1B 坐标必须包含全局的 kAL1 偏移！
+                    // L1B holds the full K range, so include the outer K tile offset.
                     MatrixCoord l1BCoord{kAL1TileIdx * L1ATileShape::K + kL0TileIdx * L0TileShape::K, 0};
-                    auto l1BTile = l1BTensorList[0][layoutBInL1.GetOffset(l1BCoord)]; // L1B没有pingpong，恒取[0]
+                    auto l1BTile = rightL1[layoutBInL1.GetOffset(l1BCoord)];
 
                     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[l0BListId]);
                     copyL1ToL0B(l0BTile, l1BTile, layoutBInL0, layoutBInL1);
@@ -438,7 +513,9 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
                     AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(mmadSyncEventId);
 
                     auto l0CTile = l0CTensorList[0];
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(mmadSyncEventId);
+                    if (!k1MmadArmed) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(mmadSyncEventId);
+                    }
 
                     bool initC = (kAL1TileIdx == 0) && (kL0TileIdx == 0);
 
@@ -672,6 +749,12 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
     bool flagsReady{false};
     // sync=false left the last fixpipe's FIX_M unwaited.
     bool fixInFlight{false};
+#ifdef FAG_KV_OWNER_PAIR
+    AscendC::GlobalTensor<ElementA> pairedA;
+    bool pairedAEnabled{false};
+    bool useOwnedRightL1{false};
+    bool reuseRightL1{false};
+#endif
 
     uint32_t l1AListId{0};
     uint32_t l0AListId{0};

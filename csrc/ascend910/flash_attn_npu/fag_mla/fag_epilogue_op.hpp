@@ -41,13 +41,13 @@ constexpr int64_t CAUSAL_COMPRESS_MODE = 1;
 constexpr int64_t BAND_COMPRESS_MODE = 2;
 
 template <class OutputType_, class InputType_, uint32_t INPUT_LAYOUT_, uint32_t IS_DROP_, uint32_t IS_ATTEN_MASK_,
-          class TilingData, bool HAS_SOFTCAP_, bool HAS_ALIBI_, bool KEEP_SFMG_, bool DS_HILO_>
+          class TilingData, bool HAS_SOFTCAP_, bool HAS_ALIBI_, bool KEEP_SFMG_, bool DS_HILO_, bool PAIRED_KV_>
 class BlockEpilogue<EpilogueAtlasA2MlaSameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_MASK_, HAS_SOFTCAP_, HAS_ALIBI_,
-                                                KEEP_SFMG_, DS_HILO_>,
+                                                KEEP_SFMG_, DS_HILO_, PAIRED_KV_>,
                     OutputType_, InputType_, TilingData> {
   public:
     using DispatchPolicy = EpilogueAtlasA2MlaSameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_MASK_, HAS_SOFTCAP_,
-                                                       HAS_ALIBI_, KEEP_SFMG_, DS_HILO_>;
+                                                       HAS_ALIBI_, KEEP_SFMG_, DS_HILO_, PAIRED_KV_>;
     using ArchTag = typename DispatchPolicy::ArchTag;
     using T1 = InputType_;
     using T2 = OutputType_;
@@ -201,7 +201,7 @@ class BlockEpilogue<EpilogueAtlasA2MlaSameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTE
     constexpr static int64_t VEC_REPEAT = 8;
     constexpr static uint32_t PREFIX_COMPRESS_CAUSAL_S_SIZE = 2048;
     constexpr static uint32_t PREFIX_COMPRESS_ALL_MASK_S1_SIZE = 1024;
-    constexpr static int64_t GM_DOUBLE_BUFFER = 2;
+    constexpr static int64_t GM_DOUBLE_BUFFER = PAIRED_KV_ ? 3 : 2;
     constexpr static int64_t SOFTCAP_UB_OFFSET = 32 * 1024;
     constexpr static int64_t TMP_UB_OFFSET = 148 * 1024;
     // Dropout Select UB conflict with original SFMG, move to 140KB
@@ -338,18 +338,20 @@ class BlockEpilogue<EpilogueAtlasA2MlaSameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTE
             (sfmgPreBeginAddr + sfmgOutputSize * sizeof(float) + ADDR_ALIGN_SIZE) / ADDR_ALIGN_SIZE * ADDR_ALIGN_SIZE;
 
         uint32_t matmulWorkspaceSize = cubeBaseMN * sizeof(float);
+        // The paired kernel passes a separate score workspace through the unused ALiBi argument.
+        auto scoreWorkspace = PAIRED_KV_ ? alibi_slopes : workspace + workspaceOffsets;
         mm1WorkspaceGm.SetGlobalBuffer(
-            (__gm__ T2*)(workspace + workspaceOffsets + cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
-        mm2WorkspaceGm.SetGlobalBuffer((__gm__ T2*)(workspace + workspaceOffsets +
+            (__gm__ T2*)(scoreWorkspace + cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
+        mm2WorkspaceGm.SetGlobalBuffer((__gm__ T2*)(scoreWorkspace +
                                                     cubeCoreNum * matmulWorkspaceSize * GM_DOUBLE_BUFFER +
                                                     cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
 
-        dropWorkSpaceGm.SetGlobalBuffer((__gm__ T1*)(workspace + workspaceOffsets +
+        dropWorkSpaceGm.SetGlobalBuffer((__gm__ T1*)(scoreWorkspace +
                                                      cubeCoreNum * matmulWorkspaceSize * GM_DOUBLE_BUFFER +
                                                      cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
 
         mulWorkSpaceGm.SetGlobalBuffer(
-            (__gm__ T1*)(workspace + workspaceOffsets + cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
+            (__gm__ T1*)(scoreWorkspace + cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
         if constexpr (DS_HILO) {
             // 与 FillWorkSpaceTilingData 相同：仅 s1/s2 各一个 tile 时才有 lo 区。大 shape 不绑指针。
             if (s1Outer == 1 && s2Outer == 1) {
@@ -629,7 +631,7 @@ class BlockEpilogue<EpilogueAtlasA2MlaSameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTE
     void SubGrapA(int64_t curIdx, int64_t curS1Idx, int64_t curS2Idx, DBParams& dbParam, event_t mte2WaitMte3A,
                   event_t dropMte2WaitV)
     {
-        pingpongIdx = dbParam.taskId % 2;
+        pingpongIdx = dbParam.taskId % GM_DOUBLE_BUFFER;
         s2Extend = (curS2Idx == s2VecLoop - 1) ? (dbParam.s2CvExtend - (s2VecLoop - 1) * s2VecSize) : s2VecSize;
         s2ExtendAlign = (s2Extend + 15) / 16 * 16;
         uint32_t s1VBegin = dbParam.s1oIdx * s1CvInner + curS1Idx * s1VecSize;
@@ -861,7 +863,7 @@ class BlockEpilogue<EpilogueAtlasA2MlaSameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTE
     void SubGrapB(int64_t curIdx, int64_t s1VecLoop, int64_t s2VecLoop, int64_t curS1Idx, int64_t curS2Idx,
                   DBParams& dbParam, event_t mte2WaitMte3B, event_t dropMte2WaitV)
     {
-        pingpongIdx = dbParam.taskId % 2;
+        pingpongIdx = dbParam.taskId % GM_DOUBLE_BUFFER;
         uint32_t ubBufferOffset = DbBegin;
         s2Extend = (curS2Idx == s2VecLoop - 1) ? (dbParam.s2CvExtend - (s2VecLoop - 1) * s2VecSize) : s2VecSize;
         s2ExtendAlign = (s2Extend + 15) / 16 * 16;

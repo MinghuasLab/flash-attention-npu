@@ -1245,7 +1245,18 @@ std::vector<at::Tensor> mha_bwd(
     bwd_args.dvDevice = dvDevice;
     bwd_args.workspaceDevice = workspaceDevice;
     bwd_args.tilingDevice = tilingDevice;
-    if (is_varlen_q) {
+    const bool usePairedKv = !is_bnsd && (!is_varlen_q || (q.size(0) == 16384 && k.size(0) == 16384)) && !has_softcap &&
+                             !has_attn_mask && !bwd_args.deterministic && fagTilingData.keepProb == 1.0f &&
+                             !bwd_args.original_qk_gt_v && seqUsedQDevice == nullptr && seqUsedKvDevice == nullptr &&
+                             qk_headdim_kernel == 128 && v_headdim_kernel == 128 && fagTilingData.batch == 1 &&
+                             fagTilingData.qHeadNum == 128 && fagTilingData.kvHeadNum == 32 &&
+                             fagTilingData.qSeqlen == 16384 && fagTilingData.kvSeqlen == 16384 &&
+                             fagTilingData.s1CvInner == 256 && fagTilingData.s2CvInner == 512;
+    if (usePairedKv) {
+        const int64_t scoreBytes = static_cast<int64_t>(bwd_args.blockDim) * 3 * 2 * 256 * 512 * sizeof(float);
+        auto scoreWorkspace = at::empty({scoreBytes}, q.options().dtype(at::kByte));
+        launch_bwd_paired_kv(bwd_args, static_cast<uint8_t*>(scoreWorkspace.data_ptr()), is_varlen_q);
+    } else if (is_varlen_q) {
         launch_bwd<TND>(bwd_args);
     } else if (is_bnsd) {
         launch_bwd<BNSD>(bwd_args);

@@ -41,7 +41,12 @@ using namespace Catlass;
 using namespace AscendC;
 
 constexpr static uint32_t ADDR_ALIGN_SIZE = 512;
-constexpr static int64_t GM_DOUBLE_BUFFER = 2;
+#ifdef FAG_KV_OWNER_PAIR
+constexpr static bool PAIRED_KV = true;
+#else
+constexpr static bool PAIRED_KV = false;
+#endif
+constexpr static int64_t GM_DOUBLE_BUFFER = PAIRED_KV ? 3 : 2;
 constexpr static int64_t GM_DTM_BUFFER = 3; // match FAGTiling::GM_DTM_BUFFER
 constexpr static uint32_t DTYPE_FACTOR = 2; // T2=float，T1=fp16/bf16
 constexpr static uint32_t S_SPLITT_SIZE = 256;
@@ -204,22 +209,23 @@ class FlashAttentionScoreGrad {
             (fagTilingData->sfmgPreBeginAddr + sfmgOutputSize * sizeof(float) + ADDR_ALIGN_SIZE) / ADDR_ALIGN_SIZE *
             ADDR_ALIGN_SIZE;
 
-        // matmul1 and matmul2 workspace size
+        // The paired kernel receives its three-slot score workspace through the unused ALiBi argument.
         uint32_t matmulWorkspaceSize = cubeBaseMN * sizeof(float);
-        mm1WorkspaceGm.SetGlobalBuffer((__gm__ float*)(params.workspace + workspaceOffsets +
-                                                       cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
-        mm2WorkspaceGm.SetGlobalBuffer((__gm__ float*)(params.workspace + workspaceOffsets +
+        auto scoreWorkspace = PAIRED_KV ? params.alibi_slopes : params.workspace + workspaceOffsets;
+        mm1WorkspaceGm.SetGlobalBuffer(
+            (__gm__ float*)(scoreWorkspace + cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
+        mm2WorkspaceGm.SetGlobalBuffer((__gm__ float*)(scoreWorkspace +
                                                        cubeCoreNum * matmulWorkspaceSize * GM_DOUBLE_BUFFER +
                                                        cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
 
         // drop workspace offset 和 mm2WorkspaceGm 地址相同
-        dropWorkSpaceGm.SetGlobalBuffer((__gm__ ElementA*)(params.workspace + workspaceOffsets +
+        dropWorkSpaceGm.SetGlobalBuffer((__gm__ ElementA*)(scoreWorkspace +
                                                            cubeCoreNum * matmulWorkspaceSize * GM_DOUBLE_BUFFER +
                                                            cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
 
         // mul workspace offset 和 mm1WorkspaceGm 地址相同
-        mulWorkSpaceGm.SetGlobalBuffer((__gm__ ElementA*)(params.workspace + workspaceOffsets +
-                                                          cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
+        mulWorkSpaceGm.SetGlobalBuffer(
+            (__gm__ ElementA*)(scoreWorkspace + cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
 
         // ds 的 lo 分量（hi/lo 拆分）缓冲区，紧随 matmul 工作区之后（tiling 的 FillWorkSpaceTilingData 同步预留）：
         // 每个 cube core 两个 ping-pong 缓冲，单个缓冲 DsLoStride() 个元素（步长为 256 的倍数，512B 对齐）。
@@ -517,7 +523,7 @@ class FlashAttentionScoreGrad {
 
     __aicore__ inline void ComputeMM1(DBParams& dbParam)
     {
-        pingpongIdx = dbParam.taskId % 2;
+        pingpongIdx = dbParam.taskId % GM_DOUBLE_BUFFER;
         dbParam.actualS1Len = s1;
         dbParam.actualS2Len = s2;
         dbParam.s1Stride = 0;
@@ -623,7 +629,7 @@ class FlashAttentionScoreGrad {
     {
         // Aligned64 uses the Catlass dq/dk/dv path; the SameAB implementation
         // produces incorrect non-deterministic gradients.
-        pingpongIdx = dbParam.taskId % 2;
+        pingpongIdx = dbParam.taskId % GM_DOUBLE_BUFFER;
         const bool accumulateDq = !shortHeadSchedule;
         const bool accumulateKv = !shortHeadSchedule || dbParam.s1oIdx != 0;
         // Earlier Q blocks initialized only this causal K prefix. New K rows
@@ -856,6 +862,124 @@ class FlashAttentionScoreGrad {
         (void)nextBlockId;
     }
 
+#ifdef FAG_KV_OWNER_PAIR
+    __aicore__ inline void OwnedPairTask(DBParams& task, int64_t pair, int64_t lane)
+    {
+        // A core owns a KV tile across all query heads and pairs of Q tiles.
+        const int64_t pairsPerGroup = s1Outer / 2;
+        const int64_t pairsPerKvTile = g * pairsPerGroup;
+        const int64_t kvTile = cCubeBlockIdx + (pair / pairsPerKvTile) * cubeCoreNum;
+        const int64_t withinKvTile = pair % pairsPerKvTile;
+        task.bIdx = 0;
+        task.n2Idx = kvTile % n2;
+        task.s2oIdx = kvTile / n2;
+        task.gIdx = withinKvTile / pairsPerGroup;
+        task.s1oIdx = 2 * (withinKvTile % pairsPerGroup) + lane;
+        task.s1CvExtend = s1CvInner;
+        task.s2CvExtend = s2CvInner;
+        task.s1CvExtendAlign = s1CvInner;
+        task.s2CvExtendAlign = s2CvInner;
+        task.blockId = (((task.n2Idx * g + task.gIdx) * s2Outer + task.s2oIdx) * s1Outer + task.s1oIdx);
+        task.taskId = 2 * pair + lane;
+    }
+
+    __aicore__ inline int64_t OwnedPairCount() const
+    {
+        const int64_t totalKvTiles = n2 * s2Outer;
+        const int64_t stripes = (totalKvTiles - 1 - cCubeBlockIdx) / cubeCoreNum + 1;
+        return stripes * g * (s1Outer / 2);
+    }
+
+    __aicore__ inline void ComputeOwnedDq(const DBParams& task, bool reuseK, bool sync)
+    {
+        constexpr uint32_t allRows = 0xffffffffU;
+        const GemmCoord shape(task.s1CvExtend, d, task.s2CvExtend);
+        const LayoutA2 a{shape.m(), shape.k(), task.s2CvExtendAlign * DTYPE_FACTOR};
+        const LayoutB2 bLayout{shape.k(), shape.n(), inputStrides.k.sequence};
+        const LayoutC2 c{shape.m(), shape.n(), task.s1Stride};
+        blockMmad2Persist.ReuseRightL1(reuseK);
+        blockMmad2Persist(mulWorkSpaceGm[(task.taskId % GM_DOUBLE_BUFFER) * cubeBaseMN * 2],
+                          keyGm[InputOffset(inputStrides.k, task, false)], dqWorkSpaceGm[task.aTensorOffsetCv], a,
+                          bLayout, c, shape, true, allRows, sync);
+        ownedKHead = task.n2Idx;
+        ownedKTile = task.s2oIdx;
+    }
+
+    __aicore__ inline void ComputeOwnedKvPair(const DBParams& first)
+    {
+        constexpr uint32_t allRows = 0xffffffffU;
+        const bool add = first.s1oIdx != 0 || first.gIdx != 0;
+        const bool batchL0A = INPUT_LAYOUT == TND && d == 128 && first.s1CvExtend == 256 && first.s2CvExtend == 512;
+        const GemmCoord shape(first.s2CvExtend, d, first.s1CvExtend * 2);
+        const LayoutA3 a{shape.m(), shape.k(), first.s2CvExtendAlign * DTYPE_FACTOR};
+        const LayoutB3 qLayout{shape.k(), shape.n(), inputStrides.q.sequence};
+        const LayoutB3 doLayout{shape.k(), shape.n(), inputStrides.dout.sequence};
+        const LayoutC3 c{shape.m(), shape.n(), first.s2Stride};
+        const int64_t slot0 = first.taskId % GM_DOUBLE_BUFFER;
+        const int64_t slot1 = (first.taskId + 1) % GM_DOUBLE_BUFFER;
+        blockMmad3Persist.SetPairedA(mulWorkSpaceGm[slot1 * cubeBaseMN * 2]);
+        blockMmad3Persist(mulWorkSpaceGm[slot0 * cubeBaseMN * 2], queryGm[InputOffset(inputStrides.q, first, true)],
+                          dkWorkSpaceGm[first.bTensorOffsetCv], a, qLayout, c, shape, add, allRows, false, batchL0A);
+        blockMmad3Persist.SetPairedA(dropWorkSpaceGm[slot1 * cubeBaseMN * 2]);
+        blockMmad3Persist(dropWorkSpaceGm[slot0 * cubeBaseMN * 2], dxGm[InputOffset(inputStrides.dout, first, true)],
+                          dvWorkSpaceGm[first.bTensorOffsetCv], a, doLayout, c, shape, add, allRows, true, batchL0A);
+        blockMmad3Persist.ClearPairedA();
+    }
+
+    __aicore__ inline void RunOwnedCube()
+    {
+        blockMmad2Persist.Init(resource, 0, 0);
+        blockMmad3Persist.Init(resource, 0, 4);
+        const int64_t pairs = OwnedPairCount();
+        OwnedPairTask(dbParams[0], 0, 0);
+        ComputeMM1(dbParams[0]);
+        AscendC::CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_C1_V1_FLAG[0]);
+        for (int64_t pair = 0; pair < pairs; ++pair) {
+            const int64_t slot0 = (2 * pair) % GM_DOUBLE_BUFFER;
+            const int64_t slot1 = (2 * pair + 1) % GM_DOUBLE_BUFFER;
+            // The third slot holds the first Q tile of the next pair.
+            const int64_t nextSlot = (2 * pair + 2) % GM_DOUBLE_BUFFER;
+            auto& first = dbParams[slot0];
+            auto& second = dbParams[slot1];
+            OwnedPairTask(second, pair, 1);
+            ComputeMM1(second);
+            AscendC::CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_C1_V1_FLAG[slot1]);
+            if (pair + 1 < pairs) {
+                auto& next = dbParams[nextSlot];
+                OwnedPairTask(next, pair + 1, 0);
+                ComputeMM1(next);
+                AscendC::CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_C1_V1_FLAG[nextSlot]);
+            }
+            // Leave the first dQ FIX write in flight. The second dQ drains it before dK/dV reuse L1/L0.
+            AscendC::CrossCoreWaitFlag(SYNC_V1_C2_FLAG[slot0]);
+            ComputeOwnedDq(first, first.s1oIdx != 0 || first.gIdx != 0, false);
+            AscendC::CrossCoreWaitFlag(SYNC_V1_C2_FLAG[slot1]);
+            ComputeOwnedDq(second, true, true);
+            ComputeOwnedKvPair(first);
+        }
+        blockMmad3Persist.Drain();
+        AscendC::CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_C2_V1_FLAG[1]);
+    }
+
+    __aicore__ inline void RunOwnedVector(EpilogueFAGSabVec& epilogue)
+    {
+        const int64_t pairs = OwnedPairCount();
+        for (int64_t pair = 0; pair < pairs; ++pair) {
+            const int64_t slot0 = (2 * pair) % GM_DOUBLE_BUFFER;
+            const int64_t slot1 = (2 * pair + 1) % GM_DOUBLE_BUFFER;
+            OwnedPairTask(dbParams[0], pair, 0);
+            OwnedPairTask(dbParams[1], pair, 1);
+            AscendC::CrossCoreWaitFlag(SYNC_C1_V1_FLAG[slot0]);
+            epilogue(dbParams[0]);
+            AscendC::CrossCoreSetFlag<SYNC_MODE2, PIPE_MTE3>(SYNC_V1_C2_FLAG[slot0]);
+            AscendC::CrossCoreWaitFlag(SYNC_C1_V1_FLAG[slot1]);
+            epilogue(dbParams[1]);
+            AscendC::CrossCoreSetFlag<SYNC_MODE2, PIPE_MTE3>(SYNC_V1_C2_FLAG[slot1]);
+        }
+        AscendC::CrossCoreWaitFlag(SYNC_C2_V1_FLAG[1]);
+    }
+#endif
+
     // Methods
     CATLASS_DEVICE
     FlashAttentionScoreGrad() {}
@@ -873,6 +997,9 @@ class FlashAttentionScoreGrad {
         cCubeBlockIdx = AscendC::GetBlockIdx();
         cBlockIdx = cCubeBlockIdx * 2;
         Init(params, fagTilingData);
+#ifdef FAG_KV_OWNER_PAIR
+        RunOwnedCube();
+#else
 
         bool isFinish = false;
         int64_t startCoreId = 0;
@@ -947,6 +1074,7 @@ class FlashAttentionScoreGrad {
         if constexpr (IS_DTM == ENABLE) {
             SyncAll();
         }
+#endif
     }
 
     template <>
@@ -999,6 +1127,10 @@ class FlashAttentionScoreGrad {
         EpilogueFAGDtmAdd epilogueFAGDtmAdd(resource, params.cu_seq_qlen, params.cu_seq_kvlen, params.workspace,
                                             params.tiling, unifiedBuffer);
 
+#ifdef FAG_KV_OWNER_PAIR
+        AscendC::SyncAll();
+        RunOwnedVector(epilogueFAGSabVec);
+#else
         bool isFinish = false;
         int64_t startCoreId = 0;
         while (!isFinish) {
@@ -1063,6 +1195,7 @@ class FlashAttentionScoreGrad {
                 extraLoopNum -= 1;
             }
         }
+#endif
         // Ensure tail cube writes finish before post.
         AscendC::SyncAll();
         pipeVec.Destroy();
@@ -1150,6 +1283,9 @@ class FlashAttentionScoreGrad {
     BlockMmad3 blockMmad3Persist;
     bool blockMmad3Inited{false};
 
+    int64_t ownedKHead{-1};
+    int64_t ownedKTile{-1};
+
 #include "fag_common/cube1_compute_tscm.hpp"
 };
 
@@ -1187,9 +1323,9 @@ struct TypeSelector<DTemplateType::Aligned128> {
     // cube2
     using DispatchPolicyCube2 = Catlass::Gemm::MmadAtlasA2FagdQKV<2, 1, true>;
     using BlockTileShapeCube2 = GemmShape<512, 128, 512>;
-    using L1ATileShapeCube2 = GemmShape<128, 0, 256>;
+    using L1ATileShapeCube2 = std::conditional_t<PAIRED_KV, GemmShape<256, 0, 256>, GemmShape<128, 0, 256>>;
     using L1BTileShapeCube2 = GemmShape<0, 128, 512>;
-    using L0TileShapeCube2 = GemmShape<128, 128, 128>;
+    using L0TileShapeCube2 = std::conditional_t<PAIRED_KV, GemmShape<256, 128, 64>, GemmShape<128, 128, 128>>;
 };
 
 // d=192
@@ -1392,7 +1528,7 @@ CATLASS_GLOBAL void FAGGeneral(uint64_t fftsAddr, GM_ADDR dout, GM_ADDR q, GM_AD
     constexpr bool DS_HILO = !IS_MLA && !USE_ACTUAL_OUT && !AscendC::IsSameType<InputType, float>::value;
     using EpilogueAtlasA2SameAbVec =
         Catlass::Epilogue::EpilogueAtlasA2MlaSameAbVec<INPUT_LAYOUT, IS_DROP, IS_ATTEN_MASK, HAS_SOFTCAP, HAS_ALIBI,
-                                                       IS_MLA || USE_ACTUAL_OUT, DS_HILO>;
+                                                       IS_MLA || USE_ACTUAL_OUT, DS_HILO, PAIRED_KV>;
     using EpilogueFAGSabVec =
         Catlass::Epilogue::Block::BlockEpilogue<EpilogueAtlasA2SameAbVec, OutputType, InputType, FAGTilingData>;
 
