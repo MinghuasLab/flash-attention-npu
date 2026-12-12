@@ -82,7 +82,9 @@ void launch_fwd_dtype(const FwdLaunchArgs& a)
     uint8_t* qvDevice = a.qvDevice;
     (void)flashDecodeFlag;
 
-    FWD_BOOL_SWITCH(paged_KV, IsPaged, {
+    // Both native entry points reject paged KV for BNSD.
+    FWD_BOOL_SWITCH(paged_KV, Paged, {
+        constexpr bool IsPaged = Paged && kLayout != FaiKenel::inputLayout::BNSD;
         FWD_MASK_SWITCH(is_local, is_causal, MaskType, {
             FWD_BOOL_SWITCH(has_softcap, HasSoftcap, { FWD_LAUNCH(DType, IsPaged, MaskType, LAYOUT, HasSoftcap); });
         });

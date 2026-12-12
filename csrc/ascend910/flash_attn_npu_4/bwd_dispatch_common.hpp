@@ -64,7 +64,7 @@ static_assert(sizeof(std::function<int()>) == 32, "cross-frontend std::function 
             BWD_KERNEL_LAUNCH(DTemplateType::Aligned256, DTYPE, IS_MASK, IS_DTM, IS_SOFTCAP, ACTUAL_OUT);              \
             break;                                                                                                     \
         case 512:                                                                                                      \
-            BWD_KERNEL_LAUNCH(DTemplateType::Aligned512, DTYPE, IS_MASK, IS_DTM, IS_SOFTCAP, ACTUAL_OUT);              \
+            BWD_KERNEL_LAUNCH(DTemplateType::Aligned512, DTYPE, IS_MASK, false, IS_SOFTCAP, ACTUAL_OUT);               \
             break;                                                                                                     \
         default:                                                                                                       \
             break;                                                                                                     \

@@ -16,6 +16,9 @@ from setuptools.command.build_ext import build_ext
 import subprocess
 import hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import urllib.request
 import urllib.error
@@ -214,6 +217,34 @@ def _cmdhash(compile_common):
     return hashlib.md5("\0".join(compile_common).encode("utf-8")).hexdigest()
 
 
+def _default_build_jobs():
+    """Honor the affinity and cgroup v2 CPU limits of the build process."""
+    workers = (
+        len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    )
+    try:
+        cgroups = Path("/proc/self/cgroup").read_text().splitlines()
+    except OSError:
+        return workers
+    root = Path("/sys/fs/cgroup")
+    for membership in cgroups:
+        if not membership.startswith("0::"):
+            continue
+        group = root / membership[3:].lstrip("/")
+        for directory in (group, *group.parents):
+            if directory == root.parent:
+                break
+            try:
+                quota, period = (directory / "cpu.max").read_text().split()
+                if quota != "max":
+                    quota, period = int(quota), int(period)
+                    workers = min(workers, (quota + period - 1) // period)
+            except (OSError, ValueError, ZeroDivisionError):
+                continue
+        break
+    return max(1, workers)
+
+
 def _obj_is_fresh(obj, src, depfile, cmdhash_file, compile_common):
     """True iff `obj` may be reused instead of recompiled. Conservative: any
     doubt -> False (recompile). Over-recompiling is safe; reusing a stale .o is
@@ -296,6 +327,9 @@ class BishengBuildExt(build_ext):
         cannot parse (libstdc++ C++20 constrained overloads trip its
         redeclaration check).
 
+        "shared_backward": same device compiler and flags with the common
+        backward headers, independent of the importing extension.
+
         "host": plain-C++-frontend bisheng for the torch-facing TUs, with
         the std flag from get_host_cxx_std_flag() and the extension's
         host_compat.hpp force-included so shared ASC-vocabulary headers
@@ -313,39 +347,12 @@ class BishengBuildExt(build_ext):
         if not os.path.exists(ascend_home):
             raise RuntimeError(f"ASCEND_TOOLKIT_HOME={ascend_home}")
 
-        # Determine the target arch (3510 vs 2201) and the extension's own
-        # source directory from its first source path. v3 modules are named
-        # flash_attn_npu_3_950 (sources under csrc/ascend950/flash_attn_npu_3),
-        # v4 modules are named flash_attn_npu_4_950 (sources under
-        # csrc/ascend950/flash_attn_npu_4); deriving both pieces from the source
-        # path keeps the v3/v4 divergence working without hardcoding. The
-        # per-extension shims (host_compat.hpp, aicpu_launch.cpp) live in that
-        # directory.
-        first_src = ext.sources[0] if ext.sources else ""
-        src_norm = first_src.replace("\\", "/")
-        is_ascend950 = "ascend950" in src_norm
+        # The first static source is in the extension's own directory, including
+        # for FA4 which also links FA3 backward sources on 950.
+        ext_src_dir = Path(ext.sources[0]).parent
+        is_ascend950 = ext_src_dir.parent.name == "ascend950"
         npu_arch = "dav-3510" if is_ascend950 else "dav-2201"
-
-        version_dir = None
-        for part in src_norm.split("/"):
-            if part in ("flash_attn_npu", "flash_attn_npu_3", "flash_attn_npu_4"):
-                version_dir = part
-                break
-        if version_dir is None:
-            raise RuntimeError(f"Cannot derive the source dir of {ext_name!r} from {first_src!r}")
-        arch_dir = "ascend950" if is_ascend950 else "ascend910"
-        ext_src_dir = os.path.join(this_dir, "csrc", arch_dir, version_dir)
-
-        extra_includes = []
-        extra_defines = []
-        if is_ascend950:
-            extra_includes.append(f"-I{this_dir}/csrc/ascend950/{version_dir}")
-            extra_defines.append("-DCATLASS_ARCH=3510")
-            if ext_name == "flash_attn_npu_4_950":
-                # FA4 reuses the backward TUs without FA3's planned TND variants.
-                extra_defines.append("-DFLASH_ATTN_FA4_950")
-        else:
-            extra_defines.append("-DCATLASS_ARCH=2201")
+        extension_includes = [f"-I{ext_src_dir}"] if is_ascend950 else []
 
         asc_include_paths = [
             os.path.join(ascend_home, "compiler/tikcpp/include"),
@@ -382,7 +389,7 @@ class BishengBuildExt(build_ext):
             "asc",
             f"--npu-arch={npu_arch}",
             *(["--cce-auto-infer-kernel-type=false"] if cann_version >= parse("9.0.0") else []),
-            *extra_defines,
+            f"-DCATLASS_ARCH={'3510' if is_ascend950 else '2201'}",
         ]
         # At link time only the target arch is needed (for device-code linking).
         link_arch_flags = [f"--npu-arch={npu_arch}"]
@@ -412,7 +419,6 @@ class BishengBuildExt(build_ext):
             f"-I{torch_package_path}/include",
             f"-I{torch_package_path}/include/torch/csrc/api/include",
             f"-I{this_dir}/csrc/catlass/include",
-            *extra_includes,
         ]
 
         # Python and torch / torch_npu headers are for the host TUs only: a device
@@ -431,6 +437,7 @@ class BishengBuildExt(build_ext):
         # the force-included host_compat.hpp).
         host_include_flags = [
             *include_flags,
+            *extension_includes,
             f"-I{os.path.join(ascend_home, get_cann_arch_dir())}/asc/include",
         ]
 
@@ -504,9 +511,25 @@ class BishengBuildExt(build_ext):
             )
 
         self._toolchains[ext_name] = {
-            "device": (compiler, device_compile_common, link_arch_flags, link_flags),
+            "device": (
+                compiler,
+                [
+                    *device_compile_common,
+                    f"-I{self._generated_dir(ext_src_dir)}",
+                    f"-I{ext_src_dir}",
+                ],
+                link_arch_flags,
+                link_flags,
+            ),
             "host": (compiler, host_compile_common, link_arch_flags, link_flags),
         }
+        if is_ascend950:
+            self._toolchains[ext_name]["shared_backward"] = (
+                compiler,
+                [*device_compile_common, f"-I{ascend950_v3_dir}"],
+                link_arch_flags,
+                link_flags,
+            )
         return self._toolchains[ext_name]
 
     def _force_rebuild(self):
@@ -639,36 +662,101 @@ class BishengBuildExt(build_ext):
             raise e
         return aicpu_obj
 
+    def _generated_dir(self, src_dir):
+        return Path(self.build_temp).resolve() / "generated" / src_dir.parent.name / src_dir.name
+
+    def _generate_kernels(self, src_dir):
+        """Publish only this run's dispatch units, preserving unchanged files' mtimes."""
+        directory = self._generated_dir(src_dir) / "autogen"
+        directory.mkdir(parents=True, exist_ok=True)
+        generator = src_dir / "autogen" / "generate_kernels.py"
+        sources = []
+        with TemporaryDirectory(dir=directory) as tmp:
+            subprocess.run([sys.executable, str(generator), "-o", tmp], check=True)
+            for generated in sorted(Path(tmp).iterdir()):
+                target = directory / generated.name
+                if not target.exists() or target.read_bytes() != generated.read_bytes():
+                    generated.replace(target)
+                if target.suffix == ".cpp":
+                    sources.append(str(target))
+        return sources
+
+    def _build_sources(self):
+        # Keep generated paths out of Extension.sources (also used by sdist).
+        dirs = {ext.name: Path(ext.sources[0]).parent for ext in self.extensions}
+        required = set(dirs.values())
+        v3_dir = Path(ascend950_v3_dir)
+        if "flash_attn_npu_4_950" in dirs:
+            required.add(v3_dir)
+        generated = {d: self._generate_kernels(d) for d in sorted(required)}
+        shared = [
+            src for src in generated.get(v3_dir, []) if Path(src).name.startswith("bwd_dispatch_")
+        ]
+        sources = {ext.name: [*ext.sources, *generated[dirs[ext.name]]] for ext in self.extensions}
+        if "flash_attn_npu_4_950" in sources:
+            sources["flash_attn_npu_4_950"].extend(shared)
+        return sources, {*shared, ascend950_d512_bwd}
+
+    def _shared_dir(self, ext):
+        flags = self._get_toolchains(ext)["shared_backward"][1]
+        return Path(self.build_temp) / "ascend950_backward.objs" / _cmdhash(flags)
+
+    def run(self):
+        # A second setup.py can start after freshness checks and before the link.
+        # Hold locks through linking and the in-place copy. Acquire in stable
+        # order so a combined build can overlap an individual API build safely.
+        import fcntl
+
+        locks = {Path(self.build_temp) / ext.name for ext in self.extensions}
+        for ext in self.extensions:
+            if ext.name.endswith("_950"):
+                locks.add(self._shared_dir(ext))
+        with ExitStack() as stack:
+            for path in sorted(locks):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                lock = stack.enter_context(open(str(path) + ".lock", "a"))
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            super().run()
+
     def build_extensions(self):
-        # Only runtime modules belong in build_lib; wheel installation copies
-        # that entire tree, including any compiler intermediates left in it.
-        os.makedirs(self.build_temp, exist_ok=True)
+        # Only runtime modules belong in build_lib. Honor the finalized build_temp
+        # for both generated sources and all compiler intermediates.
+        sources_by_ext, shared_ascend950_bwd = self._build_sources()
         toolchains = {ext.name: self._get_toolchains(ext) for ext in self.extensions}
         force = self._force_rebuild()
 
-        # Map every TU source -> (ext_name, obj_path). obj dir is per-extension so
-        # v2/v3 .o files (same basenames, e.g. flash_api.o) never collide.
-        tasks = []  # (ext_name, src, obj)
+        tasks = {}  # obj -> (ext_name, src, obj, compile_common)
+        objs_by_ext = {ext.name: [] for ext in self.extensions}
         for ext in self.extensions:
             ext_fullpath = self.get_ext_fullpath(ext.name)
             os.makedirs(os.path.dirname(ext_fullpath), exist_ok=True)
             obj_dir = os.path.join(self.build_temp, ext.name + ".objs")
             os.makedirs(obj_dir, exist_ok=True)
-            for src in ext.sources:
-                obj = os.path.join(obj_dir, os.path.splitext(os.path.basename(src))[0] + ".o")
-                tasks.append((ext.name, src, obj))
+            for src in sources_by_ext[ext.name]:
+                obj_name = os.path.splitext(os.path.basename(src))[0] + ".o"
+                if src in shared_ascend950_bwd:
+                    shared_dir = self._shared_dir(ext)
+                    shared_dir.mkdir(parents=True, exist_ok=True)
+                    obj = os.path.join(shared_dir, obj_name)
+                    mode = "shared_backward"
+                else:
+                    obj = os.path.join(obj_dir, obj_name)
+                    mode = "host" if is_host_source(src) else "device"
+                compile_common = toolchains[ext.name][mode][1]
+                if ext.name == "flash_attn_npu_4_950" and src == ascend950_bwd_entry:
+                    compile_common = [*compile_common, "-DFLASH_ATTN_FA4_950"]
+                objs_by_ext[ext.name].append(obj)
+                task = tasks.setdefault(obj, (ext.name, src, obj, compile_common))
+                if task[1] != src or task[3] != compile_common:
+                    raise RuntimeError(f"Conflicting compilation commands for {obj}")
 
         def compile_one(task):
-            ext_name, src, obj = task
-            # Torch-facing TUs (flash_api.cpp / fag_general_host.cpp) compile
-            # with the host toolchain; everything else with the ASC one.
-            mode = "host" if is_host_source(src) else "device"
-            _compiler, compile_common, _la, _lf = toolchains[ext_name][mode]
+            ext_name, src, obj, compile_common = task
             depfile = obj + ".d"
             cmdhash_file = obj + ".cmdhash"
             if not force and _obj_is_fresh(obj, src, depfile, cmdhash_file, compile_common):
                 print("[compile-skip]", ext_name, os.path.basename(src), "(obj up-to-date)")
-                return (ext_name, obj)
+                return
             cmd = [*compile_common, "-c", src, "-o", obj, "-MMD", "-MF", depfile]
             print("[compile]", ext_name, os.path.basename(src))
             print("[compile-cmd]", " ".join(cmd))
@@ -678,29 +766,32 @@ class BishengBuildExt(build_ext):
                     print(result.stdout)
                 with open(cmdhash_file, "w") as f:
                     f.write(_cmdhash(compile_common))
-                return (ext_name, obj)
             except subprocess.CalledProcessError as e:
                 print(f"Compilation failed for {src}! Error output:\n{e.stderr}")
                 raise
 
-        # One shared pool across all extensions so the heaviest TUs compile
-        # concurrently regardless of which extension owns them.
-        if BUILD_NPU in ("910", "all"):
-            # In a multi-version build, let the longer 910 jobs start before
-            # FA2's many short sources fill the queue.
-            def compile_priority(task):
-                ext_name, src, _ = task
-                name = os.path.basename(src)
-                if name.startswith("bwd_dispatch_"):
-                    return 0
-                if (name.startswith("fag_") and "_headdim" in name) or (
-                    ext_name == "flash_attn_npu_4.flash_attn_npu_4"
-                    and name.startswith("fwd_dispatch_")
-                ):
-                    return 1
+        # Start long-running instantiations first and fill the tail with
+        # short host and dispatch tasks from all selected extensions.
+        def compile_priority(task):
+            ext_name, src, _, _ = task
+            name = os.path.basename(src)
+            if name.startswith("bwd_dispatch_"):
+                return 0
+            if ext_name.endswith("_950") and name.startswith("fwd_dispatch_"):
+                # FP8 and dense-only BNSD have fewer instantiations.
+                return 2 if "_fp8_" in name or "_bnsd" in name else 1
+            if name.startswith("fag_bwd_d512"):
                 return 2
+            if name.startswith("fag_") and "_headdim" in name:
+                return 1 if "_headdim512" not in name else 2
+            if name.startswith("fwd_dispatch_") and ext_name.startswith(
+                ("flash_attn_npu_3.", "flash_attn_npu_4.")
+            ):
+                return 2
+            if name.startswith(("fwd_combo_", "varlen_bwd_", "flash_api")):
+                return 3
+            return 4
 
-            tasks.sort(key=compile_priority)
         build_jobs = os.getenv("FLASH_ATTN_BUILD_JOBS")
         if build_jobs:
             try:
@@ -710,15 +801,16 @@ class BishengBuildExt(build_ext):
             if requested_workers <= 0:
                 raise RuntimeError("FLASH_ATTN_BUILD_JOBS must be a positive integer")
         else:
-            requested_workers = os.cpu_count() or 1
+            requested_workers = _default_build_jobs()
         max_workers = min(len(tasks), requested_workers)
         print(f"[build-config] compile_jobs={max_workers}")
-        objs_by_ext = {ext.name: [] for ext in self.extensions}
         with ThreadPoolExecutor(max_workers=max_workers) as ex:
-            futures = {ex.submit(compile_one, t): t for t in tasks}
+            futures = [
+                ex.submit(compile_one, task)
+                for task in sorted(tasks.values(), key=compile_priority)
+            ]
             for fut in as_completed(futures):
-                ext_name, obj = fut.result()
-                objs_by_ext[ext_name].append(obj)
+                fut.result()
 
         # AICPU metadata object for the extensions carrying the
         # scheduler-metadata feature: compiled separately (host code,
@@ -739,10 +831,12 @@ class BishengBuildExt(build_ext):
             ext_fullpath = self.get_ext_fullpath(ext.name)
             objs = objs_by_ext[ext.name]
             link_stamp = os.path.join(self.build_temp, ext.name + ".inputs")
-            link_inputs = [src for src in ext.sources]
+            # Switching back to a cached configuration can select older objects.
+            # Include their paths in the stamp even if no source mtime changed.
+            link_inputs = [*sources_by_ext[ext.name], *objs]
             link_inputs.extend(
                 os.path.join(os.path.dirname(src), name)
-                for src in ext.sources
+                for src in sources_by_ext[ext.name]
                 for name in ("tilingdata.h", "fa_metadata_args.h")
                 if os.path.exists(os.path.join(os.path.dirname(src), name))
             )
@@ -823,6 +917,7 @@ if BUILD_EXTENSIONS and not os.path.exists(
         "and retry."
     )
 
+
 src_ascend910_v2 = glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu", "flash_api.cpp"), recursive=True
 )
@@ -838,74 +933,38 @@ src_ascend910_v2 += glob.glob(
 src_ascend910_v2 += glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu", "fag_general_host.cpp"), recursive=True
 )
-# ascend910 v2's forward FAInfer / FAGGeneral backward / varlen-backward dispatch is split
-# into per-(dtype, layout) translation units under autogen/, generated by
-# autogen/generate_kernels.py, so the heavy kernel templates compile in parallel.
-src_ascend910_v2 += glob.glob(
-    os.path.join(this_dir, "csrc/ascend910/flash_attn_npu", "autogen", "*.cpp"), recursive=True
-)
 src_ascend910_v3 = glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_3", "flash_api.cpp"), recursive=True
 )
-# Ascend 910 v3 forward dispatch is split by dtype/layout. Backward dispatch
-# also splits softcap. The sources in autogen/ are generated from the same script.
 # ASC TU with the AICPU metadata launch shim (host TU must not use <<<>>>).
 src_ascend910_v3 += glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_3", "aicpu_launch.cpp"), recursive=True
-)
-# ascend910 v3's forward FAInfer / backward FAGGeneral dispatch is split into per-
-# (dtype, layout) translation units under autogen/, generated by
-# autogen/generate_kernels.py. flash_api.cpp keeps the fa_split host loop +
-# metadata logic; the kernel templates are instantiated only in the autogen TUs.
-src_ascend910_v3 += glob.glob(
-    os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_3", "autogen", "*.cpp"), recursive=True
 )
 # Standalone split-attention combine (fwd_combine) kernel. Kept in its own
 # translation unit so the Vector-only kernel does not land in flash_api.cpp.
 src_ascend910_v3 += glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_3", "combine_kernel.cpp"), recursive=True
 )
-src_ascend950_v3 = glob.glob(
-    os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "flash_api.cpp"), recursive=True
-)
+ascend950_v3_dir = os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3")
+ascend950_bwd_entry = os.path.join(ascend950_v3_dir, "fag_bwd_dispatch_entry.cpp")
+ascend950_d512_bwd = os.path.join(ascend950_v3_dir, "fag_bwd_d512_partial.cpp")
+src_ascend950_v3 = glob.glob(os.path.join(ascend950_v3_dir, "flash_api.cpp"))
 # ASC TU: AICPU metadata launch shim (host TU must not use <<<>>>).
 src_ascend950_v3 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "aicpu_launch.cpp"), recursive=True
 )
-# Queue the backward dispatch units before forward so they get worker slots early.
-# Both sets of sources are generated by autogen/generate_kernels.py.
-src_ascend950_v3 += sorted(
-    glob.glob(os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "autogen", "*.cpp"))
-)
-# Dtype-agnostic backward dispatch entries (single ASC TU, emitted once).
-src_ascend950_v3 += glob.glob(
-    os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "fag_bwd_dispatch_entry.cpp"),
-    recursive=True,
-)
+src_ascend950_v3 += [ascend950_bwd_entry, ascend950_d512_bwd]
 # Standalone split-attention combine (fwd_combine) kernel.
 src_ascend950_v3 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "combine_kernel.cpp"), recursive=True
 )
-# Isolated D>256 128x256 partial-resident bwd kernel (compile-isolated from fag_kernel.cpp).
-src_ascend950_v3 += glob.glob(
-    os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "fag_bwd_d512_partial.cpp"),
-    recursive=True,
-)
 src_ascend910_v4 = glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_4", "flash_api.cpp"), recursive=True
 )
-# Like v3, Ascend 910 v4 also splits backward dispatch by softcap.
 # ASC TU with the AICPU metadata / write-runtime launch shims (host TU must
 # not use <<<>>>).
 src_ascend910_v4 += glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_4", "aicpu_launch.cpp"), recursive=True
-)
-# ascend910's forward FAInfer / backward FAGGeneral dispatch is split into
-# per-(dtype, layout) translation units under autogen/, generated by
-# autogen/generate_kernels.py. flash_api.cpp keeps the fa_split host loop and
-# mha_bwd tiling; the kernel templates are instantiated only in the autogen TUs.
-src_ascend910_v4 += glob.glob(
-    os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_4", "autogen", "*.cpp"), recursive=True
 )
 # Standalone split-attention combine (fwd_combine) kernel.
 src_ascend910_v4 += glob.glob(
@@ -918,31 +977,11 @@ src_ascend950_v4 = glob.glob(
 src_ascend950_v4 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_4", "aicpu_launch.cpp"), recursive=True
 )
-# Queue the shared backward TUs before per-(dtype, layout) forward TUs.
-src_ascend950_v4 += sorted(
-    glob.glob(
-        os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "autogen", "bwd_dispatch_*.cpp")
-    )
-)
-# Dtype-agnostic backward dispatch entries (with FLASH_ATTN_FA4_950 only the
-# general entry is emitted, matching the shared backward TUs above).
-src_ascend950_v4 += glob.glob(
-    os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "fag_bwd_dispatch_entry.cpp"),
-    recursive=True,
-)
-# ascend950 v4's forward FAInfer dispatch is split into per-(dtype, layout) translation
-# units under autogen/, generated by autogen/generate_kernels.py, so the FAInfer /
-src_ascend950_v4 += glob.glob(
-    os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_4", "autogen", "*.cpp"), recursive=True
-)
+src_ascend950_v4 += [ascend950_bwd_entry, ascend950_d512_bwd]
 # Standalone split-attention combine (fwd_combine) kernel.
 src_ascend950_v4 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_4", "combine_kernel.cpp"), recursive=True
 )
-# Isolated D>256 128x256 partial-resident bwd kernel (shared with v3 sources).
-src_ascend950_v4 += [
-    os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "fag_bwd_d512_partial.cpp"),
-]
 
 if BUILD_EXTENSIONS:
     if BUILD_VERSION in ("v2", "all") and BUILD_NPU in ("910", "all"):

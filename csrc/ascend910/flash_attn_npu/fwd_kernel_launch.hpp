@@ -7,10 +7,8 @@
 // (via mha_fwd_kvcache.cpp) plus the launch / switch macros. Included ONLY by
 // the generated autogen/fwd_combo_<dtype>_<layout>[_softcap][_retsoftmax]
 // [_dropout].cpp
-// combo TUs, each of which fixes one (softcap, return_softmax, dropout) triple
-// and instantiates the 6 paged x mask FAInfer variants, so the 48
-// instantiations of a (dtype, layout) family compile in 8 parallel TUs
-// (x 3 fwd layouts BSND/TND/BNSD). The light half (combo selection) lives in
+// combo TUs. Each fixes one valid (softcap, return_softmax, dropout)
+// combination. The light half (combo selection) lives in
 // fwd_dispatch_impl.hpp, which host TUs include without pulling in the
 // kernel templates.
 //
@@ -27,10 +25,13 @@
 // LAYOUT are named enum values fixed by the switch macros / generated combo.
 // RETURN_SOFTMAX and DROPOUT are the forward's optional epilogue / dropout
 // template axes. All runtime arguments are read from the FwdLaunchArgs `a`.
-// Preserve upstream ALiBi and append-KV arguments in each split compile unit.
+// Only TND varlen permits both paging and dropout. Paged BSND is a
+// KV-cache call without dropout. The host rejects paged BNSD altogether.
 #define FWD_KERNEL_LAUNCH(DTYPE, PAGED, MASK_TYPE, LAYOUT, SOFTCAP, RETURN_SOFTMAX, DROPOUT)                           \
     FWD_BOOL_SWITCH(a.alibiSlopesDevice != nullptr, HasAlibi, {                                                        \
-        SplitFuse::FAInfer<DTYPE, DTYPE, float, PAGED, MASK_TYPE, LAYOUT, Catlass::Epilogue::LseModeT::OUT_ONLY,       \
+        constexpr bool UsePages =                                                                                      \
+            PAGED && (LAYOUT == FaiKenel::inputLayout::TND || (LAYOUT == FaiKenel::inputLayout::BSND && !DROPOUT));    \
+        SplitFuse::FAInfer<DTYPE, DTYPE, float, UsePages, MASK_TYPE, LAYOUT, Catlass::Epilogue::LseModeT::OUT_ONLY,    \
                            SOFTCAP, RETURN_SOFTMAX, DROPOUT, HasAlibi><<<a.blockDim, nullptr, a.aclStream>>>(          \
             a.fftsAddr, a.qDevice, a.kDevice, a.vDevice, a.maskDevice, a.blockTableDevice, a.oDevice,                  \
             a.softmaxLseDevice, a.qSeqDevice, a.kvSeqDevice, a.workspaceDevice, a.tilingDevice, a.alibiSlopesDevice,   \

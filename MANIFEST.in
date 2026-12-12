@@ -12,7 +12,7 @@ recursive-include examples *.py
 include csrc/fag_tensor_strides.h
 recursive-include csrc/profiling *.hpp
 
-recursive-include csrc/ascend910 *.h *.hpp *.cpp *.aicpu
-recursive-include csrc/ascend950 *.h *.hpp *.cpp *.aicpu
+recursive-include csrc/ascend910 *.h *.hpp *.cpp *.aicpu generate_kernels.py
+recursive-include csrc/ascend950 *.h *.hpp *.cpp *.aicpu generate_kernels.py
 recursive-include csrc/catlass/include *.h *.hpp *.cpp
 recursive-include csrc/catlass/tools/library *.h *.hpp *.cpp

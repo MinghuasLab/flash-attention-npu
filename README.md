@@ -92,6 +92,14 @@ FLASH_ATTN_BUILD_NPU=910 python setup.py build_ext --inplace
 FLASH_ATTN_BUILD_NPU=950 python setup.py build_ext --inplace
 ```
 
+Generated sources and headers go under `build/temp.*/generated/` by default.
+For a read-only source tree with CATLASS already initialized, choose a writable
+build directory and omit `--inplace`, which copies the extensions into the source tree.
+
+```bash
+FLASH_ATTN_SKIP_SUBMODULE_INIT=1 python setup.py build --build-base=/path/to/writable/build
+```
+
 ## Testing
 
 Install test dependencies in the prepared NPU environment:

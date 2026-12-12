@@ -6,8 +6,8 @@ from pathlib import Path
 from typing import List, Optional
 
 # Split Ascend 950 kernel template instantiations across compiler jobs.
-# FA3 and FA4 share the generic and MLA backward sources. FA3 also compiles
-# the planned backward launches in the TND sources.
+# FA3 and FA4 share the generic, column and MLA backward objects.
+# The planned TND launches belong to FA3 only.
 
 # dtype key -> C++ type token
 DTYPE_MAP = {
@@ -42,7 +42,7 @@ def fwd_kernel(dtype_key: str, layout: tuple) -> Kernel:
         "// One explicit instantiation per translation unit so the FAInfer / FAInferDn\n"
         "// kernel templates compile in parallel across cores; head_dim is a runtime\n"
         "// tiling axis (not a template parameter), so it is not a generation axis.\n\n"
-        + '#include "../fwd_dispatch_impl.hpp"\n\n'
+        + '#include "fwd_dispatch_impl.hpp"\n\n'
         + f"template void launch_fwd_impl<{ctype}, {fmt}>(\n"
         "    const FwdLaunchArgs &a);\n"
     )
@@ -54,33 +54,46 @@ def fwd_kernel(dtype_key: str, layout: tuple) -> Kernel:
     )
 
 
-def bwd_kernel(dtype_key: str, layout: tuple) -> Kernel:
+def bwd_kernel(dtype_key: str, layout: tuple, deterministic: bool) -> Kernel:
     ctype = DTYPE_MAP[dtype_key]
     layout_key, display, _ = layout
+    det = "true" if deterministic else "false"
+    suffix = "_det" if deterministic else ""
     content = (
         PRELUDE + f"// v3 (950) backward dispatch, {dtype_key} x {display} variant.\n\n"
-        '#include "../fag_bwd_dispatch_impl.hpp"\n\n'
-        f"template void fag_bwd::LaunchGeneric<{ctype}, fag_bwd::Layout::{display}>(\n"
-        "    const fag_bwd::LaunchArgs&, bool, bool);\n"
-    )
-    if display == "TND":
-        content += (
-            "#ifndef FLASH_ATTN_FA4_950\n"
-            f"template void fag_bwd::LaunchPlanned<{ctype}>(const fag_bwd::LaunchArgs&, bool);\n"
-            "#endif\n"
-        )
-    return Kernel(dtype_key, layout_key, f"bwd_dispatch_{dtype_key}_{layout_key}.cpp", content)
-
-
-def bwd_column_kernel(dtype_key: str, layout: tuple) -> Kernel:
-    layout_key, display, _ = layout
-    ctype = DTYPE_MAP[dtype_key]
-    content = (
-        PRELUDE + '#include "../fag_bwd_column_dispatch.hpp"\n'
-        f"template void fag_bwd::LaunchDetColumns<{ctype}, fag_bwd::Layout::{display}>(const fag_bwd::LaunchArgs&, bool);\n"
+        '#include "fag_bwd_dispatch_impl.hpp"\n\n'
+        f"template void fag_bwd::LaunchGeneric<{ctype}, fag_bwd::Layout::{display}, {det}>(\n"
+        "    const fag_bwd::LaunchArgs&, bool);\n"
     )
     return Kernel(
-        dtype_key, layout_key, f"bwd_dispatch_columns_{dtype_key}_{layout_key}.cpp", content
+        dtype_key, layout_key, f"bwd_dispatch_{dtype_key}_{layout_key}{suffix}.cpp", content
+    )
+
+
+def bwd_planned_kernel(dtype_key: str) -> Kernel:
+    ctype = DTYPE_MAP[dtype_key]
+    content = (
+        PRELUDE + '#include "fag_bwd_dispatch_impl.hpp"\n\n'
+        f"template void fag_bwd::LaunchPlanned<{ctype}>(const fag_bwd::LaunchArgs&, bool);\n"
+    )
+    return Kernel(dtype_key, "tnd", f"fag_bwd_planned_{dtype_key}.cpp", content)
+
+
+def bwd_column_kernel(dtype_key: str, layout: tuple, specialized: bool) -> Kernel:
+    layout_key, display, _ = layout
+    ctype = DTYPE_MAP[dtype_key]
+    signature = (
+        f"bool fag_bwd::TryLaunchBf16Columns<fag_bwd::Layout::{display}>"
+        if specialized
+        else f"void fag_bwd::LaunchDetColumns<{ctype}, fag_bwd::Layout::{display}>"
+    )
+    suffix = "_specialized" if specialized else ""
+    content = (
+        PRELUDE + '#include "fag_bwd_column_dispatch.hpp"\n'
+        f"template {signature}(const fag_bwd::LaunchArgs&);\n"
+    )
+    return Kernel(
+        dtype_key, layout_key, f"bwd_dispatch_columns_{dtype_key}_{layout_key}{suffix}.cpp", content
     )
 
 
@@ -88,7 +101,7 @@ def bwd_mla_kernel(dtype_key: str) -> Kernel:
     ctype = DTYPE_MAP[dtype_key]
     content = (
         PRELUDE + f"// v3 (950) MLA backward dispatch, {dtype_key} variant.\n\n"
-        '#include "../fag_bwd_mla_dispatch_impl.hpp"\n\n'
+        '#include "fag_bwd_mla_dispatch_impl.hpp"\n\n'
         f"template void fag_bwd::LaunchMla<{ctype}>(const fag_bwd::LaunchArgs&);\n"
     )
     return Kernel(dtype_key, "mla", f"bwd_dispatch_{dtype_key}_mla.cpp", content)
@@ -98,19 +111,27 @@ def get_all_kernels() -> List[Kernel]:
     bwd_dtypes = ("fp16", "bf16")
     return (
         [fwd_kernel(dtype, layout) for dtype in DTYPE_MAP for layout in LAYOUTS]
-        + [bwd_kernel(dtype, layout) for dtype in bwd_dtypes for layout in LAYOUTS]
         + [
-            bwd_column_kernel(dtype, layout)
+            bwd_kernel(dtype, layout, deterministic)
+            for dtype in bwd_dtypes
+            for layout in LAYOUTS
+            for deterministic in (False, True)
+        ]
+        + [
+            bwd_column_kernel(dtype, layout, specialized)
             for dtype in bwd_dtypes
             for layout in LAYOUTS
             if layout[0] != "bnsd"
+            for specialized in (False, True)
+            if not specialized or dtype == "bf16"
         ]
         + [bwd_mla_kernel(dtype) for dtype in bwd_dtypes]
+        + [bwd_planned_kernel(dtype) for dtype in bwd_dtypes]
     )
 
 
 def main(output_dir: Optional[str]) -> None:
-    output_dir = Path(output_dir) if output_dir is not None else Path(__file__).parent
+    output_dir = Path(output_dir or "build/generated/ascend950/flash_attn_npu_3/autogen")
     output_dir.mkdir(parents=True, exist_ok=True)
     for kernel in get_all_kernels():
         (output_dir / kernel.filename).write_text(kernel.content)
@@ -125,8 +146,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "-o",
         "--output_dir",
-        required=False,
-        help="Where to generate the dispatch .cpp stubs; defaults to this script's directory.",
+        help="Output directory for dispatch files (under build/generated by default).",
     )
     args = parser.parse_args()
     main(args.output_dir)

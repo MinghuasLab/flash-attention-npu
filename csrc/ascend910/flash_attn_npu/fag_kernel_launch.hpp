@@ -57,10 +57,12 @@ static_assert(sizeof(std::function<int()>) == 32, "cross-frontend std::function 
 // Launch one FAGGeneral specialization. All template axes are macro arguments
 // (no free identifiers), and every runtime argument is read from the
 // FagGeneralLaunchArgs `a` of the enclosing combo launcher. The drop_mask
-// kernel arg is a.dropMaskDevice (nullptr when dropout is off).
+// kernel arg is a.dropMaskDevice (nullptr when dropout is off). Both v2 host
+// backward entries reject deterministic mode for widths above 256.
 #define FAG_KERNEL_LAUNCH(DTYPE, KINPUTLAYOUT, DT_ALIGNED, IS_CAUSAL, IS_DROP, IS_DTM, IS_SOFTCAP)                     \
     FAG_BOOL_SWITCH(a.has_alibi, IsAlibi, {                                                                            \
-        ::FAGGeneral<DTemplateType::DT_ALIGNED, DTYPE, KINPUTLAYOUT, IS_CAUSAL, IS_DROP, IS_DTM, IS_SOFTCAP, IsAlibi>  \
+        ::FAGGeneral<DTemplateType::DT_ALIGNED, DTYPE, KINPUTLAYOUT, IS_CAUSAL, IS_DROP,                               \
+                     (IS_DTM && DTemplateType::DT_ALIGNED != DTemplateType::Aligned512), IS_SOFTCAP, IsAlibi>          \
             <<<a.blockDim, nullptr, a.aclStream>>>(                                                                    \
                 a.fftsAddr, a.dOutDevice, a.qDevice, a.kDevice, a.vDevice, a.outDevice, a.dropMaskDevice,              \
                 a.attenMaskDevice, a.softMaxLseDevice, a.cuSeqQlenDevice, a.cuSeqKvlenDevice, nullptr, nullptr,        \

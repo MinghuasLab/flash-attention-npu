@@ -15,10 +15,13 @@ using LaunchArgs = FagD512PartialLaunchArgs;
 using Layout = FAGTiling950::Layout;
 
 template <typename DType, Layout L>
-void LaunchDetColumns(const LaunchArgs& args, bool singleVec);
+void LaunchDetColumns(const LaunchArgs& args);
 
-template <typename DType, Layout L>
-void LaunchGeneric(const LaunchArgs& args, bool deterministic, bool singleVec);
+template <Layout L>
+bool TryLaunchBf16Columns(const LaunchArgs& args);
+
+template <typename DType, Layout L, bool Deterministic>
+void LaunchGeneric(const LaunchArgs& args, bool singleVec);
 
 template <typename DType>
 void LaunchPlanned(const LaunchArgs& args, bool causalPlan);
@@ -26,19 +29,19 @@ void LaunchPlanned(const LaunchArgs& args, bool causalPlan);
 template <typename DType>
 void LaunchMla(const LaunchArgs& args);
 
-template <typename DType>
-void LaunchForLayout(const LaunchArgs& args, bool isMla, bool deterministic, bool singleVec)
+template <typename DType, bool Deterministic>
+void LaunchForLayout(const LaunchArgs& args, bool isMla, bool singleVec)
 {
-    if (isMla && (!deterministic || args.detMlaColumns)) {
+    if (isMla && (!Deterministic || args.detMlaColumns)) {
         return LaunchMla<DType>(args);
     }
     switch (static_cast<Layout>(args.layoutCode)) {
     case Layout::TND:
-        return LaunchGeneric<DType, Layout::TND>(args, deterministic, singleVec);
+        return LaunchGeneric<DType, Layout::TND, Deterministic>(args, singleVec);
     case Layout::BNSD:
-        return LaunchGeneric<DType, Layout::BNSD>(args, deterministic, singleVec);
+        return LaunchGeneric<DType, Layout::BNSD, Deterministic>(args, singleVec);
     case Layout::BSND:
-        return LaunchGeneric<DType, Layout::BSND>(args, deterministic, singleVec);
+        return LaunchGeneric<DType, Layout::BSND, Deterministic>(args, singleVec);
     }
 }
 
