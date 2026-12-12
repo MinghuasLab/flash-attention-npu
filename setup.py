@@ -536,15 +536,13 @@ class BishengBuildExt(build_ext):
             ),
             "host": (compiler, host_compile_common, link_arch_flags, link_flags),
         }
-        backward_flags = list(device_compile_common)
         if is_ascend950:
-            backward_flags.append(f"-I{ascend950_v3_dir}")
-        self._toolchains[ext_name]["shared_backward"] = (
-            compiler,
-            backward_flags,
-            link_arch_flags,
-            link_flags,
-        )
+            self._toolchains[ext_name]["shared_backward"] = (
+                compiler,
+                [*device_compile_common, f"-I{ascend950_v3_dir}"],
+                link_arch_flags,
+                link_flags,
+            )
         return self._toolchains[ext_name]
 
     def _force_rebuild(self):
@@ -684,8 +682,9 @@ class BishengBuildExt(build_ext):
         toolchains = {ext.name: self._get_toolchains(ext) for ext in self.extensions}
         force = self._force_rebuild()
 
-        # Each architecture has its own shared FA3/FA4 backward objects.
-        # Keep other objects private, including the two 950 launch entries.
+        # Only 950 shares backward kernels. On 910, FA3 and FA4 each compile
+        # their own dispatchers and kernels into separate object directories.
+        shared_dir = os.path.join(self.build_temp, "ascend950_backward.objs")
         tasks = {}  # obj -> (ext_name, src, obj, compile_common)
         objs_by_ext = {ext.name: [] for ext in self.extensions}
         for ext in self.extensions:
@@ -695,9 +694,7 @@ class BishengBuildExt(build_ext):
             os.makedirs(obj_dir, exist_ok=True)
             for src in ext.sources:
                 obj_name = os.path.splitext(os.path.basename(src))[0] + ".o"
-                shared_arch = shared_backward_arch.get(src)
-                if shared_arch:
-                    shared_dir = os.path.join(self.build_temp, shared_arch + "_backward.objs")
+                if src in shared_ascend950_bwd:
                     os.makedirs(shared_dir, exist_ok=True)
                     obj = os.path.join(shared_dir, obj_name)
                     mode = "shared_backward"
@@ -882,8 +879,9 @@ def generate_kernels(npu, version):
     """Generate only the selected dispatch units, preserving unchanged files' mtimes."""
     if not BUILD_EXTENSIONS or BUILD_NPU not in (npu, "all"):
         return []
-    # An FA4-only build still needs FA3's backward dispatchers.
-    if BUILD_VERSION not in (version, "all") and not (version == "v3" and BUILD_VERSION == "v4"):
+    # Only the 950 FA4 build needs FA3 backward dispatchers.
+    shared_v3 = npu == "950" and version == "v3" and BUILD_VERSION == "v4"
+    if BUILD_VERSION not in (version, "all") and not shared_v3:
         return []
 
     module = {"v2": "flash_attn_npu", "v3": "flash_attn_npu_3", "v4": "flash_attn_npu_4"}[version]
@@ -937,11 +935,6 @@ src_ascend910_v3 += glob.glob(
 # autogen/generate_kernels.py. flash_api.cpp keeps the fa_split host loop +
 # metadata logic; the kernel templates are instantiated only in the autogen TUs.
 src_ascend910_v3 += generate_kernels("910", "v3")
-# FA4 uses the same BwdLaunchArgs and FAGTilingData. The shared dispatcher
-# passes a null ALiBi pointer and instantiates HAS_ALIBI=false for both APIs.
-shared_ascend910_bwd = [
-    src for src in src_ascend910_v3 if os.path.basename(src).startswith("bwd_dispatch_")
-]
 # Standalone split-attention combine (fwd_combine) kernel. Kept in its own
 # translation unit so the Vector-only kernel does not land in flash_api.cpp.
 src_ascend910_v3 += glob.glob(
@@ -954,11 +947,6 @@ generated_ascend950_v3 = generate_kernels("950", "v3")
 shared_ascend950_bwd = [
     src for src in generated_ascend950_v3 if os.path.basename(src).startswith("bwd_dispatch_")
 ] + [ascend950_d512_bwd]
-
-shared_backward_arch = {
-    **dict.fromkeys(shared_ascend910_bwd, "ascend910"),
-    **dict.fromkeys(shared_ascend950_bwd, "ascend950"),
-}
 
 src_ascend950_v3 = glob.glob(os.path.join(ascend950_v3_dir, "flash_api.cpp"))
 # ASC TU: AICPU metadata launch shim (host TU must not use <<<>>>).
@@ -982,7 +970,6 @@ src_ascend910_v4 = glob.glob(
 src_ascend910_v4 += glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_4", "aicpu_launch.cpp"), recursive=True
 )
-src_ascend910_v4 += shared_ascend910_bwd
 src_ascend910_v4 += generate_kernels("910", "v4")
 # Standalone split-attention combine (fwd_combine) kernel.
 src_ascend910_v4 += glob.glob(
