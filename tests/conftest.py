@@ -267,12 +267,41 @@ def fp8_cpu_threads():
         torch.set_num_threads(previous)
 
 
+def _case_nodeid(item):
+    """Remove only the final ID added by pytest-repeat, preserving real parameters."""
+    nodeid = item.nodeid
+    callspec = getattr(item, "callspec", None)
+    if callspec is None or "__pytest_repeat_step_number" not in callspec.params:
+        return nodeid
+
+    step = callspec.params["__pytest_repeat_step_number"]
+    marker = item.get_closest_marker("repeat")
+    count = marker.args[0] if marker else item.config.getoption("count")
+    repeat_id = f"{step + 1}-{count}"
+    if nodeid.endswith(f"-{repeat_id}]"):
+        return nodeid.removesuffix(f"-{repeat_id}]") + "]"
+    return nodeid.removesuffix(f"[{repeat_id}]")
+
+
+@pytest.fixture
+def _golden_case_id(request, monkeypatch):
+    """Keep each execution identifiable in reports while sharing its golden and seed."""
+    import tests.common.golden_cache as golden_cache
+
+    case_id = _case_nodeid(request.node)
+    monkeypatch.setenv("GOLDEN_CACHE_NODEID", request.node.nodeid)
+    monkeypatch.setenv("GOLDEN_CACHE_TEST_FILE", str(request.path))
+    monkeypatch.setenv("GOLDEN_CACHE_CASE_ID", case_id)
+    yield case_id
+    golden_cache.clear_retry_handlers()
+
+
 @pytest.fixture(autouse=True)
-def _seed_per_case(request):
+def _seed_per_case(request, _golden_case_id):
     """Seed torch's default RNG (CPU + NPU) per test case for reproducibility.
 
-    Default: stable distinct seed per case = crc32(pytest node id), so a failure
-    can be reproduced by re-running that exact case. Set env CI_TORCH_SEED to
+    Default: crc32 of the case ID without pytest-repeat's iteration, so a failure
+    can be reproduced by running the case once. Set env CI_TORCH_SEED to
     override with one global seed for all cases (e.g. CI_TORCH_SEED=0 gives
     torch.manual_seed(0) everywhere). Rand calls passing an explicit
     ``generator=`` use that generator and are unaffected.
@@ -281,12 +310,10 @@ def _seed_per_case(request):
     import zlib
 
     env_seed = os.environ.get("CI_TORCH_SEED")
-    seed = int(env_seed) if env_seed else zlib.crc32(request.node.nodeid.encode("utf-8"))
+    seed = int(env_seed) if env_seed else zlib.crc32(_golden_case_id.encode("utf-8"))
     torch.manual_seed(seed)
     if hasattr(torch, "npu") and hasattr(torch.npu, "manual_seed"):
         torch.npu.manual_seed(seed)
-    os.environ["GOLDEN_CACHE_NODEID"] = request.node.nodeid
-    os.environ["GOLDEN_CACHE_TEST_FILE"] = str(request.path)
     api_marker = request.node.get_closest_marker("golden_api")
     if api_marker is not None:
         if (
@@ -359,6 +386,4 @@ def _seed_per_case(request):
     golden_cache.get_or_compute_golden._ci_timing_state = None
     compare.assert_fa_close._ci_timing_state = None
     set_current_state(None)
-    os.environ.pop("GOLDEN_CACHE_NODEID", None)
-    os.environ.pop("GOLDEN_CACHE_TEST_FILE", None)
     os.environ.pop("GOLDEN_CACHE_API_NAME", None)

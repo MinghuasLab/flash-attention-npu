@@ -68,6 +68,11 @@ def register_retry(
         _RETRY_HANDLERS[id(value)] = retry
 
 
+def clear_retry_handlers() -> None:
+    """Release inputs and cached tensors held by unused retries after each test."""
+    _RETRY_HANDLERS.clear()
+
+
 def retry_cached_value(value: torch.Tensor) -> bool:
     current = value
     while isinstance(current, torch.Tensor):
@@ -358,9 +363,14 @@ def get_or_compute_golden(
         raise ValueError("expected_keys must contain unique names")
     if not isinstance(api_name, str) or not api_name.strip():
         raise ValueError("api_name must be a nonempty string")
+    # Only the active pytest node has a repeat-independent ID. Explicit IDs
+    # supplied by callers remain distinct, and events keep the execution ID.
+    case_id = nodeid
+    if nodeid == os.environ.get("GOLDEN_CACHE_NODEID"):
+        case_id = os.environ.get("GOLDEN_CACHE_CASE_ID", nodeid)
     case_metadata = {
         "format_version": _FORMAT_VERSION,
-        "nodeid": nodeid,
+        "nodeid": case_id,
         "api_name": api_name,
         "metadata": _json_value(dict(metadata)),
         "inputs": input_digest(inputs),
@@ -372,7 +382,7 @@ def get_or_compute_golden(
         {"source": case_metadata["source_digest"], "runtime": case_metadata["runtime"]}
     )[:16]
     seed = _safe_name(str(dict(metadata).get("seed", os.environ.get("CI_TORCH_SEED", "per-case"))))
-    test_hash = _sha256_json(nodeid.split("::", 1)[0])[:16]
+    test_hash = _sha256_json(case_id.split("::", 1)[0])[:16]
     api_hash = _sha256_json(api_name)[:16]
     case_hash = _sha256_json(case_metadata)[:32]
     root = _cache_root()
@@ -452,6 +462,7 @@ def golden_compute_in_progress() -> bool:
 
 
 __all__ = [
+    "clear_retry_handlers",
     "get_or_compute_golden",
     "golden_compute_in_progress",
     "input_digest",
