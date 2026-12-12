@@ -54,10 +54,13 @@ def _cu(lengths):
 
 
 def execute(context):
+    spec = context["spec"]
+    if spec.get("backward"):
+        raise ValueError("The FA4 ATK runner is forward-only. Regenerate the manifest.")
+
     import torch_npu  # noqa: F401
     import flash_attn_npu_4 as ops
 
-    spec = context["spec"]
     if spec["api"] == "combine":
         dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}[spec["dtype"]]
         out, lse = ops.flash_attn_combine(

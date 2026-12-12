@@ -14,7 +14,7 @@ from pathlib import Path
 
 import torch
 
-from specs import ROOT, shapes
+from specs import ROOT, has_empty_sequence, shapes
 from reference import effective_k_lengths
 from dropout_mask import capture_forward_rng, decode_signed_mask, regenerate_mask
 
@@ -98,6 +98,10 @@ def _execute_combine(context):
 
 
 def execute(context):
+    s = context["spec"]
+    if s["backward"] and has_empty_sequence(s):
+        raise ValueError("Backward requires nonempty Q and KV sequences. Regenerate the manifest.")
+
     import torch_npu  # noqa: F401
     from flash_attn_npu_3 import (
         flash_attn_func,
@@ -106,7 +110,6 @@ def execute(context):
         get_scheduler_metadata,
     )
 
-    s = context["spec"]
     if s["api"] == "combine":
         return _execute_combine(context)
     scheduler = s["api"] == "scheduler"

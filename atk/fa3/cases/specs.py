@@ -155,6 +155,13 @@ def _sample_combine(case_id, attempt):
     )
 
 
+def has_empty_sequence(s):
+    """Backward requires positive allocated and effective lengths for every batch item."""
+    return any(
+        0 in (s.get(key) or ()) for key in ("q_lengths", "k_lengths", "seqused_q", "seqused_k")
+    )
+
+
 def validate(s, cores):
     if s["api"] == "combine":
         assert 2 <= s["num_splits"] <= 4 and s["dropout_p"] == 0 and not s["backward"]
@@ -190,9 +197,7 @@ def validate(s, cores):
         assert 2 <= s["num_splits"] <= cores
     if s["backward"]:
         assert s["api"] in ("fixed", "varlen") and not s["paged"] and s["layout"] != "BNSD"
-        # The 910 backward rejects an empty physical KV axis. Individual
-        # empty sequences in a nonempty packed varlen tensor remain valid.
-        assert sum(s["k_lengths"]) > 0
+        assert not has_empty_sequence(s), "backward requires nonempty Q and KV sequences"
         assert not (
             s["deterministic"]
             and (s.get("seqused_q") is not None or s.get("seqused_k") is not None)
@@ -200,13 +205,12 @@ def validate(s, cores):
     return cost
 
 
-def _sample(api, case_id, attempt, cores):
+def _sample(api, case_id, attempt, cores, *, require_metadata=False):
     if api == "combine":
         return _sample_combine(case_id, attempt)
     if api == "scheduler":
-        sampled = _sample("kvcache", case_id, attempt, cores)
+        sampled = _sample("kvcache", case_id, attempt, cores, require_metadata=True)
         sampled["api"] = "scheduler"
-        sampled["metadata"] = True
         sampled["id"] = case_id
         sampled["seed"] = SPACE["seed"] + list(APIS).index("scheduler") * 100000 + case_id
         return sampled
@@ -214,6 +218,10 @@ def _sample(api, case_id, attempt, cores):
     seed = SPACE["seed"] + list(APIS).index(api) * 100000 + case_id
     rng = random.Random(seed + attempt * 1000000007)
     mode = _mode(api, n)
+    # Append and precomputed metadata are mutually exclusive. Choose the mode
+    # before sampling lengths, windows and splits, which all depend on it.
+    if require_metadata and mode == "append":
+        mode = "metadata"
     paged = mode == "paged" or (api == "kvcache" and mode in ("append", "metadata") and n % 2 == 1)
     layout = (
         "BNSD"
@@ -229,7 +237,7 @@ def _sample(api, case_id, attempt, cores):
     hk = rng.choice([i for i in range(1, h + 1) if h % i == 0])
     sq, sk = pick(rng, "q_length"), pick(rng, "kv_length")
     append = api == "kvcache" and mode == "append"
-    metadata = api == "kvcache" and mode == "metadata"
+    metadata = require_metadata or (api == "kvcache" and mode == "metadata")
     split = api == "kvcache" and paged and not append and n % 4 == 1
     # 910 split-KV is implemented only for paged cache with varlen-Q/TND.
     if split:
@@ -297,7 +305,7 @@ def _sample(api, case_id, attempt, cores):
     num_splits = (rng.randint(2, cores) if split else n % 2) if api == "kvcache" else 0
     used_q = [rng.randint(0, x) for x in qlens] if api == "varlen" and n % 4 in (1, 3) else None
     used_k = [rng.randint(0, x) for x in klens] if api == "varlen" and n % 4 in (2, 3) else None
-    return dict(
+    spec = dict(
         seqused_q=used_q,
         seqused_k=used_k,
         pack_gqa=False if n % 2 else None,
@@ -337,8 +345,14 @@ def _sample(api, case_id, attempt, cores):
         metadata=metadata,
         num_splits=num_splits,
         distribution=SPACE["distributions"][(n // 2) % 5],
-        backward=api != "kvcache" and not paged and layout != "BNSD" and sum(klens) > 0,
     )
+    spec["backward"] = (
+        api in ("fixed", "varlen")
+        and not paged
+        and layout != "BNSD"
+        and not has_empty_sequence(spec)
+    )
+    return spec
 
 
 def generate(api, cores):
