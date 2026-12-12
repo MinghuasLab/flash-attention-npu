@@ -60,6 +60,11 @@ FWD_RETURN_DROPOUT = ((0, 0), (0, 1), (1, 1))
 BOOL_TOKEN = {0: "false", 1: "true"}
 
 PRELUDE = "// Copyright (c) 2026, Minghua Shen.\n"
+FAG_D512_PRELUDE = """/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * Modified by Minghua Shen, 2026.
+ */
+"""
 
 
 def _feature_suffix(*features: tuple) -> str:
@@ -159,7 +164,7 @@ def fag_kernel_variant(dtype_key: str, layout: tuple, headdim: int, softcap: int
     suffix = _feature_suffix((softcap, "softcap"))
     symbol = f"fag_{dtype_key}_{layout_key}_headdim{headdim}{suffix}"
     body = (
-        PRELUDE
+        (FAG_D512_PRELUDE if headdim == 512 else PRELUDE)
         + f"// v2 FAGGeneral backward variant, {display}, headdim={headdim} softcap={sc}.\n"
         + "// Fixes the (headdim, softcap) pair at compile time and switches over\n"
         + "// causal x deterministic x dropout (8 FAGGeneral instantiations) so the 80\n"
