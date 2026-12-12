@@ -20,40 +20,22 @@ void LaunchGenericKernel(const LaunchArgs& a)
 
 } // namespace detail
 
-template <typename DType, Layout L, bool Deterministic>
-void LaunchGeneric(const LaunchArgs& a, bool singleVec)
+template <typename DType, Layout L, bool Deterministic, bool SingleVec, bool Softcap>
+void LaunchGenericPair(const LaunchArgs& a)
 {
-    if constexpr (Deterministic && L == Layout::TND && std::is_same_v<DType, bfloat16_t>) {
-        if (a.headOwned) {
-            if (!singleVec)
-                return detail::LaunchGenericKernel<DType, L, false, true, false, false, true, true>(a);
-            return detail::WithBool(a.isCausal, [&](auto mask) {
-                detail::LaunchGenericKernel<DType, L, decltype(mask)::value, true, false, true, false, true>(a);
-            });
-        }
-    }
-    if constexpr (Deterministic && (L == Layout::BSND || L == Layout::TND)) {
-        if (a.useDetColumns) {
-            if constexpr (std::is_same_v<DType, bfloat16_t>) {
-                if (!a.shortPair && TryLaunchBf16Columns<L>(a))
-                    return;
-            }
-            return LaunchDetColumns<DType, L>(a);
-        }
-    }
-    // Only HEAD_OWNED above can use one vector in deterministic mode.
-    auto launch = [&](auto single) {
-        detail::WithBool(a.isCausal, [&](auto masked) {
-            detail::WithBool(a.isSoftcap, [&](auto softcap) {
-                detail::LaunchGenericKernel<DType, L, decltype(masked)::value, Deterministic, decltype(softcap)::value,
-                                            decltype(single)::value>(a);
-            });
-        });
-    };
-    if constexpr (Deterministic)
-        launch(std::false_type{});
-    else
-        detail::WithBool(singleVec, launch);
+    detail::WithBool(a.isCausal, [&](auto mask) {
+        detail::LaunchGenericKernel<DType, L, decltype(mask)::value, Deterministic, Softcap, SingleVec>(a);
+    });
+}
+
+template <typename DType>
+void LaunchHeadOwned(const LaunchArgs& a, bool singleVec)
+{
+    if (!singleVec)
+        return detail::LaunchGenericKernel<DType, Layout::TND, false, true, false, false, true, true>(a);
+    detail::WithBool(a.isCausal, [&](auto mask) {
+        detail::LaunchGenericKernel<DType, Layout::TND, decltype(mask)::value, true, false, true, false, true>(a);
+    });
 }
 
 template <typename DType>

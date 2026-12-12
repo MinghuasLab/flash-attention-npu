@@ -14,36 +14,25 @@ namespace fag_bwd {
 using LaunchArgs = FagD512PartialLaunchArgs;
 using Layout = FAGTiling950::Layout;
 
-template <typename DType, Layout L>
-void LaunchDetColumns(const LaunchArgs& args);
+// Each declaration below is instantiated in a generated translation unit.
+// The runtime dispatcher only sees declarations, so it cannot emit extra kernels.
+template <typename T, Layout L, bool Deterministic, bool SingleVec, bool Softcap>
+void LaunchGenericPair(const LaunchArgs& args);
+
+template <typename T>
+void LaunchHeadOwned(const LaunchArgs& args, bool singleVec);
+
+template <typename T, Layout L, bool Softcap, unsigned HeadDim = 0, unsigned Group = 0, unsigned PairGroups = 0>
+void LaunchColumnPair(const LaunchArgs& args);
 
 template <Layout L>
-bool TryLaunchBf16Columns(const LaunchArgs& args);
+void LaunchBf16Special(const LaunchArgs& args);
 
-template <typename DType, Layout L, bool Deterministic>
-void LaunchGeneric(const LaunchArgs& args, bool singleVec);
-
-template <typename DType>
+template <typename T>
 void LaunchPlanned(const LaunchArgs& args, bool causalPlan);
 
-template <typename DType>
+template <typename T, Layout L>
 void LaunchMla(const LaunchArgs& args);
-
-template <typename DType, bool Deterministic>
-void LaunchForLayout(const LaunchArgs& args, bool isMla, bool singleVec)
-{
-    if (isMla && (!Deterministic || args.detMlaColumns)) {
-        return LaunchMla<DType>(args);
-    }
-    switch (static_cast<Layout>(args.layoutCode)) {
-    case Layout::TND:
-        return LaunchGeneric<DType, Layout::TND, Deterministic>(args, singleVec);
-    case Layout::BNSD:
-        return LaunchGeneric<DType, Layout::BNSD, Deterministic>(args, singleVec);
-    case Layout::BSND:
-        return LaunchGeneric<DType, Layout::BSND, Deterministic>(args, singleVec);
-    }
-}
 
 namespace detail {
 template <typename Launch>

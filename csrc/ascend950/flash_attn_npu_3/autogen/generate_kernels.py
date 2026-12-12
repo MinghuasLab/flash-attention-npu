@@ -54,20 +54,62 @@ def fwd_kernel(dtype_key: str, layout: tuple) -> Kernel:
     )
 
 
-def bwd_kernel(dtype_key: str, layout: tuple, deterministic: bool) -> Kernel:
+def backward_kernels(dtype_key: str, layout: tuple) -> List[Kernel]:
+    """Bound the number of device instantiations seen by a single compiler process."""
+    key, display, _ = layout
     ctype = DTYPE_MAP[dtype_key]
-    layout_key, display, _ = layout
-    det = "true" if deterministic else "false"
-    suffix = "_det" if deterministic else ""
-    content = (
-        PRELUDE + f"// v3 (950) backward dispatch, {dtype_key} x {display} variant.\n\n"
-        '#include "fag_bwd_dispatch_impl.hpp"\n\n'
-        f"template void fag_bwd::LaunchGeneric<{ctype}, fag_bwd::Layout::{display}, {det}>(\n"
-        "    const fag_bwd::LaunchArgs&, bool);\n"
-    )
-    return Kernel(
-        dtype_key, layout_key, f"bwd_dispatch_{dtype_key}_{layout_key}{suffix}.cpp", content
-    )
+    token = f"fag_bwd::Layout::{display}"
+    prefix = f"bwd_dispatch_{dtype_key}_{key}"
+    kernels = []
+
+    def emit(suffix, header, function, args="const fag_bwd::LaunchArgs&"):
+        kernels.append(
+            Kernel(
+                dtype_key,
+                key,
+                f"{prefix}_{suffix}.cpp",
+                PRELUDE + f'#include "{header}.hpp"\n\n'
+                f"template void fag_bwd::{function}({args});\n",
+            )
+        )
+
+    # Mask stays a runtime switch within a pair. Deterministic single-vector
+    # launches exist only for BF16 head-owned TND, handled separately below.
+    generic = "fag_bwd_dispatch_impl"
+    for mode, det, single in (
+        ("dual", "false", "false"),
+        ("single", "false", "true"),
+        ("det", "true", "false"),
+    ):
+        for suffix, softcap in (("", "false"), ("_softcap", "true")):
+            emit(
+                mode + suffix,
+                generic,
+                f"LaunchGenericPair<{ctype}, {token}, {det}, {single}, {softcap}>",
+            )
+    if key == "tnd" and dtype_key == "bf16":
+        emit("head_owned", generic, f"LaunchHeadOwned<{ctype}>", "const fag_bwd::LaunchArgs&, bool")
+
+    emit("mla", "fag_bwd_mla_dispatch_impl", f"LaunchMla<{ctype}, {token}>")
+    if key == "bnsd":
+        return kernels
+
+    columns = "fag_bwd_column_dispatch"
+
+    def column(suffix, params):
+        emit("columns" + suffix, columns, f"LaunchColumnPair<{ctype}, {token}, {params}>")
+
+    column("", "false")
+    column("_softcap", "true")
+    if key == "tnd":
+        column("_short_pair", "false, 0, 0, 4")
+    if dtype_key == "bf16":
+        emit("columns_specialized", columns, f"LaunchBf16Special<{token}>")
+        for group in (1, 4):
+            column(f"_group{group}", f"false, 0, {group}")
+        for dim in (128, 256):
+            column(f"_d{dim}", f"false, {dim}")
+    return kernels
 
 
 def bwd_planned_kernel(dtype_key: str) -> Kernel:
@@ -79,53 +121,16 @@ def bwd_planned_kernel(dtype_key: str) -> Kernel:
     return Kernel(dtype_key, "tnd", f"fag_bwd_planned_{dtype_key}.cpp", content)
 
 
-def bwd_column_kernel(dtype_key: str, layout: tuple, specialized: bool) -> Kernel:
-    layout_key, display, _ = layout
-    ctype = DTYPE_MAP[dtype_key]
-    signature = (
-        f"bool fag_bwd::TryLaunchBf16Columns<fag_bwd::Layout::{display}>"
-        if specialized
-        else f"void fag_bwd::LaunchDetColumns<{ctype}, fag_bwd::Layout::{display}>"
-    )
-    suffix = "_specialized" if specialized else ""
-    content = (
-        PRELUDE + '#include "fag_bwd_column_dispatch.hpp"\n'
-        f"template {signature}(const fag_bwd::LaunchArgs&);\n"
-    )
-    return Kernel(
-        dtype_key, layout_key, f"bwd_dispatch_columns_{dtype_key}_{layout_key}{suffix}.cpp", content
-    )
-
-
-def bwd_mla_kernel(dtype_key: str) -> Kernel:
-    ctype = DTYPE_MAP[dtype_key]
-    content = (
-        PRELUDE + f"// v3 (950) MLA backward dispatch, {dtype_key} variant.\n\n"
-        '#include "fag_bwd_mla_dispatch_impl.hpp"\n\n'
-        f"template void fag_bwd::LaunchMla<{ctype}>(const fag_bwd::LaunchArgs&);\n"
-    )
-    return Kernel(dtype_key, "mla", f"bwd_dispatch_{dtype_key}_mla.cpp", content)
-
-
 def get_all_kernels() -> List[Kernel]:
     bwd_dtypes = ("fp16", "bf16")
     return (
         [fwd_kernel(dtype, layout) for dtype in DTYPE_MAP for layout in LAYOUTS]
         + [
-            bwd_kernel(dtype, layout, deterministic)
+            kernel
             for dtype in bwd_dtypes
             for layout in LAYOUTS
-            for deterministic in (False, True)
+            for kernel in backward_kernels(dtype, layout)
         ]
-        + [
-            bwd_column_kernel(dtype, layout, specialized)
-            for dtype in bwd_dtypes
-            for layout in LAYOUTS
-            if layout[0] != "bnsd"
-            for specialized in (False, True)
-            if not specialized or dtype == "bf16"
-        ]
-        + [bwd_mla_kernel(dtype) for dtype in bwd_dtypes]
         + [bwd_planned_kernel(dtype) for dtype in bwd_dtypes]
     )
 
