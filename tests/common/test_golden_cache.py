@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import os
 import threading
 import time
+from types import SimpleNamespace
 import zlib
 
 import pytest
@@ -14,6 +15,7 @@ from tests.common.attention_ref import cached_autograd_grads, cached_ref_flash_a
 from tests.common import attention_ref_fp8
 from tests.common.compare import assert_fa_close
 from tests.common.golden_cache import get_or_compute_golden, register_retry
+from tests.conftest import _case_nodeid
 
 
 def test_fp8_reference_uses_v2_cache_api(tmp_path, monkeypatch):
@@ -86,6 +88,24 @@ def test_golden_cache_records_events_outside_worker_stdout(tmp_path, monkeypatch
 
     events = [line.split("\t", 2)[:2] for line in stats_file.read_text().splitlines()]
     assert [event for event, scope in events if scope == "test"] == ["miss", "write_ok", "hit"]
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("test_case[1-20]", "test_case"),
+        ("test_case[shape-1-20-1-20]", "test_case[shape-1-20]"),
+    ],
+)
+def test_case_nodeid_strips_only_the_repeat_suffix(name, expected):
+    """Exercise pytest-repeat's first iteration even when the plugin is disabled."""
+    item = SimpleNamespace(
+        nodeid=f"tests/example.py::{name}",
+        callspec=SimpleNamespace(params={"__pytest_repeat_step_number": 0}),
+        get_closest_marker=lambda name: None,
+        config=SimpleNamespace(getoption=lambda name: 20),
+    )
+    assert _case_nodeid(item) == f"tests/example.py::{expected}"
 
 
 @pytest.mark.parametrize("param_id", ["shape-1-20"])
