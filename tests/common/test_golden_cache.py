@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import os
 import threading
 import time
+import zlib
 
 import pytest
 import torch
@@ -85,6 +86,34 @@ def test_golden_cache_records_events_outside_worker_stdout(tmp_path, monkeypatch
 
     events = [line.split("\t", 2)[:2] for line in stats_file.read_text().splitlines()]
     assert [event for event, scope in events if scope == "test"] == ["miss", "write_ok", "hit"]
+
+
+@pytest.mark.parametrize("param_id", ["shape-1-20"])
+def test_golden_cache_reuses_single_run_under_count(request, param_id, tmp_path, monkeypatch):
+    """A real numeric suffix must survive even when --count adds another one."""
+    monkeypatch.setenv("GOLDEN_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("GOLDEN_CACHE_MODE", "cache")
+    stats = tmp_path / "events.tsv"
+    monkeypatch.setenv("GOLDEN_CACHE_STATS_FILE", str(stats))
+    case_id = f"{request.node.parent.nodeid}::{request.node.originalname}[{param_id}]"
+    seed = int(os.environ.get("CI_TORCH_SEED") or zlib.crc32(case_id.encode()))
+    single_run_input = torch.rand(4, generator=torch.Generator().manual_seed(seed))
+
+    def lookup(nodeid, q):
+        _, status = get_or_compute_golden(
+            nodeid=nodeid,
+            metadata={},
+            inputs={"q": q},
+            compute_fn=lambda: {"out": torch.ones(1)},
+            expected_keys=("out",),
+            return_status=True,
+        )
+        return status
+
+    assert lookup(case_id, single_run_input) == "miss"
+    assert lookup(request.node.nodeid, torch.rand(4)) == "hit"
+    assert stats.read_text().splitlines()[-1].split("\t")[3] == request.node.nodeid
+    assert lookup(case_id.replace("shape-1-20", "shape"), single_run_input) == "miss"
 
 
 def test_golden_cache_source_change_recomputes(tmp_path, monkeypatch):
