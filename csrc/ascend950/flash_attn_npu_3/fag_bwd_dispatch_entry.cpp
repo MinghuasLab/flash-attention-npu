@@ -31,7 +31,8 @@ inline void LaunchFagBackwardImpl(const LaunchArgs& a, uint32_t columnPlanKind, 
         return LaunchPlanned<DType>(a, columnPlanKind == 4U);
     }
 #endif
-    LaunchForLayout<DType>(a, isMla, deterministic, singleVec);
+    detail::WithBool(deterministic,
+                     [&](auto det) { LaunchForLayout<DType, decltype(det)::value>(a, isMla, singleVec); });
 }
 
 void launch_fag_backward_950(const LaunchArgs& a, uint32_t columnPlanKind, bool isMla, bool deterministic,

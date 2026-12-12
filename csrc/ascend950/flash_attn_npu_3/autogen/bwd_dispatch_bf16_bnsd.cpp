@@ -3,5 +3,5 @@
 
 #include "../fag_bwd_dispatch_impl.hpp"
 
-template void fag_bwd::LaunchGeneric<bfloat16_t, fag_bwd::Layout::BNSD>(
-    const fag_bwd::LaunchArgs&, bool, bool);
+template void fag_bwd::LaunchGeneric<bfloat16_t, fag_bwd::Layout::BNSD, false>(
+    const fag_bwd::LaunchArgs&, bool);

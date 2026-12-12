@@ -60,10 +60,13 @@ void launch_fwd_impl(const FwdLaunchArgs& a)
     // field is needed in the tiling data.
     constexpr CacheLayout kCacheLayout = CacheLayout::nd;
 
+    // mha_fwd rejects paged KV for BNSD, so only instantiate its dense kernels.
+    constexpr bool kCanPage = kLayout != Format::BNSD;
     if constexpr (std::is_same_v<DType, float8_e4m3_t>) {
         FWD_MASK_SWITCH(a.mask_category, MaskCat, {
             FWD_BOOL_SWITCH(a.lse_mode, LseMode, {
-                FWD_BOOL_SWITCH(a.paged_kv, IsPaged, {
+                FWD_BOOL_SWITCH(a.paged_kv, Paged, {
+                    constexpr bool IsPaged = kCanPage && Paged;
                     constexpr auto CacheModeV = IsPaged ? CacheMode::pagedCache : CacheMode::normalCache;
                     constexpr auto PageShapeV = IsPaged ? PageShape::BnBsND : PageShape::normalShape;
                     FWD_BOOL_SWITCH(a.has_softcap, HasSoftcap, {
@@ -81,7 +84,8 @@ void launch_fwd_impl(const FwdLaunchArgs& a)
         FWD_MASK_SWITCH(a.mask_category, MaskCat, {
             FWD_BOOL_SWITCH(a.lse_mode, LseMode, {
                 FWD_BOOL_SWITCH(a.enable_dn, IsDN, {
-                    FWD_BOOL_SWITCH(a.paged_kv, IsPaged, {
+                    FWD_BOOL_SWITCH(a.paged_kv, Paged, {
+                        constexpr bool IsPaged = kCanPage && Paged;
                         constexpr auto CacheModeV = IsPaged ? CacheMode::pagedCache : CacheMode::normalCache;
                         constexpr auto PageShapeV = IsPaged ? PageShape::BnBsND : PageShape::normalShape;
                         // Only NO_MASK has an FAInferDn fast path: masked (causal /

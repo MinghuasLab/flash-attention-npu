@@ -304,6 +304,9 @@ inline void ConfigureDetStores(FAGTilingData& t, const FAGInfo& info, bool softc
 inline void ConfigureDetColumns(FagD512PartialLaunchArgs& args, const FAGTilingData& t, bool singleVec,
                                 const at::Tensor& q)
 {
+    // GetFAGTilingParam enables shortQ/shortBiDir only outside ordered rounds.
+    // Keep the launchers in sync if a future deterministic schedule changes this.
+    TORCH_CHECK(!singleVec || HeadOwned(t), "FAG950 deterministic single-vector launch requires HEAD_OWNED");
     args.detMlaColumns = t.detKind == fag_det_host::KIND_MLA_COLUMNS;
     if (args.detMlaColumns)
         return;

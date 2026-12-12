@@ -20,10 +20,10 @@ void LaunchGenericKernel(const LaunchArgs& a)
 
 } // namespace detail
 
-template <typename DType, Layout L>
-void LaunchGeneric(const LaunchArgs& a, bool deterministic, bool singleVec)
+template <typename DType, Layout L, bool Deterministic>
+void LaunchGeneric(const LaunchArgs& a, bool singleVec)
 {
-    if constexpr (L == Layout::TND && std::is_same_v<DType, bfloat16_t>) {
+    if constexpr (Deterministic && L == Layout::TND && std::is_same_v<DType, bfloat16_t>) {
         if (a.headOwned) {
             if (!singleVec)
                 return detail::LaunchGenericKernel<DType, L, false, true, false, false, true, true>(a);
@@ -32,20 +32,28 @@ void LaunchGeneric(const LaunchArgs& a, bool deterministic, bool singleVec)
             });
         }
     }
-    if constexpr (L == Layout::BSND || L == Layout::TND) {
-        if (a.useDetColumns)
-            return LaunchDetColumns<DType, L>(a, singleVec);
+    if constexpr (Deterministic && (L == Layout::BSND || L == Layout::TND)) {
+        if (a.useDetColumns) {
+            if constexpr (std::is_same_v<DType, bfloat16_t>) {
+                if (!a.shortPair && TryLaunchBf16Columns<L>(a))
+                    return;
+            }
+            return LaunchDetColumns<DType, L>(a);
+        }
     }
-    detail::WithBool(deterministic, [&](auto det) {
-        detail::WithBool(singleVec, [&](auto single) {
-            detail::WithBool(a.isCausal, [&](auto masked) {
-                detail::WithBool(a.isSoftcap, [&](auto softcap) {
-                    detail::LaunchGenericKernel<DType, L, decltype(masked)::value, decltype(det)::value,
-                                                decltype(softcap)::value, decltype(single)::value>(a);
-                });
+    // Only HEAD_OWNED above can use one vector in deterministic mode.
+    auto launch = [&](auto single) {
+        detail::WithBool(a.isCausal, [&](auto masked) {
+            detail::WithBool(a.isSoftcap, [&](auto softcap) {
+                detail::LaunchGenericKernel<DType, L, decltype(masked)::value, Deterministic, decltype(softcap)::value,
+                                            decltype(single)::value>(a);
             });
         });
-    });
+    };
+    if constexpr (Deterministic)
+        launch(std::false_type{});
+    else
+        detail::WithBool(singleVec, launch);
 }
 
 template <typename DType>
