@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <type_traits>
+#include "fa_kv_stack_config.h"
 #include "tilingdata.h"
 
 static_assert(std::is_trivially_copyable<FAInferStaticTilingData>::value, "static tiling must be trivially copyable");
@@ -29,7 +30,8 @@ inline uint64_t MetadataBytes(bool /*has_mask*/)
     return sizeof(FAInferStaticTilingData);
 }
 
-constexpr uint64_t WORKSPACE_BLOCK_SIZE_DB = static_cast<uint64_t>(128) * 512;
+constexpr uint64_t WORKSPACE_BLOCK_SIZE_DB =
+    static_cast<uint64_t>(fa4_config::Q_TILE_CEIL) * fa4_config::MAX_KV_STACK_LEN;
 constexpr uint64_t PRELAUNCH_NUM = 3;
 inline uint64_t Mm1OutSize(uint64_t blockDim)
 {

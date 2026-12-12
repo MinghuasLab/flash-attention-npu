@@ -287,9 +287,19 @@ class FAInferKernel {
         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID6);
         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID7);
 
-        // D>256: Q resident + K/P shared 2-stage (256-wide slices) + V 2-stage
-        // (128-wide slices) = 384 KB of the 512 KB L1 budget.
-        const bool headDimSplit = embedQK > NUM_256;
+        // D>256 or resident V + Q + min double-buffered K/P exceeding L1_MAX_SIZE
+        // (e.g. FA4_MAX_KV_STACK_LEN=1024 with D>=256): fall back to Q resident +
+        // K/P shared 2-stage (256-wide slices) + V 2-stage (128-wide slices).
+        const uint32_t kDynCandRaw = RoundUp(embed, NUM_128);
+        const uint32_t kDynCand = kDynCandRaw < NUM_256 ? NUM_256 : kDynCandRaw;
+        const uint64_t vResidentBytes =
+            static_cast<uint64_t>(embedV) * static_cast<uint64_t>(kvStackLen) * sizeof(ElementV);
+        const uint64_t qResidentBytes =
+            static_cast<uint64_t>(Q_TILE_CEIL) * static_cast<uint64_t>(kDynCand) * sizeof(ElementQ);
+        const uint64_t minKpDoubleBufBytes =
+            static_cast<uint64_t>(NUM_32) * static_cast<uint64_t>(kDynCand) * sizeof(ElementV) * DOUBLE_BUFFER;
+        const bool headDimSplit =
+            (embedQK > NUM_256) || (vResidentBytes + qResidentBytes + minKpDoubleBufBytes > L1_MAX_SIZE);
         // 256-wide slice (dSliceNum 4 -> 2). kPVDyn follows kDyn because the
         // K/P region is shared, and vSegLen follows the PV K chunk.
         uint32_t kDynNum = NUM_256;
@@ -355,7 +365,10 @@ class FAInferKernel {
         // The v4 running-max freeze costs accuracy once a Q block spans
         // several KV stacks; single-stack shapes keep the cheaper path.
         const bool exactMaxNeeded = (embed > NUM_256) && (maxKvSeqlen > kvStackLen);
-        const float rescaleThreshold = exactMaxNeeded ? 0.0f : 4.0f;
+#ifndef FA4_STRICT_MAX
+#define FA4_STRICT_MAX 0
+#endif
+        const float rescaleThreshold = (FA4_STRICT_MAX || exactMaxNeeded) ? 0.0f : 4.0f;
         epilogueOnlineSoftmax.init(resource, scaleValue, softcapValue, rescaleThreshold);
         epilogueRescaleO.init(resource);
 
@@ -570,10 +583,21 @@ class FAInferKernel {
                 uint32_t qSBlockIdxCur;
                 uint32_t qNBlockIdxCur;
                 uint32_t fusedHeadTile = 0;
+#ifndef FA4_HEAD_MAJOR_NONCAUSAL
+#define FA4_HEAD_MAJOR_NONCAUSAL 1
+#endif
                 if (fusedTask) {
                     if (taskIdxCurBatch < fusedShape.normTasks) {
-                        qSBlockIdxCur = taskIdxCurBatch / fusedShape.normHeadBlocks;
-                        qNBlockIdxCur = taskIdxCurBatch % fusedShape.normHeadBlocks;
+                        if constexpr (FA4_HEAD_MAJOR_NONCAUSAL && MASK_TYPE == FaiKenel::MaskType::NO_MASK &&
+                                      !PAGED_CACHE_FLAG) {
+                            // Head-major scheduling keeps each head's K/V tiles L2-resident across
+                            // consecutive Q blocks for long-sequence bidirectional attention (DiT/ViT).
+                            qNBlockIdxCur = taskIdxCurBatch / fusedShape.normQBlocks;
+                            qSBlockIdxCur = taskIdxCurBatch - qNBlockIdxCur * fusedShape.normQBlocks;
+                        } else {
+                            qSBlockIdxCur = taskIdxCurBatch / fusedShape.normHeadBlocks;
+                            qNBlockIdxCur = taskIdxCurBatch % fusedShape.normHeadBlocks;
+                        }
                         fusedHeadTile = fusedShape.normHeadTile;
                     } else {
                         qSBlockIdxCur = fusedShape.normQBlocks;
@@ -581,8 +605,20 @@ class FAInferKernel {
                         fusedHeadTile = fusedShape.tailHeadTile;
                     }
                 } else {
-                    qSBlockIdxCur = taskIdxCurBatch / curQNBlockNumCur;
-                    qNBlockIdxCur = taskIdxCurBatch - qSBlockIdxCur * curQNBlockNumCur;
+                    if constexpr (FA4_HEAD_MAJOR_NONCAUSAL && MASK_TYPE == FaiKenel::MaskType::NO_MASK &&
+                                  !PAGED_CACHE_FLAG) {
+                        if (flashDecodeFlag == 0U && !mlaDecodePerf) {
+                            const uint32_t qTiles = CeilDiv(qSeqlenCur, Q_TILE_CEIL);
+                            qNBlockIdxCur = taskIdxCurBatch / qTiles;
+                            qSBlockIdxCur = taskIdxCurBatch - qNBlockIdxCur * qTiles;
+                        } else {
+                            qSBlockIdxCur = taskIdxCurBatch / curQNBlockNumCur;
+                            qNBlockIdxCur = taskIdxCurBatch - qSBlockIdxCur * curQNBlockNumCur;
+                        }
+                    } else {
+                        qSBlockIdxCur = taskIdxCurBatch / curQNBlockNumCur;
+                        qNBlockIdxCur = taskIdxCurBatch - qSBlockIdxCur * curQNBlockNumCur;
+                    }
                 }
 
                 uint32_t pipelineDrain = 0;
