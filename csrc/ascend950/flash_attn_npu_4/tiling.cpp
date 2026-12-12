@@ -2,11 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <cstring>
-#include <fstream>
-#include <iomanip>
-#include <iostream>
 #include <stdexcept>
 #include <vector>
 #include "tilingdata.h"
@@ -59,6 +54,8 @@ struct FAInferContext {
     uint32_t maxNumBlocksPerBatch = 0;
     const int64_t* qSeqlenList{nullptr};
     const int64_t* kvSeqlenList{nullptr};
+    const int32_t* qTokenOffsets{nullptr};
+    const int32_t* kTokenOffsets{nullptr};
     float scaleValue = 0.0;
     float softcapValue = 0.0;
     size_t* workspaces{nullptr};
@@ -174,6 +171,7 @@ void FAInferTiling::FillBasicTilingData(FAInferTilingData& faTilingData)
     faTilingData.set_sparseMode(faInfo_.sparseMode);
     faTilingData.set_cacheLayout(0U);
     faTilingData.set_flashDecodeFlag(faInfo_.flashDecodeFlag ? 1U : 0U);
+    faTilingData.set_tailSplit(0U, 0U);
     faTilingData.splitMode = faInfo_.numSplits == 0U ? 0U : (faInfo_.numSplits == 1U ? 1U : 2U);
     faTilingData.requestedNumSplits = faInfo_.numSplits;
     faTilingData.set_preToken(static_cast<int64_t>(faInfo_.preToken));
@@ -204,6 +202,9 @@ void FAInferTiling::FillBasicTilingData(FAInferTilingData& faTilingData)
 
     faTilingData.set_innerPrec(0);
     faTilingData.set_actSeqAval(0);
+    // Same helper the metadata kernel uses, so both cannot disagree.
+    faTilingData.set_taskOrderMode(fa950_task::TaskOrderMode(static_cast<uint32_t>(faInfo_.maskType), faInfo_.kvHeads,
+                                                             faInfo_.maxKvSeqlen, faInfo_.embeddingSize));
     faTilingData.set_qBaseTile(qBaseTile_);
     faTilingData.set_kvBaseTile(kvBaseTile_);
     faTilingData.set_qkL1TileM(qkL1TileM_);
@@ -276,6 +277,16 @@ struct FdCandidateHost {
 inline uint64_t AlignUpU64(uint64_t value, uint64_t alignment)
 {
     return (value + alignment - 1U) / alignment * alignment;
+}
+
+uint32_t ChooseFdSplitCount(uint32_t baseNum, uint32_t coreNum, uint32_t kvTiles, uint32_t rowNum)
+{
+    return fa950_plan::FdSplitCount(baseNum, coreNum, kvTiles, rowNum);
+}
+
+uint32_t ChooseFdMultiRowSplitCount(uint32_t baseNum, uint32_t coreNum, uint32_t kvTiles, uint32_t rowNum)
+{
+    return fa950_plan::FdMultiRowSplitCount(baseNum, coreNum, kvTiles, rowNum);
 }
 
 void FillFdCombineCoreSchedules(FAInferTilingData& tiling)
@@ -367,6 +378,95 @@ void FillFdCombineCoreSchedules(FAInferTilingData& tiling)
         }
     }
 }
+
+// Shared tail of both FD schedules: the partial regions and the combine
+// metadata depend only on what the schedule above filled in, so the auto split
+// and the tail-only split end here.
+void FinalizeFdWorkspace(FAInferTilingData& tiling, const std::vector<FdBaseTaskHost>& bases, uint32_t embeddingSizeV)
+{
+    FillFdCombineCoreSchedules(tiling);
+    uint32_t maxFdRows = 0U;
+    for (const auto& base : bases) {
+        maxFdRows = std::max(maxFdRows, base.rowNum);
+    }
+    tiling.fdRowCapacity = static_cast<uint32_t>(AlignUpU64(maxFdRows, 8U));
+    tiling.fdLseSubStride = tiling.quantMode == 1
+                                ? static_cast<uint32_t>(AlignUpU64(tiling.fdRowCapacity, 32U) / 2U)
+                                : static_cast<uint32_t>(AlignUpU64((tiling.fdRowCapacity + 1U) / 2U, 8U));
+
+    // The Ascend950 FD pipeline keeps QK, softmax, PV and rescale buffers
+    // on chip. Its GM workspace only needs the partial LSE and O regions.
+    tiling.set_qkOutSize(0U);
+    tiling.set_smOnlineOutSize(0U);
+    tiling.set_pvOutSize(0U);
+    tiling.set_UpdateSize(0U);
+    tiling.fdPartialLseOffset = 0U;
+    const uint64_t partialLseSize =
+        static_cast<uint64_t>(tiling.fdPartialCapacity) * 2U * tiling.fdLseSubStride * sizeof(float);
+    tiling.fdPartialOOffset = AlignUpU64(tiling.fdPartialLseOffset + partialLseSize, FD_WORKSPACE_ALIGNMENT);
+    const uint64_t partialOSize =
+        static_cast<uint64_t>(tiling.fdPartialCapacity) * tiling.fdRowCapacity * embeddingSizeV * sizeof(float);
+    tiling.fdWorkspaceEnd = tiling.fdPartialOOffset + partialOSize;
+    tiling.workSpaceSize = tiling.fdWorkspaceEnd;
+}
+
+bool FillTailSplitTilingData(FAInferTilingData& tiling, const std::vector<FdBaseTaskHost>& bases, uint32_t coreNum,
+                             uint32_t embeddingSizeV)
+{
+    const auto layout = fa950_plan::PlanTailSplit(static_cast<uint32_t>(bases.size()), coreNum, bases);
+    if (layout.enabled == 0U) {
+        return false;
+    }
+    if (layout.headTaskNum + layout.tailTaskNum != bases.size()) {
+        return false;
+    }
+
+    uint32_t partialStart = 0U;
+    for (uint32_t tail = 0U; tail < layout.tailTaskNum; ++tail) {
+        uint32_t firstCore = 0U;
+        uint32_t coreCount = 0U;
+        fa950_plan::TailSplitGroup(layout, tail, &firstCore, &coreCount);
+        const uint32_t base = layout.headTaskNum + tail;
+        // partialId = partialStart + coreIdx - firstCore, so the group must own
+        // a contiguous, ordered core range (TailSplitGroup guarantees it).
+        tiling.fdCombineSchedules[tail] = {static_cast<int32_t>(base), static_cast<int32_t>(firstCore),
+                                           static_cast<int32_t>(partialStart), static_cast<int32_t>(coreCount)};
+        const auto& info = bases[base];
+        tiling.fdCombineTaskInfo[tail] = {info.batchIdx, info.qStart, info.qRows, info.qHeadStart, info.rowNum};
+        partialStart += coreCount;
+    }
+    tiling.fdCombineTaskNum = layout.tailTaskNum;
+    tiling.fdPartialCapacity = partialStart;
+    tiling.fdPartialTaskNum = partialStart;
+    tiling.fdActiveCoreNum = layout.coreNum;
+
+    uint32_t combineRows = 0U;
+    for (uint32_t tail = 0U; tail < layout.tailTaskNum; ++tail) {
+        combineRows += tiling.fdCombineTaskInfo[tail].rowNum;
+    }
+    tiling.fdCombineRowNum = combineRows;
+
+    // KV slices cut the tile count, not the tile size, so the kernel clamps the
+    // range against the per-task kv loop count exactly like the auto schedule.
+    for (uint32_t core = 0U; core < layout.coreNum; ++core) {
+        uint32_t tail = 0U;
+        uint32_t slice = 0U;
+        uint32_t sliceCount = 0U;
+        if (!fa950_plan::TailSplitSliceOf(layout, core, &tail, &slice, &sliceCount)) {
+            continue;
+        }
+        const uint32_t base = layout.headTaskNum + tail;
+        const uint32_t kvTiles = bases[base].kvTiles;
+        const uint32_t begin = static_cast<uint32_t>(static_cast<uint64_t>(kvTiles) * slice / sliceCount);
+        const uint32_t end = static_cast<uint32_t>(static_cast<uint64_t>(kvTiles) * (slice + 1U) / sliceCount);
+        tiling.fdDecodeSchedules[core] = {static_cast<int32_t>(base), static_cast<int32_t>(base + 1U),
+                                          static_cast<int32_t>(begin), static_cast<int32_t>(end)};
+    }
+
+    tiling.set_tailSplit(layout.headTaskNum, 1U);
+    FinalizeFdWorkspace(tiling, bases, embeddingSizeV);
+    return true;
+}
 } // namespace
 
 void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
@@ -385,11 +485,15 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
     }
 
     const uint32_t cfdMax = std::min(blockNum_, MAX_FD_ACTIVE_CORE_NUM);
-    const uint32_t bfdMax = std::min(MAX_FD_COMBINE_TASK_NUM, blockNum_ == 0U ? 0U : (3U * blockNum_ - 1U) / 10U);
-    tiling.fdPartialCapacity = (bfdMax == 0U || cfdMax == 0U) ? 0U : bfdMax + cfdMax - 1U;
+    // Filled in once the schedule below knows how many partials it really uses.
+    tiling.fdPartialCapacity = 0U;
 
     std::vector<FdBaseTaskHost> bases;
     const uint32_t groupSize = faInfo_.numHeads / faInfo_.kvHeads;
+    // FP8 with a wide V keeps the reduced head tile the quant kernel decodes
+    // with its own GetQNBlockTile grid; every other shape uses the Q tile.
+    const bool quantized = faInfo_.dataType == DataType::FP8;
+    const uint32_t fdRowCap = quantized && faInfo_.embeddingSizeV > 128 ? Q_TILE_CEIL / 2U : tiling.qBaseTile;
     for (int32_t batchIdx = 0; batchIdx < faInfo_.batch; ++batchIdx) {
         uint32_t qLen = static_cast<uint32_t>(faInfo_.qSeqlenList[batchIdx]);
         uint32_t kvLen = static_cast<uint32_t>(faInfo_.kvSeqlenList[batchIdx]);
@@ -399,57 +503,75 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
                 kvLen = static_cast<uint32_t>(faInfo_.kvSeqlenList[batchIdx + 1] - faInfo_.kvSeqlenList[batchIdx]);
             }
         }
-        const uint32_t qTile = GetQSBlockTile(kvLen);
-        const uint32_t qTileNum = (qLen + qTile - 1U) / qTile;
         const uint32_t kvTileNum = (kvLen + tiling.kvBaseTile - 1U) / tiling.kvBaseTile;
-        const uint32_t qNBlockTile = GetQNBlockTile(qLen, groupSize);
-        const uint32_t qNBlockNumPerGroup = (groupSize + qNBlockTile - 1U) / qNBlockTile;
-        const uint32_t qNTaskNum = qNBlockNumPerGroup * faInfo_.kvHeads;
-        for (uint32_t qTileIdx = 0; qTileIdx < qTileNum; ++qTileIdx) {
-            const uint32_t qRows = std::min(qTile, qLen - qTileIdx * qTile);
-            for (uint32_t qNTask = 0; qNTask < qNTaskNum; ++qNTask) {
-                const uint32_t qNBlockIdxInGroup = qNTask % qNBlockNumPerGroup;
-                const uint32_t qNBlockSize = std::min(qNBlockTile, groupSize - qNBlockIdxInGroup * qNBlockTile);
-                const uint32_t kvHeadIdx = qNTask / qNBlockNumPerGroup;
-                bases.push_back({kvTileNum, qRows * qNBlockSize, static_cast<uint32_t>(batchIdx), qTileIdx * qTile,
-                                 qRows, kvHeadIdx * groupSize + qNBlockIdxInGroup * qNBlockTile});
-            }
+        // Same enumeration the kernel decodes and the combine kernel reads back
+        // from fdCombineTaskInfo, so the odd decode head tile is safe to use.
+        // Non-FP8 decode splits exactly the base tasks the unsplit schedule
+        // would run. Keeping the fused decode base (all KV heads of one Q tile
+        // in one task) matters for both counts: it keeps the split base inside
+        // MAX_FD_COMBINE_TASK_NUM for wide batches, and it lets each split read
+        // whole KV heads contiguously instead of one head per task. FP8 keeps
+        // the classic per-Q-tile grid of the quant kernel.
+        const auto taskShape = quantized ? fa950_task::FdShape(qLen, groupSize, faInfo_.kvHeads, fdRowCap, quantized)
+                                         : fa950_task::DecodeShape(qLen, groupSize, faInfo_.kvHeads, tiling.qBaseTile,
+                                                                   tiling.headGroupBudget, faInfo_.batch, blockNum_,
+                                                                   faInfo_.layout != FwdLayout::TND,
+                                                                   faInfo_.maxKvSeqlen <= tiling.kvBaseTile);
+        for (uint32_t taskIdx = 0; taskIdx < taskShape.totalTasks; ++taskIdx) {
+            const auto task =
+                fa950_task::Decode(taskShape, taskIdx, groupSize, faInfo_.kvHeads, tiling.get_taskOrderMode());
+            const uint32_t qStart = task.qTileIndex * tiling.qBaseTile;
+            const uint32_t qRows = std::min(tiling.qBaseTile, qLen - qStart);
+            bases.push_back(
+                {kvTileNum, qRows * task.heads, static_cast<uint32_t>(batchIdx), qStart, qRows, task.firstHead});
         }
     }
 
     tiling.fdBaseTaskNum = static_cast<uint32_t>(bases.size());
-    if (bases.empty() || bases.size() > bfdMax || cfdMax < 2U) {
+    if (bases.empty() || cfdMax < 2U) {
         tiling.flashDecodeFlag = 0U;
         return;
     }
 
+    if (faInfo_.numSplits == 0U && !quantized && faInfo_.maskType != MaskType::MASK_BAND &&
+        FillTailSplitTilingData(tiling, bases, blockNum_, faInfo_.embeddingSizeV)) {
+        return;
+    }
+
+    if (bases.size() > MAX_FD_COMBINE_TASK_NUM) {
+        tiling.flashDecodeFlag = 0U;
+        return;
+    }
+
+    // Uniform split factor for the auto schedule, costed on the heaviest base.
+    uint32_t repKvTiles = 0U;
+    uint32_t repRowNum = 0U;
+    bool singleRowDecode = true;
+    for (const auto& base : bases) {
+        repKvTiles = std::max(repKvTiles, base.kvTiles);
+        repRowNum = std::max(repRowNum, base.rowNum);
+        singleRowDecode = singleRowDecode && base.qRows == 1U;
+    }
+    const uint32_t fdSplit =
+        faInfo_.numSplits == 1U
+            ? 1U
+            : (faInfo_.numSplits > 1U
+                   ? faInfo_.numSplits
+                   : (singleRowDecode
+                          ? ChooseFdSplitCount(static_cast<uint32_t>(bases.size()), cfdMax, repKvTiles, repRowNum)
+                          : ChooseFdMultiRowSplitCount(static_cast<uint32_t>(bases.size()), cfdMax, repKvTiles,
+                                                       repRowNum)));
+    // The partial regions are sized by bases * split, and a forced num_splits
+    // may ask for more than the FD workspace can hold.
+    const uint32_t partialSplitCap = MAX_FD_PARTIAL_NUM / static_cast<uint32_t>(bases.size());
+    const uint32_t effectiveSplit = std::min(fdSplit, partialSplitCap);
+    if (effectiveSplit < 2U) {
+        tiling.flashDecodeFlag = 0U;
+        return;
+    }
     std::vector<uint32_t> splitCounts(bases.size(), 1U);
-    if (faInfo_.numSplits > 1U) {
-        for (uint32_t base = 0; base < bases.size(); ++base) {
-            splitCounts[base] = std::min(faInfo_.numSplits, bases[base].kvTiles);
-        }
-    } else {
-        uint32_t totalSegments = static_cast<uint32_t>(bases.size());
-        while (totalSegments < cfdMax) {
-            uint32_t bestBase = static_cast<uint32_t>(bases.size());
-            uint64_t bestCost = 0U;
-            for (uint32_t base = 0; base < bases.size(); ++base) {
-                if (splitCounts[base] >= bases[base].kvTiles) {
-                    continue;
-                }
-                const uint64_t cost =
-                    static_cast<uint64_t>(bases[base].rowNum) * bases[base].kvTiles / splitCounts[base];
-                if (bestBase == bases.size() || cost > bestCost) {
-                    bestBase = base;
-                    bestCost = cost;
-                }
-            }
-            if (bestBase == bases.size()) {
-                break;
-            }
-            ++splitCounts[bestBase];
-            ++totalSegments;
-        }
+    for (uint32_t base = 0; base < bases.size(); ++base) {
+        splitCounts[base] = std::min(effectiveSplit, bases[base].kvTiles);
     }
 
     std::vector<FdCandidateHost> candidates;
@@ -464,7 +586,7 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
     }
 
     const uint32_t activeCores = std::min(cfdMax, static_cast<uint32_t>(candidates.size()));
-    if (activeCores <= bases.size()) {
+    if (activeCores < 2U || candidates.size() <= bases.size()) {
         tiling.flashDecodeFlag = 0U;
         return;
     }
@@ -526,39 +648,17 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
         }
     }
 
-    if (combineCount == 0U || partialStart > tiling.fdPartialCapacity) {
+    if (combineCount == 0U) {
         tiling.flashDecodeFlag = 0U;
         return;
     }
+    tiling.fdPartialCapacity = partialStart;
 
     tiling.fdActiveCoreNum = activeCores;
     tiling.fdCombineTaskNum = combineCount;
     tiling.fdPartialTaskNum = partialStart;
     tiling.fdCombineRowNum = combineRows;
-    FillFdCombineCoreSchedules(tiling);
-    uint32_t maxFdRows = 0U;
-    for (const auto& base : bases) {
-        maxFdRows = std::max(maxFdRows, base.rowNum);
-    }
-    tiling.fdRowCapacity = static_cast<uint32_t>(AlignUpU64(maxFdRows, 8U));
-    tiling.fdLseSubStride = tiling.quantMode == 1
-                                ? static_cast<uint32_t>(AlignUpU64(tiling.fdRowCapacity, 32U) / 2U)
-                                : static_cast<uint32_t>(AlignUpU64((tiling.fdRowCapacity + 1U) / 2U, 8U));
-
-    // The Ascend950 FD pipeline keeps QK, softmax, PV and rescale buffers
-    // on chip. Its GM workspace only needs the partial LSE and O regions.
-    tiling.set_qkOutSize(0U);
-    tiling.set_smOnlineOutSize(0U);
-    tiling.set_pvOutSize(0U);
-    tiling.set_UpdateSize(0U);
-    tiling.fdPartialLseOffset = 0U;
-    const uint64_t partialLseSize =
-        static_cast<uint64_t>(tiling.fdPartialCapacity) * 2U * tiling.fdLseSubStride * sizeof(float);
-    tiling.fdPartialOOffset = AlignUpU64(tiling.fdPartialLseOffset + partialLseSize, FD_WORKSPACE_ALIGNMENT);
-    const uint64_t partialOSize =
-        static_cast<uint64_t>(tiling.fdPartialCapacity) * tiling.fdRowCapacity * faInfo_.embeddingSizeV * sizeof(float);
-    tiling.fdWorkspaceEnd = tiling.fdPartialOOffset + partialOSize;
-    tiling.workSpaceSize = tiling.fdWorkspaceEnd;
+    FinalizeFdWorkspace(tiling, bases, faInfo_.embeddingSizeV);
 }
 
 void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
@@ -573,11 +673,29 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
         fa950_task::MultiTileBudget(maxBudget, groupSize, faInfo_.maxKvSeqlen > faTilingData.kvBaseTile);
     bool hasCrossHeadTasks = false;
     bool uniformTaskCount = true;
+    const uint32_t coreStartLimit =
+        faInfo_.kvSeqlenList != nullptr
+            ? (blockNum_ < MAX_CORE_START_NUM ? static_cast<uint32_t>(blockNum_) : MAX_CORE_START_NUM)
+            : 0U;
+    const auto* qTokenOffsets = faInfo_.qTokenOffsets;
+    const auto* kTokenOffsets = faInfo_.kTokenOffsets;
+    faTilingData.coreStartOffsetMask = (qTokenOffsets != nullptr ? CORE_START_Q_OFFSET_VALID : 0U) |
+                                       (kTokenOffsets != nullptr ? CORE_START_K_OFFSET_VALID : 0U);
+    uint32_t nextCore = 0U;
     for (int32_t batchIdx = 0; batchIdx < faInfo_.batch; batchIdx++) {
         uint32_t qSeqlen = *(faInfo_.qSeqlenList + batchIdx);
         if (faInfo_.layout == FwdLayout::TND) {
-            uint64_t prevQSeqlenSum = *(faInfo_.qSeqlenList + batchIdx);
-            qSeqlen = *(faInfo_.qSeqlenList + batchIdx + 1) - prevQSeqlenSum;
+            qSeqlen = static_cast<uint32_t>(faInfo_.qSeqlenList[batchIdx + 1] - faInfo_.qSeqlenList[batchIdx]);
+        }
+        const int32_t qTokenOffset = qTokenOffsets != nullptr ? qTokenOffsets[batchIdx] : 0;
+        const int32_t kTokenOffset = kTokenOffsets != nullptr ? kTokenOffsets[batchIdx] : 0;
+        int32_t kvSeqlen = 0;
+        if (faInfo_.kvSeqlenList != nullptr) {
+            if (faInfo_.layout == FwdLayout::TND && !faInfo_.pagedCacheFlag) {
+                kvSeqlen = static_cast<int32_t>(faInfo_.kvSeqlenList[batchIdx + 1] - faInfo_.kvSeqlenList[batchIdx]);
+            } else {
+                kvSeqlen = static_cast<int32_t>(faInfo_.kvSeqlenList[batchIdx]);
+            }
         }
         const auto taskShape =
             fa950_task::MakeShape(qSeqlen, groupSize, faInfo_.kvHeads, faTilingData.qBaseTile, budget);
@@ -593,8 +711,15 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
         } else {
             uniformTaskCount &= batchTasks == faTilingData.firstBatchTaskNum;
         }
-        totalTaskNum += batchTasks;
+        const uint32_t nextTotalTaskNum = totalTaskNum + batchTasks;
+        while (nextCore < coreStartLimit && nextCore < nextTotalTaskNum) {
+            faTilingData.coreStarts[nextCore++] = {
+                static_cast<uint32_t>(batchIdx), totalTaskNum, qTokenOffset, kTokenOffset,
+                static_cast<int32_t>(qSeqlen),   kvSeqlen};
+        }
+        totalTaskNum = nextTotalTaskNum;
     }
+    faTilingData.coreStartNum = nextCore;
     faTilingData.uniformBatchTaskCount = uniformTaskCount ? faTilingData.firstBatchTaskNum : 0U;
     faTilingData.headGroupBudget = 2U + (hasCrossHeadTasks ? budget : (budget != 0U));
     faTilingData.set_totalTaskNum(totalTaskNum);

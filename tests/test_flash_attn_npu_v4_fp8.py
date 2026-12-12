@@ -647,3 +647,38 @@ def test_fp8_descale_views(view_kind):
     )
     assert torch.equal(actual[0], expected[0])
     assert torch.equal(actual[1], expected[1])
+
+
+# FlashDecode is a KV-axis split, so dense (unpaged) KV and both the BSND and
+# varlen (TND) Q layouts must reach the same combine path as paged KV.
+test_cases_fd_dense = [
+    ("dense", "none", (16, 16), (2048, 4096), 4, 0),
+    ("dense", "none", (16, 16), (2048, 4096), 4, 3),
+    ("dense", "causal", (8, 8), (2048, 4096), 4, 0),
+    ("dense", "causal", (1, 1), (4096, 8192), 4, 3),
+    ("varlen", "none", (16, 9), (2048, 4096), 4, 0),
+    ("varlen", "causal", (16, 3), (2048, 4096), 4, 3),
+    # Long-KV regime where the split actually pays off.
+    ("dense", "none", (16, 16), (8192, 32768), 4, 0),
+    ("dense", "causal", (16, 16), (16384, 32768), 4, 3),
+]
+
+
+@pytest.mark.parametrize(
+    "entry, mask, q_lengths, kv_lengths, group, num_splits",
+    test_cases_fd_dense,
+)
+@pytest.mark.parametrize("metadata", [False, True])
+def test_fp8_flash_decode_dense(entry, mask, q_lengths, kv_lengths, group, num_splits, metadata):
+    run_case(
+        entry=entry,
+        mask=mask,
+        q_lengths=q_lengths,
+        kv_lengths=kv_lengths,
+        group=group,
+        num_splits=num_splits,
+        kv_heads=1,
+        page_size=0,
+        metadata=metadata,
+        check_no_lse=True,
+    )

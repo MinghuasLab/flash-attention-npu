@@ -58,11 +58,15 @@ def test_paged_swa_inferred_kv_length_ignores_unused_capacity(layout, num_pages)
     torch.testing.assert_close(lse.reshape(512), expected_lse, rtol=0, atol=1e-6)
 
 
+def _fd_word(tiling, word):
+    return tiling.cpu().view(torch.int32)[word].item()
+
+
 def _assert_950_flashdecode_metadata(tiling):
     # Ascend950 FAInferStaticTilingData uint32 fields: FD flag, combine tasks, partial tasks.
-    tiling_words = tiling.cpu().view(torch.int32)
-    assert tiling_words[591].item() == 1
-    assert tiling_words[597].item() > tiling_words[596].item() > 0
+    flash_decode, combine_tasks, partial_tasks = [_fd_word(tiling, word) for word in (24, 28, 260)]
+    assert flash_decode == 1
+    assert partial_tasks > combine_tasks > 0
 
 
 @pytest.mark.golden_api("flash_attn_func")
@@ -295,7 +299,7 @@ def test_950_metadata_reuse_with_forward_parameters(page_size, paged):
         seqused_k=used_k,
     )
     before = metadata.clone()
-    assert metadata.numel() == 5216
+    assert metadata.numel() == 5968
     for scale in (0.05, 0.2):
         kwargs = dict(
             cu_seqlens_q=cu_q,
@@ -348,6 +352,40 @@ def test_950_metadata_reuse_with_forward_parameters(page_size, paged):
             assert_fa_close(out, ref, ref, name="multi-stream metadata out")
             assert_fa_close(lse, ref_lse, ref_lse, name="multi-stream metadata lse")
         assert torch.equal(metadata, before)
+
+
+@pytest.mark.skipif("Ascend950" not in _device_name, reason="Ascend950-only metadata reuse")
+def test_950_static_metadata_reuse_with_packed_padding():
+    used = _int32_npu([2, 2])
+    packed = _int32_npu([0, 2, 4])
+    metadata = get_scheduler_metadata(
+        2, 2, 1, 1, 64, 1, cu_seqlens_q=packed, cu_seqlens_k=packed, seqused_q=used
+    )
+    for q_start, k_start in ((2, 2), (2, 8), (4, 8)):
+        q = torch.zeros((q_start + 2, 1, 64), dtype=torch.bfloat16, device="npu")
+        k = torch.zeros((k_start + 2, 1, 64), dtype=q.dtype, device=q.device)
+        v = torch.full_like(k, 99)
+        v[:2] = 1
+        v[k_start:] = 7
+        out, lse, *_ = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=_int32_npu([0, q_start, q_start + 2]),
+            cu_seqlens_k=_int32_npu([0, k_start, k_start + 2]),
+            seqused_q=used,
+            seqused_k=used,
+            max_seqlen_q=2,
+            max_seqlen_k=2,
+            num_splits=1,
+            return_lse=True,
+            scheduler_metadata=metadata,
+        )
+        torch.testing.assert_close(out[:2], v[:2], rtol=0, atol=0)
+        torch.testing.assert_close(out[q_start:], v[k_start:], rtol=0, atol=0)
+        expected_lse = torch.full_like(lse[:, :2], 2).log()
+        torch.testing.assert_close(lse[:, :2], expected_lse, rtol=0, atol=1e-6)
+        torch.testing.assert_close(lse[:, q_start:], expected_lse, rtol=0, atol=1e-6)
 
 
 def test_950_static_metadata_reuse_across_kv_layouts():
@@ -1759,3 +1797,70 @@ def test_950_flashdecode_with_empty_batches_matches_active_sequence():
     )
     torch.testing.assert_close(actual_o, expected_o, rtol=1e-2, atol=1e-3)
     torch.testing.assert_close(actual_lse, expected_lse, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif("Ascend950" not in _device_name, reason="Ascend950-only metadata FlashDecode")
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("num_splits", [0, 2, 4])
+@pytest.mark.parametrize(
+    "q_len, kv_len, heads, kv_heads, head_size, auto_fd",
+    [
+        (16, 4096, 8, 2, 128, True),
+        (1, 8192, 8, 1, 128, True),
+        # Several Q rows per base task. The auto planner gates these harder
+        # (fwd_tiling_policy.h: FdMultiRowSplitCount) and leaves this one
+        # unsplit: 8 base tasks of 16 KV tiles already run in one wave, and on
+        # the host path splitting them measures the same latency as the
+        # round-robin baseline (75-80us, launch bound), so the combine pass
+        # cannot pay for itself. An explicit num_splits still forces the split.
+        (8, 2048, 16, 4, 64, False),
+        (16, 2048, 8, 2, 512, True),
+    ],
+)
+def test_950_flashdecode_metadata_is_storage_agnostic(
+    q_len, kv_len, heads, kv_heads, head_size, auto_fd, num_splits, causal
+):
+    """The FD plan only depends on used lengths, heads and num_splits.
+
+    Paged vs dense KV and BSND/TND Q storage are forward-side choices, so the
+    standalone metadata must select FlashDecode for both. `auto_fd` records the
+    plan the shared Host/AICPU auto scheduler picks for num_splits == 0; the
+    metadata must reproduce it, otherwise forward and metadata disagree.
+    """
+    metadata = get_scheduler_metadata(
+        max_seqlen_q=q_len,
+        max_seqlen_k=kv_len,
+        nheads=heads,
+        nheads_kv=kv_heads,
+        headdim=head_size,
+        num_splits=num_splits,
+        causal=causal,
+        seqused_k=_int32_npu([kv_len] * 2),
+    )
+    if num_splits == 0 and not auto_fd:
+        assert _fd_word(metadata, 24) == 0
+        return
+    _assert_950_flashdecode_metadata(metadata)
+
+
+@pytest.mark.skipif("Ascend950" not in _device_name, reason="Ascend950-only metadata FlashDecode")
+def test_950_flashdecode_metadata_rejects_ineligible_shapes():
+    common = dict(nheads=8, nheads_kv=2, headdim=128, seqused_k=_int32_npu([4096]))
+
+    def fd_flag(**kwargs):
+        args = dict(max_seqlen_q=16, max_seqlen_k=4096, num_splits=0, **common)
+        args.update(kwargs)
+        return _fd_word(get_scheduler_metadata(**args), 24)
+
+    assert fd_flag() == 1
+    # An explicit num_splits == 1 is a hard veto.
+    assert fd_flag(num_splits=1) == 0
+    # So is a sliding window (the combine pass cannot rebuild the mask).
+    assert fd_flag(window_size_left=64, window_size_right=-1) == 0
+    # More than one 16-row Q tile per base task does not fit the partial plan.
+    assert fd_flag(max_seqlen_q=64) == 0
+    # Grouped Q rows must stay within the 128-row partial capacity.
+    assert fd_flag(nheads=32, nheads_kv=2) == 0
+    # Too few KV tiles are not worth splitting (used lengths decide, not the
+    # declared max_seqlen_k).
+    assert fd_flag(max_seqlen_k=512, seqused_k=_int32_npu([512])) == 0

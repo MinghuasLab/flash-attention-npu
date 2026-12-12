@@ -9,7 +9,7 @@
 
 static_assert(std::is_trivially_copyable<FAInferStaticTilingData>::value, "static tiling must be trivially copyable");
 static_assert(std::is_standard_layout<FAInferStaticTilingData>::value, "static tiling must have a stable layout");
-static_assert(sizeof(FAInferStaticTilingData) == 5216, "static metadata ABI changed; update Python fake size");
+static_assert(sizeof(FAInferStaticTilingData) == 5976, "static metadata ABI changed; update Python fake size");
 static_assert(std::is_trivially_copyable<FAInferRuntimeData>::value, "runtime tiling must be trivially copyable");
 static_assert(std::is_standard_layout<FAInferRuntimeData>::value, "runtime tiling must have a stable layout");
 static_assert(sizeof(FAInferRuntimeData) == 48, "runtime tiling ABI changed");
@@ -47,9 +47,11 @@ inline uint64_t WorkSpaceSize(uint64_t n)
 }
 } // namespace fa_metadata
 struct FAMetadataArgs {
-    // cuSeqlensQAddr: physical TND offsets [batch+1] (used when hasSequsedQ == 0)
+    // cuSeqlensQAddr: physical Q offsets [batch+1], also used to derive lengths when hasSequsedQ == 0
     // seqlensQAddr:   per-batch *used* Q lengths [batch] (used when hasSequsedQ != 0)
     uint64_t cuSeqlensQAddr, seqlensQAddr, seqlensKAddr, metaOutAddr;
+    // Physical KV offsets for the current launch, independent of the KV length encoding.
+    uint64_t cuSeqlensKAddr;
     uint32_t batch, numHeads, numHeadsK, embeddingSize, embeddingSizeV;
     uint32_t maxQSeqlen;
     uint32_t maskType, blockDim, isVarlen, isVarlenKv, numSplits;
