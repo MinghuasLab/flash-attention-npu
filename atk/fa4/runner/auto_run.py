@@ -16,6 +16,9 @@ import time
 from specs import REPORT, RUNNER
 
 
+# The id and name share a cell on older drivers. Exclude bus IDs (containing
+# a colon) so a utilization row cannot be mistaken for a device header.
+_DEVICE_ROW = re.compile(r"\|\s*(\d+)(?:\s*\|\s*|\s+)[^\s:|][^:|]*\|([^|]*)\|")
 _BUS_ID = re.compile(r"^[0-9a-fA-F:.]+$")
 
 
@@ -26,23 +29,22 @@ def _table_row(line):
 
 
 def idle_devices(output):
-    """Require explicit no-process status, healthy card, and zero AICore use.
+    """Require no processes and zero AICore use. Skip Alarm and Critical cards.
 
     npu-smi 25.7 prints "| id | name | OK |" and a following row with a blank
     id column: "| | | bus-id | util ... |". Older tables put the id on both rows.
     """
     no_process = {int(x) for x in re.findall(r"No running processes found in NPU\s+(\d+)", output)}
-    healthy = set()
     idle = set()
     current = None
     for line in output.splitlines():
         cells = _table_row(line)
         if cells is None:
             continue
-        legacy_head = re.match(r"\|\s*(\d+)\s+\S+\s*\|\s*OK\s*\|", line)
-        if (cells[0].isdigit() and "OK" in cells) or legacy_head:
-            current = int(cells[0] if cells[0].isdigit() else legacy_head.group(1))
-            healthy.add(current)
+        head = _DEVICE_ROW.match(line)
+        if head:
+            health = head.group(2).strip().casefold()
+            current = int(head.group(1)) if health and health not in {"alarm", "critical"} else None
             continue
         if current is None:
             continue
@@ -56,7 +58,7 @@ def idle_devices(output):
         if util.isdigit() and int(util) == 0:
             idle.add(current)
         current = None
-    return sorted(no_process & healthy & idle)
+    return sorted(no_process & idle)
 
 
 def main():
