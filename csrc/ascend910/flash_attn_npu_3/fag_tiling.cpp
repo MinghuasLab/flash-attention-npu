@@ -50,6 +50,19 @@ float CalculateMaskRatio(FAGTilingData& fagTilingData)
     }
 }
 
+bool CanUsePairedKv(const FAGInfo& info, const FAGTilingData& tiling)
+{
+    return info.allowPairedKv && (tiling.layoutType == BSND || tiling.layoutType == TND) && !info.isDeterministic &&
+           tiling.maskType == static_cast<uint32_t>(MaskType::NO_MASK) && tiling.qkHeadDim == 128 &&
+           tiling.vHeadDim == 128 && tiling.qSeqlen == tiling.kvSeqlen &&
+           ((tiling.batch == 1 && tiling.qSeqlen == 16384 &&
+             ((tiling.qHeadNum == 128 && tiling.kvHeadNum == 32) ||
+              (tiling.qHeadNum == 64 && tiling.kvHeadNum == 4))) ||
+            (tiling.batch == 8 && tiling.qSeqlen == 8192 && tiling.qHeadNum == 32 && tiling.kvHeadNum == 2)) &&
+           tiling.softcapValue == 0.0f && tiling.keepProb == 1.0f && info.qUsedLenList == nullptr &&
+           info.kvUsedLenList == nullptr;
+}
+
 void AdjustCvInner(FAGTilingData& fagTilingData)
 {
     // Short causal TND needs several Q tasks per core to fill the CV pipeline.
@@ -171,7 +184,7 @@ static void ProcessTokensInfo(FAGTilingData& fagTilingData)
     }
 }
 
-void FillWorkSpaceTilingData(FAGTilingData& fagTilingData)
+void FillWorkSpaceTilingData(FAGTilingData& fagTilingData, bool allowDsLo)
 {
     // begin position
     size_t workspaceSize = MUL_CORE_SYNC_BUFFER;
@@ -204,9 +217,20 @@ void FillWorkSpaceTilingData(FAGTilingData& fagTilingData)
          vectorCoreNum * fagTilingData.s1CvInner * fagTilingData.s2CvInner * FP32_BYTES * MATMUL_INPUT_NUM + GM_ALIGN) /
         GM_ALIGN * GM_ALIGN;
 
-    workspaceSize += WORKSPACE_BUFFER;
+    // dS lo 分量缓冲区（hi/lo 拆分，仅 S1/S2 各落在单个 tile 内时使用）：每个 cube core 两个 ping-pong 缓冲，
+    // 单个缓冲 qSeqlen * align16(kvSeqlen) * 2 个 fp16 元素（向上取整到 256，保证 512B 对齐）。
+    if (allowDsLo && fagTilingData.s1Outer == 1 && fagTilingData.s2Outer == 1) {
+        // 行步长与 hi 一致：align16(kvSeqlen) * 2 个 fp16 元素（沿用 fp32 槽位布局）。
+        const int64_t dsLoStride =
+            (static_cast<int64_t>(fagTilingData.qSeqlen) * ((fagTilingData.kvSeqlen + 15) / 16 * 16) * 2 + 255) / 256 *
+            256;
+        // AIC 侧按 aicNum * 双缓冲 * fp16 推进。与 cubeCoreNum * GM_DOUBLE_BUFFER * sizeof(ElementA) 相同。
+        workspaceSize += AlignTo(static_cast<int64_t>(fagTilingData.aicNum) * dsLoStride * DB_NUM * FP16_BYTES,
+                                 static_cast<int64_t>(GM_ALIGN));
+    }
 
-    // 确定性计算
+    // 确定性计算的部分和缓冲区：AIC 侧以“matmul 工作区 + dS lo 缓冲区”之后的地址为基址（见 fag_kernel.cpp Init），
+    // 位于 WORKSPACE_BUFFER 预留区内，这里按相同顺序显式计入。
     if (fagTilingData.isDeterministic) {
         int64_t dAlign = (fagTilingData.qkHeadDim + FP16_BLOCK_NUMS - 1) / FP16_BLOCK_NUMS * FP16_BLOCK_NUMS;
         int64_t value_dAlign = (fagTilingData.vHeadDim + FP16_BLOCK_NUMS - 1) / FP16_BLOCK_NUMS * FP16_BLOCK_NUMS;
@@ -215,10 +239,13 @@ void FillWorkSpaceTilingData(FAGTilingData& fagTilingData)
         // KernelCommon::AlignUp overload (device-only in ASC builds) becomes
         // host-visible too, which would make the unqualified call ambiguous.
         workspaceSize +=
-            ::AlignUp(fagTilingData.s1CvInner * dAlign * FP32_BYTES * fagTilingData.aicNum * DB_NUM, GM_ALIGN);
-        workspaceSize += ::AlignUp(cvS2Inner * dAlign * FP32_BYTES * fagTilingData.aicNum * DB_NUM, GM_ALIGN);
-        workspaceSize += ::AlignUp(cvS2Inner * value_dAlign * FP32_BYTES * fagTilingData.aicNum * DB_NUM, GM_ALIGN);
+            ::AlignUp(fagTilingData.s1CvInner * dAlign * FP32_BYTES * fagTilingData.aicNum * GM_DTM_BUFFER, GM_ALIGN);
+        workspaceSize += ::AlignUp(cvS2Inner * dAlign * FP32_BYTES * fagTilingData.aicNum * GM_DTM_BUFFER, GM_ALIGN);
+        workspaceSize +=
+            ::AlignUp(cvS2Inner * value_dAlign * FP32_BYTES * fagTilingData.aicNum * GM_DTM_BUFFER, GM_ALIGN);
     }
+
+    workspaceSize += WORKSPACE_BUFFER;
 
     fagTilingData.workspaceSize = workspaceSize;
 }
@@ -458,6 +485,10 @@ int64_t GetFAGTilingParam(const FAGInfo& fagInfo, uint32_t aicNum, uint32_t aivN
             fagTilingData.kvSeqlen = usedMaxKv;
         }
         AdjustCvInner(fagTilingData);
+        if (CanUsePairedKv(fagInfo, fagTilingData)) {
+            fagTilingData.s1CvInner = SAMEAB_S1_256;
+            fagTilingData.s2CvInner = SAMEAB_S2_BASE;
+        }
         fagTilingData.qSeqlen = blobMaxQ;
         fagTilingData.kvSeqlen = blobMaxKv;
     }
@@ -576,7 +607,7 @@ int64_t GetFAGTilingParam(const FAGInfo& fagInfo, uint32_t aicNum, uint32_t aivN
         cerr << "get DoPostTiling fail." << endl;
         return -1;
     }
-    FillWorkSpaceTilingData(fagTilingData);
+    FillWorkSpaceTilingData(fagTilingData, fagInfo.allowDsLo);
 
     return 0;
 }

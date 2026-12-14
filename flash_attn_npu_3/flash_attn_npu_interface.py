@@ -1292,6 +1292,8 @@ def flash_attn_func(
         window_size: (left, right). If not (-1, -1), implements sliding window local attention.
         deterministic: bool. Whether to use the deterministic implementation of the backward pass,
             which is slightly slower and uses more memory. The forward pass is always deterministic.
+            On Ascend 910, the backend warns once if a single-tile workload falls back from
+            deterministic backward to the standard backward path.
         return_attn_probs: bool. Whether to return the attention probabilities. This option is for
            testing only. The returned probabilities are not guaranteed to be correct
            (they might not have the right scaling).
@@ -1347,6 +1349,11 @@ def flash_attn_varlen_func(
     sm_margin=0,
     return_attn_probs=False,
 ):
+    """Run FlashAttention on packed variable-length sequences.
+
+    On Ascend 910, the backend warns once if a single-tile workload falls
+    back from deterministic backward to the standard backward path.
+    """
     return FlashAttnVarlenFunc.apply(
         q,
         k,

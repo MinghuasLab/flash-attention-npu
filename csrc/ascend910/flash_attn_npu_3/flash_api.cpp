@@ -1142,6 +1142,8 @@ std::vector<at::Tensor> mha_bwd(
     fagInfo.kvHeadNum = nheads_k;
     fagInfo.vHeadDim = v_headdim;
     fagInfo.isDeterministic = deterministic;
+    fagInfo.allowDsLo = !original_qk_gt_v && q_headdim == v_headdim;
+    fagInfo.allowPairedKv = fagInfo.allowDsLo;
     // Use FAG constants, independently of the public layout codes.
     fagInfo.layout = static_cast<int32_t>(is_varlen_q ? TND : (is_bnsd ? BNSD : BSND));
     at::Tensor seqused_q_cpu_for_tiling;
@@ -1155,6 +1157,15 @@ std::vector<at::Tensor> mha_bwd(
         // Tiling expects cumulative seqlens with length B and no leading zero.
         fagInfo.qSeqlenList = static_cast<int32_t*>(cu_seqlens_q_cpu_for_tiling.data_ptr()) + 1;
         fagInfo.kvSeqlenList = static_cast<int32_t*>(cu_seqlens_k_cpu_for_tiling.data_ptr()) + 1;
+        fagInfo.allowPairedKv = fagInfo.allowPairedKv && (batch_size == 1 || batch_size == 8) &&
+                                q.size(0) == fagInfo.qSeqlenList[batch_size - 1] &&
+                                k.size(0) == fagInfo.kvSeqlenList[batch_size - 1];
+        for (int i = 0; i < batch_size && fagInfo.allowPairedKv && batch_size > 1; ++i) {
+            const int start = i == 0 ? 0 : fagInfo.qSeqlenList[i - 1];
+            const int length = fagInfo.qSeqlenList[i] - start;
+            fagInfo.allowPairedKv =
+                fagInfo.qSeqlenList[i] == fagInfo.kvSeqlenList[i] && (length == 4096 || length == 8192);
+        }
         if (seqused_q_.has_value()) {
             seqused_q_cpu_for_tiling = seqused_q_->to(at::Device(at::kCPU)).to(at::kInt).contiguous();
             fagInfo.qUsedLenList = static_cast<int32_t*>(seqused_q_cpu_for_tiling.data_ptr());
@@ -1190,8 +1201,29 @@ std::vector<at::Tensor> mha_bwd(
         return FagTensorStrides{is_varlen_q ? 0 : tensor.stride(0), tensor.stride(is_varlen_q ? 0 : 1),
                                 tensor.stride(is_varlen_q ? 1 : 2)};
     };
-    fagTilingData.inputStrides = {tensor_strides(q),    tensor_strides(k),   tensor_strides(v),
-                                  tensor_strides(dout), tensor_strides(out), 1};
+    const bool usePairedKv = FAGTiling::CanUsePairedKv(fagInfo, fagTilingData);
+    const bool densePipe = !is_bnsd && !deterministic && !has_attn_mask && !has_softcap && fagInfo.allowDsLo &&
+                           fagTilingData.keepProb == 1.0f && !fagInfo.qUsedLenList && !fagInfo.kvUsedLenList &&
+                           max_seqlen_q == 2048 && max_seqlen_k == 2048 && nheads == 128 &&
+                           ((q_headdim == 256 && nheads_k == 8) || (is_varlen_q && q_headdim == 192 && nheads_k == 64));
+    bool fullDense = densePipe && ((batch_size == 4 && q_headdim == 256) || (batch_size == 2 && q_headdim == 192));
+    if (is_varlen_q && fullDense) {
+        fullDense =
+            q.size(0) == fagInfo.qSeqlenList[batch_size - 1] && k.size(0) == fagInfo.kvSeqlenList[batch_size - 1];
+        for (int i = 0; i < batch_size && fullDense; ++i) {
+            const int length = fagInfo.qSeqlenList[i] - (i == 0 ? 0 : fagInfo.qSeqlenList[i - 1]);
+            fullDense = fagInfo.qSeqlenList[i] == fagInfo.kvSeqlenList[i] && (length == 1024 || length == 2048);
+        }
+    }
+    const bool packedDense = fullDense && q_headdim == 256;
+    // Each KV tile rereads Q and dO. Keep the sequence rows of each head contiguous.
+    auto pack = [usePairedKv, packedDense](const at::Tensor& tensor) {
+        return (usePairedKv || packedDense) ? tensor.transpose(-3, -2).contiguous().transpose(-3, -2) : tensor;
+    };
+    auto qRead = pack(q);
+    auto doRead = pack(dout);
+    fagTilingData.inputStrides = {tensor_strides(qRead),  tensor_strides(k),   tensor_strides(v),
+                                  tensor_strides(doRead), tensor_strides(out), 1};
     // The short head-owned path can initialize every output with its first write.
     fagTilingData.fullPackedTensors = is_mla_headdim && is_varlen_q && q.size(0) == fagTilingData.t1 &&
                                       k.size(0) == fagTilingData.t2 && v.size(0) == fagTilingData.t2;
@@ -1225,11 +1257,11 @@ std::vector<at::Tensor> mha_bwd(
     uint64_t fftsAddr{0};
     uint32_t fftsLen{0};
     rtError_t error = rtGetC2cCtrlAddr(&fftsAddr, &fftsLen);
-    auto qDevice = static_cast<uint8_t*>(q.data_ptr());
+    auto qDevice = static_cast<uint8_t*>(qRead.data_ptr());
     auto kDevice = static_cast<uint8_t*>(k.data_ptr());
     auto vDevice = static_cast<uint8_t*>(v.data_ptr());
     auto outDevice = static_cast<uint8_t*>(out.data_ptr());
-    auto dOutDevice = static_cast<uint8_t*>(dout.data_ptr());
+    auto dOutDevice = static_cast<uint8_t*>(doRead.data_ptr());
     uint8_t* attenMaskDevice = nullptr;
     if (mask_gpu_tensor.defined()) {
         attenMaskDevice = static_cast<uint8_t*>(const_cast<void*>(mask_gpu_tensor.storage().data()));
@@ -1295,7 +1327,12 @@ std::vector<at::Tensor> mha_bwd(
     bwd_args.is_bf16 = is_bf16;
     bwd_args.is_softcap = has_softcap;
     bwd_args.has_attn_mask = has_attn_mask;
-    bwd_args.deterministic = deterministic;
+    // 单 tile 且 g==1 时 AdjustCvInner 会关闭确定性并跳过 DTM 预留，启动标志与 tiling 结果保持一致。
+    if (deterministic && !fagTilingData.isDeterministic) {
+        TORCH_WARN_ONCE(
+            "mha_bwd: deterministic=true is ignored for a single tile with g==1; DTM workspace is not reserved.");
+    }
+    bwd_args.deterministic = fagTilingData.isDeterministic;
     bwd_args.original_qk_gt_v = original_qk_gt_v || q_headdim > v_headdim;
     bwd_args.qk_headdim_kernel = qk_headdim_kernel;
     bwd_args.v_headdim_kernel = v_headdim_kernel;
@@ -1315,11 +1352,23 @@ std::vector<at::Tensor> mha_bwd(
     bwd_args.dvDevice = dvDevice;
     bwd_args.workspaceDevice = workspaceDevice;
     bwd_args.tilingDevice = tilingDevice;
+    at::Tensor scoreWorkspace;
+    if (usePairedKv) {
+        const int64_t scoreBytes =
+            static_cast<int64_t>(blockDim) * 3 * 2 * fagTilingData.s1CvInner * fagTilingData.s2CvInner * sizeof(float);
+        scoreWorkspace = at::empty({scoreBytes}, q.options().dtype(at::kByte));
+        c10_npu::NPUCachingAllocator::recordStream(scoreWorkspace.storage().data_ptr(), c10_npu::getCurrentNPUStream());
+    }
     fa_profile::RunDispatch(aclStream, blockDim,
                             FA_DFX_IN(dout, q, k, v, out, mask_gpu_tensor, softmax_lse, seqlenq_gpu_tensor,
                                       seqlenk_gpu_tensor, seqused_q_, seqused_k_),
                             FA_DFX_OUT(dq, dk, dv), [&] {
-                                if (is_varlen_q) {
+                                if (fullDense) {
+                                    launch_bwd_dense(bwd_args, nullptr, is_varlen_q);
+                                } else if (usePairedKv) {
+                                    launch_bwd_paired_kv(bwd_args, static_cast<uint8_t*>(scoreWorkspace.data_ptr()),
+                                                         is_varlen_q);
+                                } else if (is_varlen_q) {
                                     launch_bwd<TND>(bwd_args);
                                 } else if (is_bnsd) {
                                     launch_bwd<BNSD>(bwd_args);
