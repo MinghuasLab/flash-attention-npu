@@ -75,11 +75,55 @@ struct Shape {
 };
 
 // Cap the number of distinct KV heads one task may own without losing a core wave.
+//
+// Fusing KV heads is only free when the fused grid still fills whole core waves.
+// With batch = cores + 1 the fat grid needs a second wave for one leftover task
+// and that core then runs two tasks while every other core idles: measured
+// B=28 -> 29 decode (GQA 4 KV heads) 25us -> 36us. Walk down from the fat end and
+// keep the grid with the best wave fill; ties keep the fatter task, and the fat
+// grid is kept outright once it fills a wave (or when narrowing does not buy
+// enough fill to pay the extra per-task fixed cost).
+// Percent of the launched slots that carry a task (100 == whole core waves).
+FA950_TASK_INLINE uint32_t HeadGroupFillPercent(uint32_t batch, uint32_t kvHeads, uint32_t cores, uint32_t groups)
+{
+    const uint64_t tasks = static_cast<uint64_t>(batch) * CeilDiv(kvHeads, groups);
+    const uint64_t waves = (tasks + cores - 1U) / cores;
+    return static_cast<uint32_t>(tasks * 100U / (waves * cores));
+}
+
 FA950_TASK_INLINE uint32_t HeadGroupBudget(uint32_t batch, uint32_t kvHeads, uint32_t cores)
 {
+    if (batch == 0U || kvHeads <= 1U || cores < 2U) {
+        return 1U;
+    }
     const uint64_t parallel = static_cast<uint64_t>(batch) * kvHeads;
-    const uint32_t groups = cores == 0U ? 1U : static_cast<uint32_t>(parallel / cores);
-    return groups < 2U ? 1U : (groups < kvHeads ? groups : kvHeads);
+    const uint32_t fatGroups = static_cast<uint32_t>(parallel / cores);
+    if (fatGroups < 2U) {
+        return 1U;
+    }
+    const uint32_t fat = fatGroups < kvHeads ? fatGroups : kvHeads;
+    constexpr uint32_t kFullFillPercent = 90U;
+    constexpr uint32_t kMinFillGainPercent = 15U;
+    const uint32_t fatFill = HeadGroupFillPercent(batch, kvHeads, cores, fat);
+    if (fatFill >= kFullFillPercent) {
+        return fat;
+    }
+    uint32_t best = fat;
+    uint32_t bestFill = fatFill;
+    for (uint32_t groups = fat - 1U; groups >= 1U; --groups) {
+        const uint32_t fill = HeadGroupFillPercent(batch, kvHeads, cores, groups);
+        if (fill > bestFill) {
+            best = groups;
+            bestFill = fill;
+        }
+        if (groups == 1U) {
+            break;
+        }
+    }
+    if (bestFill < fatFill + kMinFillGainPercent) {
+        return fat;
+    }
+    return best;
 }
 
 inline uint32_t MultiTileBudget(uint32_t budget, uint32_t groupSize, bool multipleKvTiles)

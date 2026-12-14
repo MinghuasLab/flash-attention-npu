@@ -367,8 +367,16 @@ __attribute__((noinline)) void FillFlashDecodeTiling(FAInferStaticTilingData* ti
                                 : static_cast<uint32_t>(seqlensK[batchIndex]);
         const uint32_t kvTileCount = CeilDiv(kvSeqlen, tilingData->kvBaseTile);
         // Shared with Host and the kernel so the base-task order (and the odd
-        // decode head tile) stays identical across all three.
-        const auto taskShape = fa950_task::FdShape(qSeqlen, groupSize, metadataArgs->numHeadsK, fdRowCap, quantized);
+        // decode head tile) stays identical across all three. The non-quantized
+        // path must use the kernel's merged head-group grid (DecodeShape):
+        // FdShape emits one task per head group, which is not the base order
+        // the decode kernel walks.
+        const auto taskShape =
+            quantized ? fa950_task::FdShape(qSeqlen, groupSize, metadataArgs->numHeadsK, fdRowCap, quantized)
+                      : fa950_task::DecodeShape(qSeqlen, groupSize, metadataArgs->numHeadsK, tilingData->qBaseTile,
+                                                tilingData->headGroupBudget, metadataArgs->batch, coreCount,
+                                                metadataArgs->isVarlen == 0,
+                                                tilingData->maxKvSeqlen <= tilingData->kvBaseTile);
         if (baseTaskCount + taskShape.totalTasks > MAX_FD_BASE_TASKS) {
             DisableFlashDecode(tilingData);
             return;
