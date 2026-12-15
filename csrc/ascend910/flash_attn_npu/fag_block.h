@@ -124,7 +124,7 @@ struct EpilogueAtlasA2FAGSfmg {
 
 // Vector epilogue for the general SameAB backward kernel.
 template <uint32_t INPUT_LAYOUT_, bool IS_DROP_, bool IS_ATTEN_MASK_, bool HAS_SOFTCAP_, bool HAS_ALIBI_,
-          bool KEEP_SFMG_ = false>
+          bool KEEP_SFMG_ = false, bool DS_HILO_ = false, bool PAIRED_KV_ = false, bool ALLOW_NZ_ = true>
 struct EpilogueAtlasA2SameAbVec {
     using ArchTag = Arch::AtlasA2;
     static constexpr bool HAS_SOFTCAP = HAS_SOFTCAP_;

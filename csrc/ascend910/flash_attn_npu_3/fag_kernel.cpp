@@ -41,7 +41,18 @@ using namespace Catlass;
 using namespace AscendC;
 
 constexpr static uint32_t ADDR_ALIGN_SIZE = 512;
-constexpr static int64_t GM_DOUBLE_BUFFER = 2;
+#ifdef FAG_KV_OWNER_PAIR
+constexpr static bool PAIRED_KV = true;
+#else
+constexpr static bool PAIRED_KV = false;
+#endif
+#ifdef FAG_DENSE_PIPE
+constexpr static bool DENSE_PIPE = true;
+#else
+constexpr static bool DENSE_PIPE = false;
+#endif
+constexpr static int64_t GM_DOUBLE_BUFFER = PAIRED_KV ? 3 : 2;
+constexpr static int64_t GM_DTM_BUFFER = 3; // match FAGTiling::GM_DTM_BUFFER
 constexpr static uint32_t DTYPE_FACTOR = 2; // T2=float，T1=fp16/bf16
 constexpr static uint32_t S_SPLITT_SIZE = 256;
 constexpr static uint32_t MMAD_BASE_SIZE = 128;
@@ -68,7 +79,8 @@ enum class DTemplateType {
 
 template <class BlockMmad_, class BlockMmad2_, class BlockMmad3_, class EpilogueFAGPre_, class EpilogueFAGSfmg_,
           class EpilogueFAGSabVec_, class EpilogueFAGPost_, class EpilogueFAGDtmAdd_, const uint32_t INPUT_LAYOUT,
-          const bool IS_ATTEN_MASK, const uint32_t IS_DTM, const bool USE_ACTUAL_OUT = false>
+          const bool IS_ATTEN_MASK, const uint32_t IS_DTM,
+          const DTemplateType DTEMPLATETYPE = DTemplateType::NonAligned, const bool USE_ACTUAL_OUT = false>
 class FlashAttentionScoreGrad {
   public:
     using BlockMmad = BlockMmad_;
@@ -105,7 +117,7 @@ class FlashAttentionScoreGrad {
 
     AscendC::GlobalTensor<float> dqWorkSpaceGm, dkWorkSpaceGm, dvWorkSpaceGm, dqDtmWsGm, dkDtmWsGm, dvDtmWsGm;
     AscendC::GlobalTensor<float> mm1WorkspaceGm, mm2WorkspaceGm;
-    AscendC::GlobalTensor<ElementA> dropWorkSpaceGm, mulWorkSpaceGm;
+    AscendC::GlobalTensor<ElementA> dropWorkSpaceGm, mulWorkSpaceGm, dsLoWorkSpaceGm;
 
     __gm__ uint8_t* actual_seq_qlen_addr;
     __gm__ uint8_t* actual_seq_kvlen_addr;
@@ -172,9 +184,14 @@ class FlashAttentionScoreGrad {
         s2Outer = fagTilingData->s2Outer;
         s2CvInner = fagTilingData->s2CvInner;
         s2CvTail = s2 - (s2Outer - 1) * s2CvInner;
+        // hi/lo 门控只看 tiling 值（最大序列长度）：TND 下 s1Outer/s2Outer 之后会按每个 batch 元素的实际长度重算，
+        // 而 tiling 预留与 AIV 侧（dsLoOut）都基于最大长度，AIC 侧必须与它们一致。
+        dsLoEnabledFlag = s1Outer == 1 && s2Outer == 1;
         cubeBaseMN = s1CvInner * s2CvInner;
-        l1CustomMm12 = fagTilingData->l1CustomMm12;
-        mm1IsNZOut = fagTilingData->mm1IsNZOut;
+        if constexpr (DTEMPLATETYPE == DTemplateType::Mla192Dv128) {
+            l1CustomMm12 = fagTilingData->l1CustomMm12;
+            mm1IsNZOut = fagTilingData->mm1IsNZOut;
+        }
         shortTndTaskSchedule = fagTilingData->shortTndTaskSchedule && USE_MLA_CUBE_SLOTS;
         if (shortTndTaskSchedule) {
             raggedDenseTasks = fagTilingData->raggedDenseTasks;
@@ -216,42 +233,72 @@ class FlashAttentionScoreGrad {
             (fagTilingData->sfmgPreBeginAddr + sfmgOutputSize * sizeof(float) + ADDR_ALIGN_SIZE) / ADDR_ALIGN_SIZE *
             ADDR_ALIGN_SIZE;
 
-        // matmul1 and matmul2 workspace size
+        // The paired kernel receives its three-slot score workspace through the unused ALiBi argument.
         uint32_t matmulWorkspaceSize = cubeBaseMN * sizeof(float);
-        mm1WorkspaceGm.SetGlobalBuffer((__gm__ float*)(params.workspace + workspaceOffsets +
-                                                       cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
-        mm2WorkspaceGm.SetGlobalBuffer((__gm__ float*)(params.workspace + workspaceOffsets +
+        auto scoreWorkspace = PAIRED_KV ? params.alibi_slopes : params.workspace + workspaceOffsets;
+        mm1WorkspaceGm.SetGlobalBuffer(
+            (__gm__ float*)(scoreWorkspace + cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
+        mm2WorkspaceGm.SetGlobalBuffer((__gm__ float*)(scoreWorkspace +
                                                        cubeCoreNum * matmulWorkspaceSize * GM_DOUBLE_BUFFER +
                                                        cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
 
         // drop workspace offset 和 mm2WorkspaceGm 地址相同
-        dropWorkSpaceGm.SetGlobalBuffer((__gm__ ElementA*)(params.workspace + workspaceOffsets +
+        dropWorkSpaceGm.SetGlobalBuffer((__gm__ ElementA*)(scoreWorkspace +
                                                            cubeCoreNum * matmulWorkspaceSize * GM_DOUBLE_BUFFER +
                                                            cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
 
         // mul workspace offset 和 mm1WorkspaceGm 地址相同
-        mulWorkSpaceGm.SetGlobalBuffer((__gm__ ElementA*)(params.workspace + workspaceOffsets +
-                                                          cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
+        mulWorkSpaceGm.SetGlobalBuffer(
+            (__gm__ ElementA*)(scoreWorkspace + cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
+
+        // ds 的 lo 分量（hi/lo 拆分）缓冲区，紧随 matmul 工作区之后（tiling 的 FillWorkSpaceTilingData 同步预留）：
+        // 每个 cube core 两个 ping-pong 缓冲，单个缓冲 DsLoStride() 个元素（步长为 256 的倍数，512B 对齐）。
+        // 整个 lo 区域的末尾（所有 cube core）：确定性部分和缓冲区从这之后开始，与 tiling 的顺序一致。
+        // lo 区是否计入必须与 tiling（FillWorkSpaceTilingData）的 s1Outer==1 && s2Outer==1 判定完全一致，
+        // 否则大 shape 下确定性部分和缓冲区的基址会越出工作区。
+        workspaceOffsets += cubeCoreNum * matmulWorkspaceSize * INPUT_NUMS * GM_DOUBLE_BUFFER;
+        if (DsLoEnabled()) {
+            int64_t dsLoOffset = cCubeBlockIdx * DsLoStride() * GM_DOUBLE_BUFFER * sizeof(ElementA) + workspaceOffsets;
+            dsLoWorkSpaceGm.SetGlobalBuffer((__gm__ ElementA*)(params.workspace + dsLoOffset));
+            workspaceOffsets += cubeCoreNum * DsLoStride() * GM_DOUBLE_BUFFER * sizeof(ElementA);
+        }
 
         if constexpr (IS_DTM == ENABLE) {
-            uint64_t pseAlibiAddr =
-                (workspaceOffsets + cubeCoreNum * matmulWorkspaceSize * INPUT_NUMS * GM_DOUBLE_BUFFER +
-                 ADDR_ALIGN_SIZE) /
-                ADDR_ALIGN_SIZE * ADDR_ALIGN_SIZE;
+            uint64_t pseAlibiAddr = (workspaceOffsets + ADDR_ALIGN_SIZE - 1) / ADDR_ALIGN_SIZE * ADDR_ALIGN_SIZE;
             workspaceOffsets = (pseAlibiAddr + ADDR_ALIGN_SIZE - 1) / ADDR_ALIGN_SIZE * ADDR_ALIGN_SIZE;
 
             dqDtmWsGm.SetGlobalBuffer((__gm__ float*)(params.workspace + workspaceOffsets));
-            workspaceOffsets = (workspaceOffsets + s1CvInner * dAlign * sizeof(float) * cubeCoreNum * GM_DOUBLE_BUFFER +
+            workspaceOffsets = (workspaceOffsets + s1CvInner * dAlign * sizeof(float) * cubeCoreNum * GM_DTM_BUFFER +
                                 ADDR_ALIGN_SIZE - 1) /
                                ADDR_ALIGN_SIZE * ADDR_ALIGN_SIZE;
 
             dkDtmWsGm.SetGlobalBuffer((__gm__ float*)(params.workspace + workspaceOffsets));
-            workspaceOffsets = (workspaceOffsets + s2CvInner * dAlign * sizeof(float) * cubeCoreNum * GM_DOUBLE_BUFFER +
+            workspaceOffsets = (workspaceOffsets + s2CvInner * dAlign * sizeof(float) * cubeCoreNum * GM_DTM_BUFFER +
                                 ADDR_ALIGN_SIZE - 1) /
                                ADDR_ALIGN_SIZE * ADDR_ALIGN_SIZE;
 
             dvDtmWsGm.SetGlobalBuffer((__gm__ float*)(params.workspace + workspaceOffsets));
         }
+    }
+    // 仅当 S1、S2 各自落在单个 cube tile 内（小 shape）时启用 ds 的 hi/lo 拆分：
+    // dq/dk 各多一次矩阵乘，精度从单 fp16 提升到约双 fp16，大 shape 不受影响。
+    __aicore__ inline bool DsLoEnabled() const
+    {
+        if constexpr (PAIRED_KV || DTEMPLATETYPE == DTemplateType::Mla192Dv128 || USE_ACTUAL_OUT ||
+                      AscendC::IsSameType<ElementA, float>::value) {
+            return false;
+        } else {
+            // 与 AIV 侧 BlockEpilogue（dsLoOut）及 tiling 预留的判定保持一致。
+            return dsLoEnabledFlag;
+        }
+    }
+
+    // ds lo 单个 ping-pong 缓冲的元素数：s1 行 × align16(s2)，向上取整到 256（512B 对齐）。
+    // tiling 与 AIV 侧（BlockEpilogue::DsLoStride）使用同一公式。
+    __aicore__ inline int64_t DsLoStride() const
+    {
+        // 行步长与 hi 一致：align16(s2) * DTYPE_FACTOR 个 T1 元素（沿用 fp32 槽位布局，每个 fp32 位置放一个 fp16）。
+        return (s1 * ((s2 + 15) / 16 * 16) * DTYPE_FACTOR + 255) / 256 * 256;
     }
 
     __aicore__ inline void GetSeqQlenKvlenByBidx(int64_t bIdx, int32_t& actualSeqQlen, int32_t& actualSeqKvlen)
@@ -453,8 +500,9 @@ class FlashAttentionScoreGrad {
         dqOutIdx = dqOutBase + (n2DimIdx * g + gDimIdx) * s1Outer + s1oDimIdx;
         kvOutIdx = kvOutBase + n2DimIdx * s2Outer + s2oCvDimIdx;
 
-        int64_t s1IdxUp = s2oCvDimIdx * s2CvInner - actualCalcS2Token;
-        int64_t s1IdxDown = (s2oCvDimIdx + 1) * s2CvInner + actualCalcS1Token;
+        // Unmasked tiles cover the whole Q range.
+        constexpr bool USE_SPARSE_BOUNDS = IS_ATTEN_MASK == ENABLE || IS_DTM == ENABLE;
+        const int64_t s1IdxUp = USE_SPARSE_BOUNDS ? s2oCvDimIdx * s2CvInner - actualCalcS2Token : 0;
 
         // s2token 保护: 1、sparse场景，基本块无效。2、s1==0 or s2==0 场景，无基本块。跳过
         if (s1IdxUp >= actualSeqQlen || actualSeqKvlen == 0) {
@@ -464,11 +512,15 @@ class FlashAttentionScoreGrad {
             return false;
         }
 
-        int64_t s1oIdxUp = s1IdxUp / s1CvInner;
-        s1oIdxUp = s1oIdxUp > 0 ? s1oIdxUp : 0;
-
-        s1IdxDown = s1IdxDown > actualSeqQlen ? actualSeqQlen : s1IdxDown;
-        int64_t s1oIdxDown = (s1IdxDown + s1CvInner - 1) / s1CvInner - 1;
+        int64_t s1oIdxUp = 0;
+        int64_t s1oIdxDown = s1Outer - 1;
+        if constexpr (USE_SPARSE_BOUNDS) {
+            s1oIdxUp = s1IdxUp / s1CvInner;
+            s1oIdxUp = s1oIdxUp > 0 ? s1oIdxUp : 0;
+            int64_t s1IdxDown = (s2oCvDimIdx + 1) * s2CvInner + actualCalcS1Token;
+            s1IdxDown = s1IdxDown > actualSeqQlen ? actualSeqQlen : s1IdxDown;
+            s1oIdxDown = (s1IdxDown + s1CvInner - 1) / s1CvInner - 1;
+        }
 
         // 当前s1方向没有有效基本块或者起始位置在preToken下方，跳过当前s1
         if (s1oIdxDown < s1oIdxUp || s1oDimIdx > s1oIdxDown) {
@@ -492,13 +544,15 @@ class FlashAttentionScoreGrad {
             dbParam.s1oIdx = s1oDimIdx + cCubeBlockIdx - startCoreId;
             dbParam.s1CvExtend = (dbParam.s1oIdx == s1Outer - 1) ? s1CvTail : s1CvInner;
             dbParam.s2CvExtend = (dbParam.s2oIdx == s2Outer - 1) ? s2CvTail : s2CvInner;
-            int64_t s2RightIdx = dbParam.s1oIdx * s1CvInner + dbParam.s1CvExtend + actualCalcS2Token;
-            s2RightIdx = s2RightIdx > 0 ? s2RightIdx : 0;
-            s2RightIdx = (s2RightIdx + 7) / 8 * 8;
-            dbParam.s2CvExtend = s2RightIdx > (dbParam.s2oIdx * s2CvInner + dbParam.s2CvExtend)
-                                     ? dbParam.s2CvExtend
-                                     : s2RightIdx - dbParam.s2oIdx * s2CvInner;
-            dbParam.s2CvExtend = dbParam.s2CvExtend > 0 ? dbParam.s2CvExtend : 0;
+            if constexpr (USE_SPARSE_BOUNDS) {
+                int64_t s2RightIdx = dbParam.s1oIdx * s1CvInner + dbParam.s1CvExtend + actualCalcS2Token;
+                s2RightIdx = s2RightIdx > 0 ? s2RightIdx : 0;
+                s2RightIdx = (s2RightIdx + 7) / 8 * 8;
+                dbParam.s2CvExtend = s2RightIdx > (dbParam.s2oIdx * s2CvInner + dbParam.s2CvExtend)
+                                         ? dbParam.s2CvExtend
+                                         : s2RightIdx - dbParam.s2oIdx * s2CvInner;
+                dbParam.s2CvExtend = dbParam.s2CvExtend > 0 ? dbParam.s2CvExtend : 0;
+            }
             dbParam.s1CvExtendAlign = (dbParam.s1CvExtend + 15) / 16 * 16;
             dbParam.s2CvExtendAlign = (dbParam.s2CvExtend + 15) / 16 * 16;
         }
@@ -569,35 +623,60 @@ class FlashAttentionScoreGrad {
         int64_t batchOffset = task.bIdx * strides.batch;
         if constexpr (INPUT_LAYOUT == TND) {
             batchOffset = 0;
-            if (task.bIdx > 0) {
-                token += isQ ? ((__gm__ int32_t*)actual_seq_qlen_addr)[task.bIdx - 1]
-                             : ((__gm__ int32_t*)actual_seq_kvlen_addr)[task.bIdx - 1];
-            }
+            token += isQ ? task.qSequenceStart : task.kvSequenceStart;
         }
         const int64_t head = isQ ? task.n2Idx * g + task.gIdx : task.n2Idx;
         return batchOffset + token * strides.sequence + head * strides.head;
     }
 
+#ifdef FAG_KV_OWNER_PAIR
+    bool retainScoreSlots{false};
+    bool reuseScoreSlots{false};
+#else
+    static constexpr bool retainScoreSlots = false;
+    static constexpr bool reuseScoreSlots = false;
+#endif
     __aicore__ inline void ComputeMM1(DBParams& dbParam)
     {
-        pingpongIdx = dbParam.taskId % 2;
+        pingpongIdx = dbParam.taskId % GM_DOUBLE_BUFFER;
         dbParam.actualS1Len = s1;
         dbParam.actualS2Len = s2;
         dbParam.s1Stride = 0;
         dbParam.s2Stride = 0;
 
+        int64_t taskActualSeqQlen = cachedActualSeqQlen;
+        int64_t taskActualSeqKvlen = cachedActualSeqKvlen;
         if constexpr (INPUT_LAYOUT == TND) {
             // Lengths from the batch-once cache; offsets read per task like the forward.
-            dbParam.actualS1Len = cachedActualSeqQlen;
-            dbParam.actualS2Len = cachedActualSeqKvlen;
-            dbParam.aTensorOffsetCv = 0;
-            dbParam.bTensorOffsetCv = 0;
-            if (dbParam.bIdx > 0) {
-                dbParam.aTensorOffsetCv = ((__gm__ int32_t*)actual_seq_qlen_addr)[dbParam.bIdx - 1] * n2 * g * d;
-                dbParam.bTensorOffsetCv = ((__gm__ int32_t*)actual_seq_kvlen_addr)[dbParam.bIdx - 1] * n2 * d;
+            // The first task of each core is computed only after CalcValidBlock has walked
+            // through all batches, so the cache then belongs to the LAST batch, not the
+            // task's batch. Fall back to the task's own lengths in that case.
+            if (static_cast<uint32_t>(dbParam.bIdx) != cachedBatch) {
+                int32_t qlen = 0;
+                int32_t kvlen = 0;
+                GetSeqQlenKvlenByBidx(dbParam.bIdx, qlen, kvlen);
+                taskActualSeqQlen = qlen;
+                taskActualSeqKvlen = kvlen;
             }
-            dbParam.aTensorOffsetCv += ((dbParam.s1oIdx * s1CvInner * n2 + dbParam.n2Idx) * g + dbParam.gIdx) * d;
-            dbParam.bTensorOffsetCv += (dbParam.s2oIdx * s2CvInner * n2 + dbParam.n2Idx) * d;
+            dbParam.actualS1Len = taskActualSeqQlen;
+            dbParam.actualS2Len = taskActualSeqKvlen;
+            // Cube1 and the later dQ/dK/dV matmuls consume the same packed sequence starts.
+            int64_t qStart = 0;
+            int64_t kvStart = 0;
+#ifdef FAG_KV_OWNER_PAIR
+            qStart = dbParam.qSequenceStart;
+            kvStart = dbParam.kvSequenceStart;
+#else
+            if (dbParam.bIdx > 0) {
+                qStart = ((__gm__ int32_t*)actual_seq_qlen_addr)[dbParam.bIdx - 1];
+                kvStart = ((__gm__ int32_t*)actual_seq_kvlen_addr)[dbParam.bIdx - 1];
+            }
+            dbParam.qSequenceStart = qStart;
+            dbParam.kvSequenceStart = kvStart;
+#endif
+            dbParam.aTensorOffsetCv =
+                (((qStart + dbParam.s1oIdx * s1CvInner) * n2 + dbParam.n2Idx) * g + dbParam.gIdx) * d;
+            dbParam.bTensorOffsetCv = ((kvStart + dbParam.s2oIdx * s2CvInner) * n2 + dbParam.n2Idx) * d;
             dbParam.s1Stride = n2 * g * d;
             dbParam.s2Stride = n2 * d;
         } else {
@@ -608,9 +687,52 @@ class FlashAttentionScoreGrad {
             dbParam.s2Stride = n2 * d;
         }
 
+#if defined(FAG_KV_OWNER_PAIR) || defined(FAG_DENSE_PIPE)
+        // Store 512 consecutive tokens of each head together for FIX.
+        if constexpr (DTEMPLATETYPE == DTemplateType::Aligned128 || DTEMPLATETYPE == DTemplateType::Aligned256) {
+            const int64_t qRow = dbParam.aTensorOffsetCv / dbParam.s1Stride;
+            const int64_t kRow = dbParam.bTensorOffsetCv / dbParam.s2Stride;
+            dbParam.aTensorOffsetCv = ((qRow / 512 * n2 * g + dbParam.n2Idx * g + dbParam.gIdx) * 512 + qRow % 512) * d;
+            dbParam.bTensorOffsetCv = ((kRow / 512 * n2 + dbParam.n2Idx) * 512 + kRow % 512) * d;
+            dbParam.s1Stride = d;
+            dbParam.s2Stride = d;
+        }
+
+#endif
+#ifdef FAG_KV_OWNER_PAIR
+        ComputeMM1Cube1Tscm(dbParam);
+        return;
+#else
+        // D=128: Cube1 TSCM (DataCopy / Mmad / Fixpipe) for C0-aligned tiles.
+        // D=192/256 require K-split L0C accumulation; keep them on Catlass
+        // BlockMmad to avoid non-deterministic K-partial accumulation races.
+        // D=64, small tiles, and NonAligned / MLA also use the Catlass fallback.
+        if constexpr (DTEMPLATETYPE == DTemplateType::Aligned128) {
+            // L1 A/B hold 512 rows. A larger tile falls back to Catlass.
+            constexpr int32_t tscmMaxExtend = 512;
+            bool tscmSafe = dbParam.s1CvExtend >= static_cast<int32_t>(C0_SIZE) &&
+                            dbParam.s2CvExtend >= static_cast<int32_t>(C0_SIZE) &&
+                            dbParam.s1CvExtend <= tscmMaxExtend && dbParam.s2CvExtend <= tscmMaxExtend;
+            if constexpr (INPUT_LAYOUT == TND) {
+                // Q-longer-than-K varlen batches can contain a fully masked causal
+                // prefix. Use the fallback for this TND shape class because TSCM
+                // can trigger a VEC/CUBE L0C conflict on these tasks.
+                tscmSafe = tscmSafe && dbParam.s1CvExtend > C0_SIZE && taskActualSeqQlen <= taskActualSeqKvlen;
+            }
+            tscmSafe = tscmSafe && dbParam.s1CvExtend <= 512 && dbParam.s2CvExtend <= 512;
+            if constexpr (INPUT_LAYOUT != TND && IS_ATTEN_MASK) {
+                tscmSafe = tscmSafe && s1 <= s2;
+            }
+            if (tscmSafe) {
+                ComputeMM1Cube1Tscm(dbParam);
+                return;
+            }
+        }
+
+#endif
         int64_t s1_size = dbParam.actualS1Len;
 
-        // dy * v need align the d to value_d.
+        // dy * v: align offsets to value_d.
         int64_t specify_for_v_aTensorOffsetCv = InputOffset(inputStrides.dout, dbParam, true);
         int64_t specify_for_v_bTensorOffsetCv = InputOffset(inputStrides.v, dbParam, false);
         int64_t specify_for_v_s1Stride = inputStrides.dout.sequence;
@@ -652,7 +774,7 @@ class FlashAttentionScoreGrad {
     __aicore__ inline void ComputeMMDqkv(DBParams& dbParam, int64_t nextBlockId)
     {
         auto* slots = USE_MLA_CUBE_SLOTS ? &mlaCubeSlots : nullptr;
-        pingpongIdx = dbParam.taskId % 2;
+        pingpongIdx = dbParam.taskId % GM_DOUBLE_BUFFER;
         const bool accumulateDq = !shortHeadSchedule;
         const bool accumulateKv = !shortHeadSchedule || dbParam.s1oIdx != 0;
         // Earlier Q blocks initialized only this causal K prefix. New K rows
@@ -714,57 +836,102 @@ class FlashAttentionScoreGrad {
         uint32_t gmBaseBlockOffset = 0;
 
         // ///////////////////////////////////////////////////////////////
-        // // Matmal4 dq
+        // Matmul3 dq
         // ///////////////////////////////////////////////////////////////
         // // left [B, N2, G, S1, s2] right [B, N2, 1, S2, D] output [B, N2, G, S1, D]
         GemmCoord actualBlockShape1(dbParam.s1CvExtend, d, dbParam.s2CvExtend);
-        LayoutA2 layoutA1{actualBlockShape1.m(), actualBlockShape1.k(), s2_size}; // RowMajor  shape=(s1,s2)  stride=s2
+        LayoutA2 layoutA1{actualBlockShape1.m(), actualBlockShape1.k(), s2_size};
         LayoutB2 layoutB1{actualBlockShape1.k(), actualBlockShape1.n(), inputStrides.k.sequence};
         LayoutC2 layoutC1{actualBlockShape1.m(), actualBlockShape1.n(), dqKc};
-        {
-            BlockMmad2 blockMmad2(resource);
-            blockMmad2(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * 2], keyGm[InputOffset(inputStrides.k, dbParam, false)],
-                       dqWorkSpaceGm[dqOffset], layoutA1, layoutB1, layoutC1, actualBlockShape1, accumulateDq,
-                       0xffffffffU, nzColumnRows, slots);
-        }
+        if constexpr (DTEMPLATETYPE == DTemplateType::Mla192Dv128) {
+            {
+                BlockMmad2 blockMmad2(resource);
+                blockMmad2(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
+                           keyGm[InputOffset(inputStrides.k, dbParam, false)], dqWorkSpaceGm[dqOffset], layoutA1,
+                           layoutB1, layoutC1, actualBlockShape1, accumulateDq, 0xffffffffU, true, false, nzColumnRows,
+                           slots);
+            }
 
-        // NZ calls share the same physical slots and free-slot events.
-        if (!USE_MLA_CUBE_SLOTS) {
-            AscendC::PipeBarrier<PIPE_MTE3>();
-        }
+            // NZ calls share the same physical slots and free-slot events.
+            if (!USE_MLA_CUBE_SLOTS) {
+                AscendC::PipeBarrier<PIPE_MTE3>();
+            }
 
-        BlockMmad3 blockMmad3(resource, 0, 4);
-        // ///////////////////////////////////////////////////////////////
-        // // left [B, N2, G, S1, S2] right [B, N2, 1, S1, D] output [B, N2, G, S2, D]
+        } else {
+            if (!blockMmad2Inited) {
+                blockMmad2Persist.Init(resource, 0, 0);
+                blockMmad2Inited = true;
+            }
+            // dq @ eventIdStart=0; causal atomic prefix applies to dk/dv only.
+            blockMmad2Persist(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
+                              keyGm[InputOffset(inputStrides.k, dbParam, false)], dqWorkSpaceGm[dqOffset], layoutA1,
+                              layoutB1, layoutC1, actualBlockShape1, accumulateDq, 0xffffffffU, true);
+            if (DsLoEnabled()) {
+                // dq += lo·K：lo 分量以原子累加方式叠到 hi 的结果上。
+                blockMmad2Persist(dsLoWorkSpaceGm[pingpongIdx * DsLoStride()],
+                                  keyGm[InputOffset(inputStrides.k, dbParam, false)], dqWorkSpaceGm[dqOffset], layoutA1,
+                                  layoutB1, layoutC1, actualBlockShape1, true, 0xffffffffU, true);
+            }
+
+            // dk/dv share BlockMmad3 @ eventIdStart=4 (disjoint from sdp 0+).
+            (void)nextBlockId;
+            if (!blockMmad3Inited) {
+                blockMmad3Persist.Init(resource, 0, 4);
+                blockMmad3Inited = true;
+            }
+            // Matmul4 dk — sync=false; dv waits FIX_M after GM→L1B.
+        }
         GemmCoord actualBlockShape2(dbParam.s2CvExtend, d, dbParam.s1CvExtend);
         LayoutA3 layoutA2{actualBlockShape2.m(), actualBlockShape2.k(),
-                          s2_size}; // ColumnMajor  origin shape=(s2,s1), so stride=s2
+                          s2_size}; // ColumnMajor origin shape=(s2,s1), stride=s2
         LayoutB3 layoutB2{actualBlockShape2.k(), actualBlockShape2.n(), inputStrides.q.sequence};
         LayoutC3 layoutC2{actualBlockShape2.m(), actualBlockShape2.n(), dkvKc};
-        blockMmad3(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * 2], queryGm[InputOffset(inputStrides.q, dbParam, true)],
-                   dkWorkSpaceGm[dkvOffset], layoutA2, layoutB2, layoutC2, actualBlockShape2, accumulateKv,
-                   atomicKvRows, nzColumnRows, slots);
+        if constexpr (DTEMPLATETYPE == DTemplateType::Mla192Dv128) {
+            BlockMmad3 blockMmad3(resource, 0, 4);
+            blockMmad3(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
+                       queryGm[InputOffset(inputStrides.q, dbParam, true)], dkWorkSpaceGm[dkvOffset], layoutA2,
+                       layoutB2, layoutC2, actualBlockShape2, accumulateKv, atomicKvRows, true, false, nzColumnRows,
+                       slots);
 
-        if (!USE_MLA_CUBE_SLOTS) {
-            AscendC::PipeBarrier<PIPE_MTE3>();
+            if (!USE_MLA_CUBE_SLOTS) {
+                AscendC::PipeBarrier<PIPE_MTE3>();
+            }
+
+        } else {
+            blockMmad3Persist(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
+                              queryGm[InputOffset(inputStrides.q, dbParam, true)], dkWorkSpaceGm[dkvOffset], layoutA2,
+                              layoutB2, layoutC2, actualBlockShape2, accumulateKv, atomicKvRows, false);
+            if (DsLoEnabled()) {
+                // dk += lo^T·Q
+                blockMmad3Persist(dsLoWorkSpaceGm[pingpongIdx * DsLoStride()],
+                                  queryGm[InputOffset(inputStrides.q, dbParam, true)], dkWorkSpaceGm[dkvOffset],
+                                  layoutA2, layoutB2, layoutC2, actualBlockShape2, true, atomicKvRows, false);
+            }
+
+            // Matmul5 dv
         }
-
-        // ///////////////////////////////////////////////////////////////
-        // // Matmal5 dv
-        // ///////////////////////////////////////////////////////////////
-        // // left [B, N2, G, S1, S2] right [B, N2, G, S1, D2] output [B, N2, 1, S2, D2]
         GemmCoord actualBlockShape3(dbParam.s2CvExtend, value_d, dbParam.s1CvExtend);
         LayoutA3 layoutA3{actualBlockShape3.m(), actualBlockShape3.k(), s2_size};
         LayoutB3 layoutB3{actualBlockShape3.k(), actualBlockShape3.n(), inputStrides.dout.sequence};
         LayoutC3 layoutC3{actualBlockShape3.m(), actualBlockShape3.n(), dvKc};
-        blockMmad3(dropWorkSpaceGm[pingpongIdx * cubeBaseMN * 2], dxGm[InputOffset(inputStrides.dout, dbParam, true)],
-                   dvWorkSpaceGm[dvOffset], layoutA3, layoutB3, layoutC3, actualBlockShape3, accumulateKv, atomicKvRows,
-                   nzColumnRows, slots);
+        if constexpr (DTEMPLATETYPE == DTemplateType::Mla192Dv128) {
+            BlockMmad3 blockMmad3(resource, 0, 4);
+            blockMmad3(dropWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
+                       dxGm[InputOffset(inputStrides.dout, dbParam, true)], dvWorkSpaceGm[dvOffset], layoutA3, layoutB3,
+                       layoutC3, actualBlockShape3, accumulateKv, atomicKvRows, true, false, nzColumnRows, slots);
+        } else {
+            // dv: sync=true so the last fixpipe drains before return.
+            blockMmad3Persist(dropWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
+                              dxGm[InputOffset(inputStrides.dout, dbParam, true)], dvWorkSpaceGm[dvOffset], layoutA3,
+                              layoutB3, layoutC3, actualBlockShape3, accumulateKv, atomicKvRows, true);
+        }
     }
 
     __aicore__ inline void DTMComputeMMDqkv(DBParams& dbParam, int64_t nextBlockId)
     {
-        pingpongIdx = dbParam.taskId % 2;
+        // MM1/P: DB_NUM pingpong; DTM partials: GM_DTM_BUFFER.
+        pingpongIdx = dbParam.taskId % GM_DOUBLE_BUFFER;
+        const uint32_t dtmPing = dbParam.taskId % GM_DTM_BUFFER;
         int64_t dqOffset = 0;
         int64_t dqRopeOffset = 0;
         int64_t dkvOffset = 0;
@@ -782,13 +949,13 @@ class FlashAttentionScoreGrad {
         int64_t dkvOutMStride = dbParam.actualS2Len;
         int64_t dvOutMStride = dbParam.actualS2Len;
         if (dbParam.dqGroupId[cCubeBlockIdx] != OUTIDX) {
-            dqOffset = pingpongIdx * cubeCoreNum * s1CvInner * dAlign + cCubeBlockIdx * s1CvInner * dAlign;
+            dqOffset = dtmPing * cubeCoreNum * s1CvInner * dAlign + cCubeBlockIdx * s1CvInner * dAlign;
             dqKc = d;
             dqOutMStride = dbParam.s1CvExtend;
         }
         if (dbParam.kvGroupId[cCubeBlockIdx] != OUTIDX) {
-            dkvOffset = pingpongIdx * cubeCoreNum * s2CvInner * dAlign + cCubeBlockIdx * s2CvInner * dAlign;
-            dvOffset = pingpongIdx * cubeCoreNum * s2CvInner * value_dAlign + cCubeBlockIdx * s2CvInner * value_dAlign;
+            dkvOffset = dtmPing * cubeCoreNum * s2CvInner * dAlign + cCubeBlockIdx * s2CvInner * dAlign;
+            dvOffset = dtmPing * cubeCoreNum * s2CvInner * value_dAlign + cCubeBlockIdx * s2CvInner * value_dAlign;
             dkvKc = d;
             dvKc = value_d;
             dkvOutMStride = dbParam.s2CvExtend;
@@ -799,33 +966,41 @@ class FlashAttentionScoreGrad {
         int64_t s2_size = dbParam.s2CvExtendAlign * DTYPE_FACTOR;
 
         ///////////////////////////////////////////////////////////////
-        // Matmal4 dq
+        // Matmul3 dq — sync=true; AIV DtmAdd reads after SyncAll.
         ///////////////////////////////////////////////////////////////
         // left [B, N2, G, S1, s2] right [B, N2, 1, S2, D] output [B, N2, G, S1, D]
         GemmCoord actualBlockShape1(dbParam.s1CvExtend, d, dbParam.s2CvExtend);
         LayoutA2 layoutA1{actualBlockShape1.m(), actualBlockShape1.k(), s2_size};
         LayoutB2 layoutB1{actualBlockShape1.k(), actualBlockShape1.n(), inputStrides.k.sequence};
         LayoutC2 layoutC1{actualBlockShape1.m(), actualBlockShape1.n(), dqKc};
-        {
-            BlockMmad2 blockMmad2(resource);
-            if (dbParam.dqGroupId[cCubeBlockIdx] == OUTIDX) {
-                blockMmad2(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
-                           keyGm[InputOffset(inputStrides.k, dbParam, false)], dqWorkSpaceGm[dqOffset], layoutA1,
-                           layoutB1, layoutC1, actualBlockShape1, false);
-            } else {
-                blockMmad2(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
-                           keyGm[InputOffset(inputStrides.k, dbParam, false)], dqDtmWsGm[dqOffset], layoutA1, layoutB1,
-                           layoutC1, actualBlockShape1, false);
-            }
+        if (!blockMmad2Inited) {
+            blockMmad2Persist.Init(resource, 0, 0);
+            blockMmad2Inited = true;
+        }
+        if (dbParam.dqGroupId[cCubeBlockIdx] == OUTIDX) {
+            blockMmad2Persist(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
+                              keyGm[InputOffset(inputStrides.k, dbParam, false)], dqWorkSpaceGm[dqOffset], layoutA1,
+                              layoutB1, layoutC1, actualBlockShape1, false, 0xffffffffU, true);
+        } else {
+            blockMmad2Persist(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
+                              keyGm[InputOffset(inputStrides.k, dbParam, false)], dqDtmWsGm[dqOffset], layoutA1,
+                              layoutB1, layoutC1, actualBlockShape1, false, 0xffffffffU, true);
+        }
+        if (DsLoEnabled()) {
+            // dq += lo·K（部分和与直接写出落在同一目标上，lo 以累加方式叠到 hi 的结果上）。
+            blockMmad2Persist(
+                dsLoWorkSpaceGm[pingpongIdx * DsLoStride()], keyGm[InputOffset(inputStrides.k, dbParam, false)],
+                dbParam.dqGroupId[cCubeBlockIdx] == OUTIDX ? dqWorkSpaceGm[dqOffset] : dqDtmWsGm[dqOffset], layoutA1,
+                layoutB1, layoutC1, actualBlockShape1, true, 0xffffffffU, true);
         }
 
-        // dq GM write done; blockMmad3 reuses same L1
-        AscendC::PipeBarrier<PIPE_MTE3>();
-
-        BlockMmad3 blockMmad3(resource, 0, 4);
+        if (!blockMmad3Inited) {
+            blockMmad3Persist.Init(resource, 0, 4);
+            blockMmad3Inited = true;
+        }
 
         ///////////////////////////////////////////////////////////////
-        // Matmal4 dk
+        // Matmul4 dk
         ///////////////////////////////////////////////////////////////
         // left [B, N2, G, S1, S2] right [B, N2, 1, S1, D] output [B, N2, G, S2, D]
         GemmCoord actualBlockShape2(dbParam.s2CvExtend, d, dbParam.s1CvExtend);
@@ -833,19 +1008,24 @@ class FlashAttentionScoreGrad {
         LayoutB3 layoutB2{actualBlockShape2.k(), actualBlockShape2.n(), inputStrides.q.sequence};
         LayoutC3 layoutC2{actualBlockShape2.m(), actualBlockShape2.n(), dkvKc};
         if (dbParam.kvGroupId[cCubeBlockIdx] == OUTIDX) {
-            blockMmad3(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
-                       queryGm[InputOffset(inputStrides.q, dbParam, true)], dkWorkSpaceGm[dkvOffset], layoutA2,
-                       layoutB2, layoutC2, actualBlockShape2, false);
+            blockMmad3Persist(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
+                              queryGm[InputOffset(inputStrides.q, dbParam, true)], dkWorkSpaceGm[dkvOffset], layoutA2,
+                              layoutB2, layoutC2, actualBlockShape2, false, 0xffffffffU, true);
         } else {
-            blockMmad3(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
-                       queryGm[InputOffset(inputStrides.q, dbParam, true)], dkDtmWsGm[dkvOffset], layoutA2, layoutB2,
-                       layoutC2, actualBlockShape2, false);
+            blockMmad3Persist(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
+                              queryGm[InputOffset(inputStrides.q, dbParam, true)], dkDtmWsGm[dkvOffset], layoutA2,
+                              layoutB2, layoutC2, actualBlockShape2, false, 0xffffffffU, true);
+        }
+        if (DsLoEnabled()) {
+            // dk += lo^T·Q
+            blockMmad3Persist(
+                dsLoWorkSpaceGm[pingpongIdx * DsLoStride()], queryGm[InputOffset(inputStrides.q, dbParam, true)],
+                dbParam.kvGroupId[cCubeBlockIdx] == OUTIDX ? dkWorkSpaceGm[dkvOffset] : dkDtmWsGm[dkvOffset], layoutA2,
+                layoutB2, layoutC2, actualBlockShape2, true, 0xffffffffU, true);
         }
 
-        AscendC::PipeBarrier<PIPE_MTE3>();
-
         ///////////////////////////////////////////////////////////////
-        // Matmal5 dv
+        // Matmul5 dv — sync=true before CrossCoreSetFlag.
         ///////////////////////////////////////////////////////////////
         // left [B, N2, G, S1, S2] right [B, N2, G, S1, D2] output [B, N2, 1, S2, D2]
         GemmCoord actualBlockShape3(dbParam.s2CvExtend, value_d, dbParam.s1CvExtend);
@@ -853,15 +1033,210 @@ class FlashAttentionScoreGrad {
         LayoutB3 layoutB3{actualBlockShape3.k(), actualBlockShape3.n(), inputStrides.dout.sequence};
         LayoutC3 layoutC3{actualBlockShape3.m(), actualBlockShape3.n(), dvKc};
         if (dbParam.kvGroupId[cCubeBlockIdx] == OUTIDX) {
-            blockMmad3(dropWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
-                       dxGm[InputOffset(inputStrides.dout, dbParam, true)], dvWorkSpaceGm[dvOffset], layoutA3, layoutB3,
-                       layoutC3, actualBlockShape3, false);
+            blockMmad3Persist(dropWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
+                              dxGm[InputOffset(inputStrides.dout, dbParam, true)], dvWorkSpaceGm[dvOffset], layoutA3,
+                              layoutB3, layoutC3, actualBlockShape3, false, 0xffffffffU, true);
         } else {
-            blockMmad3(dropWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
-                       dxGm[InputOffset(inputStrides.dout, dbParam, true)], dvDtmWsGm[dvOffset], layoutA3, layoutB3,
-                       layoutC3, actualBlockShape3, false);
+            blockMmad3Persist(dropWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
+                              dxGm[InputOffset(inputStrides.dout, dbParam, true)], dvDtmWsGm[dvOffset], layoutA3,
+                              layoutB3, layoutC3, actualBlockShape3, false, 0xffffffffU, true);
         }
+        (void)nextBlockId;
     }
+
+#ifdef FAG_KV_OWNER_PAIR
+    // The host limits the paired TND path to at most eight fully tiled sequences.
+    int64_t batchPairs[8]{};
+    int64_t firstPair[8]{};
+    int64_t batchStart[8]{};
+    int64_t batchTiles[8]{};
+    int64_t activeBatch{0};
+
+    __aicore__ inline int64_t BuildPairRanges()
+    {
+        int64_t total = 0;
+        int64_t start = 0;
+        for (int64_t i = 0; i < b; ++i) {
+            const int64_t end = ((__gm__ int32_t*)actual_seq_qlen_addr)[i];
+            const int64_t tiles = (end - start) / s2CvInner;
+            // Split the cumulative pair count so rounding errors do not accumulate
+            // on the same cores across sequences of different lengths.
+            const int64_t count = n2 * g * tiles * tiles;
+            const int64_t rotation = total % cubeCoreNum;
+            const int64_t rank = (cCubeBlockIdx + cubeCoreNum - rotation) % cubeCoreNum;
+            const int64_t extra = count % cubeCoreNum;
+            firstPair[i] = rank * (count / cubeCoreNum) + (rank < extra ? rank : extra);
+            total += count;
+            batchPairs[i] = (total + cubeCoreNum - 1 - cCubeBlockIdx) / cubeCoreNum;
+            batchStart[i] = start;
+            batchTiles[i] = tiles;
+            start = end;
+        }
+        return batchPairs[b - 1];
+    }
+
+    __aicore__ inline void OwnedPairTask(DBParams& task, int64_t pair, int64_t lane)
+    {
+        const int64_t pairsPerHead = s1Outer / 2;
+        const int64_t localHead = pair / pairsPerHead;
+        task.qSequenceStart = 0;
+        task.kvSequenceStart = 0;
+        if (INPUT_LAYOUT == TND && b > 1) {
+            while (pair >= batchPairs[activeBatch])
+                ++activeBatch;
+            const int64_t local = firstPair[activeBatch] + pair - (activeBatch == 0 ? 0 : batchPairs[activeBatch - 1]);
+            const int64_t tiles = batchTiles[activeBatch];
+            const int64_t idx = local / tiles;
+            task.bIdx = activeBatch;
+            task.qSequenceStart = task.kvSequenceStart = batchStart[activeBatch];
+            task.n2Idx = idx / tiles / g;
+            task.gIdx = idx % g;
+            task.s2oIdx = idx / g % tiles;
+            task.s1oIdx = 2 * (local % tiles) + lane;
+        } else if (UseHeadRanges()) {
+            // Keep adjacent query heads of a KV tile together to reuse K across heads.
+            const int64_t head = HeadStart(cCubeBlockIdx) + localHead;
+            task.bIdx = 0;
+            task.n2Idx = (head / g) % n2;
+            task.s2oIdx = head / (g * n2);
+            task.gIdx = head % g;
+            task.s1oIdx = 2 * (pair % pairsPerHead) + lane;
+        } else {
+            // Stripe one batch across cores for L2 locality. Stagger atomic dQ writes.
+            const int64_t index = cCubeBlockIdx + localHead * cubeCoreNum;
+            const int64_t head = index / s2Outer;
+            task.bIdx = head / (n2 * g);
+            task.n2Idx = (head / g) % n2;
+            task.s2oIdx = index % s2Outer;
+            task.gIdx = head % g;
+            task.s1oIdx = 2 * ((pair + cCubeBlockIdx) % pairsPerHead) + lane;
+        }
+        task.s1CvExtend = s1CvInner;
+        task.s2CvExtend = s2CvInner;
+        task.s1CvExtendAlign = s1CvInner;
+        task.s2CvExtendAlign = s2CvInner;
+        task.blockId = (((task.n2Idx * g + task.gIdx) * s2Outer + task.s2oIdx) * s1Outer + task.s1oIdx);
+        task.taskId = 2 * pair + lane;
+    }
+
+    __aicore__ inline bool UseHeadRanges() const
+    {
+        // Stripe wide GQA groups across KV tiles to share Q across cores.
+        return b == 1 && !(INPUT_LAYOUT == BSND && g == 16);
+    }
+
+    __aicore__ inline int64_t HeadStart(int64_t core) const
+    {
+        return core * n2 * s2Outer * g / cubeCoreNum;
+    }
+
+    __aicore__ inline int64_t OwnedPairCount()
+    {
+        if (INPUT_LAYOUT == TND && b > 1)
+            return BuildPairRanges();
+        const int64_t tasks = b * n2 * g * s2Outer;
+        const int64_t heads = UseHeadRanges() ? HeadStart(cCubeBlockIdx + 1) - HeadStart(cCubeBlockIdx)
+                                              : (tasks + cubeCoreNum - 1 - cCubeBlockIdx) / cubeCoreNum;
+        return heads * (s1Outer / 2);
+    }
+
+    __aicore__ inline void ComputeOwnedDq(const DBParams& task, bool reuseK, bool sync)
+    {
+        constexpr uint32_t allRows = 0xffffffffU;
+        const GemmCoord shape(task.s1CvExtend, d, task.s2CvExtend);
+        const LayoutA2 a{shape.m(), shape.k(), task.s2CvExtendAlign * DTYPE_FACTOR};
+        const LayoutB2 bLayout{shape.k(), shape.n(), inputStrides.k.sequence};
+        const LayoutC2 c{shape.m(), shape.n(), task.s1Stride};
+        blockMmad2Persist.ReuseRightL1(reuseK);
+        blockMmad2Persist(mulWorkSpaceGm[(task.taskId % GM_DOUBLE_BUFFER) * cubeBaseMN * 2],
+                          keyGm[InputOffset(inputStrides.k, task, false)], dqWorkSpaceGm[task.aTensorOffsetCv], a,
+                          bLayout, c, shape, true, allRows, sync);
+        ownedKBatch = task.bIdx;
+        ownedKHead = task.n2Idx;
+        ownedKTile = task.s2oIdx;
+    }
+
+    __aicore__ inline void ComputeOwnedKvPair(const DBParams& first)
+    {
+        constexpr uint32_t allRows = 0xffffffffU;
+        const bool add = true; // KV tiles now have multiple producers. The vector prologue zeroes dK and dV.
+        const bool batchL0A = d == 128 && first.s1CvExtend == 256 && first.s2CvExtend == 512;
+        const GemmCoord shape(first.s2CvExtend, d, first.s1CvExtend * 2);
+        const LayoutA3 a{shape.m(), shape.k(), first.s2CvExtendAlign * DTYPE_FACTOR};
+        const LayoutB3 qLayout{shape.k(), shape.n(), inputStrides.q.sequence};
+        const LayoutB3 doLayout{shape.k(), shape.n(), inputStrides.dout.sequence};
+        const LayoutC3 c{shape.m(), shape.n(), first.s2Stride};
+        const int64_t slot0 = first.taskId % GM_DOUBLE_BUFFER;
+        const int64_t slot1 = (first.taskId + 1) % GM_DOUBLE_BUFFER;
+        blockMmad3Persist.SetPairedA(mulWorkSpaceGm[slot1 * cubeBaseMN * 2]);
+        blockMmad3Persist(mulWorkSpaceGm[slot0 * cubeBaseMN * 2], queryGm[InputOffset(inputStrides.q, first, true)],
+                          dkWorkSpaceGm[first.bTensorOffsetCv], a, qLayout, c, shape, add, allRows, false, batchL0A);
+        blockMmad3Persist.SetPairedA(dropWorkSpaceGm[slot1 * cubeBaseMN * 2]);
+        blockMmad3Persist(dropWorkSpaceGm[slot0 * cubeBaseMN * 2], dxGm[InputOffset(inputStrides.dout, first, true)],
+                          dvWorkSpaceGm[first.bTensorOffsetCv], a, doLayout, c, shape, add, allRows, true, batchL0A);
+        blockMmad3Persist.ClearPairedA();
+    }
+
+    __aicore__ inline void RunOwnedCube()
+    {
+        blockMmad2Persist.Init(resource, 0, 0);
+        blockMmad3Persist.Init(resource, 0, 4);
+        const int64_t pairs = OwnedPairCount();
+        OwnedPairTask(dbParams[0], 0, 0);
+        ComputeMM1(dbParams[0]);
+        AscendC::CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_C1_V1_FLAG[0]);
+        for (int64_t pair = 0; pair < pairs; ++pair) {
+            const int64_t slot0 = (2 * pair) % GM_DOUBLE_BUFFER;
+            const int64_t slot1 = (2 * pair + 1) % GM_DOUBLE_BUFFER;
+            // The third slot holds the first Q tile of the next pair.
+            const int64_t nextSlot = (2 * pair + 2) % GM_DOUBLE_BUFFER;
+            auto& first = dbParams[slot0];
+            auto& second = dbParams[slot1];
+            OwnedPairTask(second, pair, 1);
+            retainScoreSlots = pair + 1 < pairs;
+            ComputeMM1(second);
+            AscendC::CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_C1_V1_FLAG[slot1]);
+            if (pair + 1 < pairs) {
+                auto& next = dbParams[nextSlot];
+                OwnedPairTask(next, pair + 1, 0);
+                reuseScoreSlots = true;
+                retainScoreSlots = false;
+                ComputeMM1(next);
+                reuseScoreSlots = false;
+                AscendC::CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_C1_V1_FLAG[nextSlot]);
+            }
+            // Leave the first dQ FIX write in flight. The second dQ drains it before dK/dV reuse L1/L0.
+            AscendC::CrossCoreWaitFlag(SYNC_V1_C2_FLAG[slot0]);
+            const bool reuseK = ownedKBatch == first.bIdx && ownedKHead == first.n2Idx && ownedKTile == first.s2oIdx;
+            blockMmad2Persist.StageRight(queryGm[InputOffset(inputStrides.q, first, true)], false);
+            ComputeOwnedDq(first, reuseK, false);
+            AscendC::CrossCoreWaitFlag(SYNC_V1_C2_FLAG[slot1]);
+            blockMmad2Persist.StageRight(dxGm[InputOffset(inputStrides.dout, first, true)], true);
+            ComputeOwnedDq(second, true, true);
+            ComputeOwnedKvPair(first);
+        }
+        blockMmad3Persist.Drain();
+        AscendC::CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_C2_V1_FLAG[1]);
+    }
+
+    __aicore__ inline void RunOwnedVector(EpilogueFAGSabVec& epilogue)
+    {
+        const int64_t pairs = OwnedPairCount();
+        for (int64_t pair = 0; pair < pairs; ++pair) {
+            const int64_t slot0 = (2 * pair) % GM_DOUBLE_BUFFER;
+            const int64_t slot1 = (2 * pair + 1) % GM_DOUBLE_BUFFER;
+            OwnedPairTask(dbParams[0], pair, 0);
+            OwnedPairTask(dbParams[1], pair, 1);
+            AscendC::CrossCoreWaitFlag(SYNC_C1_V1_FLAG[slot0]);
+            epilogue(dbParams[0]);
+            AscendC::CrossCoreSetFlag<SYNC_MODE2, PIPE_MTE3>(SYNC_V1_C2_FLAG[slot0]);
+            AscendC::CrossCoreWaitFlag(SYNC_C1_V1_FLAG[slot1]);
+            epilogue(dbParams[1]);
+            AscendC::CrossCoreSetFlag<SYNC_MODE2, PIPE_MTE3>(SYNC_V1_C2_FLAG[slot1]);
+        }
+        AscendC::CrossCoreWaitFlag(SYNC_C2_V1_FLAG[1]);
+    }
+#endif
 
     // Methods
     CATLASS_DEVICE
@@ -880,6 +1255,9 @@ class FlashAttentionScoreGrad {
         cCubeBlockIdx = AscendC::GetBlockIdx();
         cBlockIdx = cCubeBlockIdx * 2;
         Init(params, fagTilingData);
+#ifdef FAG_KV_OWNER_PAIR
+        RunOwnedCube();
+#else
         if constexpr (USE_MLA_CUBE_SLOTS) {
             mlaCubeSlots.Initialize();
         }
@@ -899,6 +1277,7 @@ class FlashAttentionScoreGrad {
         int64_t taskId = 1;
         int8_t extraLoopNum = 1;
         if constexpr (IS_DTM == ENABLE) {
+            // Depth 3: DtmAdd lags by 2 so cube partials land before reduce.
             extraLoopNum = 2;
         }
         event_t eventIdMte1ToMte2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE1_MTE2));
@@ -933,7 +1312,13 @@ class FlashAttentionScoreGrad {
                     DTMComputeMMDqkv(dbParams[(taskId - 1) % 3], dbParams[(taskId) % 3].blockId);
                     CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_C2_V1_FLAG[dbParams[(taskId - 1) % 3].taskId % 2]);
                 }
-                if (taskId > 1) {
+                // For task n, AIV consumes Cube1's flag before SyncAll in
+                // iteration n+1, and consumes Cube2's flag before SyncAll in
+                // iteration n+2. AIC can only signal the corresponding flag
+                // for task n+2 after that barrier, so two flag IDs suffice.
+                // AIV starts reducing task n after the n+2 barrier, when AIC
+                // can also write task n+2's partials. Those need three GM slots.
+                if (taskId > 0) {
                     SyncAll();
                 }
             }
@@ -943,6 +1328,9 @@ class FlashAttentionScoreGrad {
                 extraLoopNum -= 1;
             }
         }
+        if (blockMmad3Inited) {
+            blockMmad3Persist.Drain();
+        }
         if constexpr (USE_MLA_CUBE_SLOTS) {
             mlaCubeSlots.Finish();
         }
@@ -950,6 +1338,7 @@ class FlashAttentionScoreGrad {
         if constexpr (IS_DTM == ENABLE) {
             SyncAll();
         }
+#endif
     }
 
     template <>
@@ -1002,6 +1391,10 @@ class FlashAttentionScoreGrad {
         EpilogueFAGDtmAdd epilogueFAGDtmAdd(resource, params.cu_seq_qlen, params.cu_seq_kvlen, params.workspace,
                                             params.tiling, unifiedBuffer);
 
+#ifdef FAG_KV_OWNER_PAIR
+        AscendC::SyncAll();
+        RunOwnedVector(epilogueFAGSabVec);
+#else
         bool isFinish = false;
         int64_t startCoreId = 0;
         while (!isFinish) {
@@ -1051,11 +1444,14 @@ class FlashAttentionScoreGrad {
                 if (taskId > 1 && dbParams[(taskId - 2) % 3].blockId != -1) {
                     CrossCoreWaitFlag(SYNC_C2_V1_FLAG[dbParams[(taskId - 2) % 3].taskId % 2]);
                 }
-                if (taskId > 1) {
+                // Pair with AIC: barrier from taskId > 0 so Vec(0) completes
+                // before MM1(2) reuses the % 2 MM1 workspace slot.
+                if (taskId > 0) {
                     SyncAll();
-                    epilogueFAGDtmAdd(dbParams[(taskId - 2) % 3], dqWorkSpaceGm, dkWorkSpaceGm, dvWorkSpaceGm,
-                                      dqDtmWsGm, dkDtmWsGm, dvDtmWsGm);
-                    SyncAll();
+                    if (taskId > 1) {
+                        epilogueFAGDtmAdd(dbParams[(taskId - 2) % 3], dqWorkSpaceGm, dkWorkSpaceGm, dvWorkSpaceGm,
+                                          dqDtmWsGm, dkDtmWsGm, dvDtmWsGm);
+                    }
                 }
             }
             taskId++;
@@ -1063,6 +1459,8 @@ class FlashAttentionScoreGrad {
                 extraLoopNum -= 1;
             }
         }
+#endif
+        // Ensure tail cube writes finish before post.
         AscendC::SyncAll();
         pipeVec.Destroy();
 
@@ -1104,6 +1502,7 @@ class FlashAttentionScoreGrad {
 
     // split info
     int64_t s1Outer;
+    bool dsLoEnabledFlag = false; // hi/lo 拆分是否启用（Init 时按 tiling 的 s1Outer/s2Outer 固定）
     uint32_t s1CvInner;
     uint32_t s1CvTail;
     int64_t s2Outer;
@@ -1149,6 +1548,18 @@ class FlashAttentionScoreGrad {
     bool l1CustomMm12 = false;
     bool mm1IsNZOut = false;
     bool shortTndTaskSchedule = false;
+
+    // Persistent dq / dk-dv mmads (Cube1 stays stack-local).
+    BlockMmad2 blockMmad2Persist;
+    bool blockMmad2Inited{false};
+    BlockMmad3 blockMmad3Persist;
+    bool blockMmad3Inited{false};
+
+    int64_t ownedKBatch{-1};
+    int64_t ownedKHead{-1};
+    int64_t ownedKTile{-1};
+
+#include "fag_common/cube1_compute_tscm.hpp"
 };
 
 // 基础模板
@@ -1158,13 +1569,13 @@ struct TypeSelector;
 // d=64
 template <>
 struct TypeSelector<DTemplateType::Aligned64> {
-    // cube1
-    using DispatchPolicyCube1 = Catlass::Gemm::MmadAtlasA2FagSdp<1, 1, true>;
+    // cube1: A-tiled B-fullload (L1A ping-pong), matching D=256/128 strategy
+    using DispatchPolicyCube1 = Catlass::Gemm::MmadAtlasA2FagSdp<2, 1, true>;
     using BlockTileShape = GemmShape<512, 512, 64>;
-    using L1TileShapeCube1 = GemmShape<512, 512, 64>;
+    using L1TileShapeCube1 = GemmShape<128, 512, 64>;
     using L0TileShapeCube1 = GemmShape<128, 256, 64>;
 
-    // cube2
+    // cube2: L1A K=256, L1A_STAGES=2.
     using DispatchPolicyCube2 = Catlass::Gemm::MmadAtlasA2FagdQKV<2, 1, true>;
     using BlockTileShapeCube2 = GemmShape<512, 64, 512>;
     using L1ATileShapeCube2 = GemmShape<128, 0, 256>;
@@ -1175,10 +1586,11 @@ struct TypeSelector<DTemplateType::Aligned64> {
 // d=128
 template <>
 struct TypeSelector<DTemplateType::Aligned128> {
-    // cube1
-    using DispatchPolicyCube1 = Catlass::Gemm::MmadAtlasA2FagSdp<1, 1, true>;
+    // cube1: A-tiled B-fullload (L1A ping-pong). D=128 MM1 takes the TSCM path;
+    // this shape is the Catlass fallback if that early-return is off.
+    using DispatchPolicyCube1 = Catlass::Gemm::MmadAtlasA2FagSdp<2, 1, true>;
     using BlockTileShape = GemmShape<512, 512, 128>;
-    using L1TileShapeCube1 = GemmShape<512, 512, 128>;
+    using L1TileShapeCube1 = GemmShape<128, 512, 128>;
     using L0TileShapeCube1 = GemmShape<128, 128, 128>;
 
     // cube2
@@ -1192,35 +1604,59 @@ struct TypeSelector<DTemplateType::Aligned128> {
 // d=192
 template <>
 struct TypeSelector<DTemplateType::Aligned192> {
-    // cube1
-    using DispatchPolicyCube1 = Catlass::Gemm::MmadAtlasA2FagSdp<2, 2, true>;
+    // MM1 uses the Catlass path (Cube1 TSCM is disabled for D > 128; see ComputeMM1).
+    using DispatchPolicyCube1 = Catlass::Gemm::MmadAtlasA2FagSdp<2, 1, true>;
     using BlockTileShape = GemmShape<512, 512, 192>;
-    using L1TileShapeCube1 = GemmShape<128, 128, 128>;
+    using L1TileShapeCube1 = GemmShape<128, 512, 192>;
     using L0TileShapeCube1 = GemmShape<128, 128, 128>;
+    static_assert(L1TileShapeCube1::M * L1TileShapeCube1::K * 2 * 2 +
+                          L1TileShapeCube1::N * L1TileShapeCube1::K * 2 * 1 <=
+                      512 * 1024,
+                  "Aligned192 L1A ping-pong + B fullload must fit L1");
 
-    // cube2
+    // cube2: L1A K=256 (L1 tot 320KB).
     using DispatchPolicyCube2 = Catlass::Gemm::MmadAtlasA2FagdQKV<2, 1, true>;
     using BlockTileShapeCube2 = GemmShape<512, 192, 512>;
-    using L1ATileShapeCube2 = GemmShape<128, 0, 128>;
+#if defined(FAG_DENSE_PIPE)
+    using L1ATileShapeCube2 = GemmShape<64, 0, 256>;
+#else
+    using L1ATileShapeCube2 = GemmShape<128, 0, 256>;
+#endif
     using L1BTileShapeCube2 = GemmShape<0, 192, 512>;
+#if defined(FAG_DENSE_PIPE)
+    using L0TileShapeCube2 = GemmShape<64, 192, 64>;
+#else
     using L0TileShapeCube2 = GemmShape<128, 192, 64>;
+#endif
 };
 
 // d=256
 template <>
 struct TypeSelector<DTemplateType::Aligned256> {
-    // cube1
+    // Same as Aligned192: Catlass Cube1 only (no TSCM K-split).
     using DispatchPolicyCube1 = Catlass::Gemm::MmadAtlasA2FagSdp<2, 1, true>;
     using BlockTileShape = GemmShape<512, 512, 256>;
     using L1TileShapeCube1 = GemmShape<128, 512, 256>;
     using L0TileShapeCube1 = GemmShape<128, 128, 128>;
+    static_assert(L1TileShapeCube1::M * L1TileShapeCube1::K * 2 * 2 +
+                          L1TileShapeCube1::N * L1TileShapeCube1::K * 2 * 1 <=
+                      512 * 1024,
+                  "Aligned256 L1A ping-pong + B fullload must fit L1");
 
-    // cube2
+    // cube2: L1A K=256 (L1 tot 384KB; align D64/128 dqkv K-tile).
     using DispatchPolicyCube2 = Catlass::Gemm::MmadAtlasA2FagdQKV<2, 1, true>;
     using BlockTileShapeCube2 = GemmShape<512, 256, 512>;
-    using L1ATileShapeCube2 = GemmShape<128, 0, 128>;
+#if defined(FAG_DENSE_PIPE)
+    using L1ATileShapeCube2 = GemmShape<128, 0, 512>;
+#else
+    using L1ATileShapeCube2 = GemmShape<128, 0, 256>;
+#endif
     using L1BTileShapeCube2 = GemmShape<0, 256, 512>;
+#if defined(FAG_DENSE_PIPE)
+    using L0TileShapeCube2 = GemmShape<128, 128, 128>;
+#else
     using L0TileShapeCube2 = GemmShape<128, 256, 64>;
+#endif
 };
 
 // d=512
@@ -1377,16 +1813,18 @@ CATLASS_GLOBAL void FAGGeneral(uint64_t fftsAddr, GM_ADDR dout, GM_ADDR q, GM_AD
 
     // VEC_Op：计算S = Mask(Q*K^T)，并完成重计算 P = Softmax(S)，再计算dS = P * Sub(dP, Sfmg)
     // qk>v 和垫成等宽的不等头都保留 SFMG 行和，不改写成 P·dP。
+    // DS_HILO 与 FlashAttentionScoreGrad::DsLoEnabled 的启用条件一致（AIV 写 lo、AIC 读 lo 两侧必须同步）。
+    constexpr bool DS_HILO = !PAIRED_KV && !IS_MLA && !USE_ACTUAL_OUT && !AscendC::IsSameType<InputType, float>::value;
     using EpilogueAtlasA2SameAbVec =
         Catlass::Epilogue::EpilogueAtlasA2SameAbVec<INPUT_LAYOUT, IS_DROP, IS_ATTEN_MASK, HAS_SOFTCAP, HAS_ALIBI,
-                                                    IS_MLA || USE_ACTUAL_OUT>;
+                                                    IS_MLA || USE_ACTUAL_OUT, DS_HILO, PAIRED_KV, IS_MLA>;
     using EpilogueFAGSabVec =
         Catlass::Epilogue::Block::BlockEpilogue<EpilogueAtlasA2SameAbVec, OutputType, InputType, FAGTilingData>;
 
     // VEC_Post：dQ*scale 和 dK*scale，并搬运输出 dQ/dK/dV。dV 按 vSize 切。
     using EpilogueFAGPost =
         Catlass::Epilogue::Block::BlockEpilogue<Catlass::Epilogue::EpilogueAtlasA2FAGPost, InputType, FAGTilingData,
-                                                std::bool_constant<IS_MLA>>;
+                                                std::bool_constant<IS_MLA || PAIRED_KV || DENSE_PIPE>>;
 
     // VEC_DeterministicAdd：确定性计算累加
     using EpilogueAtlasA2FAGDtmAdd = Catlass::Epilogue::EpilogueAtlasA2FAGDtmAdd<INPUT_LAYOUT>;
@@ -1395,7 +1833,7 @@ CATLASS_GLOBAL void FAGGeneral(uint64_t fftsAddr, GM_ADDR dout, GM_ADDR q, GM_AD
     // Kernel level
     using FAGKernel = FlashAttentionScoreGrad<BlockMmadFAGCube1, BlockMmadFAGCube2, BlockMmadFAGCube3, EpilogueFAGPre,
                                               EpilogueFAGSfmg, EpilogueFAGSabVec, EpilogueFAGPost, EpilogueFAGDtmAdd,
-                                              INPUT_LAYOUT, IS_ATTEN_MASK, IS_DTM, USE_ACTUAL_OUT>;
+                                              INPUT_LAYOUT, IS_ATTEN_MASK, IS_DTM, DTEMPLATETYPE, USE_ACTUAL_OUT>;
     FAGKernelParams params{
         dout,         q,        k,         v,   out, drop_mask, atten_mask,    softmax_lse, cu_seq_qlen,
         cu_seq_kvlen, seqUsedQ, seqUsedKv, dq_, dk_, dv_,       alibi_slopes_, workspace,   tiling};

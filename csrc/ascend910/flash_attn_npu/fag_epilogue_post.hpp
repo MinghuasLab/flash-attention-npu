@@ -69,6 +69,9 @@ class BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, TilingData, std::bo
     int64_t vPostBaseNum;
     int64_t vPostTailNum;
     float scaleValue;
+#if defined(FAG_KV_OWNER_PAIR) || defined(FAG_DENSE_PIPE)
+    uint32_t headDim, qHeads, kvHeads;
+#endif
 
     CATLASS_DEVICE
     BlockEpilogue(Arch::Resource<ArchTag>& resource, AscendC::TPipe* pipe_in, __gm__ uint8_t* dq, __gm__ uint8_t* dk,
@@ -85,6 +88,11 @@ class BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, TilingData, std::bo
         int64_t kvSize = tilingData->kvSize;
         uint32_t coreNum = tilingData->coreNum;
         scaleValue = tilingData->scaleValue;
+#if defined(FAG_KV_OWNER_PAIR) || defined(FAG_DENSE_PIPE)
+        headDim = tilingData->qkHeadDim;
+        kvHeads = tilingData->kvHeadNum;
+        qHeads = kvHeads * tilingData->g;
+#endif
 
         dqGm.SetGlobalBuffer((__gm__ ElementVecDtype*)dq);
         dkGm.SetGlobalBuffer((__gm__ ElementVecDtype*)dk);
@@ -143,7 +151,11 @@ class BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, TilingData, std::bo
 
     template <bool Scale>
     CATLASS_DEVICE void CopyPostTiles(GlobalTensor<float> src, GlobalTensor<ElementVecDtype> dst, uint64_t total,
+#if defined(FAG_KV_OWNER_PAIR) || defined(FAG_DENSE_PIPE)
+                                      uint64_t base, uint64_t factor, uint32_t heads)
+#else
                                       uint64_t base, uint64_t factor)
+#endif
     {
         const uint64_t begin = cBlockIdx * factor * base;
         const uint64_t coreEnd = begin + factor * base;
@@ -188,7 +200,20 @@ class BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, TilingData, std::bo
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputSlots[slot]);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(outputReady);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(outputReady);
+#if defined(FAG_KV_OWNER_PAIR) || defined(FAG_DENSE_PIPE)
+            if (headDim == 128 || headDim == 256) {
+                const uint64_t row = offset / headDim;
+                const uint64_t chunk = row / 512;
+                const uint64_t beginRow = (chunk / heads * 512 + row % 512) * heads + chunk % heads;
+                DataCopyParams scatter{static_cast<uint16_t>(count / headDim), static_cast<uint16_t>(headDim / 16), 0,
+                                       static_cast<uint16_t>((heads - 1) * headDim / 16)};
+                DataCopy(dst[beginRow * headDim], vecOut, scatter);
+            } else {
+                DataCopy(dst[offset], vecOut, (count + 15) / 16 * 16);
+            }
+#else
             DataCopy(dst[offset], vecOut, (count + 15) / 16 * 16);
+#endif
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputSlots[slot]);
         }
 
@@ -208,9 +233,15 @@ class BlockEpilogue<EpilogueAtlasA2FAGPost, ElementVecDtype, TilingData, std::bo
     void operator()()
     {
         if constexpr (DoubleBuffer) {
+#if defined(FAG_KV_OWNER_PAIR) || defined(FAG_DENSE_PIPE)
+            CopyPostTiles<true>(dqWorkSpaceGm, dqGm, qPostBlockTotal, qPostBaseNum, qPostBlockFactor, qHeads);
+            CopyPostTiles<true>(dkWorkSpaceGm, dkGm, kvPostBlockTotal, kvPostBaseNum, kvPostBlockFactor, kvHeads);
+            CopyPostTiles<false>(dvWorkSpaceGm, dvGm, vPostBlockTotal, vPostBaseNum, vPostBlockFactor, kvHeads);
+#else
             CopyPostTiles<true>(dqWorkSpaceGm, dqGm, qPostBlockTotal, qPostBaseNum, qPostBlockFactor);
             CopyPostTiles<true>(dkWorkSpaceGm, dkGm, kvPostBlockTotal, kvPostBaseNum, kvPostBlockFactor);
             CopyPostTiles<false>(dvWorkSpaceGm, dvGm, vPostBlockTotal, vPostBaseNum, vPostBlockFactor);
+#endif
         } else {
             CopyPostTilesSingleBuffer();
         }

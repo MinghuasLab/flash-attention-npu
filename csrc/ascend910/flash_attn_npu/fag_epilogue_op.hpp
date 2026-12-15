@@ -41,13 +41,14 @@ constexpr int64_t CAUSAL_COMPRESS_MODE = 1;
 constexpr int64_t BAND_COMPRESS_MODE = 2;
 
 template <class OutputType_, class InputType_, uint32_t INPUT_LAYOUT_, uint32_t IS_DROP_, uint32_t IS_ATTEN_MASK_,
-          class TilingData, bool HAS_SOFTCAP_, bool HAS_ALIBI_, bool KEEP_SFMG_>
-class BlockEpilogue<
-    EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_MASK_, HAS_SOFTCAP_, HAS_ALIBI_, KEEP_SFMG_>,
-    OutputType_, InputType_, TilingData> {
+          class TilingData, bool HAS_SOFTCAP_, bool HAS_ALIBI_, bool KEEP_SFMG_, bool DS_HILO_, bool PAIRED_KV_,
+          bool ALLOW_NZ_>
+class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_MASK_, HAS_SOFTCAP_, HAS_ALIBI_,
+                                             KEEP_SFMG_, DS_HILO_, PAIRED_KV_, ALLOW_NZ_>,
+                    OutputType_, InputType_, TilingData> {
   public:
-    using DispatchPolicy =
-        EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_MASK_, HAS_SOFTCAP_, HAS_ALIBI_, KEEP_SFMG_>;
+    using DispatchPolicy = EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_MASK_, HAS_SOFTCAP_, HAS_ALIBI_,
+                                                    KEEP_SFMG_, DS_HILO_, PAIRED_KV_, ALLOW_NZ_>;
     using ArchTag = typename DispatchPolicy::ArchTag;
     using T1 = InputType_;
     using T2 = OutputType_;
@@ -76,7 +77,7 @@ class BlockEpilogue<
 
     GlobalTensor<float> dqWorkSpaceGm, dkWorkSpaceGm, dvWorkSpaceGm, sfmgWorkspaceGm;
 
-    GlobalTensor<T1> dropWorkSpaceGm, mulWorkSpaceGm;
+    GlobalTensor<T1> dropWorkSpaceGm, mulWorkSpaceGm, dsLoWorkSpaceGm;
 
     GlobalTensor<T2> mm1WorkspaceGm;
     GlobalTensor<T2> mm2WorkspaceGm;
@@ -104,6 +105,10 @@ class BlockEpilogue<
     bool l1CustomMm12 = false;
     bool mm1IsNZOut = false;
     bool singleAivTask = false;
+    int64_t sequenceRegionBatch = -1;
+    int32_t sequenceRegionQStart = 0;
+    int32_t sequenceRegionQLength = 0;
+    int32_t sequenceRegionKvLength = 0;
     FagTensorStrides taskDoStrides, taskOutStrides;
 
     constexpr static uint32_t BNGSD = 0;
@@ -202,7 +207,8 @@ class BlockEpilogue<
     constexpr static int64_t VEC_REPEAT = 8;
     constexpr static uint32_t PREFIX_COMPRESS_CAUSAL_S_SIZE = 2048;
     constexpr static uint32_t PREFIX_COMPRESS_ALL_MASK_S1_SIZE = 1024;
-    constexpr static int64_t GM_DOUBLE_BUFFER = 2;
+    constexpr static int64_t GM_DOUBLE_BUFFER = PAIRED_KV_ ? 3 : 2;
+    static_assert(!PAIRED_KV_ || !DS_HILO_);
     constexpr static int64_t SOFTCAP_UB_OFFSET = 32 * 1024;
     constexpr static int64_t TMP_UB_OFFSET = 148 * 1024;
     // Dropout Select UB conflict with original SFMG, move to 140KB
@@ -250,8 +256,8 @@ class BlockEpilogue<
         cSubIdx = cBlockIdx % 2;
 
         __gm__ TilingData* tilingData = reinterpret_cast<__gm__ TilingData*>(tiling_in);
-        l1CustomMm12 = tilingData->l1CustomMm12;
-        mm1IsNZOut = tilingData->mm1IsNZOut;
+        l1CustomMm12 = ALLOW_NZ_ && tilingData->l1CustomMm12;
+        mm1IsNZOut = ALLOW_NZ_ && tilingData->mm1IsNZOut;
         taskDoStrides = {tilingData->inputStrides.dout.batch, tilingData->inputStrides.dout.sequence,
                          tilingData->inputStrides.dout.head};
         taskOutStrides = {tilingData->inputStrides.out.batch, tilingData->inputStrides.out.sequence,
@@ -341,18 +347,27 @@ class BlockEpilogue<
             (sfmgPreBeginAddr + sfmgOutputSize * sizeof(float) + ADDR_ALIGN_SIZE) / ADDR_ALIGN_SIZE * ADDR_ALIGN_SIZE;
 
         uint32_t matmulWorkspaceSize = cubeBaseMN * sizeof(float);
+        auto scoreWorkspace = PAIRED_KV_ ? alibi_slopes : workspace + workspaceOffsets;
         mm1WorkspaceGm.SetGlobalBuffer(
-            (__gm__ T2*)(workspace + workspaceOffsets + cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
-        mm2WorkspaceGm.SetGlobalBuffer((__gm__ T2*)(workspace + workspaceOffsets +
+            (__gm__ T2*)(scoreWorkspace + cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
+        mm2WorkspaceGm.SetGlobalBuffer((__gm__ T2*)(scoreWorkspace +
                                                     cubeCoreNum * matmulWorkspaceSize * GM_DOUBLE_BUFFER +
                                                     cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
 
-        dropWorkSpaceGm.SetGlobalBuffer((__gm__ T1*)(workspace + workspaceOffsets +
+        dropWorkSpaceGm.SetGlobalBuffer((__gm__ T1*)(scoreWorkspace +
                                                      cubeCoreNum * matmulWorkspaceSize * GM_DOUBLE_BUFFER +
                                                      cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
 
         mulWorkSpaceGm.SetGlobalBuffer(
-            (__gm__ T1*)(workspace + workspaceOffsets + cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
+            (__gm__ T1*)(scoreWorkspace + cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
+
+        if constexpr (DS_HILO_) {
+            if (s1Outer == 1 && s2Outer == 1 && !mm1IsNZOut) {
+                const int64_t dsLoOffset = workspaceOffsets + cubeCoreNum * matmulWorkspaceSize * 2 * GM_DOUBLE_BUFFER +
+                                           cCubeBlockIdx * DsLoStride() * GM_DOUBLE_BUFFER * sizeof(T1);
+                dsLoWorkSpaceGm.SetGlobalBuffer((__gm__ T1*)(workspace + dsLoOffset));
+            }
+        }
 
         pipe_in->InitBuffer(buf, TOTAL_SIZE);
         unifiedBuffer = buf;
@@ -365,19 +380,17 @@ class BlockEpilogue<
     ~BlockEpilogue() {}
 
     CATLASS_DEVICE
-    void GetSeqQlenKvlenByBidx(int64_t bIdx, int32_t& actualSeqQlen, int32_t& actualSeqKvlen)
+    void UpdateSequenceRegion(int64_t batch)
     {
-        // Region (cu) lengths; sfmgOffset strides must match Sfmg's region-dense D.
-        if (unlikely(bIdx == 0)) {
-            actualSeqQlen = ((__gm__ int32_t*)actual_seq_qlen_addr)[0];
-            actualSeqKvlen = ((__gm__ int32_t*)actual_seq_kvlen_addr)[0];
-        } else {
-            actualSeqQlen =
-                ((__gm__ int32_t*)actual_seq_qlen_addr)[bIdx] - ((__gm__ int32_t*)actual_seq_qlen_addr)[bIdx - 1];
-            actualSeqKvlen =
-                ((__gm__ int32_t*)actual_seq_kvlen_addr)[bIdx] - ((__gm__ int32_t*)actual_seq_kvlen_addr)[bIdx - 1];
+        if (sequenceRegionBatch != batch) {
+            const auto* qEnd = reinterpret_cast<const __gm__ int32_t*>(actual_seq_qlen_addr);
+            const auto* kvEnd = reinterpret_cast<const __gm__ int32_t*>(actual_seq_kvlen_addr);
+            sequenceRegionQStart = batch == 0 ? 0 : qEnd[batch - 1];
+            const int32_t kvStart = batch == 0 ? 0 : kvEnd[batch - 1];
+            sequenceRegionQLength = qEnd[batch] - sequenceRegionQStart;
+            sequenceRegionKvLength = kvEnd[batch] - kvStart;
+            sequenceRegionBatch = batch;
         }
-        return;
     }
 
     CATLASS_DEVICE
@@ -699,7 +712,7 @@ class BlockEpilogue<
     void SubGrapA(int64_t curIdx, int64_t curS1Idx, int64_t curS2Idx, DBParams& dbParam, event_t mte2WaitMte3A,
                   event_t dropMte2WaitV)
     {
-        pingpongIdx = dbParam.taskId % 2;
+        pingpongIdx = dbParam.taskId % GM_DOUBLE_BUFFER;
         s2Extend = (curS2Idx == s2VecLoop - 1) ? (dbParam.s2CvExtend - (s2VecLoop - 1) * s2VecSize) : s2VecSize;
         s2ExtendAlign = (s2Extend + 15) / 16 * 16;
         uint32_t s1VBegin = dbParam.s1oIdx * s1CvInner + curS1Idx * s1VecSize;
@@ -717,11 +730,8 @@ class BlockEpilogue<
 
         int64_t softMaxOffset = 0;
         if constexpr (INPUT_LAYOUT == TND) {
-            if (dbParam.bIdx > 0) {
-                softMaxOffset = ((__gm__ int32_t*)actual_seq_qlen_addr)[dbParam.bIdx - 1];
-            }
-            softMaxOffset +=
-                (dbParam.n2Idx * g + dbParam.gIdx) * t1 + dbParam.s1oIdx * s1CvInner + curS1Idx * s1VecSize;
+            softMaxOffset = sequenceRegionQStart + (dbParam.n2Idx * g + dbParam.gIdx) * t1 +
+                            dbParam.s1oIdx * s1CvInner + curS1Idx * s1VecSize;
         } else {
             softMaxOffset = ((dbParam.bIdx * n2 + dbParam.n2Idx) * g + dbParam.gIdx) * s1 + dbParam.s1oIdx * s1CvInner +
                             curS1Idx * s1VecSize; // bns
@@ -939,7 +949,7 @@ class BlockEpilogue<
     void SubGrapB(int64_t curIdx, int64_t s1VecLoop, int64_t s2VecLoop, int64_t curS1Idx, int64_t curS2Idx,
                   DBParams& dbParam, event_t mte2WaitMte3B, event_t dropMte2WaitV)
     {
-        pingpongIdx = dbParam.taskId % 2;
+        pingpongIdx = dbParam.taskId % GM_DOUBLE_BUFFER;
         uint32_t ubBufferOffset = DbBegin;
         s2Extend = (curS2Idx == s2VecLoop - 1) ? (dbParam.s2CvExtend - (s2VecLoop - 1) * s2VecSize) : s2VecSize;
         s2ExtendAlign = (s2Extend + 15) / 16 * 16;
@@ -1106,27 +1116,36 @@ class BlockEpilogue<
             }
         }
 
-        LocalTensor<T1> vecCopyOutBuffer = vecClc1Buffer.template ReinterpretCast<T1>();
-        if constexpr (!AscendC::IsSameType<T1, float>::value) {
-            vecCopyOutBuffer = unifiedBuffer.GetWithOffset<T1>(17 * 1024 / sizeof(T1), ubBufferOffset + T1Begin);
-            AscendC::Cast(vecCopyOutBuffer, vecClc1Buffer, RoundMode::CAST_RINT, s1ExtendSubGraph * s2ExtendAlign);
-        }
-
         int64_t copyOutOffset = 0;
         DataCopyParams copyOutParam;
         copyOutOffset = pingpongIdx * cubeBaseMN * DTYPE_FACTOR +
                         curS1Idx * s1VecSize * dbParam.s2CvExtendAlign * DTYPE_FACTOR + curS2Idx * s2VecSize;
         copyOutParam = {static_cast<uint16_t>(s1ExtendSubGraph), static_cast<uint16_t>(s2ExtendAlign * sizeof(T1)), 0,
                         static_cast<uint16_t>((dbParam.s2CvExtendAlign * DTYPE_FACTOR - s2ExtendAlign) * sizeof(T1))};
-        event_t mte3WaitV = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE3));
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(mte3WaitV);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(mte3WaitV);
-
-        if (mm1IsNZOut) {
-            StoreMm12GradientNz(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * DTYPE_FACTOR], vecCopyOutBuffer, dbParam,
-                                curS1Idx * s1VecSize, curS2Idx * s2VecSize, s1ExtendSubGraph, s2ExtendAlign);
+        bool dsLoOut = false;
+        if constexpr (DS_HILO_) {
+            dsLoOut = s1Outer == 1 && s2Outer == 1 && !mm1IsNZOut;
+        }
+        if (dsLoOut) {
+            CopyOutDsHiLo(vecClc1Buffer, s1ExtendSubGraph, s2ExtendAlign, copyOutOffset,
+                          dbParam.s2CvExtendAlign * DTYPE_FACTOR, copyOutParam);
         } else {
-            AscendC::DataCopyPad(mulWorkSpaceGm[copyOutOffset], vecCopyOutBuffer, copyOutParam);
+            LocalTensor<T1> vecCopyOutBuffer = vecClc1Buffer.template ReinterpretCast<T1>();
+            if constexpr (!AscendC::IsSameType<T1, float>::value) {
+                vecCopyOutBuffer = unifiedBuffer.GetWithOffset<T1>(17 * 1024 / sizeof(T1), ubBufferOffset + T1Begin);
+                AscendC::Cast(vecCopyOutBuffer, vecClc1Buffer, RoundMode::CAST_RINT, s1ExtendSubGraph * s2ExtendAlign);
+            }
+
+            event_t mte3WaitV = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE3));
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(mte3WaitV);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(mte3WaitV);
+
+            if (mm1IsNZOut) {
+                StoreMm12GradientNz(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * DTYPE_FACTOR], vecCopyOutBuffer, dbParam,
+                                    curS1Idx * s1VecSize, curS2Idx * s2VecSize, s1ExtendSubGraph, s2ExtendAlign);
+            } else {
+                AscendC::DataCopyPad(mulWorkSpaceGm[copyOutOffset], vecCopyOutBuffer, copyOutParam);
+            }
         }
 
         if (curIdx < vecLoopEnd - vecLoopStart - 1) {
@@ -1161,6 +1180,79 @@ class BlockEpilogue<
         s1VecSize = s1VecSize > dbParam.s1CvExtend ? dbParam.s1CvExtend : s1VecSize;
         s1VecSize = s1VecSize > 128 ? 128 : s1VecSize;
         s1VecLoop = s1VecSize == 0 ? 0 : CeilDiv(dbParam.s1CvExtend, s1VecSize);
+    }
+
+    // ds hi/lo 拆分输出：hi = RINT(ds)，lo = RINT(ds - hi)，分别写入 mul/dsLo 工作区的对应位置。
+    // 借用已用完的 P 缓冲区（32KB）：hiF32 占后 16KB，hi/lo 的 T1 分块共用前 8KB，每块最多 4096 个元素。
+    // ds lo 单个 ping-pong 缓冲的元素数：s1 行 × align16(s2) × 2（行步长同 hi），向上取整到 256（512B 对齐）。
+    // tiling 与 AIC 侧（FlashAttentionScoreGrad::DsLoStride）使用同一公式。
+    CATLASS_DEVICE
+    int64_t DsLoStride() const
+    {
+        // 行步长与 hi 一致：align16(s2) * 2 个 T1 元素（沿用 fp32 槽位布局）。
+        return (s1 * ((s2 + 15) / 16 * 16) * 2 + 255) / 256 * 256;
+    }
+
+    CATLASS_DEVICE
+    void CopyOutDsHiLo(const LocalTensor<T2>& ds, uint32_t rows, uint32_t rowAlign, int64_t copyOutOffset,
+                       uint32_t gmRowStride, const DataCopyParams& copyOutParam)
+    {
+        constexpr uint32_t CHUNK = 4096;
+        LocalTensor<T2> hiF32 = unifiedBuffer.GetWithOffset<T2>(CHUNK, DbBegin + CHUNK * sizeof(T2));
+        LocalTensor<T1> hiLoT1 = unifiedBuffer.GetWithOffset<T1>(CHUNK * sizeof(T2) / sizeof(T1), DbBegin);
+        // s2 tile 不超过 512，一行能放进 CHUNK。更宽的行按列切开，并且一次只处理一行。
+        const uint32_t colStep = (rowAlign == 0 || rowAlign > CHUNK) ? CHUNK : rowAlign;
+        const uint32_t rowsPerChunk = (colStep == rowAlign && colStep != 0) ? CHUNK / colStep : 1;
+        // lo 缓冲区与 hi（mul 工作区）的 ping-pong 基址不同，缓冲区内的行列偏移相同。
+        const int64_t hiBase = copyOutOffset - static_cast<int64_t>(pingpongIdx) * cubeBaseMN * DTYPE_FACTOR;
+        const int64_t loBase = static_cast<int64_t>(pingpongIdx) * DsLoStride() + hiBase;
+        event_t mte3WaitV = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE3));
+        event_t vWaitMte3 = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE3_V));
+        for (uint32_t r0 = 0; r0 < rows; r0 += rowsPerChunk) {
+            const uint32_t rowsN = rows - r0 < rowsPerChunk ? rows - r0 : rowsPerChunk;
+            for (uint32_t c0 = 0; c0 < rowAlign; c0 += colStep) {
+                const uint32_t cols = rowAlign - c0 < colStep ? rowAlign - c0 : colStep;
+                // 整行连续时一次处理 rowsN 行。列切分时每行之间隔着 rowAlign，必须逐行搬。
+                const uint32_t rowStep = (cols == rowAlign) ? rowsN : 1;
+                for (uint32_t r = 0; r < rowsN; r += rowStep) {
+                    const uint32_t rowsHere = rowStep;
+                    const uint32_t cnt = rowsHere * cols;
+                    DataCopyParams chunkParam = copyOutParam;
+                    chunkParam.blockCount = static_cast<uint16_t>(rowsHere);
+                    if (cols != rowAlign) {
+                        chunkParam.blockCount = 1;
+                        chunkParam.blockLen = static_cast<uint16_t>(cols * sizeof(T1));
+                        chunkParam.srcStride = 0;
+                        chunkParam.dstStride = 0;
+                    }
+                    const int64_t rowGm = static_cast<int64_t>(r0 + r) * gmRowStride + static_cast<int64_t>(c0);
+                    const int64_t off = copyOutOffset + rowGm;
+                    const int64_t loOff = loBase + rowGm;
+
+                    AscendC::Cast(hiLoT1, ds[(r0 + r) * rowAlign + c0], RoundMode::CAST_RINT, cnt);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Cast(hiF32, hiLoT1, RoundMode::CAST_NONE, cnt);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Sub(hiF32, ds[(r0 + r) * rowAlign + c0], hiF32, cnt);
+                    AscendC::PipeBarrier<PIPE_V>();
+
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(mte3WaitV);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(mte3WaitV);
+                    AscendC::DataCopyPad(mulWorkSpaceGm[off], hiLoT1, chunkParam);
+
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(vWaitMte3);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(vWaitMte3);
+                    AscendC::Cast(hiLoT1, hiF32, RoundMode::CAST_RINT, cnt); // lo 复用 hi 的 T1 缓冲
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(mte3WaitV);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(mte3WaitV);
+                    AscendC::DataCopyPad(dsLoWorkSpaceGm[loOff], hiLoT1, chunkParam);
+                    // lo 搬运结束前 hiLoT1 仍在被 MTE3 读取，下一块不能立即覆写。
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(vWaitMte3);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(vWaitMte3);
+                }
+            }
+        }
     }
 
     // Prepare this AIV's Q rows while its AIC is computing MM12. The existing
@@ -1236,15 +1328,17 @@ class BlockEpilogue<
 
         InitVectorTileShape(dbParam);
         if constexpr (INPUT_LAYOUT == TND) {
-            GetSeqQlenKvlenByBidx(dbParam.bIdx, dbParam.actualS1Len, dbParam.actualS2Len);
+            // SFMG and LSE use the packed region, independently of the used lengths.
+            UpdateSequenceRegion(dbParam.bIdx);
+            dbParam.actualS1Len = sequenceRegionQLength;
+            dbParam.actualS2Len = sequenceRegionKvLength;
         }
 
         sfmgOffset = 0;
         if constexpr (INPUT_LAYOUT == TND) {
-            if (dbParam.bIdx > 0) {
-                sfmgOffset = n2 * g * ((__gm__ int32_t*)actual_seq_qlen_addr)[dbParam.bIdx - 1] * 8;
-            }
-            sfmgOffset += ((dbParam.n2Idx * g + dbParam.gIdx) * dbParam.actualS1Len + dbParam.s1oIdx * s1CvInner) * 8;
+            sfmgOffset = (n2 * g * sequenceRegionQStart + (dbParam.n2Idx * g + dbParam.gIdx) * dbParam.actualS1Len +
+                          dbParam.s1oIdx * s1CvInner) *
+                         8;
         } else {
             sfmgOffset =
                 (((dbParam.bIdx * n2 + dbParam.n2Idx) * g + dbParam.gIdx) * s1 + dbParam.s1oIdx * s1CvInner) * 8;
