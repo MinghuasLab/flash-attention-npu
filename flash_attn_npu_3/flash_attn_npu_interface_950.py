@@ -4,7 +4,6 @@
 import atexit
 import os
 import threading
-from collections import OrderedDict
 from typing import Optional, Tuple, Union
 
 import torch
@@ -443,18 +442,21 @@ def _flash_attn_forward_fake(
 
 
 _UPLOAD_TYPE = getattr(flash_attn_npu_3_950, "_FagUpload", None)
-_UPLOADS = OrderedDict()
-atexit.register(_UPLOADS.clear)
+# Worker threads release their own buffers on exit. A process-wide LRU can
+# evict a live worker's slot and can reuse a stale slot after thread ID reuse.
+_BACKWARD_STATE = threading.local()
+
+
+@atexit.register
+def _clear_backward_state():
+    # Release the main thread's buffers before NPU runtime shutdown.
+    _BACKWARD_STATE.__dict__.clear()
 
 
 def _upload_slot():
-    key = threading.get_ident()
-    slot = _UPLOADS.get(key)
+    slot = getattr(_BACKWARD_STATE, "upload", None)
     if slot is None:
-        if len(_UPLOADS) >= 16:
-            _UPLOADS.popitem(last=False)
-        slot = _UPLOAD_TYPE()
-        _UPLOADS[key] = slot
+        slot = _BACKWARD_STATE.upload = _UPLOAD_TYPE()
     return slot
 
 
@@ -663,24 +665,16 @@ def _flash_attn_backward(
 _AICPU_REUSE_TYPE = getattr(flash_attn_npu_3_950, "_FagAicpuReuse", None)
 _OPTIONAL_SOFTMAX_D = getattr(flash_attn_npu_3_950, "_fag_optional_softmax_d", False)
 _NATIVE_TND_ALLOCATING = getattr(flash_attn_npu_3_950, "_bwd_allocating_tnd", None)
-_AICPU_REUSE = OrderedDict()
 _AICPU_REUSE_ENABLED = _AICPU_REUSE_TYPE is not None and os.environ.get("FAG_AICPU_BWD_TILING") in (
     "1",
     "required",
 )
-atexit.register(_AICPU_REUSE.clear)
 
 
 def _aicpu_reuse():
-    key = threading.get_ident()
-    buffer = _AICPU_REUSE.get(key)
+    buffer = getattr(_BACKWARD_STATE, "aicpu", None)
     if buffer is None:
-        if len(_AICPU_REUSE) == 32:
-            _AICPU_REUSE.popitem(last=False)
-        buffer = _AICPU_REUSE_TYPE()
-        _AICPU_REUSE[key] = buffer
-    else:
-        _AICPU_REUSE.move_to_end(key)
+        buffer = _BACKWARD_STATE.aicpu = _AICPU_REUSE_TYPE()
     return buffer
 
 

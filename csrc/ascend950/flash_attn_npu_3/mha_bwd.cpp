@@ -1089,6 +1089,10 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
     }
 
     if (remember) {
+        // record_pinned_host already covers the H2D source. Register the device
+        // storage before publishing it. Hits are restricted to this same stream,
+        // including when a ring overwrite or thread exit drops the last reference.
+        c10_npu::NPUCachingAllocator::recordStream(tiling_device.storage().data_ptr(), current_stream);
         last->entries[last->next] = {current_stream.unwrap(), tiling_cpu, tiling_device};
         last->recent = last->next;
         last->next = (last->next + 1) % FagUpload::capacity;
