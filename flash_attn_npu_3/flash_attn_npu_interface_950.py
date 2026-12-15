@@ -200,6 +200,7 @@ def _flash_attn_forward_impl(
     attn_mask_packed_keep: Optional[torch.Tensor] = None,
     *,
     use_mask_context: bool = False,
+    auto_kv_metadata: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     if use_mask_context:
         attn_mask, attn_mask_packed_keep = _get_custom_masks()
@@ -264,6 +265,8 @@ def _flash_attn_forward_impl(
     mask_args = ()
     if attn_mask is not None or attn_mask_packed_keep is not None:
         mask_args = (attn_mask, attn_mask_packed_keep)
+        if auto_kv_metadata:
+            mask_args += (auto_kv_metadata,)
     out_t, softmax_lse = flash_attn_npu_3_950.fwd(
         q,
         k,
@@ -376,6 +379,7 @@ def _flash_attn_forward_fake(
     attn_mask_packed_keep=None,
     *,
     use_mask_context=False,
+    auto_kv_metadata=False,
 ):
     is_varlen_q = cu_seqlens_q is not None
     if is_varlen_q:
@@ -1504,7 +1508,11 @@ def flash_attn_with_kvcache(
     )
     empty_query = cu_seqlens_q is not None and q.shape[0] == 0 and max_seqlen_q == 0
     use_host_tiling = num_splits > 1 or auto_fd_candidate or empty_query
+    auto_kv_metadata = False
     if scheduler_metadata is None and not use_host_tiling:
+        # Only caller-supplied metadata is unsupported for a masked non-paged cache.
+        # Under torch.compile the mask is resolved later, inside the custom op.
+        auto_kv_metadata = page_table is None and cu_seqlens_q is not None
         if cu_seqlens_q is not None:
             if max_seqlen_q is None:
                 raise ValueError("max_seqlen_q must be provided when cu_seqlens_q is provided")
@@ -1632,6 +1640,7 @@ def flash_attn_with_kvcache(
         attn_mask=attn_mask,
         attn_mask_packed_keep=attn_mask_packed_keep,
         use_mask_context=use_mask_context,
+        auto_kv_metadata=auto_kv_metadata,
     )
     return (out, softmax_lse) if return_softmax_lse else out
 

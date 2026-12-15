@@ -343,7 +343,7 @@ PYBIND11_MODULE(flash_attn_npu_3_950, m)
           py::arg("window_size_left"), py::arg("window_size_right"), py::arg("attention_chunk"), py::arg("softcap"),
           py::arg("rotary_interleaved"), py::arg("scheduler_metadata"), py::arg("num_splits"), py::arg("pack_gqa"),
           py::arg("sm_margin"), py::arg("return_softmax_lse"), py::arg("layout"), py::arg("attn_mask") = py::none(),
-          py::arg("attn_mask_packed_keep") = py::none());
+          py::arg("attn_mask_packed_keep") = py::none(), py::arg("auto_kv_metadata") = false);
     m.def("get_scheduler_metadata", &get_scheduler_metadata, "Precompute scheduler metadata (tiling) on AICPU",
           py::arg("batch_size"), py::arg("max_seqlen_q"), py::arg("num_heads_q"), py::arg("num_heads_kv"),
           py::arg("headdim"), py::arg("headdim_v"), py::arg("cache_seqlens"), py::arg("seqlens_q"),

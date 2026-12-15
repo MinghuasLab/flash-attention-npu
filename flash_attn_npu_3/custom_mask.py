@@ -30,6 +30,9 @@ def fa3_custom_mask(mask):
     calls reject short masks. A replay with insufficient coverage returns NaN
     for the call's output and LSE. Update lengths within the captured bounds.
     Fully blocked rows return mean(V) over live tokens, including with Split-KV.
+
+    For a non-paged KV cache, omit ``scheduler_metadata`` when calling
+    ``flash_attn_with_kvcache`` with a custom mask.
     """
     token = _FA3_CUSTOM_MASK.set(mask)
     try:

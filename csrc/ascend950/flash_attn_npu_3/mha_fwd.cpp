@@ -55,7 +55,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         int64_t window_size_left, int64_t window_size_right, int64_t attention_chunk, float softcap,
         bool is_rotary_interleaved, std::optional<at::Tensor> scheduler_metadata_, int64_t num_splits,
         std::optional<bool> pack_gqa_, int64_t sm_margin, bool return_softmax_lse, int64_t layout,
-        std::optional<at::Tensor> attn_mask_, std::optional<at::Tensor> attn_mask_packed_keep_)
+        std::optional<at::Tensor> attn_mask_, std::optional<at::Tensor> attn_mask_packed_keep_, bool auto_kv_metadata)
 {
     // ============================================================
     // 0. Device guard + stream + AIC core count
@@ -308,6 +308,8 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         TORCH_CHECK(layout == 0, "attn_mask/attn_mask_packed_keep is only supported with the TND layout; got layout ",
                     layout);
         TORCH_CHECK(is_varlen_q, "attn_mask/attn_mask_packed_keep requires cu_seqlens_q (TND layout)");
+        TORCH_CHECK(paged_KV || is_varlen_kv || !scheduler_metadata_.has_value() || auto_kv_metadata,
+                    "custom mask does not support scheduler_metadata with a non-paged KV cache");
         TORCH_CHECK(!k_new_.has_value() && !v_new_.has_value(),
                     "attn_mask/attn_mask_packed_keep does not support append-KV (k_new/v_new)");
         TORCH_CHECK(!is_causal && window_size_left < 0 && window_size_right < 0,

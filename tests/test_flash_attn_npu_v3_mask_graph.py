@@ -529,14 +529,16 @@ def test_custom_mask_metadata_checks_actual_kv_width(packed):
     assert torch.equal(replay.cpu(), original)
 
 
-@pytest.mark.skipif(not IS_910, reason="Ascend 910 non-paged TND cache")
-def test_custom_mask_nonpaged_tnd_metadata():
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+def test_custom_mask_rejects_nonpaged_kvcache_metadata(compiled):
+    import flash_attn_npu_3 as fa3
+
     cpu = _make_inputs(torch.float16)
     inputs = {name: tensor.npu() for name, tensor in cpu.items()}
     metadata = get_scheduler_metadata(
         len(Q_LENGTHS),
         max(Q_LENGTHS),
-        sum(KV_LENGTHS),
+        max(KV_LENGTHS),
         NUM_HEADS,
         NUM_KV_HEADS,
         HEAD_SIZE,
@@ -544,20 +546,28 @@ def test_custom_mask_nonpaged_tnd_metadata():
         qkv_dtype=torch.float16,
         cu_seqlens_q=inputs["cu_seqlens_q"],
     )
-    inputs.update(
-        key_cache=inputs["key_packed"], value_cache=inputs["value_packed"], page_table=None
+    args = (inputs["query"], inputs["key_packed"], inputs["value_packed"])
+    kwargs = dict(
+        cache_seqlens=inputs["cache_seqlens"],
+        cu_seqlens_q=inputs["cu_seqlens_q"],
+        max_seqlen_q=max(Q_LENGTHS),
+        page_table=None,
     )
+    forward = flash_attn_with_kvcache
+    if compiled:
+        forward = torch.compile(fa3.flash_attn_with_kvcache, backend="aot_eager", fullgraph=True)
+
+    # Reuse the same compiled call after switching from no mask to a custom mask.
+    unmasked = forward(*args, **kwargs, scheduler_metadata=metadata)
+    _assert_close(unmasked, _reference(cpu, torch.zeros_like(cpu["mask"])), torch.float16)
     expected = _reference(cpu, cpu["mask"])
-    mask = inputs["mask"]
-    _assert_close(_run_paged(inputs, mask, metadata), expected, torch.float16)
-    with pytest.raises(RuntimeError, match="width"):
-        _run_paged(inputs, mask[:, :-1].contiguous(), metadata)
-    graph = torch.npu.NPUGraph()
-    torch.npu.synchronize()
-    with torch.npu.graph(graph):
-        replay = _run_paged(inputs, mask, metadata)
-    graph.replay()
-    _assert_close(replay, expected, torch.float16)
+    for mask in (inputs["mask"], _pack_keep(cpu["mask"]).npu()):
+        with fa3_custom_mask(mask):
+            with pytest.raises(RuntimeError, match="scheduler_metadata with a non-paged KV cache"):
+                forward(*args, **kwargs, scheduler_metadata=metadata)
+            if not compiled:
+                # 950 may generate its own metadata when the caller omits it.
+                _assert_close(forward(*args, **kwargs), expected, torch.float16)
 
 
 @pytest.mark.parametrize("with_metadata", [False, True] if IS_910 else [False])

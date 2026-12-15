@@ -397,6 +397,9 @@ std::vector<at::Tensor> mha_fwd(
                     "layout; got layout code ",
                     layout);
         TORCH_CHECK(is_varlen_q, "attn_mask/attn_mask_packed_keep requires cu_seqlens_q (TND) layout");
+        // Varlen supplies its own cumulative KV offsets, even when it uses metadata.
+        TORCH_CHECK(paged_KV || is_varlen_kv || !scheduler_metadata_.has_value(),
+                    "custom mask does not support scheduler_metadata with a non-paged KV cache");
         TORCH_CHECK(!appendKV,
                     "attn_mask/attn_mask_packed_keep does not support append-KV (k_new/v_new) in this phase");
         TORCH_CHECK(!is_causal && window_size_left < 0 && window_size_right < 0,
@@ -834,9 +837,6 @@ std::vector<at::Tensor> mha_fwd(
     }
     if (is_varlen_kv) {
         seqlenk_gpu_tensor = cu_seqlens_k;
-    } else if (has_tree_mask && !paged_KV && scheduler_metadata_.has_value()) {
-        // Non-paged TND cache lengths must stay on the device during replay.
-        seqlenk_gpu_tensor = at::cat({at::zeros({1}, seqlens_k.options()), seqlens_k.cumsum(0, at::kInt)});
     } else if (!paged_KV && is_varlen_q) {
         at::Tensor sk_cpu = seqlens_k.to(at::Device(at::kCPU));
         const int32_t* sk = static_cast<const int32_t*>(sk_cpu.data_ptr());
