@@ -407,6 +407,40 @@ def _flash_attn_backward_impl(
     qk_bucket, v_bucket = _backward_head_dims(qk_head_dim, v_head_dim)
     if (qk_bucket, v_bucket) == (192, 128) and deterministic and cu_seqlens_q is None:
         raise ValueError("flash_attn_npu_v3 950 MLA backward with deterministic=True requires TND")
+    # Long, dense GQA: align GM rows and use the 128-wide kernel's
+    # staggered dQ traversal. Keep the logical scale and output shapes.
+    pad_dense_gqa = (
+        qk_head_dim == v_head_dim == 127
+        and q.shape[-2:] == (128, 127)
+        and q.shape[:-2] in ((1, 16384), (16384,))
+        and k.shape == (*q.shape[:-2], 32, 127)
+        and v.shape == k.shape
+        and out.shape == dout.shape == q.shape
+        and not (deterministic or is_causal or softcap)
+        and window_size_left == window_size_right == -1
+        and seqused_q is None
+        and seqused_k is None
+        and (
+            (q.ndim == 4 and cu_seqlens_q is None and cu_seqlens_k is None)
+            or (
+                q.ndim == 3
+                and cu_seqlens_q is not None
+                and cu_seqlens_k is not None
+                and cu_seqlens_q.shape == cu_seqlens_k.shape == (2,)
+                and max_seqlen_q == max_seqlen_k == 16384
+            )
+        )
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and all(
+            t is not None and t.device == q.device and t.dtype == q.dtype and t.is_contiguous()
+            for t in (q, k, v, out, dout, dq, dk, dv)
+        )
+        and dq.shape == q.shape
+        and dk.shape == k.shape
+        and dv.shape == v.shape
+    )
+    if pad_dense_gqa:
+        qk_bucket = v_bucket = 128
     pad_heads = (qk_bucket, v_bucket) != (qk_head_dim, v_head_dim)
     dq_kernel, dk_kernel, dv_kernel = dq, dk, dv
     if pad_heads:
@@ -425,9 +459,11 @@ def _flash_attn_backward_impl(
             torch.nn.functional.pad(x, (0, v_bucket - v_head_dim)) if v_bucket != v_head_dim else x
             for x in (v, out, dout)
         ]
-        dq_kernel = torch.zeros(q.shape, dtype=q.dtype, device=q.device)
-        dk_kernel = torch.zeros(k.shape, dtype=k.dtype, device=k.device)
-        dv_kernel = torch.zeros(v.shape, dtype=v.dtype, device=v.device)
+        # Full dense coverage writes every gradient element before slicing.
+        alloc = torch.empty if pad_dense_gqa else torch.zeros
+        dq_kernel = alloc(q.shape, dtype=q.dtype, device=q.device)
+        dk_kernel = alloc(k.shape, dtype=k.dtype, device=k.device)
+        dv_kernel = alloc(v.shape, dtype=v.dtype, device=v.device)
     _, _, _, softmax_d = flash_attn_npu_3_950.bwd(
         dout,
         q,
