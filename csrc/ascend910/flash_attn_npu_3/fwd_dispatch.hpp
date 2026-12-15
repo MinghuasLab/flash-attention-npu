@@ -85,6 +85,9 @@ struct FwdLaunchArgs {
 static_assert(std::is_trivially_copyable<FwdLaunchArgs>::value, "cross-frontend launch ABI");
 static_assert(std::is_standard_layout<FwdLaunchArgs>::value, "cross-frontend launch ABI");
 static_assert(offsetof(FwdLaunchArgs, qDevice) == 48, "cross-frontend launch ABI");
+static_assert(sizeof(FAInferTilingParams) == 88, "cross-frontend launch ABI");
+static_assert(offsetof(FwdLaunchArgs, hasTreeMask) == 256, "cross-frontend launch ABI");
+static_assert(offsetof(FwdLaunchArgs, maskPackedDevice) == 272, "cross-frontend launch ABI");
 
 // Per-(dtype, layout) implementation, defined in autogen/fwd_dispatch_<dtype>_<layout>.cpp
 // via fwd_dispatch_impl.hpp. Each TU instantiates one launch_fwd_dtype<DType, kLayout>.
