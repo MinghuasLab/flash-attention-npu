@@ -1668,7 +1668,12 @@ class FlashAttentionScoreGrad950 {
             ((batchNum_ >= 16 && qkHeadDim_ == 256 && vHeadDim_ == 256) || residentD192 || streamKAtColumnBoundary) &&
             !depth2;
         const bool shareL0AB =
-            INPUT_LAYOUT == FAGTiling950::Layout::TND && !IS_DTM && depth2 &&
+            (INPUT_LAYOUT == FAGTiling950::Layout::TND ||
+             (INPUT_LAYOUT == FAGTiling950::Layout::BSND && !IS_ATTEN_MASK && !IS_SOFTCAP && qkHeadDim_ == 128 &&
+              vHeadDim_ == 128 && groupNum_ > 1 && qSeqlen_ == kvSeqlen_ &&
+              ((qSeqlen_ >= 4096 && qSeqlen_ % 128 == 0) ||
+               (tiling_->legacyVarlenSchedule >= 2U && qSeqlen_ >= 1024 && qSeqlen_ <= 2056)))) &&
+            !IS_DTM && depth2 &&
             (qSeqlen_ >= 1024 ||
              (qSeqlen_ == 512 &&
               (!IS_ATTEN_MASK || (groupNum_ == 1 && qkHeadDim_ == 128 && vHeadDim_ == 128 &&
@@ -1811,7 +1816,24 @@ class FlashAttentionScoreGrad950 {
                     } else {
                         GetValidS1BlockRange(s1Length, s2Length, s2BlockIdx, firstValidS1, validS1Num);
                     }
-                    const uint32_t tasksInGroup = groupsPerSegment * validS1Num;
+                    uint32_t groupStart = firstGroup;
+                    uint32_t groupCount = groupsPerSegment;
+                    // Dense MQA/GQA: a short KV tail is shared by the owners of the full
+                    // columns. Each lane computes one Q head and a disjoint row stripe.
+                    // Existing split-column schedules are tile aligned or masked.
+                    if (!UseColumnPlan && !IS_ATTEN_MASK && tiling_->legacyVarlenSchedule >= 2U &&
+                        s2BlockIdx * 128U + 128U > s2Length) {
+                        const uint32_t lane = coreIdx / (2U * batchNum_);
+                        const uint32_t stripes = batchNum_ == 1 ? 4U : 2U;
+                        const uint32_t stripe = lane / 4U;
+                        groupStart += lane % 4U;
+                        groupCount = 1;
+                        const uint32_t begin = (stripe * validS1Num) / stripes;
+                        const uint32_t end = ((stripe + 1U) * validS1Num) / stripes;
+                        firstValidS1 += begin;
+                        validS1Num = end - begin;
+                    }
+                    const uint32_t tasksInGroup = groupCount * validS1Num;
                     if (tasksInGroup == 0) {
                         continue;
                     }
@@ -1828,7 +1850,7 @@ class FlashAttentionScoreGrad950 {
                                             : (!IS_ATTEN_MASK && s2BlockIdx < validS1Num ? s2BlockIdx : 0U))
                             : 0U;
                     uint32_t taskInGroup = 0;
-                    for (uint32_t groupIdx = firstGroup; groupIdx < firstGroup + groupsPerSegment; ++groupIdx) {
+                    for (uint32_t groupIdx = groupStart; groupIdx < groupStart + groupCount; ++groupIdx) {
                         for (uint32_t s1Ord = 0; s1Ord < validS1Num; ++s1Ord, ++taskInGroup) {
                             FAGBlockInfo block{};
                             const bool usePrefetch = hasPrefetched;
@@ -2503,6 +2525,7 @@ class FlashAttentionScoreGrad950 {
             mm345.ComputeDv(l1PTensor[pdsSlot], dv, Catlass::GemmCoord(block.s1Extend, vHeadDim_, block.s2Extend),
                             qdyPing, block.initDkv, block.flushDkv,
                             /*enAtomicDv=*/tiling_->legacyVarlenSchedule == 2U ||
+                                (tiling_->legacyVarlenSchedule == 3U && block.s2Extend < 128U) ||
                                 (vHeadDim_ > BlockMmaddQKV::BASE && tiling_->wideDvResident == 0 &&
                                  !(tiling_->skipDkvClear != 0 && block.initDkv)),
                             /*fixpipeScaleDv=*/1.0f, tiling_->wideDvResident != 0);
@@ -2570,6 +2593,7 @@ class FlashAttentionScoreGrad950 {
                 l1dSTensor[pdsSlot], k, dq, dk, Catlass::GemmCoord(block.s1Extend, qkHeadDim_, block.s2Extend), qdyPing,
                 /*waitResidentK=*/block.initDkv, /*enAtomicDq=*/block.atomicDq, block.initDkv, block.flushDkv,
                 /*enAtomicDk=*/tiling_->legacyVarlenSchedule == 2U ||
+                    (tiling_->legacyVarlenSchedule == 3U && block.s2Extend < 128U) ||
                     (qkHeadDim_ > BlockMmaddQKV::BASE && !(tiling_->skipDkvClear != 0 && block.initDkv)),
                 /*fixpipeScaleDk=*/1.0f, reuseKT, tiling_->wideDvResident != 0,
                 !IS_ATTEN_MASK && !IS_DTM && qkHeadDim_ == 256 && qSeqlen_ >= 2048 && tiling_->wideDvResident != 0);
@@ -3593,6 +3617,12 @@ __schedmode__(1) CATLASS_GLOBAL
                                 GM_ADDR seqUsedKv, GM_ADDR dq, GM_ADDR dk, GM_ADDR dv, GM_ADDR workspace,
                                 GM_ADDR tiling)
 {
+    if constexpr (INPUT_LAYOUT == FAGTiling950::Layout::TND && !IS_CAUSAL && !IS_DETERMINISTIC && !IS_SOFTCAP &&
+                  !SINGLE_VEC && !PlannedKernel) {
+        if (reinterpret_cast<const __gm__ FAGTiling950::FAGTilingData*>(tiling)->usedCoreNum == 0) {
+            return;
+        }
+    }
     using ArchTag = Catlass::Arch::Ascend950;
     using L1TileShape = tla::Shape<tla::Int<128>, tla::Int<256>, tla::Int<256>>;
     using L0TileShape = tla::Shape<tla::Int<128>, tla::Int<128>, tla::Int<128>>;

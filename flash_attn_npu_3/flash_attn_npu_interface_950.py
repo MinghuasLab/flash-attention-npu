@@ -355,12 +355,23 @@ def _flash_attn_forward_fake(
     return out, softmax_lse
 
 
-@_torch_custom_op_wrapper(
-    "flash_attn_npu_3_950_C::_flash_attn_backward",
-    mutates_args=("dq", "dk", "dv"),
-    device_types="npu",
-)
-def _flash_attn_backward(
+_UPLOAD_TYPE = getattr(flash_attn_npu_3_950, "_FagUpload", None)
+_UPLOADS = OrderedDict()
+atexit.register(_UPLOADS.clear)
+
+
+def _upload_slot():
+    key = threading.get_ident()
+    slot = _UPLOADS.get(key)
+    if slot is None:
+        if len(_UPLOADS) >= 16:
+            _UPLOADS.popitem(last=False)
+        slot = _UPLOAD_TYPE()
+        _UPLOADS[key] = slot
+    return slot
+
+
+def _flash_attn_backward_impl(
     dout: torch.Tensor,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -441,6 +452,7 @@ def _flash_attn_backward(
         deterministic,
         sm_margin,
         layout,
+        *((None, True, _upload_slot()) if _UPLOAD_TYPE is not None else ()),
     )
     if pad_heads:
         if dq is not None:
@@ -451,6 +463,86 @@ def _flash_attn_backward(
             dv.copy_(dv_kernel[..., :v_head_dim])
 
     return softmax_d
+
+
+_flash_attn_backward_op = _torch_custom_op_wrapper(
+    "flash_attn_npu_3_950_C::_flash_attn_backward",
+    mutates_args=("dq", "dk", "dv"),
+    device_types="npu",
+)(_flash_attn_backward_impl)
+
+
+def _flash_attn_backward(
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    softmax_lse: torch.Tensor,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
+    seqused_q: Optional[torch.Tensor] = None,
+    seqused_k: Optional[torch.Tensor] = None,
+    max_seqlen_q: Optional[int] = None,
+    max_seqlen_k: Optional[int] = None,
+    dq: Optional[torch.Tensor] = None,
+    dk: Optional[torch.Tensor] = None,
+    dv: Optional[torch.Tensor] = None,
+    softmax_scale: Optional[float] = None,
+    is_causal: bool = False,
+    window_size_left: int = -1,
+    window_size_right: int = -1,
+    softcap: float = 0.0,
+    deterministic: bool = False,
+    sm_margin: int = 0,
+) -> torch.Tensor:
+    # Keep the dispatcher for tracing, transforms, autograd, subclasses and
+    # nonstandard outputs. Eager inference uses the same native checks and ABI.
+    outputs = (dq, dk, dv)
+    tensors = (dout, q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k, *outputs)
+    eager = (
+        dq is not None
+        and dk is not None
+        and dv is not None
+        and seqused_q is None
+        and seqused_k is None
+        and not deterministic
+        and not softcap
+        and _can_use_eager_impl(tensors)
+        and q.device.type == "npu"
+        and q.ndim in (3, 4)
+        and q.shape[-1] in (128, 192)
+        and v.shape[-1] == 128
+        and all(t.is_contiguous() for t in outputs)
+    )
+    fn = _flash_attn_backward_impl if eager else _flash_attn_backward_op
+    result = fn(
+        dout,
+        q,
+        k,
+        v,
+        out,
+        softmax_lse,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        seqused_q,
+        seqused_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        dq,
+        dk,
+        dv,
+        softmax_scale,
+        is_causal,
+        window_size_left,
+        window_size_right,
+        softcap,
+        deterministic,
+        sm_margin,
+    )
+    if eager:
+        torch.autograd.graph.increment_version(outputs)
+    return result
 
 
 _AICPU_REUSE_TYPE = getattr(flash_attn_npu_3_950, "_FagAicpuReuse", None)

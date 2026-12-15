@@ -326,6 +326,16 @@ inline MlaPlan BuildMlaPlan(const FAGInfo& info, const MlaSequenceInfo& seq, FAG
                                (info.layout == Layout::BSND && t.groupSize > 1 && info.qSeqlen > t.qTile &&
                                 info.qSeqlen < 2 * t.qTile && info.batch <= 2);
     }
+    // For a single shared KV head assign an integral number of Q heads to each lane.
+    // The decoder traverses all local heads of a column before replacing K and V.
+    if (plan.schedule == MlaSchedule::INTERLEAVED && info.maskType == MaskType::CAUSAL && info.batch == 1 &&
+        info.kvHeadNum == 1 && !info.hasUsedLengths && info.softcapValue == 0 && info.qSeqlen > t.qTile &&
+        info.qSeqlen <= 2 * t.qTile && info.kvSeqlen >= info.qSeqlen && info.kvSeqlen <= 3 * t.kvTile &&
+        t.usedCoreNum && t.groupSize >= 2 * t.usedCoreNum && t.groupSize % t.usedCoreNum == 0 &&
+        MlaHasFullRegions(info, seq)) {
+        plan.contiguousTasks = 1;
+        plan.localHeads = t.groupSize / t.usedCoreNum;
+    }
     const bool ownsCompleteColumns =
         plan.schedule == MlaSchedule::TND_CAUSAL_SWIZZLE || plan.schedule == MlaSchedule::TND_WEIGHTED_COLUMNS;
     // Each of these schedules visits a full KV column on one AIC. Fixpipe accepts

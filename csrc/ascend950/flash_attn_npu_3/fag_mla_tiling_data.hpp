@@ -26,6 +26,7 @@ struct MlaPlan {
     uint32_t ownDq = 0;
     uint32_t ownDkv = 0;
     uint32_t causalPairStride = 1;
+    uint32_t localHeads = 0;
     uint64_t weightedTaskStarts[LEGACY_VARLEN_CORES + 1] = {};
 };
 
