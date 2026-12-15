@@ -30,6 +30,7 @@
 #include "catlass/catlass.hpp"
 #include "catlass/arch/arch.hpp"
 #include "catlass/arch/resource.hpp"
+#include "../../fa3_mask_width_kernel.hpp"
 
 namespace FaCombine950 {
 

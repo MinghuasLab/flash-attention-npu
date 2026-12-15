@@ -71,6 +71,10 @@ struct FwdLaunchArgs {
     uint8_t* sequsedQDevice;  // per-batch used Q lengths; nullptr when absent
     uint8_t* sequsedKVDevice; // per-batch used KV lengths; nullptr when absent
     uint8_t* qvDevice;
+    bool hasTreeMask;
+    uint64_t treeMaskRowStride;
+    uint8_t* maskPackedDevice;
+    uint64_t packedMaskRowStride;
 };
 
 // Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs

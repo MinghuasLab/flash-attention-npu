@@ -68,6 +68,7 @@ struct FAInferContext {
     bool isTilingSink = false;
     bool learnableSinkFlag = false;
     bool flashDecodeFlag = false;
+    bool hasCustomMask = false;
     uint32_t numSplits = 1;
     bool kvcacheNzFlag = false;
     FwdLayout layout = FwdLayout::BSND;
@@ -421,8 +422,8 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
     std::vector<uint32_t> splitCounts(bases.size(), 1U);
     if (faInfo_.numSplits > 1U) {
         for (uint32_t base = 0; base < bases.size(); ++base) {
-            if (faInfo_.embeddingSizeV == 512U && bases[base].kvTiles == 0U) {
-                // Keep one candidate, as in auto, so the D512 kernel can write the empty result.
+            if ((faInfo_.embeddingSizeV == 512U || faInfo_.hasCustomMask) && bases[base].kvTiles == 0U) {
+                // Preserve the D512 empty writeback and extend it only to custom masks.
                 continue;
             }
             splitCounts[base] = std::min(faInfo_.numSplits, bases[base].kvTiles);

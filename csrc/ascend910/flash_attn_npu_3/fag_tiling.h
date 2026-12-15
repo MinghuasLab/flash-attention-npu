@@ -44,7 +44,8 @@ constexpr float HALF = 0.5f;
 enum class MaskType {
     NO_MASK = 0,
     MASK_CAUSUAL = 1,
-    MASK_BAND = 2
+    MASK_BAND = 2,
+    MASK_TREE = 3
 };
 
 enum AttenMaskCompressMode {

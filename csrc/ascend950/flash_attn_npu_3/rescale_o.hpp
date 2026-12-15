@@ -929,7 +929,25 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         }
     }
 
-    template <bool LseMode, class TensorDst>
+    // A fully blocked split has unit softmax numerators and an LSE of
+    // -FLT_MAX, which loses log(split length). Store sum(V_split) / KV
+    // instead of a local mean, so even a short tail has the correct weight.
+    __simd_vf__ static inline void SetMaskedPartialDivisor(__ubuf__ float* sums, __ubuf__ float* maxima,
+                                                           uint32_t rowCount, float fullKvLength)
+    {
+        using namespace AscendC::MicroAPI;
+        RegTensor<float> sumReg, maxReg, lengthReg;
+        MaskReg mask = UpdateMask<float>(rowCount);
+        MaskReg blocked;
+        LoadAlign<float, LoadDist::DIST_NORM>(sumReg, sums);
+        LoadAlign<float, LoadDist::DIST_NORM>(maxReg, maxima);
+        Compares<float, AscendC::CMPMODE::EQ>(blocked, maxReg, -std::numeric_limits<float>::max(), mask);
+        Duplicate<float, MaskMergeMode::ZEROING, float>(lengthReg, fullKvLength, mask);
+        Select(sumReg, lengthReg, sumReg, blocked);
+        StoreAlign<float, StoreDist::DIST_NORM_B32>(sums, sumReg, mask);
+    }
+
+    template <bool LseMode, bool TreeMask = false, class TensorDst>
     __aicore__ inline void
     operator()(TensorDst& gOTensor, AscendC::GlobalTensor<float> gLse, GemmCoord actualOriShape, uint32_t curTileMod,
                uint32_t gatheredKvSTileIdx, bool isFirstKvSTile, bool isLastKvSTile, Arch::CrossCoreFlag pvReadyFlag,
@@ -938,7 +956,8 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
                int32_t delEndRow = 0, uint32_t qSeqlen = 0, uint32_t qSTileStart = 0,
                AscendC::GlobalTensor<float> gPartialO = {}, AscendC::GlobalTensor<float> gPartialLse = {},
                bool writePartial = false, uint32_t partialId = 0, uint32_t fdRowCapacity = 0,
-               uint32_t fdLseSubStride = 0, float vDequantScale = 1.0f, bool d512Mode = false)
+               uint32_t fdLseSubStride = 0, float vDequantScale = 1.0f, bool d512Mode = false,
+               uint32_t fullKvLength = 0)
     {
         if constexpr (FULL_QUANT_FP8) {
             vDequantScale_ = vDequantScale;
@@ -958,6 +977,13 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
             subBlockIdx == 0U ? firstSubBlockRows : (groupRows > splitRows ? groupRows - splitRows : 0U);
         uint32_t colNumCurSubCore = colNumOri;
         uint32_t colStrideCurSubCore = colNumOriAligned16;
+        if constexpr (TreeMask) {
+            if (writePartial && isLastKvSTile && rowNumCurSubCore > 0U) {
+                SetMaskedPartialDivisor((__ubuf__ float*)GlAddr(), (__ubuf__ float*)GmAddr(), rowNumCurSubCore,
+                                        static_cast<float>(fullKvLength));
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+        }
         uint32_t zeroRowCount = 0;
         if (qNBlockSize == 1U && rowOffsetCurSubCore < fullyMaskedRowsPerHead) {
             uint32_t remainingRows = fullyMaskedRowsPerHead - rowOffsetCurSubCore;

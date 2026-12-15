@@ -42,6 +42,10 @@ struct FwdLaunchArgs {
     uint8_t* k_descale_device = nullptr;
     uint8_t* v_descale_device = nullptr;
     FwdStorageParams storage;
+    uint8_t* tree_mask_device = nullptr;
+    uint8_t* packed_mask_device = nullptr;
+    uint64_t tree_mask_row_stride = 0;
+    uint64_t packed_mask_row_stride = 0;
 };
 
 // Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs

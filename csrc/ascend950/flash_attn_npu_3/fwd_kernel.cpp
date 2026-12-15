@@ -117,6 +117,7 @@ class FAIKernel950 {
         uint32_t fullyMaskedRowsPerHead;
         uint32_t statsSlot;
         uint32_t partialId;
+        uint32_t fullKvLength;
         int32_t delStartRow;
         int32_t delEndRow;
         int64_t qSeqlen;
@@ -768,6 +769,7 @@ class FAIKernel950 {
                     pvDesc.fullyMaskedRowsPerHead = fullyMaskedRowsPerHead;
                     pvDesc.statsSlot = taskStatsSlot;
                     pvDesc.partialId = partialId;
+                    pvDesc.fullKvLength = static_cast<uint32_t>(kvSeqlen);
                     pvDesc.delStartRow = delStartRow;
                     pvDesc.delEndRow = delEndRow;
                     pvDesc.qSeqlen = qSeqlen;
@@ -915,6 +917,16 @@ class FAIKernel950 {
                                                       qNBlockSize);
                             }
                         }
+                    } else if constexpr (maskCategory == MaskCategory::MASK_TREE) {
+                        const uint32_t kvSStartIdx = kvSTileIdx * kvBaseTile_;
+                        const uint32_t kvSEndIdx = kvSStartIdx + kvSTileSizeAct;
+                        const uint64_t maskTokenBase = static_cast<uint64_t>(qBOffset / strideQ + qSOffset);
+                        epilogueOnlineSoftmax(
+                            l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId, l1PBufId,
+                            qkReadyFlag, softmaxReadyFlag, qSBlockSize, kvSStartIdx, kvSEndIdx, maskTokenBase,
+                            reinterpret_cast<__gm__ uint8_t*>(params.treeMask),
+                            reinterpret_cast<__gm__ uint8_t*>(params.packedMask),
+                            params.treeMaskRowStride, params.packedMaskRowStride);
                     } else {
                         if constexpr (IsDN) {
                             epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
@@ -1016,13 +1028,13 @@ class FAIKernel950 {
                     auto gmOTensorTlaNow = tla::MakeTensor(gO[pvDesc.gmOffsetO], gmOLayoutTlaNow, Arch::PositionGM{});
                     // Keep the D512 four-piece LO128 path and the producing task's
                     // output geometry, LSE offset and flash-decode partial state.
-                    epilogueRescaleO.template operator()<LseMode>(
+                    epilogueRescaleO.template operator()<LseMode, maskCategory == MaskCategory::MASK_TREE>(
                         gmOTensorTlaNow, gLse[pvDesc.lseOffset], actualBlockShapePV, curTileMod, pipelineTileSeqNow,
                         (kvSTileRelIdxNow == 0), (kvSTileRelIdxNow == pvDesc.kvSLoopCount - 1), pvReadyFlag, IsDN,
                         fmRowsPerHead, pvDesc.qSBlockSize, pvDesc.qNBlockSize, pvDesc.lseHeadStride, pvDesc.strideO,
                         pvDesc.oHeadStride, swaDelStartRow, swaDelEndRow, swaQSeqlen, swaQSTileStart, gPartialO,
                         gPartialLse, pvDesc.writePartial && !IsDN, pvDesc.partialId, fdRowCapacity_, fdLseSubStride_,
-                        1.0f, d512);
+                        1.0f, d512, pvDesc.fullKvLength);
 #endif
                     ++pvIssued;
                 }
@@ -1050,7 +1062,7 @@ class FAIKernel950 {
                 AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::SyncAll<false>();
 #ifdef __DAV_VEC__
-                FlashDecodeCombine950<ElementO, LseMode> combine(resource);
+                FlashDecodeCombine950<ElementO, LseMode, 0, maskCategory == MaskCategory::MASK_TREE> combine(resource);
                 combine(params);
 #endif
             }
@@ -1255,7 +1267,9 @@ __schedmode__(1) CATLASS_GLOBAL
     void FAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse,
                  GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv, GM_ADDR workspace,
                  GM_ADDR tiling, float scaleValue, float softcapValue, uint32_t numBlocks,
-                 uint32_t maxNumBlocksPerBatch, int64_t kvSeqlenAllocated, FwdStorageParams storage)
+                 uint32_t maxNumBlocksPerBatch, int64_t kvSeqlenAllocated, FwdStorageParams storage,
+                 GM_ADDR treeMask = nullptr, GM_ADDR packedMask = nullptr, uint64_t treeMaskRowStride = 0,
+                 uint64_t packedMaskRowStride = 0)
 {
     using ArchTag = Arch::Ascend950;
     using ElementQ = InDtype;
@@ -1335,11 +1349,14 @@ __schedmode__(1) CATLASS_GLOBAL
                            maxNumBlocksPerBatch,
                            kvSeqlenAllocated,
                            storage};
+    params.treeMask = treeMask;
+    params.packedMask = packedMask;
+    params.treeMaskRowStride = treeMaskRowStride;
+    params.packedMaskRowStride = packedMaskRowStride;
     Kernel faInfer;
     // Cross-group tail fusion is a masked-only decomposition: the unmasked path
     // runs the DN variant, which has no KV segments. The AICPU metadata applies
-    // the same rule, so the batch/task mapping stays in sync.
-    if constexpr (maskCategory != MaskCategory::NO_MASK) {
+    if constexpr (maskCategory != MaskCategory::NO_MASK && maskCategory != MaskCategory::MASK_TREE) {
         faInfer.template operator()<true>(params);
     } else {
         faInfer.template operator()<false>(params);
@@ -1352,7 +1369,9 @@ __schedmode__(1) CATLASS_GLOBAL
     void FAInferDn(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse,
                    GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv,
                    GM_ADDR workspace, GM_ADDR tiling, float scaleValue, float softcapValue, uint32_t numBlocks,
-                   uint32_t maxNumBlocksPerBatch, int64_t kvSeqlenAllocated, FwdStorageParams storage)
+                   uint32_t maxNumBlocksPerBatch, int64_t kvSeqlenAllocated, FwdStorageParams storage,
+                   GM_ADDR treeMask = nullptr, GM_ADDR packedMask = nullptr, uint64_t treeMaskRowStride = 0,
+                   uint64_t packedMaskRowStride = 0)
 {
     using ArchTag = Arch::Ascend950;
     using ElementQ = InDtype;
