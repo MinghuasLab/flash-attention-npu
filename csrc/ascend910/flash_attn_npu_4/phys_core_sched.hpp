@@ -68,6 +68,9 @@ FA4_SCHED_INLINE uint64_t AlignedCoreWorkspaceBase(uint32_t wsCoreIdx, uint32_t 
 // Both arrays contain numCores entries. weights[i] belongs to activePhysIds[i],
 // even when physical IDs are sparse. Only the serialized table uses physical
 // IDs as indices. The caller supplies kCtrlTailBytes of writable host memory.
+// True means the requested mode was installed, including explicit uniform
+// modes. False indicates an invalid request. A writable tail then holds
+// a safe uniform fallback, preserving calibration for kModeCalPhysTable.
 inline bool BuildDeficitWeightedJobTable(uint8_t* ctrlTail, uint32_t numCores, const uint32_t* activePhysIds,
                                          const double* weights, uint32_t fullJobs, uint32_t tailJobs, double tailWeight,
                                          uint32_t mode)
@@ -79,9 +82,11 @@ inline bool BuildDeficitWeightedJobTable(uint8_t* ctrlTail, uint32_t numCores, c
     const auto writeWord = [ctrlTail](uint32_t offset, uint32_t value) {
         std::memcpy(ctrlTail + offset, &value, sizeof(value));
     };
-    if (mode == kModeCalUniform) {
+    if (mode == kModeCalUniform || mode == kModeCalPhysTable) {
         writeWord(kCtrlHdrOffset, kModeCalUniform);
-        return false;
+    }
+    if (mode == kModeUniform || mode == kModeCalUniform) {
+        return true;
     }
     const uint64_t totalJobs = static_cast<uint64_t>(fullJobs) + tailJobs;
     if ((mode != kModePhysTable && mode != kModeCalPhysTable) || !activePhysIds || !weights || numCores == 0U ||

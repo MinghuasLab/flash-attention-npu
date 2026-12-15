@@ -118,7 +118,9 @@ def build_phys_core_job_table(
     total_jobs = int(full_jobs) + int(tail_jobs)
     if not phys_stable or mode not in (MODE_PHYS_TABLE, MODE_CAL_PHYS_TABLE):
         return PhysCorePlan(
-            mode=MODE_CAL_UNIFORM if mode == MODE_CAL_UNIFORM else MODE_UNIFORM,
+            mode=MODE_CAL_UNIFORM
+            if mode in (MODE_CAL_UNIFORM, MODE_CAL_PHYS_TABLE)
+            else MODE_UNIFORM,
             active_phys_ids=phys_ids,
             ws_core_idx_by_phys={},
             jobs_by_phys={},

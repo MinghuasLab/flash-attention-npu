@@ -23,7 +23,11 @@ int main()
     assert(!build(UINT32_MAX, 2));
     assert(!build(512, 1));
     assert(!build(0, 0));
-    assert(!build(1, 1, nullptr, kModeCalUniform));
+    assert(build(1, 1, nullptr, kModeUniform));
+    assert(ptr[0] == kModeUniform);
+    assert(build(1, 1, nullptr, kModeCalUniform));
+    assert(ptr[0] == kModeCalUniform);
+    assert(!build(512, 1, nullptr, kModeCalPhysTable));
     assert(ptr[0] == kModeCalUniform);
     const double invalid[] = {std::numeric_limits<double>::infinity(), 1.0};
     assert(!build(1, 0, invalid));

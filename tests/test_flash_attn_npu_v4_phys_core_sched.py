@@ -128,6 +128,23 @@ class TestPhysCoreSched(unittest.TestCase):
         raw = pack_control_tail(plan)
         self.assertEqual(struct.unpack_from("<I", raw, CTRL_HDR_OFFSET)[0], MODE_UNIFORM)
 
+    def test_unstable_physical_ids_keep_calibration_enabled(self) -> None:
+        for requested, fallback in (
+            (MODE_UNIFORM, MODE_UNIFORM),
+            (MODE_PHYS_TABLE, MODE_UNIFORM),
+            (_pcs.MODE_CAL_UNIFORM, _pcs.MODE_CAL_UNIFORM),
+            (_pcs.MODE_CAL_PHYS_TABLE, _pcs.MODE_CAL_UNIFORM),
+        ):
+            with self.subTest(requested=requested):
+                plan = build_phys_core_job_table(
+                    [31, 3], {31: 1.0, 3: 1.0}, 128, phys_stable=False, mode=requested
+                )
+                self.assertEqual(plan.mode, fallback)
+                self.assertFalse(plan.jobs_by_phys)
+                self.assertEqual(
+                    pack_control_tail(plan), bytes([fallback]) + bytes(CTRL_TAIL_BYTES - 1)
+                )
+
     def test_invalid_or_extreme_inputs(self) -> None:
         ids = [31, 3]
         for bad in (0.0, -1.0, math.inf, math.nan):
