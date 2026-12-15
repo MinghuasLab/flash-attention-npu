@@ -8,8 +8,9 @@ Matches the binary control-tail layout in
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
 import struct
+from dataclasses import dataclass
 from typing import Sequence
 
 MAX_PHYS_CORES = 32
@@ -41,7 +42,9 @@ class PhysCorePlan:
 
 def pack_core_header(ws_core_idx: int, job_count: int) -> int:
     if not (0 <= ws_core_idx < MAX_PHYS_CORES and 0 <= job_count <= MAX_JOBS_PER_CORE):
-        raise ValueError(f"Out-of-range header fields: ws_core_idx={ws_core_idx}, job_count={job_count}")
+        raise ValueError(
+            f"Out-of-range header fields: ws_core_idx={ws_core_idx}, job_count={job_count}"
+        )
     return (ws_core_idx << 16) | (job_count & 0xFFFF)
 
 
@@ -73,20 +76,28 @@ def estimate_weights_from_cycles(
     min_weight: float = 0.70,
     max_weight: float = 1.30,
 ) -> dict[int, float]:
-    """Compute frequency-independent relative per-core throughput weights.
+    """Compute relative per-core throughput weights.
 
     Rate_p = work_p / cycles_p, normalized to unit mean across active physical cores
-    so DVFS clock changes cancel out identically across calibration passes.
+    so a common scaling of all measured cycles cancels out.
     """
     if not work_by_phys or set(work_by_phys) != set(cycles_by_phys):
         raise ValueError("work_by_phys and cycles_by_phys must cover the exact same physical IDs")
+    if not (0.0 < min_weight <= max_weight and math.isfinite(max_weight)):
+        raise ValueError("Invalid calibration bounds")
     rates: dict[int, float] = {}
     for p, work in work_by_phys.items():
         cyc = float(cycles_by_phys[p])
-        if work <= 0.0 or cyc <= 0.0:
-            raise ValueError(f"Non-positive calibration measurement for physId={p}: work={work}, cycles={cyc}")
+        if not (math.isfinite(work) and math.isfinite(cyc) and work > 0.0 and cyc > 0.0):
+            raise ValueError(
+                f"Invalid calibration measurement for physId={p}: work={work}, cycles={cyc}"
+            )
         rates[p] = float(work) / cyc
+    if any(r <= 0.0 or not math.isfinite(r) for r in rates.values()):
+        raise ValueError("Invalid calibration rate")
     mean_rate = sum(rates.values()) / len(rates)
+    if not math.isfinite(mean_rate):
+        raise ValueError("Invalid mean calibration rate")
     raw = {p: max(min_weight, min(max_weight, r / mean_rate)) for p, r in rates.items()}
     norm = sum(raw.values()) / len(raw)
     return {p: w / norm for p, w in raw.items()}
@@ -116,8 +127,15 @@ def build_phys_core_job_table(
         )
     if not phys_ids or len(phys_ids) > MAX_PHYS_CORES or len(set(phys_ids)) != len(phys_ids):
         raise ValueError(f"Invalid active_phys_ids: {phys_ids}")
-    if any(not (0 <= p < MAX_PHYS_CORES) or weights_by_phys.get(p, 0.0) <= 0.0 for p in phys_ids):
+    if any(
+        not (0 <= p < MAX_PHYS_CORES)
+        or not math.isfinite(weights_by_phys.get(p, 0.0))
+        or weights_by_phys.get(p, 0.0) <= 0.0
+        for p in phys_ids
+    ):
         raise ValueError("Every active physical core must be in [0, 32) with a positive weight")
+    if full_jobs < 0 or tail_jobs < 0 or not math.isfinite(tail_weight):
+        raise ValueError("Expected nonnegative job counts and a finite tail weight")
     if total_jobs <= 0 or total_jobs > len(phys_ids) * MAX_JOBS_PER_CORE:
         raise ValueError(f"Job count {total_jobs} exceeds table capacity for {len(phys_ids)} cores")
 
@@ -127,15 +145,16 @@ def build_phys_core_job_table(
 
     for j in range(total_jobs):
         jw = 1.0 if j < full_jobs else clamped_tail_w
-        best_p = phys_ids[0]
+        best_p = None
         best_score = float("inf")
         for p in phys_ids:
             if len(buckets[p]) >= MAX_JOBS_PER_CORE:
                 continue
             score = (work_acc[p] + 0.5 * jw) / weights_by_phys[p]
-            if score < best_score:
+            if best_p is None or score < best_score:
                 best_score = score
                 best_p = p
+        assert best_p is not None  # total capacity was validated before scheduling
         buckets[best_p].append(j)
         work_acc[best_p] += jw
 
@@ -158,7 +177,9 @@ def pack_control_tail(plan: PhysCorePlan) -> bytes:
         for p in plan.active_phys_ids:
             jobs = plan.jobs_by_phys[p]
             ws_idx = plan.ws_core_idx_by_phys[p]
-            struct.pack_into("<I", buf, CTRL_HDR_OFFSET + 4 * (1 + p), pack_core_header(ws_idx, len(jobs)))
+            struct.pack_into(
+                "<I", buf, CTRL_HDR_OFFSET + 4 * (1 + p), pack_core_header(ws_idx, len(jobs))
+            )
             base = CTRL_TABLE_OFFSET + p * MAX_JOBS_PER_CORE * 4
             for k, job in enumerate(jobs):
                 struct.pack_into("<I", buf, base + 4 * k, job)
