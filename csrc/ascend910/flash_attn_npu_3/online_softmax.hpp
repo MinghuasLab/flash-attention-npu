@@ -295,7 +295,7 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
         auto visible = tvUbTensor.template ReinterpretCast<uint8_t>()[FLOAT_BLOCK_SIZE * sizeof(float)];
         AscendC::Compares<float, uint8_t, false>(visible, gmUbTensor[offset], TREE_MASK_VALUE, AscendC::CMPMODE::GT,
                                                 AscendC::MASK_PLACEHOLDER, 1, AscendC::UnaryRepeatParams{});
-        AscendC::Duplicate(tvUbTensor, static_cast<float>(kvSeqlen), FLOAT_BLOCK_SIZE);
+        AscendC::Duplicate(tvUbTensor, static_cast<float>(static_cast<int64_t>(kvSeqlen)), FLOAT_BLOCK_SIZE);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::SetCmpMask(tvUbTensor);
         AscendC::PipeBarrier<PIPE_V>();
