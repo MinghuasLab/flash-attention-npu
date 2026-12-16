@@ -36,7 +36,21 @@ struct splitNode {
 };
 
 constexpr uint32_t MAX_FD_ACTIVE_CORE_NUM = 32U;
+constexpr uint32_t MAX_CORE_START_NUM = 32U;
 constexpr uint32_t MAX_FD_COMBINE_TASK_NUM = 32U;
+constexpr uint32_t CORE_START_Q_OFFSET_VALID = 1U;
+constexpr uint32_t CORE_START_K_OFFSET_VALID = 2U;
+
+constexpr uint32_t MAX_FD_PARTIAL_NUM = 128U;
+
+struct CoreStartInfo {
+    uint32_t startBatch;
+    uint32_t preTotalTaskNum;
+    int32_t qTokenOffset;
+    int32_t kTokenOffset;
+    int32_t qSeqlen;
+    int32_t kvSeqlen;
+};
 constexpr uint32_t FD_COMBINE_ROW_TILE = 8U;
 constexpr uint32_t FD_SOURCE_SUB_BLOCK_NUM = 2U;
 constexpr uint32_t MAX_FD_COMBINE_AIV_NUM = MAX_FD_ACTIVE_CORE_NUM * FD_SOURCE_SUB_BLOCK_NUM;
@@ -79,47 +93,79 @@ struct FdCombineCoreSchedule {
 
 // Read-only scheduling data shared by calls using the same metadata.
 struct FAInferStaticTilingData {
+    // --- Hot zone (offset 0..~152 B): startup scalars read by every core ---
     uint32_t numHeads;
+    uint32_t kvHeads;
     uint32_t embeddingSize;
     uint32_t embeddingSizeV;
+
+    uint32_t batch;
     uint32_t maxQSeqlen;
     uint32_t maxKvSeqlen;
-    uint32_t kvHeads;
-    uint32_t batch;
     uint32_t firstBatchTaskNum;
+
     uint32_t totalTaskNum;
+    uint32_t qBaseTile;
+    uint32_t kvBaseTile;
+    uint32_t actSeqAval;
+
+    uint32_t qkL1TileM;
+    uint32_t qkL1TileN;
+    uint32_t qkL1TileKLeft;
+    uint32_t qkL1TileKRight;
+
+    uint32_t pvL1TileM;
+    uint32_t pvL1TileN;
+    uint32_t pvL1TileKLeft;
+    uint32_t pvL1TileKRight;
+
+    uint32_t qL1BufNum;
+    uint32_t kL1BufNum;
+    uint32_t vL1BufNum;
+    uint32_t pL1BufNum;
+
+    uint32_t flashDecodeFlag;
+    // 0/1 retain the former fusedCrossGroup boolean. New metadata stores 2 + group budget.
+    uint32_t headGroupBudget = 0U;
+    uint32_t coreStartNum = 0U;
+    uint32_t quantMode = 0;
+
+    uint32_t fdCombineTaskNum;
+    uint32_t fdRowCapacity;
+    uint32_t fdLseSubStride;
+    uint32_t innerPrec;
+
+    uint64_t uniformBatchTaskCount = 0; // Formerly reserved; zero selects variable task counts.
+    int64_t qSeqlenAligned;
+    int64_t kvSeqlenAligned;
+
+    // --- Warm zone (adjacent to hot scalars): per-core O(1) wave-0 start state ---
+    CoreStartInfo coreStarts[MAX_CORE_START_NUM];
+
+    // --- Cold zone: host-only workspace sizes, FlashDecode schedules, legacy arrays ---
     uint64_t qkOutSize;
     uint64_t smOnlineOutSize;
     uint64_t pvOutSize;
     uint64_t UpdateSize;
     uint64_t workSpaceSize;
-    uint64_t uniformBatchTaskCount = 0; // Formerly reserved; zero selects variable task counts.
-    uint64_t padding2;
-    // 0/1 retain the former fusedCrossGroup boolean. New metadata stores 2 + group budget.
-    uint32_t headGroupBudget = 0U;
+    uint64_t fdTailSplit;
     int64_t preToken = 0;
     int64_t nextToken = 0;
     int32_t sparseMode = 0;
     uint32_t globalWindowSize = 4;
     uint32_t localWindowSize = 0;
+    uint32_t cacheLayout = 0U; // 0: ND, 1: NZ
     uint64_t splitLseTotalSize;
     uint64_t splitOTotalSize;
     uint32_t totalSplitNodeNum;
     uint32_t needCoreNum;
-    coreNode coreInfo[25];
-    splitNode splitInfo[25];
-    uint32_t cacheLayout = 0U; // 0: ND, 1: NZ
 
-    uint32_t flashDecodeFlag;
     uint32_t splitMode;
     uint32_t requestedNumSplits;
     uint32_t fdActiveCoreNum;
     uint32_t fdBaseTaskNum;
-    uint32_t fdCombineTaskNum;
     uint32_t fdPartialTaskNum;
     uint32_t fdPartialCapacity;
-    uint32_t fdRowCapacity;
-    uint32_t fdLseSubStride;
     uint32_t fdCombineRowNum;
     // Share the original reserved word. At most 64 AIVs and two mode bits;
     // keeping the policy beside main FD fields avoids another GM cache line.
@@ -130,30 +176,15 @@ struct FAInferStaticTilingData {
     uint64_t fdWorkspaceEnd;
     FdDecodeSchedule fdDecodeSchedules[MAX_FD_ACTIVE_CORE_NUM];
     FdCombineSchedule fdCombineSchedules[MAX_FD_COMBINE_TASK_NUM];
-
-    int64_t qSeqlenAligned;
-    int64_t kvSeqlenAligned;
-    uint32_t innerPrec;
-    uint32_t actSeqAval;
-    uint32_t qBaseTile;
-    uint32_t kvBaseTile;
-    uint32_t qkL1TileM;
-    uint32_t qkL1TileN;
-    uint32_t qkL1TileKLeft;
-    uint32_t qkL1TileKRight;
-    uint32_t pvL1TileM;
-    uint32_t pvL1TileN;
-    uint32_t pvL1TileKLeft;
-    uint32_t pvL1TileKRight;
-    uint32_t qL1BufNum;
-    uint32_t kL1BufNum;
-    uint32_t vL1BufNum;
-    uint32_t pL1BufNum;
-    uint32_t quantMode = 0;
-
-    // Append combine-only metadata to preserve all main-attention field offsets.
     FdCombineTaskInfo fdCombineTaskInfo[MAX_FD_COMBINE_TASK_NUM];
     FdCombineCoreSchedule fdCombineCoreSchedules[MAX_FD_COMBINE_AIV_NUM];
+
+    coreNode coreInfo[25];
+    splitNode splitInfo[25];
+
+    // Task walk order; see fa950_task::Decode. Appended after the legacy arrays so
+    // that every pre-existing offset keeps its value.
+    uint32_t taskOrderMode = 0U;
 
     // Getter functions
     uint32_t get_numHeads() const
@@ -216,9 +247,17 @@ struct FAInferStaticTilingData {
     {
         return uniformBatchTaskCount;
     }
-    uint64_t get_padding2() const
+    uint64_t get_fdTailSplit() const
     {
-        return padding2;
+        return fdTailSplit;
+    }
+    uint32_t get_tailSplitFlag() const
+    {
+        return static_cast<uint32_t>(fdTailSplit >> 32);
+    }
+    uint32_t get_headTaskNum() const
+    {
+        return static_cast<uint32_t>(fdTailSplit & 0xFFFFFFFFULL);
     }
     uint64_t get_splitLseTotalSize() const
     {
@@ -310,9 +349,13 @@ struct FAInferStaticTilingData {
     {
         uniformBatchTaskCount = value;
     }
-    void set_padding2(uint64_t value)
+    void set_fdTailSplit(uint64_t value)
     {
-        padding2 = value;
+        fdTailSplit = value;
+    }
+    void set_tailSplit(uint32_t headTaskNum, uint32_t tailSplitFlag)
+    {
+        fdTailSplit = (static_cast<uint64_t>(tailSplitFlag) << 32) | static_cast<uint64_t>(headTaskNum);
     }
     void set_sparseMode(int32_t value)
     {
@@ -353,6 +396,16 @@ struct FAInferStaticTilingData {
     void set_needCoreNum(uint32_t value)
     {
         needCoreNum = value;
+    }
+
+    void set_taskOrderMode(uint32_t value)
+    {
+        taskOrderMode = value;
+    }
+
+    uint32_t get_taskOrderMode() const
+    {
+        return taskOrderMode;
     }
     void set_flashDecodeFlag(uint32_t value)
     {
@@ -516,6 +569,8 @@ struct FAInferRuntimeData {
     int64_t windowSizeLeft = 0;
     int64_t windowSizeRight = 0;
     uint32_t allowFlashDecode;
+    // Physical TND offsets in coreStarts are valid only for the launch that built them.
+    uint32_t coreStartOffsetMask = 0U;
 
     uint32_t get_numBlocks() const
     {

@@ -35,7 +35,7 @@ FA950_TASK_INLINE uint32_t CeilDiv(uint32_t n, uint32_t d)
     return (n + d - 1U) / d;
 }
 
-FA950_TASK_INLINE uint32_t HeadTile(uint32_t rows, uint32_t groupSize, uint32_t qTile)
+FA950_TASK_INLINE uint32_t HeadTile(uint32_t rows, uint32_t groupSize, uint32_t qTile, bool allowOddHeadTile)
 {
     uint32_t tile = rows == 0U ? MAX_Q_ROWS : (MAX_Q_ROWS / rows) / 2U * 2U;
     if (qTile < MAX_Q_ROWS && rows != 0U) {
@@ -44,7 +44,23 @@ FA950_TASK_INLINE uint32_t HeadTile(uint32_t rows, uint32_t groupSize, uint32_t 
     }
     tile = tile < groupSize ? tile : groupSize;
     if (tile > 2U) {
-        tile = tile / 2U * 2U;
+        const uint32_t even = tile / 2U * 2U;
+        // A decode task is dominated by one full K/V sweep, so splitting an odd
+        // group into (even, 1) streams the whole K/V twice for almost no extra
+        // work. Keep the odd tile only for the single-row decode shape (rows==1,
+        // where the odd row is pure padding inside one 16-row fractal) and only
+        // when it does not add a head task. Every multi-row shape keeps the even
+        // split bit-exactly: its M loop and the D=192 / paged-KV / split-KV paths
+        // are built around an even head count.
+        if (rows == 1U && allowOddHeadTile) {
+            // Fewer head tasks stay fewer: keep the odd tile, otherwise the
+            // (even, 1) split would stream the whole K/V one extra time.
+            if (CeilDiv(groupSize, tile) >= CeilDiv(groupSize, even)) {
+                tile = even;
+            }
+        } else {
+            tile = even;
+        }
     }
     return tile == 0U ? 1U : tile;
 }
@@ -59,11 +75,55 @@ struct Shape {
 };
 
 // Cap the number of distinct KV heads one task may own without losing a core wave.
+//
+// Fusing KV heads is only free when the fused grid still fills whole core waves.
+// With batch = cores + 1 the fat grid needs a second wave for one leftover task
+// and that core then runs two tasks while every other core idles: measured
+// B=28 -> 29 decode (GQA 4 KV heads) 25us -> 36us. Walk down from the fat end and
+// keep the grid with the best wave fill; ties keep the fatter task, and the fat
+// grid is kept outright once it fills a wave (or when narrowing does not buy
+// enough fill to pay the extra per-task fixed cost).
+// Percent of the launched slots that carry a task (100 == whole core waves).
+FA950_TASK_INLINE uint32_t HeadGroupFillPercent(uint32_t batch, uint32_t kvHeads, uint32_t cores, uint32_t groups)
+{
+    const uint64_t tasks = static_cast<uint64_t>(batch) * CeilDiv(kvHeads, groups);
+    const uint64_t waves = (tasks + cores - 1U) / cores;
+    return static_cast<uint32_t>(tasks * 100U / (waves * cores));
+}
+
 FA950_TASK_INLINE uint32_t HeadGroupBudget(uint32_t batch, uint32_t kvHeads, uint32_t cores)
 {
+    if (batch == 0U || kvHeads <= 1U || cores < 2U) {
+        return 1U;
+    }
     const uint64_t parallel = static_cast<uint64_t>(batch) * kvHeads;
-    const uint32_t groups = cores == 0U ? 1U : static_cast<uint32_t>(parallel / cores);
-    return groups < 2U ? 1U : (groups < kvHeads ? groups : kvHeads);
+    const uint32_t fatGroups = static_cast<uint32_t>(parallel / cores);
+    if (fatGroups < 2U) {
+        return 1U;
+    }
+    const uint32_t fat = fatGroups < kvHeads ? fatGroups : kvHeads;
+    constexpr uint32_t kFullFillPercent = 90U;
+    constexpr uint32_t kMinFillGainPercent = 15U;
+    const uint32_t fatFill = HeadGroupFillPercent(batch, kvHeads, cores, fat);
+    if (fatFill >= kFullFillPercent) {
+        return fat;
+    }
+    uint32_t best = fat;
+    uint32_t bestFill = fatFill;
+    for (uint32_t groups = fat - 1U; groups >= 1U; --groups) {
+        const uint32_t fill = HeadGroupFillPercent(batch, kvHeads, cores, groups);
+        if (fill > bestFill) {
+            best = groups;
+            bestFill = fill;
+        }
+        if (groups == 1U) {
+            break;
+        }
+    }
+    if (bestFill < fatFill + kMinFillGainPercent) {
+        return fat;
+    }
+    return best;
 }
 
 inline uint32_t MultiTileBudget(uint32_t budget, uint32_t groupSize, bool multipleKvTiles)
@@ -78,18 +138,18 @@ inline uint32_t MultiTileBudget(uint32_t budget, uint32_t groupSize, bool multip
 }
 
 FA950_TASK_INLINE Shape MakeShape(uint32_t qLength, uint32_t groupSize, uint32_t kvHeads, uint32_t qTile,
-                                  uint32_t headGroupBudget)
+                                  uint32_t headGroupBudget, bool allowOddHeadTile = true)
 {
     const uint32_t tailRows = qLength % qTile;
     const bool separateTail = tailRows != 0U && (headGroupBudget > 1U || (headGroupBudget == 1U && qLength > qTile));
     Shape shape{};
     shape.fullBlocks = separateTail ? qLength / qTile : CeilDiv(qLength, qTile);
-    shape.headsPerFullTask = HeadTile(qLength, groupSize, qTile);
+    shape.headsPerFullTask = HeadTile(qLength, groupSize, qTile, allowOddHeadTile);
     shape.fullHeadTasks = kvHeads * CeilDiv(groupSize, shape.headsPerFullTask);
     shape.fullTasks = shape.fullBlocks * shape.fullHeadTasks;
     shape.totalTasks = shape.fullTasks;
     if (separateTail) {
-        shape.headsPerTailTask = HeadTile(tailRows, groupSize, qTile);
+        shape.headsPerTailTask = HeadTile(tailRows, groupSize, qTile, allowOddHeadTile);
         // Q and P in L1 need an independently aligned slice per KV head.
         // Groups which do not fit together keep the original within-head schedule.
         uint32_t groups = 1U;
@@ -109,6 +169,17 @@ FA950_TASK_INLINE Shape MakeShape(uint32_t qLength, uint32_t groupSize, uint32_t
     return shape;
 }
 
+// Flash-decode base tasks. One full Q tile per task and no tail split: the
+// split-KV schedule and the combine kernel index these tasks by number, so
+// Host, AICPU and the kernel must enumerate them through this one function.
+// `rowCap` is the head-tile row budget (a reduced tile for FP8 large-D), and
+// `quantized` keeps the even head tile because the FP8 kernel derives its own
+// task grid with GetQNBlockTile.
+FA950_TASK_INLINE Shape FdShape(uint32_t qLength, uint32_t groupSize, uint32_t kvHeads, uint32_t rowCap, bool quantized)
+{
+    return MakeShape(qLength, groupSize, kvHeads, rowCap, 0U, !quantized);
+}
+
 // Old cached metadata stores a boolean fusedCrossGroup in this word. Its
 // producer used a different tail policy, even when no KV heads were fused.
 namespace legacy {
@@ -123,14 +194,12 @@ FA950_TASK_INLINE uint32_t Align16(uint32_t a)
 
 FA950_TASK_INLINE uint32_t LegacyHeadTile(uint32_t rows, uint32_t group, uint32_t qTile)
 {
-    uint32_t tile = rows == 0U ? 128U : (128U / rows) / 2U * 2U;
+    uint32_t tile = rows == 0U ? 128U : 128U / rows;
     if (qTile < 128U && rows != 0U) {
         uint32_t cap = 64U / rows;
         tile = Min(tile, cap > 0U ? cap : 1U);
     }
     tile = Min(tile, group);
-    if (tile > 2U)
-        tile = tile / 2U * 2U;
     return tile > 0U ? tile : 1U;
 }
 
@@ -210,10 +279,10 @@ FA950_TASK_INLINE Shape MakeShape(uint32_t q, uint32_t heads, uint32_t kvHeads, 
 
 FA950_TASK_INLINE Shape DecodeShape(uint32_t q, uint32_t group, uint32_t kvHeads, uint32_t qTile,
                                     uint32_t encodedBudget, uint32_t batch, uint32_t cores, bool fixedLayout,
-                                    bool tinyKv)
+                                    bool tinyKv, bool allowOddHeadTile = true)
 {
     if (encodedBudget > 1U) {
-        return MakeShape(q, group, kvHeads, qTile, encodedBudget - 2U);
+        return MakeShape(q, group, kvHeads, qTile, encodedBudget - 2U, allowOddHeadTile);
     }
     const auto s = legacy::MakeShape(q, group * kvHeads, kvHeads, qTile, batch, cores, fixedLayout, false,
                                      encodedBudget != 0U, tinyKv);
@@ -224,12 +293,47 @@ struct Task {
     uint32_t qTileIndex, firstHead, heads;
 };
 
-FA950_TASK_INLINE Task Decode(const Shape& shape, uint32_t index, uint32_t group, uint32_t kvHeads)
+// Task walk over one batch, stateless in the tile index:
+//   bit0 S-major: all Q tiles of head 0, then head 1, ... (head-major otherwise)
+//   bit1 ALT_S:   odd heads walk their Q tiles backwards, cancelling the inter-core
+//                 skew that the round-robin task assignment gives a causal walk
+constexpr uint32_t TASK_ORDER_S_MAJOR = 1U;
+constexpr uint32_t TASK_ORDER_ALT_S = 2U;
+
+// KV bytes (K+V) above which S-major pays off; measured crossover 1.5x the 128 MB L2.
+constexpr uint64_t TASK_ORDER_MIN_KV_BYTES = 192ULL << 20;
+
+// maskType: 0 = none, 1 = causal, 2 = band.
+FA950_TASK_INLINE uint32_t TaskOrderMode(uint32_t maskType, uint32_t kvHeads, uint32_t maxKvSeqlen,
+                                         uint32_t embeddingSize)
 {
+    const bool wide = 4ULL * kvHeads * maxKvSeqlen * embeddingSize >= TASK_ORDER_MIN_KV_BYTES;
+    if (maskType == 0U) {
+        return TASK_ORDER_S_MAJOR;
+    }
+    return maskType == 1U && wide ? TASK_ORDER_S_MAJOR | TASK_ORDER_ALT_S : 0U;
+}
+
+// One div/mod pair serves both walks: the stride is the fast axis of the chosen
+// order (head-major: heads per Q tile, S-major: Q tiles per head) and the two
+// quotients are swapped instead of dividing twice.
+FA950_TASK_INLINE Task Decode(const Shape& shape, uint32_t index, uint32_t group, uint32_t kvHeads,
+                              uint32_t orderMode = 0U)
+{
+    const bool qFirst = (orderMode & TASK_ORDER_S_MAJOR) != 0U && shape.fullBlocks > 1U;
+    const uint32_t stride = qFirst ? shape.fullBlocks : shape.fullHeadTasks;
+    const uint32_t major = index / stride;
+    const uint32_t minor = index - major * stride;
+    uint32_t headIndex = qFirst ? major : minor;
+    uint32_t qTileIndex = qFirst ? minor : major;
+    // ALT_S: odd heads walk their Q tiles backwards to cancel the round-robin skew.
+    if ((orderMode & TASK_ORDER_ALT_S) != 0U && (headIndex & 1U) != 0U) {
+        qTileIndex = shape.fullBlocks - 1U - qTileIndex;
+    }
     const bool tail = index >= shape.fullTasks;
-    const uint32_t qTileIndex = tail ? shape.fullBlocks : index / shape.fullHeadTasks;
+    headIndex = tail ? index - shape.fullTasks : headIndex;
+    qTileIndex = tail ? shape.fullBlocks : qTileIndex;
     const uint32_t tile = tail ? shape.headsPerTailTask : shape.headsPerFullTask;
-    const uint32_t headIndex = tail ? index - shape.fullTasks : index % shape.fullHeadTasks;
     if (tile > group) {
         const uint32_t first = headIndex * tile;
         const uint32_t remaining = kvHeads * group - first;

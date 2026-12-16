@@ -228,7 +228,6 @@ class FlashDecodeCombine950 {
             seqUsedQ.SetGlobalBuffer((__gm__ int32_t*)params.seqUsedQ);
         }
 
-        const uint32_t groupSize = tiling->numHeads / tiling->kvHeads;
         const uint32_t headDim = tiling->embeddingSizeV;
         const uint32_t inputStride = RoundUp(headDim, FLOATS_PER_BLOCK);
         // Keep the accumulator padded for the final low-precision output DMA.
@@ -244,47 +243,13 @@ class FlashDecodeCombine950 {
         }
         uint32_t workBase = 0U;
         for (uint32_t combineIdx = 0U; combineIdx < tiling->fdCombineTaskNum; ++combineIdx) {
-            const uint32_t baseTask = static_cast<uint32_t>(tiling->fdCombineSchedules[combineIdx].baseTask);
-            uint32_t batchIdx = 0U;
-            uint32_t previousTasks = 0U;
-            uint32_t qLen = 0U;
-            uint32_t qNBlockTile = 1U;
-            uint32_t qNBlockNumPerGroup = 1U;
-            uint32_t qNTaskNum = 0U;
-            while (batchIdx < tiling->batch) {
-                if constexpr (DenseBsnd) {
-                    qLen = tiling->maxQSeqlen;
-                } else {
-                    // Used lengths select tasks; cu_seqlens_q defines storage offsets.
-                    qLen = params.seqUsedQ != nullptr
-                               ? static_cast<uint32_t>(seqUsedQ.GetValue(batchIdx))
-                               : static_cast<uint32_t>(actualQ.GetValue(batchIdx + 1U) - actualQ.GetValue(batchIdx));
-                }
-                // D512 uses Q128; keep the existing Q64 row cap only for legacy large D.
-                qNBlockTile = GetQNBlockTile(qLen, groupSize, headDim > 128U && headDim != 512U);
-                qNBlockNumPerGroup = CeilDiv(groupSize, qNBlockTile);
-                qNTaskNum = qNBlockNumPerGroup * tiling->kvHeads;
-                const uint32_t batchTasks = CeilDiv(qLen, tiling->qBaseTile) * qNTaskNum;
-                if (baseTask < previousTasks + batchTasks) {
-                    break;
-                }
-                previousTasks += batchTasks;
-                ++batchIdx;
-            }
-            if (batchIdx >= tiling->batch) {
-                return;
-            }
-
-            const uint32_t localTask = baseTask - previousTasks;
-            const uint32_t qTileIdx = localTask / qNTaskNum;
-            const uint32_t qNBlockIdx = localTask % qNTaskNum;
-            const uint32_t qNBlockIdxInGroup = qNBlockIdx % qNBlockNumPerGroup;
-            const uint32_t kvHeadIdx = qNBlockIdx / qNBlockNumPerGroup;
-            const uint32_t qHeadStart = kvHeadIdx * groupSize + qNBlockIdxInGroup * qNBlockTile;
-            const uint32_t qNBlockSize = Min(qNBlockTile, groupSize - qNBlockIdxInGroup * qNBlockTile);
-            const uint32_t qStart = qTileIdx * tiling->qBaseTile;
-            const uint32_t qRows = Min(tiling->qBaseTile, qLen - qStart);
-            const uint32_t groupRows = qRows * qNBlockSize;
+            // The Host writes the geometry of every base task it scheduled, so
+            // the combine kernel never re-derives the task grid.
+            const uint32_t batchIdx = tiling->fdCombineTaskInfo[combineIdx].batchIdx;
+            const uint32_t qStart = tiling->fdCombineTaskInfo[combineIdx].qStart;
+            const uint32_t qRows = tiling->fdCombineTaskInfo[combineIdx].qRows;
+            const uint32_t qHeadStart = tiling->fdCombineTaskInfo[combineIdx].qHeadStart;
+            const uint32_t groupRows = tiling->fdCombineTaskInfo[combineIdx].rowNum;
             const uint32_t sourceRowSplit = Min(groupRows, RoundUp(groupRows, PARTIAL_ROW_SPLIT_ALIGN) / subBlockNum);
             const uint32_t sub0Tiles = CeilDiv(sourceRowSplit, rowTile);
             const uint32_t tilesPerTask = sub0Tiles + CeilDiv(groupRows - sourceRowSplit, rowTile);

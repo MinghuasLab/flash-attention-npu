@@ -189,11 +189,12 @@ class FAIKernel950 {
         AscendC::LocalTensor<ElementP> l1PTensor[MAX_CROSS_CORE_BUF_STAGES];
         AscendC::LocalTensor<ElementS> ubSTensor[UB_S_BUF_STAGES];
         AscendC::LocalTensor<ElementOTmp> ubOTmpTensor[UB_OTMP_BUF_STAGES];
-        auto pvL1AddrStart_ = qkL1TileM_ * qkL1TileKLeft_ * qL1BufNum_ * sizeof(ElementQ) +
-                              qkL1TileKRight_ * qkL1TileN_ * kL1BufNum_ * sizeof(ElementK);
+        const auto l1Plan = fa950_plan::MakeL1Plan(
+            qkL1TileM_ * qkL1TileKLeft_ * sizeof(ElementQ), qL1BufNum_, qkL1TileKRight_ * qkL1TileN_ * sizeof(ElementK),
+            kL1BufNum_, pvL1TileM_ * pvL1TileKLeft_ * sizeof(ElementP), pL1BufNum_,
+            pvL1TileN_ * pvL1TileKRight_ * sizeof(ElementV), vL1BufNum_, ArchTag::L1_SIZE);
         for (uint32_t i = 0; i < pL1BufNum_; i++) {
-            l1PTensor[i] = resource.l1Buf.template GetBufferByByte<ElementP>(
-                pvL1AddrStart_ + pvL1TileM_ * pvL1TileKLeft_ * sizeof(ElementP) * i);
+            l1PTensor[i] = resource.l1Buf.template GetBufferByByte<ElementP>(l1Plan.off[2][i]);
         }
         CalcUBufTileInfo();
         for (uint32_t i = 0; i < UB_S_BUF_STAGES; ++i) {
@@ -212,8 +213,8 @@ class FAIKernel950 {
         InitSyncFlags<4, 4, 4>();
 #ifdef __DAV_CUBE__
         coreIdx = AscendC::GetBlockIdx();
-        BlockMmadQK blockMmadQK(resource, qkL1TileHelper);
-        BlockMmadPV blockMmadPV(resource, pvL1AddrStart_, pvL1TileHelper);
+        BlockMmadQK blockMmadQK(resource, qkL1TileHelper, l1Plan);
+        BlockMmadPV blockMmadPV(resource, pvL1TileHelper, l1Plan);
 #endif
 
 #ifdef __DAV_VEC__
@@ -287,13 +288,20 @@ class FAIKernel950 {
         int32_t fdFirstKvTileStart = -1;
         int32_t fdLastKvTileEnd = -1;
         if (flashDecodeFlag_ != 0U) {
-            fdBaseTaskStart = faiTilingData->fdDecodeSchedules[coreIdx].baseTaskStart;
-            fdBaseTaskEnd = faiTilingData->fdDecodeSchedules[coreIdx].baseTaskEnd;
-            fdFirstKvTileStart = faiTilingData->fdDecodeSchedules[coreIdx].firstKvTileStart;
-            fdLastKvTileEnd = faiTilingData->fdDecodeSchedules[coreIdx].lastKvTileEnd;
-            taskBegin = static_cast<uint32_t>(fdBaseTaskStart);
-            taskEnd = static_cast<uint32_t>(fdBaseTaskEnd);
+            // Every launched core runs this kernel, but only the first
+            // fdActiveCoreNum carry a split schedule. The remaining cores keep
+            // an empty task range and only join the barrier before combine.
+            taskBegin = 0U;
+            taskEnd = 0U;
             taskStep = 1U;
+            if (coreIdx < faiTilingData->fdActiveCoreNum) {
+                fdBaseTaskStart = faiTilingData->fdDecodeSchedules[coreIdx].baseTaskStart;
+                fdBaseTaskEnd = faiTilingData->fdDecodeSchedules[coreIdx].baseTaskEnd;
+                fdFirstKvTileStart = faiTilingData->fdDecodeSchedules[coreIdx].firstKvTileStart;
+                fdLastKvTileEnd = faiTilingData->fdDecodeSchedules[coreIdx].lastKvTileEnd;
+                taskBegin = static_cast<uint32_t>(fdBaseTaskStart);
+                taskEnd = static_cast<uint32_t>(fdBaseTaskEnd);
+            }
         }
         uint32_t pipelineTileBase = 0U;
         uint32_t taskSeq = 0U;
@@ -634,14 +642,17 @@ class FAIKernel950 {
             pipelineL0BStageBase += static_cast<uint64_t>(kvSLoopCount) * (qkL0BTotalStages_ + pvL0BTotalStages_);
         }
         ReleaseSyncFlags<4, 4, 4>();
-        if constexpr (qFormat == Format::TND && kvcacheType == CacheMode::pagedCache &&
-                      maskCategory != SLIDING_WINDOW_MASK) {
+        // Same contract as the FP16/BF16 kernel: combine is layout- and
+        // KV-storage-agnostic, TND keeps packed cu-Q addressing while
+        // BSND/BNSD use fixed per-batch strides. SWA stays off the FD path.
+        constexpr bool packedQ = qFormat == Format::TND;
+        if constexpr (maskCategory != SLIDING_WINDOW_MASK) {
             if (flashDecodeFlag_ != 0U) {
                 // Every producer joins before combine reuses the main kernel's UB.
                 AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::SyncAll<false>();
 #ifdef __DAV_VEC__
-                FlashDecodeCombine950<ElementO, LseMode, 1> combine(resource);
+                FlashDecodeCombine950<ElementO, LseMode, 1, !packedQ> combine(resource);
                 combine(params);
 #endif
             }

@@ -26,11 +26,15 @@ template <typename Writer>
 static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor& cache_seqlens,
                                            const std::optional<at::Tensor>& cu_seqlens_q,
                                            const std::optional<at::Tensor>& seqused_q, const at::Tensor& runtime,
-                                           const char* kv_name, Writer&& write)
+                                           const at::Tensor& launch_cu_seqlens_k, const char* kv_name, Writer&& write)
 {
     auto metadata =
         at::empty({static_cast<int64_t>(fa_metadata::MetadataBytes(false))}, cache_seqlens.options().dtype(at::kByte));
     args.metaOutAddr = reinterpret_cast<uint64_t>(metadata.data_ptr());
+    const bool cache_k_offsets = (args.runtime.coreStartOffsetMask & CORE_START_K_OFFSET_VALID) != 0U;
+    if (cache_k_offsets) {
+        args.cuSeqlensKAddr = reinterpret_cast<uint64_t>(launch_cu_seqlens_k.data_ptr());
+    }
     const auto current = c10_npu::getCurrentNPUStream();
     const auto current_handle = current.stream(false);
     // The calling stream orders the length producers, metadata write and forward consumer.
@@ -47,6 +51,9 @@ static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor
     }
     if (seqused_q.has_value()) {
         c10_npu::NPUCachingAllocator::recordStream(seqused_q->storage().data_ptr(), current);
+    }
+    if (cache_k_offsets) {
+        c10_npu::NPUCachingAllocator::recordStream(launch_cu_seqlens_k.storage().data_ptr(), current);
     }
     if (runtime.defined()) {
         c10_npu::NPUCachingAllocator::recordStream(runtime.storage().data_ptr(), current);
@@ -119,7 +126,7 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     args.windowSizeLeft = window_left;
     args.windowSizeRight = window_right;
     return GetSchedulerMetadataImpl(
-        args, kv_lengths, cu_seqlens_q, seqused_q, {}, use_cache_seqlens ? "seqused_k" : "cu_seqlens_k",
+        args, kv_lengths, cu_seqlens_q, seqused_q, {}, {}, use_cache_seqlens ? "seqused_k" : "cu_seqlens_k",
         FA_DFX_ATTRS({"max_seqlen_q", max_seqlen_q}, {"max_seqlen_k", max_seqlen_k}, {"nheads", num_heads_q},
                      {"nheads_kv", num_heads_kv}, {"headdim", headdim}, {"headdim_v", headdim_v}, {"causal", causal},
                      {"window_size_left", window_left}, {"window_size_right", window_right}, {"num_splits", num_splits},

@@ -91,6 +91,12 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         }
         SetStatsSlot(0U);
     }
+    __aicore__ static constexpr uint32_t OtmpCols(uint32_t loBytes, uint32_t dv)
+    {
+        const uint32_t planCols = loBytes / (64U * sizeof(float));
+        const uint32_t colAligned64 = RoundUp(dv, 64U);
+        return colAligned64 < planCols ? colAligned64 : planCols;
+    }
 
     __aicore__ inline BlockEpilogue(Arch::Resource<ArchTag>& resource, const UBufTileHelper& ub)
     {
@@ -134,6 +140,7 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         skipUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(
             ub.total + (fa950_stats::STATS_TASK_STAGES - 1U) * 3U * fa950_stats::STATS_SLOT_BYTES);
         otmpStages_ = ub.otmpStages;
+        loRowBytes_ = ub.goBytes;
         for (uint32_t i = 0; i < otmpStages_; ++i) {
             loUbTensor[i] = resource.ubBuf.template GetBufferByByte<ElementOTmp>(ub.lo + ub.loBytes * i);
         }
@@ -608,6 +615,12 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
         }
         // scatter O rows to per-head GM addresses.
+        // DataCopyPad advances the UB source of each block by RoundUp(blockLen, 32B) bytes,
+        // so the source row gap has to be measured against that 32B-aligned block length
+        // instead of embedV (colStride itself is block aligned: RoundUp(dv, 64)).
+        constexpr uint32_t ELE_NUM_PER_C0 = 32U / sizeof(ElementO);
+        const uint32_t alignedEmbedV = RoundUp(embedV, ELE_NUM_PER_C0);
+        const uint32_t srcRowGap = colStride > alignedEmbedV ? (colStride - alignedEmbedV) / ELE_NUM_PER_C0 : 0U;
         uint32_t groupRow = rowStart;
         uint32_t ubRowOffset = 0U;
         uint32_t remainingRows = rowCount;
@@ -617,7 +630,7 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
             uint32_t rowsThisHead = qSBlockSize - localS;
             rowsThisHead = rowsThisHead < remainingRows ? rowsThisHead : remainingRows;
             AscendC::DataCopyPad(gO[head * oHeadStride + localS * outputStride], goUbTensor16[ubRowOffset * colStride],
-                                 AscendC::DataCopyExtParams(rowsThisHead, embedV * sizeof(ElementO), 0,
+                                 AscendC::DataCopyExtParams(rowsThisHead, embedV * sizeof(ElementO), srcRowGap,
                                                             (outputStride - embedV) * sizeof(ElementO), 0));
             groupRow += rowsThisHead;
             ubRowOffset += rowsThisHead;
@@ -1103,7 +1116,6 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
         uint32_t subBlockNum = AscendC::GetSubBlockNum();
 
-        uint32_t colNumOriAligned16 = RoundUp(colNumOri, 16);
         uint32_t groupRows = qSBlockSize * qNBlockSize;
         uint32_t rowAlign = isDN ? 32U : 8U;
         uint32_t splitRows = (groupRows + rowAlign - 1U) / rowAlign * rowAlign / subBlockNum;
@@ -1112,7 +1124,8 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         uint32_t rowNumCurSubCore =
             subBlockIdx == 0U ? firstSubBlockRows : (groupRows > splitRows ? groupRows - splitRows : 0U);
         uint32_t colNumCurSubCore = colNumOri;
-        uint32_t colStrideCurSubCore = colNumOriAligned16;
+        // Row stride of the FP32 LO/GO buffers; see OtmpCols().
+        uint32_t colStrideCurSubCore = loRowBytes_ != 0U ? OtmpCols(loRowBytes_, colNumOri) : RoundUp(colNumOri, 16U);
         uint32_t zeroRowCount = 0;
         if (qNBlockSize == 1U && rowOffsetCurSubCore < fullyMaskedRowsPerHead) {
             uint32_t remainingRows = fullyMaskedRowsPerHead - rowOffsetCurSubCore;
@@ -1126,7 +1139,11 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
                                        tla::MakeShape(rowNumCurSubCore, colNumCurSubCore));
         uint32_t ubOTmpBufId = gatheredKvSTileIdx % otmpStages_;
         uint32_t vlElemNum = AscendC::GetVecLen() / sizeof(ElementOTmp);
-        bool headdimAligned64 = (colNumOri % 64 == 0);
+        const uint32_t colBlocks =
+            colNumCurSubCore <= vlElemNum
+                ? 64U
+                : (colNumCurSubCore <= 2U * vlElemNum ? 128U : (colNumCurSubCore <= 3U * vlElemNum ? 192U : 256U));
+        bool headdimAligned64 = (colStrideCurSubCore == colBlocks);
         if (d512Mode) {
             SubCoreComputeD512(gOTensorTlaTile, rowNumCurSubCore, colNumCurSubCore, colStrideCurSubCore, curTileMod,
                                isFirstKvSTile, isLastKvSTile, pvReadyFlag, zeroRowCount, qNBlockSize > 1U,
@@ -1383,6 +1400,8 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
 
   private:
     uint32_t otmpStages_ = UB_OTMP_BUF_STAGES;
+    // Bytes per LO/GO buffer of the active plan (0: legacy FP8 fixed layout).
+    uint32_t loRowBytes_ = 0U;
     bool enableRescaleSkip{false};
     float vDequantScale_ = 1.0f;
     bool hasLseScratch_ = false;

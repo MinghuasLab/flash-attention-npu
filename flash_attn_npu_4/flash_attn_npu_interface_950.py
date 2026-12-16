@@ -114,7 +114,7 @@ def _detect_layout(q, k, v, page_table, cu_seqlens_k):
 # this in sync with fa_metadata::MetadataBytes(false) in
 # csrc/ascend950/flash_attn_npu_4/fa_metadata_args.h.  Unlike the FA3
 # metadata, its size does not depend on the input sequence lengths or mask.
-_SCHEDULER_METADATA_TILING_BYTES = 5216
+_SCHEDULER_METADATA_TILING_BYTES = 5976
 
 
 def _paged_kv_inner_layout(x):
@@ -645,7 +645,7 @@ class FlashAttnFunc(torch.autograd.Function):
         window_size=(-1, -1),
         learnable_sink=None,
         softcap=0.0,
-        num_splits=1,
+        num_splits=0,
         pack_gqa=None,
         deterministic=False,
         score_mod=None,
@@ -1073,7 +1073,7 @@ def flash_attn_func(
     window_size=(-1, -1),
     learnable_sink=None,
     softcap=0.0,
-    num_splits=1,
+    num_splits=0,
     pack_gqa=None,
     deterministic: bool = False,
     score_mod=None,
