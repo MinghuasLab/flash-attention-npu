@@ -109,6 +109,7 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
     int32_t sequenceRegionQStart = 0;
     int32_t sequenceRegionQLength = 0;
     int32_t sequenceRegionKvLength = 0;
+    int32_t sequenceUsedKvLength = 0;
     FagTensorStrides taskDoStrides, taskOutStrides;
 
     constexpr static uint32_t BNGSD = 0;
@@ -147,6 +148,7 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
     uint32_t baseMN;
     uint32_t cubeBaseMN;
 
+    int64_t dsLoStride = 0;
     int64_t s1Outer;
     uint32_t s1CvInner;
     uint32_t s1CvTail;
@@ -362,9 +364,10 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
             (__gm__ T1*)(scoreWorkspace + cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
 
         if constexpr (DS_HILO_) {
-            if (s1Outer == 1 && s2Outer == 1 && !mm1IsNZOut) {
+            dsLoStride = mm1IsNZOut ? 0 : tilingData->dsLoStride;
+            if (dsLoStride != 0) {
                 const int64_t dsLoOffset = workspaceOffsets + cubeCoreNum * matmulWorkspaceSize * 2 * GM_DOUBLE_BUFFER +
-                                           cCubeBlockIdx * DsLoStride() * GM_DOUBLE_BUFFER * sizeof(T1);
+                                           cCubeBlockIdx * dsLoStride * GM_DOUBLE_BUFFER * sizeof(T1);
                 dsLoWorkSpaceGm.SetGlobalBuffer((__gm__ T1*)(workspace + dsLoOffset));
             }
         }
@@ -389,6 +392,10 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
             const int32_t kvStart = batch == 0 ? 0 : kvEnd[batch - 1];
             sequenceRegionQLength = qEnd[batch] - sequenceRegionQStart;
             sequenceRegionKvLength = kvEnd[batch] - kvStart;
+            // Row reductions and the singleton-key derivative use the live prefix.
+            // Keep the packed lengths for GM offsets.
+            sequenceUsedKvLength =
+                hasSeqUsedKv ? reinterpret_cast<const __gm__ int32_t*>(seqUsedKvAddr)[batch] : sequenceRegionKvLength;
             sequenceRegionBatch = batch;
         }
     }
@@ -1027,7 +1034,7 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
         // derivative for concentrated distributions (especially BF16).
         // qk > v and actual-O callers keep the SFMG workspace row sum.
         if constexpr (!KEEP_SFMG) {
-            int64_t fullKeyCount = INPUT_LAYOUT == TND ? dbParam.actualS2Len : s2;
+            const int64_t fullKeyCount = INPUT_LAYOUT == TND ? sequenceUsedKvLength : s2;
             if (dbParam.s2oIdx == 0 && curS2Idx == 0 && fullKeyCount <= s2Extend) {
                 constexpr uint32_t partialStride = 128;
                 LocalTensor<float> rowSums = unifiedBuffer.GetWithOffset<float>(512, 181 * 1024);
@@ -1097,7 +1104,7 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
         if constexpr (!KEEP_SFMG) {
             int64_t validKvLen = s2;
             if constexpr (INPUT_LAYOUT == TND) {
-                validKvLen = dbParam.actualS2Len;
+                validKvLen = sequenceUsedKvLength;
             }
             if constexpr (IS_ATTEN_MASK == ENABLE) {
                 int64_t firstRow = dbParam.s1oIdx * s1CvInner + curS1Idx * s1VecSize;
@@ -1124,7 +1131,7 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
                         static_cast<uint16_t>((dbParam.s2CvExtendAlign * DTYPE_FACTOR - s2ExtendAlign) * sizeof(T1))};
         bool dsLoOut = false;
         if constexpr (DS_HILO_) {
-            dsLoOut = s1Outer == 1 && s2Outer == 1 && !mm1IsNZOut;
+            dsLoOut = dsLoStride != 0;
         }
         if (dsLoOut) {
             CopyOutDsHiLo(vecClc1Buffer, s1ExtendSubGraph, s2ExtendAlign, copyOutOffset,
@@ -1184,15 +1191,6 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
 
     // ds hi/lo 拆分输出：hi = RINT(ds)，lo = RINT(ds - hi)，分别写入 mul/dsLo 工作区的对应位置。
     // 借用已用完的 P 缓冲区（32KB）：hiF32 占后 16KB，hi/lo 的 T1 分块共用前 8KB，每块最多 4096 个元素。
-    // ds lo 单个 ping-pong 缓冲的元素数：s1 行 × align16(s2) × 2（行步长同 hi），向上取整到 256（512B 对齐）。
-    // tiling 与 AIC 侧（FlashAttentionScoreGrad::DsLoStride）使用同一公式。
-    CATLASS_DEVICE
-    int64_t DsLoStride() const
-    {
-        // 行步长与 hi 一致：align16(s2) * 2 个 T1 元素（沿用 fp32 槽位布局）。
-        return (s1 * ((s2 + 15) / 16 * 16) * 2 + 255) / 256 * 256;
-    }
-
     CATLASS_DEVICE
     void CopyOutDsHiLo(const LocalTensor<T2>& ds, uint32_t rows, uint32_t rowAlign, int64_t copyOutOffset,
                        uint32_t gmRowStride, const DataCopyParams& copyOutParam)
@@ -1205,7 +1203,7 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
         const uint32_t rowsPerChunk = (colStep == rowAlign && colStep != 0) ? CHUNK / colStep : 1;
         // lo 缓冲区与 hi（mul 工作区）的 ping-pong 基址不同，缓冲区内的行列偏移相同。
         const int64_t hiBase = copyOutOffset - static_cast<int64_t>(pingpongIdx) * cubeBaseMN * DTYPE_FACTOR;
-        const int64_t loBase = static_cast<int64_t>(pingpongIdx) * DsLoStride() + hiBase;
+        const int64_t loBase = static_cast<int64_t>(pingpongIdx) * dsLoStride + hiBase;
         event_t mte3WaitV = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE3));
         event_t vWaitMte3 = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE3_V));
         for (uint32_t r0 = 0; r0 < rows; r0 += rowsPerChunk) {

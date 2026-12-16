@@ -184,9 +184,7 @@ class FlashAttentionScoreGrad {
         s2Outer = fagTilingData->s2Outer;
         s2CvInner = fagTilingData->s2CvInner;
         s2CvTail = s2 - (s2Outer - 1) * s2CvInner;
-        // hi/lo 门控只看 tiling 值（最大序列长度）：TND 下 s1Outer/s2Outer 之后会按每个 batch 元素的实际长度重算，
-        // 而 tiling 预留与 AIV 侧（dsLoOut）都基于最大长度，AIC 侧必须与它们一致。
-        dsLoEnabledFlag = s1Outer == 1 && s2Outer == 1;
+        dsLoStride = fagTilingData->dsLoStride;
         cubeBaseMN = s1CvInner * s2CvInner;
         if constexpr (DTEMPLATETYPE == DTemplateType::Mla192Dv128) {
             l1CustomMm12 = fagTilingData->l1CustomMm12;
@@ -252,15 +250,13 @@ class FlashAttentionScoreGrad {
             (__gm__ ElementA*)(scoreWorkspace + cCubeBlockIdx * matmulWorkspaceSize * GM_DOUBLE_BUFFER));
 
         // ds 的 lo 分量（hi/lo 拆分）缓冲区，紧随 matmul 工作区之后（tiling 的 FillWorkSpaceTilingData 同步预留）：
-        // 每个 cube core 两个 ping-pong 缓冲，单个缓冲 DsLoStride() 个元素（步长为 256 的倍数，512B 对齐）。
+        // 每个 cube core 两个 ping-pong 缓冲，单个缓冲 dsLoStride 个元素（步长为 256 的倍数，512B 对齐）。
         // 整个 lo 区域的末尾（所有 cube core）：确定性部分和缓冲区从这之后开始，与 tiling 的顺序一致。
-        // lo 区是否计入必须与 tiling（FillWorkSpaceTilingData）的 s1Outer==1 && s2Outer==1 判定完全一致，
-        // 否则大 shape 下确定性部分和缓冲区的基址会越出工作区。
         workspaceOffsets += cubeCoreNum * matmulWorkspaceSize * INPUT_NUMS * GM_DOUBLE_BUFFER;
         if (DsLoEnabled()) {
-            int64_t dsLoOffset = cCubeBlockIdx * DsLoStride() * GM_DOUBLE_BUFFER * sizeof(ElementA) + workspaceOffsets;
+            int64_t dsLoOffset = cCubeBlockIdx * dsLoStride * GM_DOUBLE_BUFFER * sizeof(ElementA) + workspaceOffsets;
             dsLoWorkSpaceGm.SetGlobalBuffer((__gm__ ElementA*)(params.workspace + dsLoOffset));
-            workspaceOffsets += cubeCoreNum * DsLoStride() * GM_DOUBLE_BUFFER * sizeof(ElementA);
+            workspaceOffsets += cubeCoreNum * dsLoStride * GM_DOUBLE_BUFFER * sizeof(ElementA);
         }
 
         if constexpr (IS_DTM == ENABLE) {
@@ -289,16 +285,8 @@ class FlashAttentionScoreGrad {
             return false;
         } else {
             // 与 AIV 侧 BlockEpilogue（dsLoOut）及 tiling 预留的判定保持一致。
-            return dsLoEnabledFlag;
+            return dsLoStride != 0;
         }
-    }
-
-    // ds lo 单个 ping-pong 缓冲的元素数：s1 行 × align16(s2)，向上取整到 256（512B 对齐）。
-    // tiling 与 AIV 侧（BlockEpilogue::DsLoStride）使用同一公式。
-    __aicore__ inline int64_t DsLoStride() const
-    {
-        // 行步长与 hi 一致：align16(s2) * DTYPE_FACTOR 个 T1 元素（沿用 fp32 槽位布局，每个 fp32 位置放一个 fp16）。
-        return (s1 * ((s2 + 15) / 16 * 16) * DTYPE_FACTOR + 255) / 256 * 256;
     }
 
     __aicore__ inline void GetSeqQlenKvlenByBidx(int64_t bIdx, int32_t& actualSeqQlen, int32_t& actualSeqKvlen)
@@ -710,7 +698,9 @@ class FlashAttentionScoreGrad {
         if constexpr (DTEMPLATETYPE == DTemplateType::Aligned128) {
             // L1 A/B hold 512 rows. A larger tile falls back to Catlass.
             constexpr int32_t tscmMaxExtend = 512;
-            bool tscmSafe = dbParam.s1CvExtend >= static_cast<int32_t>(C0_SIZE) &&
+            // Aligned128 is a dispatch bucket. Cube1 uses the actual QK and V
+            // widths for L0A offsets and C0 repeats in both matrix products.
+            bool tscmSafe = d == 128 && value_d == 128 && dbParam.s1CvExtend >= static_cast<int32_t>(C0_SIZE) &&
                             dbParam.s2CvExtend >= static_cast<int32_t>(C0_SIZE) &&
                             dbParam.s1CvExtend <= tscmMaxExtend && dbParam.s2CvExtend <= tscmMaxExtend;
             if constexpr (INPUT_LAYOUT == TND) {
@@ -868,7 +858,7 @@ class FlashAttentionScoreGrad {
                               layoutB1, layoutC1, actualBlockShape1, accumulateDq, 0xffffffffU, true);
             if (DsLoEnabled()) {
                 // dq += lo·K：lo 分量以原子累加方式叠到 hi 的结果上。
-                blockMmad2Persist(dsLoWorkSpaceGm[pingpongIdx * DsLoStride()],
+                blockMmad2Persist(dsLoWorkSpaceGm[pingpongIdx * dsLoStride],
                                   keyGm[InputOffset(inputStrides.k, dbParam, false)], dqWorkSpaceGm[dqOffset], layoutA1,
                                   layoutB1, layoutC1, actualBlockShape1, true, 0xffffffffU, true);
             }
@@ -903,7 +893,7 @@ class FlashAttentionScoreGrad {
                               layoutB2, layoutC2, actualBlockShape2, accumulateKv, atomicKvRows, false);
             if (DsLoEnabled()) {
                 // dk += lo^T·Q
-                blockMmad3Persist(dsLoWorkSpaceGm[pingpongIdx * DsLoStride()],
+                blockMmad3Persist(dsLoWorkSpaceGm[pingpongIdx * dsLoStride],
                                   queryGm[InputOffset(inputStrides.q, dbParam, true)], dkWorkSpaceGm[dkvOffset],
                                   layoutA2, layoutB2, layoutC2, actualBlockShape2, true, atomicKvRows, false);
             }
@@ -989,7 +979,7 @@ class FlashAttentionScoreGrad {
         if (DsLoEnabled()) {
             // dq += lo·K（部分和与直接写出落在同一目标上，lo 以累加方式叠到 hi 的结果上）。
             blockMmad2Persist(
-                dsLoWorkSpaceGm[pingpongIdx * DsLoStride()], keyGm[InputOffset(inputStrides.k, dbParam, false)],
+                dsLoWorkSpaceGm[pingpongIdx * dsLoStride], keyGm[InputOffset(inputStrides.k, dbParam, false)],
                 dbParam.dqGroupId[cCubeBlockIdx] == OUTIDX ? dqWorkSpaceGm[dqOffset] : dqDtmWsGm[dqOffset], layoutA1,
                 layoutB1, layoutC1, actualBlockShape1, true, 0xffffffffU, true);
         }
@@ -1019,7 +1009,7 @@ class FlashAttentionScoreGrad {
         if (DsLoEnabled()) {
             // dk += lo^T·Q
             blockMmad3Persist(
-                dsLoWorkSpaceGm[pingpongIdx * DsLoStride()], queryGm[InputOffset(inputStrides.q, dbParam, true)],
+                dsLoWorkSpaceGm[pingpongIdx * dsLoStride], queryGm[InputOffset(inputStrides.q, dbParam, true)],
                 dbParam.kvGroupId[cCubeBlockIdx] == OUTIDX ? dkWorkSpaceGm[dkvOffset] : dkDtmWsGm[dkvOffset], layoutA2,
                 layoutB2, layoutC2, actualBlockShape2, true, 0xffffffffU, true);
         }
@@ -1502,7 +1492,7 @@ class FlashAttentionScoreGrad {
 
     // split info
     int64_t s1Outer;
-    bool dsLoEnabledFlag = false; // hi/lo 拆分是否启用（Init 时按 tiling 的 s1Outer/s2Outer 固定）
+    int64_t dsLoStride = 0;
     uint32_t s1CvInner;
     uint32_t s1CvTail;
     int64_t s2Outer;
