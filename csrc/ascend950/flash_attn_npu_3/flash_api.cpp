@@ -344,19 +344,27 @@ PYBIND11_MODULE(flash_attn_npu_3_950, m)
     m.def("_fag_aicpu_prefix_status", &FagProbePrefixStatus, py::arg("q"), py::arg("k"), py::arg("max_q"),
           py::arg("max_k"), py::arg("total_q"), py::arg("total_k"), py::arg("used_q") = py::none(),
           py::arg("used_k") = py::none(), py::arg("exact_packed") = false);
+    py::class_<FagUpload>(m, "_FagUpload")
+        .def(py::init<>())
+        .def_readonly("hits", &FagUpload::hits)
+        .def_readonly("prefix_hits", &FagUpload::prefix_hits)
+        .def_readonly("prefix_reads", &FagUpload::prefix_reads)
+        .def_readonly("uploads", &FagUpload::uploads);
     py::class_<FagAicpuReuse>(m, "_FagAicpuReuse")
         .def(py::init<>())
         .def_readonly("calls", &FagAicpuReuse::calls)
         .def_readonly("hits", &FagAicpuReuse::hits)
         .def_readonly("host_args_launches", &FagAicpuReuse::host_args_launches);
     m.attr("_fag_optional_softmax_d") = true;
+    m.def("_bwd_async_tnd", &fag_async_tnd);
     m.def("_bwd_allocating_tnd", &mha_bwd_allocating_tnd);
-    m.def("bwd", &mha_bwd, "Backward pass (Ascend 950)", py::arg("dout"), py::arg("q"), py::arg("k"), py::arg("v"),
-          py::arg("out"), py::arg("softmax_lse"), py::arg("dq"), py::arg("dk"), py::arg("dv"), py::arg("cu_seqlens_q"),
-          py::arg("cu_seqlens_k"), py::arg("seqused_q"), py::arg("seqused_k"), py::arg("max_seqlen_q"),
-          py::arg("max_seqlen_k"), py::arg("softmax_scale"), py::arg("is_causal"), py::arg("window_size_left"),
-          py::arg("window_size_right"), py::arg("softcap"), py::arg("deterministic"), py::arg("sm_margin"),
-          py::arg("layout"), py::arg("reuse") = py::none(), py::arg("include_softmax_d") = true);
+    m.def("bwd", &mha_bwd<false>, "Backward pass (Ascend 950)", py::arg("dout"), py::arg("q"), py::arg("k"),
+          py::arg("v"), py::arg("out"), py::arg("softmax_lse"), py::arg("dq"), py::arg("dk"), py::arg("dv"),
+          py::arg("cu_seqlens_q"), py::arg("cu_seqlens_k"), py::arg("seqused_q"), py::arg("seqused_k"),
+          py::arg("max_seqlen_q"), py::arg("max_seqlen_k"), py::arg("softmax_scale"), py::arg("is_causal"),
+          py::arg("window_size_left"), py::arg("window_size_right"), py::arg("softcap"), py::arg("deterministic"),
+          py::arg("sm_margin"), py::arg("layout"), py::arg("reuse") = py::none(), py::arg("include_softmax_d") = true,
+          py::arg("upload") = py::none());
     m.def("fwd_combine", &mha_combine, "Combine split attention partial outputs", py::arg("out_partial"),
           py::arg("lse_partial"), py::arg("out") = py::none(), py::arg("out_dtype") = py::none(),
           py::arg("cu_seqlens") = py::none(), py::arg("seqused") = py::none(), py::arg("return_lse") = true);

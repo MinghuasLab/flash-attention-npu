@@ -4,7 +4,6 @@
 import atexit
 import os
 import threading
-from collections import OrderedDict
 from typing import Optional, Tuple, Union
 
 import torch
@@ -51,6 +50,93 @@ def _backward_head_dims(qk_dim, v_dim):
     qk_bucket = ((qk_dim + 63) // 64) * 64
     v_bucket = 128 if qk_bucket == 192 and v_dim <= 128 else qk_bucket
     return qk_bucket, v_bucket
+
+
+def _backward_pad_cost_ns(batch, seq, heads, kv_heads, dim, tnd):
+    """Estimate native and explicitly padded backward latency in nanoseconds.
+
+    The Ascend 950 model uses only host-side shape metadata. The coefficients
+    fit 288 profiling records for dense FP16 and BF16 attention. Core cost and
+    savings are expressed in units of 1/256 ns per 128 x 128 attention tile.
+    """
+    blocks = (seq + 127) // 128
+    tiles = batch * heads * blocks * blocks
+    cols = (dim + 15) // 16
+    mha = heads == kv_heads
+    # Model the padded kernel cost and the time saved over the native kernel
+    # separately. Each column represents 16 elements along the head dimension.
+    core = 2037 + 1988 * cols - 502 * mha
+    gain = -1500 + 507 * cols + 435 * mha
+    # The 128- and 256-wide kernels have distinct measured costs.
+    if cols == 8:
+        core -= 3889
+        gain += 1017 + 1050 * tnd - 329 * mha
+        if dim % 16 == 15:
+            # Cap the D=127 correction at the largest profiled query head count.
+            gain += 31735 * min(heads, 128) // 128
+    elif cols > 8:
+        core += 11252
+        gain += 1761 - 1334 * (dim % 16 == 1)
+        if cols == 16:
+            core -= 10751
+            gain += 10269
+        elif cols > 16:
+            core += 4503
+            gain += 14802
+    if dim % 128 in (1, 127):
+        gain += 1381
+
+    aligned_ns = (8412431 + tiles * core) >> 8
+    saved_ns = (tiles * gain) >> 8
+
+    # Pad Q, K, V, O and dO, then crop dQ, dK and dV. Each of the four
+    # Q-sized and four KV-sized tensors transfers both widths at two bytes
+    # per element. The fitted copy cost includes 21,314 ns plus 382 ns/MiB.
+    traffic = 8 * batch * seq * (heads + kv_heads) * (dim + cols * 16)
+    copy_ns = 21314 + ((382 * traffic) >> 20)
+
+    # Host submission overlaps device execution. Use the median submission
+    # time at sequence length 512 as a lower bound for each layout and path.
+    native_host, padded_host = (120710, 257067) if tnd else (101081, 231912)
+    return max(native_host, aligned_ns + saved_ns), max(padded_host, aligned_ns + copy_ns)
+
+
+def _backward_alignment(
+    q, k, v, cu_q, cu_k, max_q, max_k, used_q, used_k, causal, left, right, softcap, deterministic
+):
+    """Return the padded head dimensions for 32-byte rows, or None to keep the default path."""
+    d, dv = q.shape[-1], v.shape[-1]
+    # Asymmetric inputs retain their required buckets in _backward_head_dims.
+    if d != dv or not 0 < d <= 512 or d % 16 == 0:
+        return None
+    if q.dtype not in (torch.float16, torch.bfloat16) or k.shape[-1] != d or k.shape != v.shape:
+        return None
+    if deterministic or causal or softcap or left != -1 or right != -1:
+        return None
+    if used_q is not None or used_k is not None:
+        return None
+    if q.ndim == k.ndim == 4 and cu_q is None and cu_k is None:
+        sq, sk = q.shape[1], k.shape[1]
+    elif q.ndim == k.ndim == 3 and cu_q is not None and cu_k is not None:
+        # Only a single TND segment exposes its length through tensor shapes.
+        # Reading prefix values here would synchronize the host and device.
+        if cu_q.shape != (2,) or cu_k.shape != (2,) or max_q != q.shape[0] or max_k != k.shape[0]:
+            return None
+        sq, sk = max_q, max_k
+    else:
+        return None
+    if sq != sk or sq <= 0:
+        return None
+    tnd = q.ndim == 3
+    native_ns, padded_ns = _backward_pad_cost_ns(
+        1 if tnd else q.shape[0], sq, q.shape[-2], k.shape[-2], d, tnd
+    )
+    # Require more than 9% predicted savings. Calibration on 368 timing
+    # records weighted unnecessary padding three times as heavily as missed savings.
+    if padded_ns * 100 >= native_ns * 91:
+        return None
+    width = (d + 15) // 16 * 16
+    return width, width
 
 
 def _maybe_contiguous(x):
@@ -355,12 +441,26 @@ def _flash_attn_forward_fake(
     return out, softmax_lse
 
 
-@_torch_custom_op_wrapper(
-    "flash_attn_npu_3_950_C::_flash_attn_backward",
-    mutates_args=("dq", "dk", "dv"),
-    device_types="npu",
-)
-def _flash_attn_backward(
+_UPLOAD_TYPE = getattr(flash_attn_npu_3_950, "_FagUpload", None)
+# Worker threads release their own buffers on exit. A process-wide LRU can
+# evict a live worker's slot and can reuse a stale slot after thread ID reuse.
+_BACKWARD_STATE = threading.local()
+
+
+@atexit.register
+def _clear_backward_state():
+    # Release the main thread's buffers before NPU runtime shutdown.
+    _BACKWARD_STATE.__dict__.clear()
+
+
+def _upload_slot():
+    slot = getattr(_BACKWARD_STATE, "upload", None)
+    if slot is None:
+        slot = _BACKWARD_STATE.upload = _UPLOAD_TYPE()
+    return slot
+
+
+def _flash_attn_backward_impl(
     dout: torch.Tensor,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -396,6 +496,31 @@ def _flash_attn_backward(
     qk_bucket, v_bucket = _backward_head_dims(qk_head_dim, v_head_dim)
     if (qk_bucket, v_bucket) == (192, 128) and deterministic and cu_seqlens_q is None:
         raise ValueError("flash_attn_npu_v3 950 MLA backward with deterministic=True requires TND")
+    alignment = _backward_alignment(
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        seqused_q,
+        seqused_k,
+        is_causal,
+        window_size_left,
+        window_size_right,
+        softcap,
+        deterministic,
+    )
+    if alignment is not None:
+        if dout.shape != out.shape or out.shape != (*q.shape[:-1], v_head_dim):
+            raise ValueError("out and dout must match the logical query and value dimensions")
+        for grad, src in ((dq, q), (dk, k), (dv, v)):
+            if grad is not None and (
+                grad.shape != src.shape or grad.dtype != src.dtype or grad.device != src.device
+            ):
+                raise ValueError("gradient buffers must match the corresponding unpadded inputs")
+        qk_bucket, v_bucket = alignment
     pad_heads = (qk_bucket, v_bucket) != (qk_head_dim, v_head_dim)
     dq_kernel, dk_kernel, dv_kernel = dq, dk, dv
     if pad_heads:
@@ -414,9 +539,12 @@ def _flash_attn_backward(
             torch.nn.functional.pad(x, (0, v_bucket - v_head_dim)) if v_bucket != v_head_dim else x
             for x in (v, out, dout)
         ]
-        dq_kernel = torch.zeros(q.shape, dtype=q.dtype, device=q.device)
-        dk_kernel = torch.zeros(k.shape, dtype=k.dtype, device=k.device)
-        dv_kernel = torch.zeros(v.shape, dtype=v.dtype, device=v.device)
+        # Optional alignment requires full coverage. Asymmetric buckets may
+        # include masked or unused rows, so retain their zero initialization.
+        alloc = torch.empty if alignment is not None else torch.zeros
+        dq_kernel = alloc(q.shape, dtype=q.dtype, device=q.device)
+        dk_kernel = alloc(k.shape, dtype=k.dtype, device=k.device)
+        dv_kernel = alloc(v.shape, dtype=v.dtype, device=v.device)
     _, _, _, softmax_d = flash_attn_npu_3_950.bwd(
         dout,
         q,
@@ -441,6 +569,7 @@ def _flash_attn_backward(
         deterministic,
         sm_margin,
         layout,
+        *((None, True, _upload_slot()) if _UPLOAD_TYPE is not None else ()),
     )
     if pad_heads:
         if dq is not None:
@@ -453,27 +582,99 @@ def _flash_attn_backward(
     return softmax_d
 
 
+_flash_attn_backward_op = _torch_custom_op_wrapper(
+    "flash_attn_npu_3_950_C::_flash_attn_backward",
+    mutates_args=("dq", "dk", "dv"),
+    device_types="npu",
+)(_flash_attn_backward_impl)
+
+
+def _flash_attn_backward(
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    softmax_lse: torch.Tensor,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
+    seqused_q: Optional[torch.Tensor] = None,
+    seqused_k: Optional[torch.Tensor] = None,
+    max_seqlen_q: Optional[int] = None,
+    max_seqlen_k: Optional[int] = None,
+    dq: Optional[torch.Tensor] = None,
+    dk: Optional[torch.Tensor] = None,
+    dv: Optional[torch.Tensor] = None,
+    softmax_scale: Optional[float] = None,
+    is_causal: bool = False,
+    window_size_left: int = -1,
+    window_size_right: int = -1,
+    softcap: float = 0.0,
+    deterministic: bool = False,
+    sm_margin: int = 0,
+) -> torch.Tensor:
+    # Keep the dispatcher for tracing, transforms, autograd, subclasses and
+    # nonstandard outputs. Eager inference uses the same native checks and ABI.
+    outputs = (dq, dk, dv)
+    tensors = (dout, q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k, *outputs)
+    eager = (
+        dq is not None
+        and dk is not None
+        and dv is not None
+        and seqused_q is None
+        and seqused_k is None
+        and not deterministic
+        and not softcap
+        and _can_use_eager_impl(tensors)
+        and q.device.type == "npu"
+        and q.ndim in (3, 4)
+        and q.shape[-1] in (128, 192)
+        and v.shape[-1] == 128
+        and all(t.is_contiguous() for t in outputs)
+    )
+    fn = _flash_attn_backward_impl if eager else _flash_attn_backward_op
+    result = fn(
+        dout,
+        q,
+        k,
+        v,
+        out,
+        softmax_lse,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        seqused_q,
+        seqused_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        dq,
+        dk,
+        dv,
+        softmax_scale,
+        is_causal,
+        window_size_left,
+        window_size_right,
+        softcap,
+        deterministic,
+        sm_margin,
+    )
+    if eager:
+        torch.autograd.graph.increment_version(outputs)
+    return result
+
+
 _AICPU_REUSE_TYPE = getattr(flash_attn_npu_3_950, "_FagAicpuReuse", None)
 _OPTIONAL_SOFTMAX_D = getattr(flash_attn_npu_3_950, "_fag_optional_softmax_d", False)
 _NATIVE_TND_ALLOCATING = getattr(flash_attn_npu_3_950, "_bwd_allocating_tnd", None)
-_AICPU_REUSE = OrderedDict()
 _AICPU_REUSE_ENABLED = _AICPU_REUSE_TYPE is not None and os.environ.get("FAG_AICPU_BWD_TILING") in (
     "1",
     "required",
 )
-atexit.register(_AICPU_REUSE.clear)
 
 
 def _aicpu_reuse():
-    key = threading.get_ident()
-    buffer = _AICPU_REUSE.get(key)
+    buffer = getattr(_BACKWARD_STATE, "aicpu", None)
     if buffer is None:
-        if len(_AICPU_REUSE) == 32:
-            _AICPU_REUSE.popitem(last=False)
-        buffer = _AICPU_REUSE_TYPE()
-        _AICPU_REUSE[key] = buffer
-    else:
-        _AICPU_REUSE.move_to_end(key)
+        buffer = _BACKWARD_STATE.aicpu = _AICPU_REUSE_TYPE()
     return buffer
 
 
@@ -499,9 +700,28 @@ def _flash_attn_backward_allocating(
     sm_margin,
 ):
     tensors = (dout, q, k, v, out, softmax_lse, cu_q, cu_k, seqused_q, seqused_k)
+    # Explicit padding needs the Python path to crop gradients back to the
+    # original head dimensions before returning them to the caller.
     can_allocate_tnd = (
         cu_q is not None
         and cu_k is not None
+        and _backward_alignment(
+            q,
+            k,
+            v,
+            cu_q,
+            cu_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            seqused_q,
+            seqused_k,
+            causal,
+            window_left,
+            window_right,
+            softcap,
+            deterministic,
+        )
+        is None
         and _can_use_eager_impl(tensors, require_no_grad=torch.is_grad_enabled())
     )
     if can_allocate_tnd and _NATIVE_TND_ALLOCATING is not None:

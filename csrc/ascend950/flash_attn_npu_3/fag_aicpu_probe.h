@@ -36,6 +36,7 @@ struct Args {
     uint64_t output;
     uint32_t directDkv;
     uint32_t validateOnly;
+    uint32_t asyncGeneric;
     uint32_t exactPacked;
     uint32_t cacheEnabled;
     FagInputStrides inputStrides;

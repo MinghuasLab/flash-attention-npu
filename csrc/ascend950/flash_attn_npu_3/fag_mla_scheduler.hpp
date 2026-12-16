@@ -39,6 +39,7 @@ class FagMlaScheduler {
         interleavedCausal_ = IS_ATTEN_MASK && (plan->schedule == FAGTiling950::MlaSchedule::INTERLEAVED ||
                                                plan->schedule == FAGTiling950::MlaSchedule::TND_WEIGHTED_COLUMNS);
         contiguousTasks_ = plan->contiguousTasks != 0;
+        localHeads_ = plan->localHeads;
         causalPairStride_ = plan->causalPairStride;
         if (batchNum_ != 0 && qBlockSize_ != 0 && kvBlockSize_ != 0) {
             LoadDecoderBatch();
@@ -424,6 +425,25 @@ class FagMlaScheduler {
             decoderS2BlockIdx_ = 0;
             decoderS2BlockBegin_ = 0;
         }
+        if (localHeads_ != 0) {
+            // Preserve blockId as the linear cursor. Decode (column, local head, row)
+            // within each lane, retaining atomic dKV reduction between lanes.
+            const uint64_t laneTiles = localHeads_ * decoderValidS1PerN2_;
+            const uint32_t lane = blockInN2 / laneTiles;
+            uint32_t offset = blockInN2 % laneTiles;
+            for (uint32_t j = 0; j < decoderS2BlockNum_; ++j) {
+                const uint32_t col = (lane + j) % decoderS2BlockNum_;
+                uint32_t first = 0, rows = 0;
+                GetValidS1BlockRange(decoderS1Length_, decoderS2Length_, col, first, rows);
+                if (offset < localHeads_ * rows) {
+                    FillBlockInfo(blockId, n2Idx, lane * localHeads_ + offset / rows, first + offset % rows, col,
+                                  block);
+                    return true;
+                }
+                offset -= localHeads_ * rows;
+            }
+            return false;
+        }
         // ------------gIdx------------
         const uint32_t groupIdx = static_cast<uint32_t>(blockInN2 / decoderValidS1PerN2_);
         const uint64_t blockInGroup = blockInN2 % decoderValidS1PerN2_;
@@ -586,6 +606,7 @@ class FagMlaScheduler {
     uint64_t qHeadNum_ = 0, kvHeadNum_ = 0, qkHeadDim_ = 0, vHeadDim_ = 0;
     uint32_t groupNum_ = 0, qBlockSize_ = 0, kvBlockSize_ = 0, coreNum_ = 0, denseChunkSize_ = 0;
     uint64_t denseRoundSize_ = 0, denseFullEnd_ = 0, denseTailBegin_ = 0, denseTaskEnd_ = 0;
+    uint32_t localHeads_ = 0;
     uint32_t causalPairStride_ = 1;
     uint32_t decoderBatchIdx_ = 0;
     uint64_t decoderBatchBlockBegin_ = 0, decoderBatchBlockNum_ = 0;
