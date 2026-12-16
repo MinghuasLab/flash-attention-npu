@@ -30,6 +30,7 @@
     } while (0)
 
 // Convert the runtime mask_category into a named compile-time constant.
+// The three MaskCategory values are enumerated explicitly.
 #define FWD_MASK_SWITCH(MASK_CATEGORY, MASK_CAT, ...)                                                                  \
     do {                                                                                                               \
         if (MASK_CATEGORY == MaskCategory::NO_MASK) {                                                                  \
@@ -37,9 +38,6 @@
             __VA_ARGS__                                                                                                \
         } else if (MASK_CATEGORY == MaskCategory::MASK_CAUSAL) {                                                       \
             constexpr auto MASK_CAT = MaskCategory::MASK_CAUSAL;                                                       \
-            __VA_ARGS__                                                                                                \
-        } else if (MASK_CATEGORY == MaskCategory::MASK_TREE) {                                                         \
-            constexpr auto MASK_CAT = MaskCategory::MASK_TREE;                                                         \
             __VA_ARGS__                                                                                                \
         } else {                                                                                                       \
             constexpr auto MASK_CAT = MaskCategory::MASK_SWA;                                                          \
@@ -53,9 +51,7 @@
                                              a.o_device, a.lse_device, a.q_seq_device, a.kv_seq_device,                \
                                              a.seq_used_q_device, a.seq_used_kv_device, a.workspace_device,            \
                                              a.tiling_device, a.scale_value, a.softcap_value, a.num_blocks,            \
-                                             a.max_num_blocks_per_batch, a.kv_seqlen_allocated, a.storage,            \
-                                             a.tree_mask_device, a.packed_mask_device, a.tree_mask_row_stride,        \
-                                             a.packed_mask_row_stride)
+                                             a.max_num_blocks_per_batch, a.kv_seqlen_allocated, a.storage)
 
 template <typename DType, Format kLayout>
 void launch_fwd_impl(const FwdLaunchArgs& a)

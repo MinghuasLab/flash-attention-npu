@@ -12,6 +12,7 @@ recursive-include examples *.py
 include csrc/fag_tensor_strides.h
 include csrc/fa3_custom_mask.h
 include csrc/fa3_mask_width_kernel.hpp
+recursive-include csrc/fa3_custom_mask *.h *.hpp *.cpp
 recursive-include csrc/profiling *.hpp
 
 recursive-include csrc/ascend910 *.h *.hpp *.cpp *.aicpu generate_kernels.py

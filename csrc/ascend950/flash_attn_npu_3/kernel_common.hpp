@@ -77,11 +77,6 @@ struct FAIKernelParams {
     GM_ADDR kDescale = nullptr;
     GM_ADDR vDescale = nullptr;
 
-    GM_ADDR treeMask = nullptr;
-    GM_ADDR packedMask = nullptr;
-    uint64_t treeMaskRowStride = 0;
-    uint64_t packedMaskRowStride = 0;
-
     // Methods
     __aicore__ inline FAIKernelParams() {}
 
@@ -119,7 +114,6 @@ enum class PageShape {
 enum class MaskCategory {
     NO_MASK = 0,
     MASK_CAUSAL = 1,
-    MASK_TREE = 3,
     MASK_SWA = 4,
 };
 

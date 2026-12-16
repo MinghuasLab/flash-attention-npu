@@ -23,7 +23,7 @@
 #include "tilingdata.h"
 #include "kernel_common.hpp"
 
-template <class ElementO, bool OutputLse, uint32_t quantMode = 0, bool TreeMask = false>
+template <class ElementO, bool OutputLse, uint32_t quantMode = 0>
 class FlashDecodeCombine950 {
   public:
     static constexpr bool FULL_QUANT_FP8 = quantMode == 1;
@@ -355,8 +355,7 @@ class FlashDecodeCombine950 {
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
 
         NormalizeWeights((__ubuf__ float*)lseUb_.GetPhyAddr(), (__ubuf__ float*)weightUb_.GetPhyAddr(),
-                         (__ubuf__ float*)globalLseUb_.GetPhyAddr(), TreeMask ? partialCount : partialCountAlign,
-                         rowCount, rowCountAlign);
+                         (__ubuf__ float*)globalLseUb_.GetPhyAddr(), partialCountAlign, rowCount, rowCountAlign);
         // Publish VF stores before the O reduction or final LSE DMA reads UB.
         AscendC::PipeBarrier<PIPE_V>();
     }
@@ -384,16 +383,6 @@ class FlashDecodeCombine950 {
             Exp(valueReg, valueReg, mask);
             Add(sumReg, sumReg, valueReg, mask);
             StoreAlign<float, StoreDist::DIST_NORM_B32>(weights + partial * rowStride, valueReg, mask);
-        }
-        if constexpr (TreeMask) {
-            // If any split has visible keys, exp(-FLT_MAX - max) already
-            // drops blocked splits. Otherwise each partial is sum(V_split)
-            // divided by the full request length: add them with unit weights.
-            MaskReg allBlocked;
-            RegTensor<float> oneReg;
-            Compares<float, AscendC::CMPMODE::EQ>(allBlocked, maxReg, -3.402823466e+38F, mask);
-            Duplicate<float, MaskMergeMode::ZEROING, float>(oneReg, 1.0F, mask);
-            Select(sumReg, oneReg, sumReg, allBlocked);
         }
         if constexpr (OutputLse) {
             Log(valueReg, sumReg, mask);

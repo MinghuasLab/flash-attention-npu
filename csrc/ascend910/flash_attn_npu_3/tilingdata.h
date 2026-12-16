@@ -416,8 +416,6 @@ struct FAInferTilingParams {
     // TND LSE is (num_heads, q.size(0)). q.size(0) may exceed cu_seqlens_q[-1];
     // the extra tail is unused storage and this stride keeps head rows apart.
     uint64_t totalQTokens;
-    uint64_t maskRowStride;
-    uint64_t maskPackedRowStride;
 };
 
 #endif

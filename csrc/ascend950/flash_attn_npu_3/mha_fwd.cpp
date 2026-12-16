@@ -30,8 +30,7 @@
 #include "fa_metadata_args.h"
 #include "device_triu_mask.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
-#include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
-#include "../../fa3_custom_mask.h"
+#include "torch_npu/csrc/core/npu/NPUGraphsUtils.h"
 #include "torch_npu/csrc/framework/OpCommand.h"
 #include "tiling/platform/platform_ascendc.h"
 #include "tiling_from_tensors.hpp"
@@ -54,8 +53,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         std::optional<at::Tensor> v_descale_, std::optional<float> softmax_scale_, bool is_causal,
         int64_t window_size_left, int64_t window_size_right, int64_t attention_chunk, float softcap,
         bool is_rotary_interleaved, std::optional<at::Tensor> scheduler_metadata_, int64_t num_splits,
-        std::optional<bool> pack_gqa_, int64_t sm_margin, bool return_softmax_lse, int64_t layout,
-        std::optional<at::Tensor> attn_mask_, std::optional<at::Tensor> attn_mask_packed_keep_, bool auto_kv_metadata)
+        std::optional<bool> pack_gqa_, int64_t sm_margin, bool return_softmax_lse, int64_t layout)
 {
     // ============================================================
     // 0. Device guard + stream + AIC core count
@@ -294,76 +292,6 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     set_descale(q_descale_, qDescale);
     set_descale(k_descale_, kDescale);
     set_descale(v_descale_, vDescale);
-
-    const bool has_custom_mask = attn_mask_.has_value() || attn_mask_packed_keep_.has_value();
-    at::Tensor tree_mask_tensor;
-    at::Tensor packed_mask_tensor;
-    uint8_t* treeMaskDevice = nullptr;
-    uint8_t* packedMaskDevice = nullptr;
-    uint64_t treeMaskRowStride = 0;
-    uint64_t packedMaskRowStride = 0;
-    int64_t treeMaskUserWidth = 0;
-    int64_t packedMaskUserWidthBits = 0;
-    if (has_custom_mask) {
-        TORCH_CHECK(layout == 0, "attn_mask/attn_mask_packed_keep is only supported with the TND layout; got layout ",
-                    layout);
-        TORCH_CHECK(is_varlen_q, "attn_mask/attn_mask_packed_keep requires cu_seqlens_q (TND layout)");
-        TORCH_CHECK(paged_KV || is_varlen_kv || !scheduler_metadata_.has_value() || auto_kv_metadata,
-                    "custom mask does not support scheduler_metadata with a non-paged KV cache");
-        TORCH_CHECK(!k_new_.has_value() && !v_new_.has_value(),
-                    "attn_mask/attn_mask_packed_keep does not support append-KV (k_new/v_new)");
-        TORCH_CHECK(!is_causal && window_size_left < 0 && window_size_right < 0,
-                    "attn_mask/attn_mask_packed_keep is the final effective mask and cannot be combined with causal "
-                    "or window_size");
-        TORCH_CHECK(quantMode == 0, "950 backend custom mask does not support FP8 inputs yet");
-        TORCH_CHECK(!d512_heads, "950 backend custom mask does not support head_dim=512 yet");
-        if (attn_mask_.has_value()) {
-            const at::Tensor& attn_mask = attn_mask_.value();
-            TORCH_CHECK(attn_mask.dim() == 2, "attn_mask must be 2-dimensional [total_q, max_seqlen_k]; got ",
-                        attn_mask.dim(), " dimensions");
-            TORCH_CHECK(attn_mask.dtype() == torch::kInt8, "attn_mask must have dtype torch.int8; got ",
-                        attn_mask.dtype());
-            TORCH_CHECK(attn_mask.is_contiguous(), "attn_mask must be contiguous");
-            TORCH_CHECK(attn_mask.device().type() == at::kPrivateUse1, "attn_mask must be an NPU tensor");
-            TORCH_CHECK(attn_mask.device() == q.device(), "attn_mask must be on the same NPU device as q");
-            TORCH_CHECK(attn_mask.size(0) == sizes[0], "attn_mask must have total_q = ", sizes[0],
-                        " rows to cover the packed query; got ", attn_mask.size(0));
-            TORCH_CHECK(attn_mask.size(1) > 0, "attn_mask must have a positive max_seqlen_k width");
-            treeMaskUserWidth = attn_mask.size(1);
-            const int64_t padRight = (128 - (treeMaskUserWidth % 128)) % 128;
-            tree_mask_tensor =
-                (padRight == 0) ? attn_mask : at::constant_pad_nd(attn_mask, {0, padRight}, 1);
-            treeMaskRowStride = static_cast<uint64_t>(tree_mask_tensor.size(1)) * sizeof(uint8_t);
-            treeMaskDevice = static_cast<uint8_t*>(tree_mask_tensor.data_ptr());
-            c10_npu::NPUCachingAllocator::recordStream(tree_mask_tensor.storage().data_ptr(),
-                                                       c10_npu::getCurrentNPUStream());
-        }
-        if (attn_mask_packed_keep_.has_value()) {
-            const at::Tensor& packed_mask = attn_mask_packed_keep_.value();
-            TORCH_CHECK(packed_mask.dim() == 2,
-                        "attn_mask_packed_keep must be 2-dimensional [total_q, ceil(max_seqlen_k/8)]; got ",
-                        packed_mask.dim(), " dimensions");
-            TORCH_CHECK(packed_mask.dtype() == torch::kUInt8, "attn_mask_packed_keep must have dtype torch.uint8; got ",
-                        packed_mask.dtype());
-            TORCH_CHECK(packed_mask.is_contiguous(), "attn_mask_packed_keep must be contiguous");
-            TORCH_CHECK(packed_mask.device().type() == at::kPrivateUse1, "attn_mask_packed_keep must be an NPU tensor");
-            TORCH_CHECK(packed_mask.device() == q.device(),
-                        "attn_mask_packed_keep must be on the same NPU device as q");
-            TORCH_CHECK(packed_mask.size(0) == sizes[0], "attn_mask_packed_keep must have total_q = ", sizes[0],
-                        " rows to cover the packed query; got ", packed_mask.size(0));
-            TORCH_CHECK(packed_mask.size(1) > 0, "attn_mask_packed_keep must have a positive packed byte width");
-            packedMaskUserWidthBits = packed_mask.size(1) * 8;
-            const int64_t padRightPacked = (32 - (packed_mask.size(1) % 32)) % 32;
-            packed_mask_tensor = (padRightPacked == 0)
-                                     ? packed_mask
-                                     : at::constant_pad_nd(packed_mask, {0, padRightPacked}, 0);
-            packedMaskRowStride = static_cast<uint64_t>(packed_mask_tensor.size(1)) * sizeof(uint8_t);
-            packedMaskDevice = static_cast<uint8_t*>(packed_mask_tensor.data_ptr());
-            c10_npu::NPUCachingAllocator::recordStream(packed_mask_tensor.storage().data_ptr(),
-                                                       c10_npu::getCurrentNPUStream());
-        }
-    }
-
     const auto out_dtype = quantMode == 1 ? at::kBFloat16 : q.scalar_type();
 
     std::vector<int64_t> output_sizes(q.sizes().begin(), q.sizes().end());
@@ -407,7 +335,6 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     at::Tensor mask_npu_tensor;
     bool is_local = false;
     bool flashDecodeEnabled = false;
-    fa3_mask::WidthCheck widthCheck;
     uint32_t launchBlockDim = blockDim;
 
     if (scheduler_metadata_.has_value()) {
@@ -434,14 +361,10 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         } else {
             kvSeqlenBound = k.size(1);
         }
-        if (has_custom_mask) {
-            widthCheck = fa3_mask::CheckMetadataWidth(treeMaskUserWidth, packedMaskUserWidthBits,
-                                                     is_varlen_kv ? k.size(0) : kvSeqlenBound, seqlens_k, cu_seqlens_k);
-        }
         const auto maskDer = DeriveFwdMask(is_causal, window_size_left, window_size_right, seqlen_q, kvSeqlenBound);
         is_causal = maskDer.is_causal;
         is_local = maskDer.is_local;
-        const bool hasMask = !has_custom_mask && (maskDer.maskType != 0u);
+        const bool hasMask = maskDer.maskType != 0u;
         TORCH_CHECK(static_cast<uint64_t>(schedMd.nbytes()) == fa_metadata::MetadataBytesWithKv(hasMask, batch_size),
                     "scheduler_metadata buffer size must exactly match this call's "
                     "causal/window-derived layout");
@@ -494,16 +417,6 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         window_size_right = maskDer.window_right;
         is_causal = maskDer.is_causal;
         is_local = maskDer.is_local;
-        if (has_custom_mask) {
-            TORCH_CHECK(treeMaskUserWidth == 0 || treeMaskUserWidth >= static_cast<int64_t>(max_kv_seqlen),
-                        "attn_mask width (", treeMaskUserWidth,
-                        ") must cover the maximum KV sequence length (", max_kv_seqlen, ")");
-            TORCH_CHECK(packedMaskUserWidthBits == 0 || packedMaskUserWidthBits >= static_cast<int64_t>(max_kv_seqlen),
-                        "attn_mask_packed_keep width (", packedMaskUserWidthBits,
-                        " bits) must cover the maximum KV sequence length (", max_kv_seqlen, ")");
-            window_size_left = -1;
-            window_size_right = -1;
-        }
 
         int64_t min_q_seqlen = std::numeric_limits<int64_t>::max();
         int64_t max_q_seqlen = 0;
@@ -541,7 +454,6 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
                                softmax_scale_.value_or(1.0f / std::sqrt(static_cast<float>(head_size_q))), softcap,
                                return_softmax_lse, layout_enum);
         ctx.flashDecodeFlag = flash_decode;
-        ctx.hasCustomMask = has_custom_mask;
         ctx.numSplits = static_cast<uint32_t>(num_splits);
 
         {
@@ -587,9 +499,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     // ============================================================
     const Format fmt = static_cast<Format>(layout_enum);
     const MaskCategory mask_category =
-        has_custom_mask
-            ? MaskCategory::MASK_TREE
-            : (is_local ? MaskCategory::MASK_SWA : (is_causal ? MaskCategory::MASK_CAUSAL : MaskCategory::NO_MASK));
+        is_local ? MaskCategory::MASK_SWA : (is_causal ? MaskCategory::MASK_CAUSAL : MaskCategory::NO_MASK);
 
     // device pointers
     auto qDev = static_cast<uint8_t*>(q.data_ptr());
@@ -632,8 +542,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     auto seqUsedKvDev = seqused_k_.has_value() ? static_cast<uint8_t*>(seqused_k_.value().data_ptr()) : nullptr;
     auto blockTableDev = paged_KV ? static_cast<uint8_t*>(page_table.data_ptr()) : nullptr;
     const bool enableDN =
-        !has_custom_mask && !flashDecodeEnabled && (!is_causal) && (!is_local) &&
-        (head_size_q <= 256) && (head_size_v <= 256);
+        !flashDecodeEnabled && (!is_causal) && (!is_local) && (head_size_q <= 256) && (head_size_v <= 256);
 
     const float softmax_scale = softmax_scale_.value_or(1.0f / std::sqrt(static_cast<float>(head_size_q)));
     const float scale_value = is_softcap ? 2.0f * softmax_scale / softcap : softmax_scale;
@@ -672,15 +581,10 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         {paged_KV ? static_cast<uint64_t>(k.stride(0)) : 0U, paged_KV ? static_cast<uint64_t>(v.stride(0)) : 0U,
          paged_KV ? static_cast<uint64_t>(k.stride(1)) : 0U, paged_KV ? static_cast<uint64_t>(v.stride(1)) : 0U,
          paged_KV ? static_cast<uint64_t>(k.stride(2)) : 0U, paged_KV ? static_cast<uint64_t>(v.stride(2)) : 0U,
-         is_varlen_q ? static_cast<uint64_t>(q.size(0)) : 0U},
-        treeMaskDevice,
-        packedMaskDevice,
-        treeMaskRowStride,
-        packedMaskRowStride};
+         is_varlen_q ? static_cast<uint64_t>(q.size(0)) : 0U}};
     // RunOpApiV2 keeps the kernel launch inside a torch_npu op context so it can
     // be captured by NPUGraph; an explicit aclrtSynchronizeStream here would
     // fail graph capture with a device error.
-    widthCheck.Bind(out, softmaxlse);
     fa_profile::RunAiCore(
         "ascendc_fa_infer", fwdArgs.stream, fwdArgs.block_dim,
         {quantMode == 1 ? "950/FA3/FAInferDnQuant" : "950/FA3/FAInfer",
@@ -694,10 +598,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
                       {"softmax_scale", softmax_scale}, {"softcap", softcap}, {"num_splits", num_splits},
                       {"max_seqlen_q", max_seqlen_q_}, {"max_seqlen_k", max_seqlen_k_},
                       {"return_softmax_lse", return_softmax_lse})},
-        [fwdArgs, seqused_q_, seqused_k_, q_descale_, k_descale_, v_descale_, tree_mask_tensor,
-         packed_mask_tensor, widthCheck] {
-            launch_fwd(fwdArgs);
-            widthCheck.Launch(fwdArgs.stream);
-        });
+        [fwdArgs, seqused_q_, seqused_k_, q_descale_, k_descale_, v_descale_] { launch_fwd(fwdArgs); });
+
     return {out, softmaxlse};
 }

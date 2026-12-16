@@ -23,7 +23,7 @@
                        SOFTCAP><<<launchBlockDim, nullptr, aclStream>>>(                                               \
         fftsAddr, qDevice, kDevice, vDevice, maskDevice, blockTableDevice, oDevice, softmaxLseDevice, qSeqDevice,      \
         kvSeqDevice, workspaceDevice, tiling, kNewDevice, vNewDevice, sequsedQDevice, sequsedKVDevice,                 \
-        kvSeqlenAllocated, qvDevice, maskPackedDevice)
+        kvSeqlenAllocated, qvDevice)
 
 // BOOL_SWITCH-style helper (idea from static_switch.h in flash-attention): each
 // branch fixes the runtime bool as a named constexpr flag, so the dispatch
@@ -42,33 +42,20 @@
         }                                                                                                              \
     } while (0)
 
-#define FWD_MASK_SWITCH(IS_LOCAL, IS_CAUSAL, IS_TREE, CONST_NAME, ...)                                                 \
+// Three-way mask selection with the original precedence: local (MASK_SWA) >
+// causal (MASK_CAUSAL) > NO_MASK. Fixes the chosen enum as a named constexpr
+// so the launch reads MaskType instead of a bare enumerator token.
+#define FWD_MASK_SWITCH(IS_LOCAL, IS_CAUSAL, CONST_NAME, ...)                                                          \
     do {                                                                                                               \
-        if constexpr (LAYOUT != FaiKenel::inputLayout::TND) {                                                          \
-            if (IS_LOCAL) {                                                                                            \
-                constexpr auto CONST_NAME = FaiKenel::MaskType::MASK_SWA;                                              \
-                __VA_ARGS__                                                                                            \
-            } else if (IS_CAUSAL) {                                                                                    \
-                constexpr auto CONST_NAME = FaiKenel::MaskType::MASK_CAUSAL;                                           \
-                __VA_ARGS__                                                                                            \
-            } else {                                                                                                   \
-                constexpr auto CONST_NAME = FaiKenel::MaskType::NO_MASK;                                               \
-                __VA_ARGS__                                                                                            \
-            }                                                                                                          \
+        if (IS_LOCAL) {                                                                                                \
+            constexpr auto CONST_NAME = FaiKenel::MaskType::MASK_SWA;                                                  \
+            __VA_ARGS__                                                                                                \
+        } else if (IS_CAUSAL) {                                                                                        \
+            constexpr auto CONST_NAME = FaiKenel::MaskType::MASK_CAUSAL;                                               \
+            __VA_ARGS__                                                                                                \
         } else {                                                                                                       \
-            if (IS_TREE) {                                                                                             \
-                constexpr auto CONST_NAME = FaiKenel::MaskType::MASK_TREE;                                             \
-                __VA_ARGS__                                                                                            \
-            } else if (IS_LOCAL) {                                                                                     \
-                constexpr auto CONST_NAME = FaiKenel::MaskType::MASK_SWA;                                              \
-                __VA_ARGS__                                                                                            \
-            } else if (IS_CAUSAL) {                                                                                    \
-                constexpr auto CONST_NAME = FaiKenel::MaskType::MASK_CAUSAL;                                           \
-                __VA_ARGS__                                                                                            \
-            } else {                                                                                                   \
-                constexpr auto CONST_NAME = FaiKenel::MaskType::NO_MASK;                                               \
-                __VA_ARGS__                                                                                            \
-            }                                                                                                          \
+            constexpr auto CONST_NAME = FaiKenel::MaskType::NO_MASK;                                                   \
+            __VA_ARGS__                                                                                                \
         }                                                                                                              \
     } while (0)
 
@@ -101,12 +88,10 @@ void launch_fwd_dtype(const FwdLaunchArgs& a)
     uint8_t* sequsedKVDevice = a.sequsedKVDevice;
     const int64_t kvSeqlenAllocated = a.kv_seqlen_allocated;
     uint8_t* qvDevice = a.qvDevice;
-    uint8_t* maskPackedDevice = a.maskPackedDevice;
-    const bool has_tree_mask = a.hasTreeMask && (a.maskDevice != nullptr || a.maskPackedDevice != nullptr);
     // Both native entry points reject paged KV for BNSD.
     FWD_BOOL_SWITCH(paged_KV, Paged, {
         constexpr bool IsPaged = Paged && kLayout != FaiKenel::inputLayout::BNSD;
-        FWD_MASK_SWITCH(is_local, is_causal, has_tree_mask, MaskType, {
+        FWD_MASK_SWITCH(is_local, is_causal, MaskType, {
             FWD_BOOL_SWITCH(has_softcap, HasSoftcap, { FWD_LAUNCH(DType, IsPaged, MaskType, LAYOUT, HasSoftcap); });
         });
     });

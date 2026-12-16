@@ -8,6 +8,7 @@ import torch
 # isort: off
 # We need to import the kernels after importing torch
 from . import flash_attn_npu_3  # Registers operators with PyTorch
+from ._custom_mask_validation import validate_cache_910, validate_forward_910
 from .custom_mask import _get_custom_masks
 
 # isort: on
@@ -321,71 +322,11 @@ def _flash_attn_forward(
     _check_fwd_dimension(batch_size, "batch_size")
     _check_fwd_dimension(seqlen_q, "max_seqlen_q" if is_varlen_q else "seqlen_q")
 
-    if attn_mask is not None:
-        if not is_varlen_q:
-            raise RuntimeError(
-                "flash_attn_npu_3: attn_mask is only supported with the TND (varlen packed) "
-                f"layout (cu_seqlens_q required); got layout={layout}"
-            )
-        if causal or window_size_left >= 0 or window_size_right >= 0:
-            raise RuntimeError(
-                "flash_attn_npu_3: attn_mask is the final effective mask and cannot be "
-                "combined with causal or window_size"
-            )
-        if k_new is not None or v_new is not None:
-            raise RuntimeError(
-                "flash_attn_npu_3: attn_mask does not support append-KV (k_new/v_new)"
-            )
-        if attn_mask.dim() != 2:
-            raise RuntimeError(
-                f"flash_attn_npu_3: attn_mask must be 2-dimensional [total_q, max_seqlen_k]; got {attn_mask.dim()}"
-            )
-        if attn_mask.dtype != torch.int8:
-            raise RuntimeError(
-                f"flash_attn_npu_3: attn_mask must have dtype torch.int8; got {attn_mask.dtype}"
-            )
-        if not attn_mask.is_contiguous():
-            raise RuntimeError("flash_attn_npu_3: attn_mask must be contiguous")
-        if attn_mask.device.type != "npu" or attn_mask.device != q.device:
-            raise RuntimeError(
-                "flash_attn_npu_3: attn_mask must be a contiguous torch.int8 NPU tensor on the "
-                f"same device as q; got {attn_mask.device} vs q on {q.device}"
-            )
-        attn_mask = attn_mask.contiguous()
-
-    if attn_mask_packed_keep is not None:
-        if not is_varlen_q:
-            raise RuntimeError(
-                "flash_attn_npu_3: attn_mask_packed_keep is only supported with the TND (varlen packed) "
-                f"layout (cu_seqlens_q required); got layout={layout}"
-            )
-        if causal or window_size_left >= 0 or window_size_right >= 0:
-            raise RuntimeError(
-                "flash_attn_npu_3: attn_mask_packed_keep is the final effective mask and cannot be "
-                "combined with causal or window_size"
-            )
-        if k_new is not None or v_new is not None:
-            raise RuntimeError(
-                "flash_attn_npu_3: attn_mask_packed_keep does not support append-KV (k_new/v_new)"
-            )
-        if attn_mask_packed_keep.dim() != 2:
-            raise RuntimeError(
-                "flash_attn_npu_3: attn_mask_packed_keep must be 2-dimensional [total_q, ceil(max_seqlen_k/8)]; "
-                f"got {attn_mask_packed_keep.dim()}"
-            )
-        if attn_mask_packed_keep.dtype != torch.uint8:
-            raise RuntimeError(
-                "flash_attn_npu_3: attn_mask_packed_keep must have dtype torch.uint8; "
-                f"got {attn_mask_packed_keep.dtype}"
-            )
-        if not attn_mask_packed_keep.is_contiguous():
-            raise RuntimeError("flash_attn_npu_3: attn_mask_packed_keep must be contiguous")
-        if attn_mask_packed_keep.device.type != "npu" or attn_mask_packed_keep.device != q.device:
-            raise RuntimeError(
-                "flash_attn_npu_3: attn_mask_packed_keep must be a contiguous torch.uint8 NPU tensor on the "
-                f"same device as q; got {attn_mask_packed_keep.device} vs q on {q.device}"
-            )
-        attn_mask_packed_keep = attn_mask_packed_keep.contiguous()
+    if attn_mask is not None or attn_mask_packed_keep is not None:
+        attn_mask, attn_mask_packed_keep = validate_forward_910(
+            q, attn_mask, attn_mask_packed_keep, is_varlen_q, layout, causal,
+            window_size_left, window_size_right, k_new, v_new,
+        )
 
     q, k, v = _prepare_forward_qkv(
         q, k, v, page_table, append_kv=k_new is not None or v_new is not None
@@ -1693,15 +1634,9 @@ def flash_attn_with_kvcache(
 
     assert k_cache.stride(-1) == 1, "k_cache must have contiguous last dimension"
     assert v_cache.stride(-1) == 1, "v_cache must have contiguous last dimension"
-    if attn_mask is not None and cu_seqlens_q is None:
-        raise RuntimeError(
-            "flash_attn_npu_3: attn_mask on flash_attn_with_kvcache is only supported "
-            "with the TND layout (cu_seqlens_q required); BSND/BNSD have no custom mask"
-        )
-    if attn_mask_packed_keep is not None and cu_seqlens_q is None:
-        raise RuntimeError(
-            "flash_attn_npu_3: attn_mask_packed_keep on flash_attn_with_kvcache is only supported "
-            "with the TND layout (cu_seqlens_q required); BSND/BNSD have no custom mask"
+    if attn_mask is not None or attn_mask_packed_keep is not None:
+        validate_cache_910(
+            attn_mask, attn_mask_packed_keep, cu_seqlens_q,
         )
     if softmax_scale is None:
         softmax_scale = (q.shape[-1] + (qv.shape[-1] if qv is not None else 0)) ** (-0.5)
