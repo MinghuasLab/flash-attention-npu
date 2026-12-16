@@ -1,10 +1,12 @@
 # Copyright (c) 2026, Minghua Shen.
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 import os
 import re
+import threading
 import torch
 import torch_npu
 import pytest
@@ -36,7 +38,9 @@ from flash_attn_npu_3 import (
     flash_attn_with_kvcache,
 )
 
-if "Ascend950" in torch_npu.npu.get_device_name():
+_NPU_950 = "Ascend950" in torch_npu.npu.get_device_name()
+if _NPU_950:
+    from flash_attn_npu_3 import flash_attn_npu_interface_950 as api950
     from flash_attn_npu_3.flash_attn_npu_interface_950 import _flash_attn_backward
 else:
     from flash_attn_npu_3.flash_attn_npu_interface import _flash_attn_backward
@@ -1483,6 +1487,181 @@ def test_varlen_bwd_headdim_tnd(
     assert_fa_close(dq, dq_ref, dq_pt, softcap=softcap, name="dQ")
     assert_fa_close(dk, dk_ref, dk_pt, softcap=softcap, name="dK")
     assert_fa_close(dv, dv_ref, dv_pt, softcap=softcap, name="dV")
+
+
+@pytest.mark.skipif(not _NPU_950, reason="Ascend950 only")
+class TestAscend950Backward:
+    """Alignment policy, grouped schedules and asynchronous tiling lifetime."""
+
+    def _select_alignment(
+        self, d, dv=None, *, s=4096, tnd=False, causal=False, batch=1, heads=16, kv_heads=4
+    ):
+        prefix = (s * batch,) if tnd else (batch, s)
+        q, k, v = [
+            torch.empty((*prefix, n, width), device="meta", dtype=torch.float16)
+            for n, width in [(heads, d), (kv_heads, d), (kv_heads, dv or d)]
+        ]
+        cu = torch.empty(batch + 1, device="meta", dtype=torch.int32) if tnd else None
+        return api950._backward_alignment(
+            q, k, v, cu, cu, s, s, None, None, causal, -1, -1, 0.0, False
+        )
+
+    @pytest.mark.parametrize("tnd", [False, True])
+    def test_dense_alignment(self, tnd):
+        assert self._select_alignment(127, s=16384, tnd=tnd, heads=128, kv_heads=32) == (128, 128)
+        assert self._select_alignment(127, tnd=tnd, s=512) is None
+        assert self._select_alignment(127, tnd=tnd, causal=True) is None
+        assert self._select_alignment(127, tnd=tnd, s=2047) == (128, 128)
+        assert self._select_alignment(127, tnd=tnd, s=2048, heads=8, kv_heads=8) is None
+        assert self._select_alignment(120, tnd=tnd, s=4096) == (128, 128)
+
+    def test_multi_segment_tnd_keeps_native_layout(self):
+        assert self._select_alignment(127, tnd=True, batch=2) is None
+
+    def test_estimates_and_margin(self, monkeypatch):
+        assert api950._backward_pad_cost_ns(1, 512, 16, 4, 127, False) == (101081, 231912)
+        assert self._select_alignment(120, s=2048) is None
+        assert self._select_alignment(127, s=2048) == (128, 128)
+        for cost, expected in [(91, None), (90, (128, 128))]:
+            monkeypatch.setattr(
+                api950, "_backward_pad_cost_ns", lambda *args, cost=cost: (100, cost)
+            )
+            assert self._select_alignment(127) == expected
+
+    def test_all_head_widths(self):
+        for d in range(1, 513):
+            choice = self._select_alignment(d)
+            if d % 16 == 0:
+                assert choice is None
+            if choice is not None:
+                width = (d + 15) // 16 * 16
+                assert choice == (width, width)
+        assert self._select_alignment(111, 125) is None
+        assert self._select_alignment(165, 22) is None
+        assert api950._backward_head_dims(165, 22) == (192, 128)
+        assert self._select_alignment(513) is None
+
+    def test_thread_local_slots(self):
+        # Hold more live threads than either former LRU could accommodate.
+        workers = 33
+        barrier = threading.Barrier(workers, timeout=30)
+
+        def slots(_):
+            upload, plan = api950._upload_slot(), api950._aicpu_reuse()
+            barrier.wait()
+            assert upload is api950._upload_slot()
+            assert plan is api950._aicpu_reuse()
+            return upload, plan
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(slots, range(workers)))
+        for group in zip(*results):
+            assert len({id(slot) for slot in group}) == workers
+
+    def _reference_case(self, batch, seq, heads, kv_heads, dim, causal, packed):
+        # Independent FP32 reference. Autograd sums gradients across shared KV heads.
+        gen = torch.Generator().manual_seed(583)
+
+        def sample(n, d):
+            return torch.randn(batch, seq, n, d, generator=gen).half().float().requires_grad_()
+
+        q, k, v = sample(heads, dim), sample(kv_heads, dim), sample(kv_heads, 128)
+        scale = dim**-0.5
+        kh, vh = (x.repeat_interleave(heads // kv_heads, dim=2).transpose(1, 2) for x in (k, v))
+        scores = (q.transpose(1, 2) @ kh.transpose(-1, -2)) * scale
+        if causal:
+            scores = scores.masked_fill(torch.ones(seq, seq, dtype=torch.bool).triu(1), -torch.inf)
+        lse = scores.detach().logsumexp(-1)
+        out = (scores.softmax(-1) @ vh).transpose(1, 2)
+        dout = sample(heads, 128).detach()
+        golden = torch.autograd.grad(out, (q, k, v), dout)
+        if packed:
+            lse = lse.transpose(0, 1).reshape(heads, batch * seq)
+
+        def layout(x):
+            return (x.flatten(0, 1) if packed else x).contiguous()
+
+        cu = torch.arange(batch + 1, dtype=torch.int32, device="npu") * seq if packed else None
+        inputs = [layout(x.detach()).half().npu() for x in (dout, q, k, v, out)]
+        return (*inputs, lse.contiguous().npu()), cu, scale, tuple(layout(x) for x in golden)
+
+    def _check_gradients(self, grads, golden):
+        for actual, expected in zip(grads, golden, strict=True):
+            relative = (actual.float().cpu() - expected).norm() / expected.norm()
+            assert relative < 0.003
+
+    @pytest.mark.parametrize(
+        "seq,heads,kv_heads,dim,causal,packed",
+        [
+            (1032, 8, 1, 128, False, False),  # BSND MQA, shared L0A/L0B
+            (1025, 8, 2, 128, False, True),  # TND GQA, one-row tail
+            (192, 96, 1, 192, True, True),  # MLA, multiple local heads per lane
+        ],
+    )
+    def test_backward_schedules(self, seq, heads, kv_heads, dim, causal, packed):
+        args, cu, scale, golden = self._reference_case(
+            1 if causal else 2, seq, heads, kv_heads, dim, causal, packed
+        )
+        grads = [torch.empty_like(x) for x in args[1:4]]
+        maximum = seq if packed else None
+        _flash_attn_backward(*args, cu, cu, None, None, maximum, maximum, *grads, scale, causal)
+        self._check_gradients(grads, golden)
+
+    def test_async_tnd_status(self):
+        args, cu, scale, golden = self._reference_case(2, 1032, 8, 1, 128, False, True)
+        ready = 1 << 8  # fag_aicpu::PLAN_READY
+        *grads, status = api950.flash_attn_npu_3_950._bwd_async_tnd(
+            *args, cu, cu, 1032, 1032, scale
+        )
+        assert status.item() & ready
+        self._check_gradients(grads, golden)
+
+        invalid = cu.clone()
+        invalid[0] = 1
+        # Outputs of a rejected plan are undefined. Only consume the status.
+        status = api950.flash_attn_npu_3_950._bwd_async_tnd(*args, invalid, cu, 1032, 1032, scale)[
+            -1
+        ]
+        assert status.item() == 2  # fag_aicpu::Status::InvalidStart
+        torch.npu.synchronize()
+
+    def test_upload_eviction(self):
+        args, _, scale, golden = self._reference_case(1, 128, 8, 1, 128, False, False)
+        streams = [torch.npu.Stream(), torch.npu.Stream()]
+        torch.npu.synchronize()
+
+        def launch():
+            torch.npu.set_device(args[1].device)
+            slot = api950._upload_slot()
+            outputs = []
+            for stream in streams:
+                hits, uploads = slot.hits, slot.uploads
+                with torch.npu.stream(stream):
+                    # Allow for a cold first plan. Nine unique successors must
+                    # evict the original entry from the eight-slot ring.
+                    for index in (0, 0, 0, *range(1, 10), 0, 0):
+                        # Vary the plan without synchronizing on cache replacement.
+                        grads = [torch.empty_like(x) for x in args[1:4]]
+                        _flash_attn_backward(
+                            *args,
+                            dq=grads[0],
+                            dk=grads[1],
+                            dv=grads[2],
+                            softmax_scale=scale + index * 0.001,
+                        )
+                        if index == 0:
+                            outputs.append(grads)
+                assert slot.hits > hits
+                assert slot.uploads - uploads >= 11
+            return outputs
+
+        # Release the worker's slot before waiting for either stream.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            outputs = pool.submit(launch).result()
+        for stream in streams:
+            stream.synchronize()
+        for grads in outputs:
+            self._check_gradients(grads, golden)
 
 
 def _varlen_validation_inputs(dtype):

@@ -62,6 +62,10 @@ static_assert(offsetof(BwdLaunchArgs, tilingDevice) == 160, "cross-frontend laun
 // bwd_dispatch_common.hpp. Each TU instantiates its own (dtype, layout,
 // softcap) triple. kInputLayout is BSND (0), TND (1), or BNSD (2) from
 // fag_kernel_common.hpp.
+
+void launch_bwd_dense(const BwdLaunchArgs&, uint8_t*, bool);
+void launch_bwd_paired_kv(const BwdLaunchArgs& args, uint8_t* scoreWorkspace, bool isTnd);
+
 template <typename DType, uint32_t kInputLayout, bool HasSoftcap>
 void bwd_dispatch_run(const BwdLaunchArgs& a);
 

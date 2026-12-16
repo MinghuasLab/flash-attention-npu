@@ -936,6 +936,11 @@ src_ascend910_v2 += glob.glob(
 src_ascend910_v3 = glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_3", "flash_api.cpp"), recursive=True
 )
+# Hand-written paired-KV dispatch for the long D128 backward path.
+src_ascend910_v3.append(
+    os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_3", "bwd_paired_kv.cpp")
+)
+src_ascend910_v3.append(os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_3", "bwd_dense.cpp"))
 # ASC TU with the AICPU metadata launch shim (host TU must not use <<<>>>).
 src_ascend910_v3 += glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_3", "aicpu_launch.cpp"), recursive=True

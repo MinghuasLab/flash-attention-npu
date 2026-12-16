@@ -60,6 +60,12 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
     using L1BAlignHelper = Gemm::helper::L1AlignHelper<ElementB, LayoutB>;
 
     static constexpr bool ENABLE_UNIT_FLAG = DispatchPolicy::ENABLE_UNIT_FLAG;
+#ifdef FAG_DENSE_PIPE
+    // D192/D256 use exactly two reduction tiles. Reuse both L0A slots across N.
+    static constexpr bool CACHE_DENSE_A = true;
+#else
+    static constexpr bool CACHE_DENSE_A = false;
+#endif
     static constexpr uint32_t L1A_STAGES = DispatchPolicy::L1A_STAGES;
     static constexpr uint32_t L1B_STAGES = DispatchPolicy::L1B_STAGES;
     static constexpr uint32_t L0_STAGES = 2;
@@ -129,14 +135,47 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
     static_assert((L0B_TILE_SIZE * L0_STAGES) <= L0B_SIZE, "L0TileShape exceeding the L0B space!");
     static_assert(L0C_TILE_SIZE <= L0C_SIZE, "L0TileShape exceeding the L0C space!");
 
+    CATLASS_DEVICE
+    BlockMmadFagSdp() : flagsReady(false) {}
+
     /// Construct
     CATLASS_DEVICE
     BlockMmadFagSdp(Arch::Resource<ArchTag>& ArchResource, uint32_t l1BufAddrStart = 0)
     {
+        Init(ArchResource, l1BufAddrStart);
+    }
+
+    CATLASS_DEVICE
+    void Init(Arch::Resource<ArchTag>& ArchResource, uint32_t l1BufAddrStart = 0)
+    {
+        (void)l1BufAddrStart;
         if constexpr (ENABLE_MLA_ALIGNED192_L1_CACHE) {
             resource = &ArchResource;
         } else {
             resource = ArchResource;
+        }
+        ClearArm();
+    }
+
+    /// Drop software event arming. Hardware events must already be quiescent.
+    /// Next operator() will SetFlag again.
+    CATLASS_DEVICE
+    void ClearArm()
+    {
+        flagsReady = false;
+        l1AListId = 0;
+        l1BListId = 0;
+        l0AListId = 0;
+        l0BListId = 0;
+    }
+
+    // Drain + clear flagsReady so the next call re-arms via SetFlag.
+    CATLASS_DEVICE
+    void Drain()
+    {
+        if (flagsReady) {
+            WaitFlag(true);
+            flagsReady = false;
         }
     }
 
@@ -210,7 +249,7 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
         if (slots == nullptr && (initializeFix || !ENABLE_MLA_ALIGNED192_L1_CACHE)) {
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
         }
-        if constexpr (ENABLE_MLA_ALIGNED192_L1_CACHE) {
+        if constexpr (ENABLE_MLA_ALIGNED192_L1_CACHE || (CACHE_DENSE_A && ENABLE_A_TILED_B_FullLoad)) {
             static_assert(2 * L0C_TILE_SIZE <= L0C_SIZE, "192/128 L0C ping/pong exceeding the L0C space!");
             l0CTensorPong = GetResource().l0CBuf.template GetBufferByByte<ElementAccumulator>(L0C_TILE_SIZE);
             if (slots == nullptr && initializeFix) {
@@ -247,26 +286,39 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
         if (drainFix || !ENABLE_MLA_ALIGNED192_L1_CACHE) {
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
         }
-        if constexpr (ENABLE_MLA_ALIGNED192_L1_CACHE) {
+        if constexpr (ENABLE_MLA_ALIGNED192_L1_CACHE || (CACHE_DENSE_A && ENABLE_A_TILED_B_FullLoad)) {
             if (drainFix) {
                 AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
             }
         }
+        // Match stack-object lifetime: reset pingpong cursors after a drain
+        // so a later SetFlag()/call on a persistent member starts at slot 0.
+        l1AListId = 0;
+        l1BListId = 0;
+        l0AListId = 0;
+        l0BListId = 0;
     }
 
-    /// Perform a block-scoped matrix multiply-accumulate
+    /// Perform a block-scoped matrix multiply-accumulate.
+    /// initializeFix/drainFix keep the short-head L0C flag handoff.
+    /// sync=false: skip final WaitFlag so a follow-up call on the same object
+    /// can overlap. CrossCoreSetFlag(PIPE_FIX) still requires the last call of
+    /// ComputeMM1 to use sync=true. Cube1 stays stack-local (sync defaults true).
     CATLASS_DEVICE
     void operator()(AscendC::GlobalTensor<ElementA> const& gmBlockA, LayoutA const& layoutA,
                     AscendC::GlobalTensor<ElementB> const& gmBlockB, LayoutB const& layoutB,
                     AscendC::GlobalTensor<ElementC> const& gmBlockC, LayoutC const& layoutC,
                     // actualShape is the data assigned to this block; it may be a full tile or a tail tile.
                     GemmCoord const& actualShape, bool initializeFix = true, bool drainFix = true,
-                    bool nzOutput = false, FagMlaCubeSlots* slots = nullptr)
+                    bool nzOutput = false, FagMlaCubeSlots* slots = nullptr, bool sync = true)
     {
-        SetFlag(0, initializeFix, slots);
         if (slots != nullptr) {
+            SetFlag(0, initializeFix, slots);
             l0AListId = slots->l0AIndex;
             l0BListId = slots->l0BIndex;
+        } else if (!flagsReady) {
+            SetFlag(0, initializeFix);
+            flagsReady = true;
         }
         if constexpr (ENABLE_A_B_FullLoad) {
             GemmABFullLoad(gmBlockA, layoutA, gmBlockB, layoutB, gmBlockC, layoutC, actualShape);
@@ -283,8 +335,9 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
         if (slots != nullptr) {
             slots->l0AIndex = l0AListId;
             slots->l0BIndex = l0BListId;
-        } else {
+        } else if (sync) {
             WaitFlag(drainFix);
+            flagsReady = false;
         }
     }
 
@@ -669,6 +722,8 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
         copyGmToL1B(l1BTensor, gmBlockB, layoutBInL1, layoutTileBInGM);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[0]); // notify L1B MTE2 done
 
+        static_assert(!CACHE_DENSE_A || (L0_STAGES == 2 && ENABLE_UNIT_FLAG));
+        uint32_t outSlot = 0;
         for (uint32_t mL0TileIdx = 0; mL0TileIdx < mL0TileCount; mL0TileIdx++) { // DDR2L1LoopM
             uint32_t mL0 = (mL0TileIdx < mL0TileCount - 1)
                                ? L0TileShape::M
@@ -699,6 +754,8 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
                 uint32_t actualNL0 = (nL0TileIdx < nL0TileCount - 1)
                                          ? L0TileShape::N
                                          : (actualN - (nL0TileCount - 1) * L0TileShape::N); // Actual nL0 for fixpipe
+                auto outTile = outSlot == 0 ? l0CTensor : l0CTensorPong;
+                const auto outEvent = outSlot == 0 ? EVENT_ID0 : EVENT_ID1;
                 for (uint32_t kL0TileIdx = 0; kL0TileIdx < kL0TileCount; kL0TileIdx++) {
                     uint32_t kL0 = (kL0TileIdx < kL0TileCount - 1)
                                        ? L0TileShape::K
@@ -715,23 +772,25 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
                     auto layoutAInL0 = LayoutAInL0::template MakeLayout<ElementA>(mL0, kL0);
 
                     // Wait for L0A MTE1 dst buffer free
-                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
+                    if (!CACHE_DENSE_A || nL0TileIdx == 0) {
+                        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
 
-                    // Wait for L1A MTE2 done for the first time L0A MTE1
-                    if ((nL0TileIdx == 0) && (kL0TileIdx == 0)) {
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId]);
+                        // Wait for L1A MTE2 done for the first time L0A MTE1
+                        if ((nL0TileIdx == 0) && (kL0TileIdx == 0)) {
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId]);
+                        }
+
+                        // Load the current tile from L1 to L0A
+                        copyL1ToL0A(l0ATensor, l1ATile, layoutAInL0, layoutAInL1);
+
+                        // Notify L0A MTE1 src buffer free, the L1A MTE2 after next can be started
+                        if ((CACHE_DENSE_A || nL0TileIdx + 1 == nL0TileCount) && kL0TileIdx + 1 == kL0TileCount) {
+                            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
+                        }
+
+                        //====================================L0B MTE1=====================================
+                        // L0B Tensor
                     }
-
-                    // Load the current tile from L1 to L0A
-                    copyL1ToL0A(l0ATensor, l1ATile, layoutAInL0, layoutAInL1);
-
-                    // Notify L0A MTE1 src buffer free, the L1A MTE2 after next can be started
-                    if ((nL0TileIdx == nL0TileCount - 1) && (kL0TileIdx == kL0TileCount - 1)) {
-                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
-                    }
-
-                    //====================================L0B MTE1=====================================
-                    // L0B Tensor
                     auto l0BTensor = l0BTensorList[l0BListId];
 
                     // L1B Tile Tensor
@@ -763,9 +822,9 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
                     bool initC = (kL0TileIdx == 0);
 
                     // Wait for MMAD dst buffer free
-                    if constexpr (!ENABLE_UNIT_FLAG) {
+                    if constexpr (CACHE_DENSE_A || !ENABLE_UNIT_FLAG) {
                         if (initC) {
-                            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+                            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(outEvent);
                         }
                     }
 
@@ -778,10 +837,12 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
                             unitFlag = 0b10;
                         }
                     }
-                    tileMmad(l0CTensor, l0ATensor, l0BTensor, mL0, nL0, kL0, initC, unitFlag);
+                    tileMmad(outTile, l0ATensor, l0BTensor, mL0, nL0, kL0, initC, unitFlag);
 
                     // Notify mmad done, the L0A MTE1 after next can be started
-                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
+                    if (!CACHE_DENSE_A || nL0TileIdx + 1 == nL0TileCount) {
+                        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
+                    }
                     l0AListId = (l0AListId + 1 < L0_STAGES) ? (l0AListId + 1) : 0;
 
                     // Notify mmad done, the L0B MTE1 after next can be started
@@ -804,9 +865,13 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
                     AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
                     AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
                     copyL0CToGm(gmCTile, l0CTensor, layoutTileCInGM, layoutCInL0);
-                    AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+                    AscendC::SetFlag<AscendC::HardEvent::FIX_M>(outEvent);
                 } else {
-                    copyL0CToGm(gmCTile, l0CTensor, layoutTileCInGM, layoutCInL0, 0b11);
+                    copyL0CToGm(gmCTile, outTile, layoutTileCInGM, layoutCInL0, 0b11);
+                    if constexpr (CACHE_DENSE_A) {
+                        AscendC::SetFlag<AscendC::HardEvent::FIX_M>(outEvent);
+                        outSlot = 1 - outSlot;
+                    }
                 }
             }
             l1AListId = (l1AListId + 1 < L1A_STAGES) ? (l1AListId + 1) : 0;
@@ -1240,6 +1305,7 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
     uint32_t l1BListId{0};
     uint32_t l0AListId{0};
     uint32_t l0BListId{0};
+    bool flagsReady{false};
 
     TileMmad tileMmad;
     CopyGmToL1A copyGmToL1A;

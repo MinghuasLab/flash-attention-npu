@@ -234,6 +234,50 @@ void TryTightFullColumnPacking(const Column* columns, size_t count, uint32_t cor
     }
 }
 
+// Divide eight Q heads into two sets of four. A set can own a KV head (GQA) or half of one (MQA).
+// The existing two-segment decoder accumulates both dK/dV contributions in FP32.
+bool PlanDenseGrouped(const FAGInfo& info, FAGTilingData& t)
+{
+    if (info.deterministic || info.hasUsedLengths || info.softcapValue != 0 ||
+        (info.layout != Layout::TND && info.layout != Layout::BSND) || info.maskType != MaskType::NO_MASK ||
+        !((info.kvHeadNum == 1 && t.groupSize == 8) || (info.kvHeadNum == 2 && t.groupSize == 4 && info.batch == 2 &&
+                                                        (info.qSeqlen % 128 != 0 || info.layout == Layout::BSND))) ||
+        info.qkHeadDim != 128 || info.vHeadDim != 128 || info.qSeqlen != info.kvSeqlen || info.qSeqlen < 1024 ||
+        t.qTile != 128 || t.kvTile != 128 || t.usedCoreNum > LEGACY_VARLEN_CORES || info.batch == 0 ||
+        info.batch > LEGACY_VARLEN_HEADS / 2 || t.usedCoreNum != 32) {
+        return false;
+    }
+    const uint64_t cols = CeilDivU64(info.qSeqlen, t.kvTile);
+    // One full wave of half-head segments, optionally followed by a short tail per batch.
+    const uint64_t fullCols = info.qSeqlen / t.kvTile;
+    if (cols > LEGACY_VARLEN_COLUMNS || 2 * fullCols * info.batch != t.usedCoreNum ||
+        info.qSeqlen % t.kvTile > t.kvTile / 16) {
+        return false;
+    }
+    if (info.layout == Layout::TND) {
+        for (uint32_t b = 0; b < info.batch; ++b) {
+            if (!info.actualSeqQ || !info.actualSeqKv || info.actualSeqQ[b] != info.qSeqlen ||
+                info.actualSeqKv[b] != info.kvSeqlen) {
+                return false;
+            }
+        }
+    }
+    // Each core owns one full column segment. Mark the short final column
+    // on every owner of that segment; the device partitions its Q rows/heads.
+    for (uint32_t j = 0; j < fullCols; ++j) {
+        for (uint32_t h = 0; h < 2 * info.batch; ++h) {
+            const uint32_t lane = (j * 2 * info.batch + h) % t.usedCoreNum;
+            t.legacyVarlenColumns[lane][h] |= 1U << j;
+            if (cols > fullCols) {
+                t.legacyVarlenColumns[lane][h] |= 1U << fullCols;
+            }
+        }
+    }
+    // Schedule 3 keeps full KV columns exclusive but shares the last column.
+    t.legacyVarlenSchedule = info.kvHeadNum == 1 ? 2U : 3U;
+    return true;
+}
+
 void PlanLegacyVarlenColumns(const FAGInfo& info, FAGTilingData& tiling)
 {
     const bool shortWide = info.qkHeadDim == 192 && info.vHeadDim == 192 && info.qSeqlen <= 256;
@@ -626,8 +670,8 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
         }
     }
 
-    tiling.usedCoreNum = info.aicNum; // TODO: 是否需要和实际task取min
-    if (!orderedRounds && !singleVec) {
+    tiling.usedCoreNum = info.aicNum;
+    if (!orderedRounds && !singleVec && !PlanDenseGrouped(info, tiling)) {
         PlanLegacyVarlenColumns(info, tiling);
         PlanColumnTasks(info, tiling, optimizeGqaColumns);
     }
@@ -652,8 +696,7 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
         constexpr uint64_t MIN_KV_TILES_PER_CORE = 4;
         const uint64_t kvRows = tiling.totalKv * tiling.kvHeadNum;
         const bool largeDkv = kvRows >= MIN_KV_TILES_PER_CORE * info.aicNum * tiling.kvTile;
-        const bool directDkvEligible =
-            canWriteDkvDirect && (singleVec || largeDkv) && tiling.legacyVarlenSchedule != 2U;
+        const bool directDkvEligible = canWriteDkvDirect && (singleVec || largeDkv) && tiling.legacyVarlenSchedule < 2U;
         const bool earlyDkv = directDkvEligible && info.fixpipeDkScaleExact;
         tiling.earlyDkvCast = earlyDkv ? 1 : 0;
         // dV has no scale. Keep its direct store when dK needs FP32 post scaling.
@@ -661,7 +704,7 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
         // D<=128 Fixpipe overwrites each visited column (enAtomicDk/Dv=false).
         // When every column is covered, skip the fp32 dk/dv Pre clear.
         tiling.skipDkvClear = (!earlyDkv && canWriteDkvDirect && info.qkHeadDim <= 128 && info.vHeadDim <= 128 &&
-                               tiling.legacyVarlenSchedule != 2U)
+                               tiling.legacyVarlenSchedule < 2U)
                                   ? 1
                                   : 0;
 
@@ -747,13 +790,18 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
         if (plannedDirect || uniformGroupedDirect) {
             tiling.wideDvDirect = 1;
         }
-        const bool uniformSmallMha = tiling.wideDvDirect != 0 && tiling.columnPlanKind == 0 &&
-                                     tiling.legacyVarlenSchedule == 0 && tiling.groupSize == 1 && !singleVec &&
-                                     info.qkHeadDim == 128 && info.vHeadDim == 128 && tiling.qTile == 128 &&
-                                     tiling.kvTile == 128 && (info.qSeqlen >= 256 && info.qSeqlen <= 1024) &&
-                                     info.qSeqlen == info.kvSeqlen && info.totalQ == info.batch * info.qSeqlen &&
-                                     info.totalKv == info.totalQ && info.actualSeqQ != nullptr &&
-                                     info.actualSeqKv != nullptr && CheckLegacyUb(tiling, false, dkUbBytes, true) == 0;
+        const bool shortMhaTail = info.layout == Layout::TND && info.batch == 2 && info.qHeadNum == 8 &&
+                                  info.kvHeadNum == 8 && info.maskType == MaskType::NO_MASK && !info.hasUsedLengths &&
+                                  info.softcapValue == 0 && info.qkHeadDim == 128 && info.vHeadDim == 128 &&
+                                  info.qSeqlen > 1024 && info.qSeqlen <= 1032 && info.qSeqlen == info.kvSeqlen &&
+                                  !earlyDkv && tiling.wideDvDirect && tiling.skipDkvClear;
+        const bool uniformSmallMha =
+            tiling.wideDvDirect != 0 && tiling.columnPlanKind == 0 && tiling.legacyVarlenSchedule == 0 &&
+            tiling.groupSize == 1 && !singleVec && info.qkHeadDim == 128 && info.vHeadDim == 128 &&
+            tiling.qTile == 128 && tiling.kvTile == 128 &&
+            (info.qSeqlen >= 256 && (info.qSeqlen <= 1024 || shortMhaTail)) && info.qSeqlen == info.kvSeqlen &&
+            info.totalQ == info.batch * info.qSeqlen && info.totalKv == info.totalQ && info.actualSeqQ != nullptr &&
+            info.actualSeqKv != nullptr && CheckLegacyUb(tiling, false, dkUbBytes, true) == 0;
         const bool plannedInlineDk =
             (plannedDirect || uniformGroupedDirect) && CheckLegacyUb(tiling, false, dkUbBytes, true) == 0;
         tiling.dkCastInUb =

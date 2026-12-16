@@ -109,6 +109,11 @@ __global__ __aicpu__ uint32_t ComputeFAGTilingProbe(void* packed)
         return 0;
     }
     auto* result = reinterpret_cast<fag_aicpu::Result*>(args.output);
+    // Async launches always use the generic two-vector entry. Zero is a
+    // non-launchable plan, tested by all AIC and AIV before initialization.
+    if (args.asyncGeneric) {
+        result->tiling.usedCoreNum = 0;
+    }
     int32_t state = static_cast<int32_t>(status);
     if (status == fag_aicpu::Status::Ok) {
         const auto* q = reinterpret_cast<const int32_t*>(args.qPrefixes);
@@ -171,7 +176,10 @@ __global__ __aicpu__ uint32_t ComputeFAGTilingProbe(void* packed)
             if (tiling.deltaOffset == tiling.dvOffset) {
                 state |= fag_aicpu::PLAN_NO_DV_WORKSPACE;
             }
-            if (tiling.workspaceSize != fag_aicpu::WorkspaceSize(args, state)) {
+            if (tiling.workspaceSize != fag_aicpu::WorkspaceSize(args, state) ||
+                (args.asyncGeneric &&
+                 (tiling.columnPlanKind || tiling.shortQ || tiling.shortBiDir || tiling.d512Partial))) {
+                result->tiling.usedCoreNum = 0;
                 result->status = static_cast<int32_t>(fag_aicpu::Status::TilingFailed);
                 return 0;
             }
@@ -182,6 +190,9 @@ __global__ __aicpu__ uint32_t ComputeFAGTilingProbe(void* packed)
                 cache->readyState = state;
             }
         }
+    }
+    if (args.asyncGeneric && !(state & fag_aicpu::PLAN_READY)) {
+        result->tiling.usedCoreNum = 0;
     }
     result->status = state;
     return 0;

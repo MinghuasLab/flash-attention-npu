@@ -184,6 +184,8 @@ struct DBParams {
     int64_t bTensorOffsetCv{0};
     int32_t actualS1Len{0};
     int32_t actualS2Len{0};
+    int32_t qSequenceStart{};
+    int32_t kvSequenceStart{};
     int64_t s1Stride;
     int64_t s2Stride;
     int64_t blockIdArr[24]; //确定性计算预留
