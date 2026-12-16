@@ -163,6 +163,7 @@ def _wide_order_mask(b, h, q, k, info, aux, scalars):
 
 
 @pytest.mark.npu
+@pytest.mark.usefixtures("isolated_compile_cache")
 def test_vector_mask_preserves_wide_order(device, monkeypatch):
     edges = torch.tensor(
         [-(2**32), -1, 0, 1, 2**31 - 1, 2**31, 2**32 - 1, 2**32],
@@ -220,6 +221,7 @@ _mapped_mask_program = MaskMod(_mapped_mask)
 
 
 @pytest.mark.npu
+@pytest.mark.usefixtures("isolated_compile_cache")
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_mapped_mask_with_wide_indices_and_strided_aux(device, dtype, monkeypatch):
     # Compare with an independent Torch predicate, including output/LSE gradients.

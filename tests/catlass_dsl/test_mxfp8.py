@@ -495,15 +495,6 @@ def test_mxfp8_custom_op_schema_and_fake(cpu_mxfp8_runtime):
 # Prepared plans, fresh bindings and cache ownership.
 
 
-@pytest.fixture
-def isolated_compile_cache(monkeypatch):
-    """Keep compile-count/policy checks from evicting unrelated warm kernels."""
-    cache = get_jit_cache()
-    monkeypatch.setattr(runtime, "compile_cache", cache)
-    yield cache
-    cache.clear()
-
-
 def make_launch(*, packed=False, code=127, boundaries=(0, 65, 128), length=128):
     qshape = (length, 4, 128) if packed else (1, length, 4, 128)
     kshape = (length, 2, 128) if packed else (1, length, 2, 128)
