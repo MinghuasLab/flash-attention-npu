@@ -18,6 +18,7 @@ from flash_attn_npu_4.catlass_dsl import (
 )
 from flash_attn_npu_4.catlass_dsl.block_sparsity import (
     BlockSparseTensorsTorch,
+    _version,
     normalize_block_sparse_tensors,
     sparse_tensor_versions,
     transpose_block_sparsity,
@@ -263,6 +264,40 @@ def test_sparse_versions_and_cache_invalidation():
         validate_sparse_versions(versions)
     updated = normalize_block_sparse_tensors(blocks, **dimensions)
     assert active_lists(updated) == [[0], [1]]
+
+
+def test_inference_mode_metadata_versions():
+    class InferenceStub:
+        @property
+        def _version(self):
+            raise AssertionError("inference tensors must not read _version")
+
+        def is_inference(self):
+            return True
+
+    assert _version(InferenceStub()) is None
+    with torch.inference_mode():
+        blocks = BlockSparseTensorsTorch(
+            torch.ones(1, 1, 2, dtype=torch.int32),
+            torch.tensor([[[[0], [2]]]], dtype=torch.int32),
+        )
+    assert all(t.is_inference() for t in blocks[:2])
+    assert _version(blocks.mask_block_cnt) is None
+    dimensions = dict(
+        batch_size=1, num_heads=1, seqlen_q=129, seqlen_k=257, device=torch.device("cpu")
+    )
+    # Inference metadata stays uncacheable and normalizes without reading versions.
+    normalized = normalize_block_sparse_tensors(blocks, **dimensions)
+    assert normalize_block_sparse_tensors(blocks, **dimensions) is not normalized
+    assert active_lists(normalized) == [[0], [2]]
+    ordinary = BlockSparseTensorsTorch(
+        torch.ones(1, 1, 2, dtype=torch.int32),
+        torch.tensor([[[[0], [2]]]], dtype=torch.int32),
+    )
+    version = _version(ordinary.mask_block_cnt)
+    assert version is not None
+    ordinary.mask_block_cnt.add_(1)
+    assert _version(ordinary.mask_block_cnt) == version + 1
 
 
 @pytest.mark.npu
