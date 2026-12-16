@@ -423,7 +423,7 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
     if (faInfo_.numSplits > 1U) {
         for (uint32_t base = 0; base < bases.size(); ++base) {
             if ((faInfo_.embeddingSizeV == 512U || faInfo_.hasCustomMask) && bases[base].kvTiles == 0U) {
-                // Preserve the D512 empty writeback and extend it only to custom masks.
+                // Keep one candidate, as in auto, so the D512 kernel can write the empty result.
                 continue;
             }
             splitCounts[base] = std::min(faInfo_.numSplits, bases[base].kvTiles);
