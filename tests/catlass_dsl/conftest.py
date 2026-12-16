@@ -49,6 +49,18 @@ def device():
     return torch.device("npu:0")
 
 
+@pytest.fixture
+def isolated_compile_cache(monkeypatch):
+    """Ensure each invocation observes compilation, even with disk caching enabled."""
+    from flash_attn_npu_4.catlass_dsl import runtime
+    from flash_attn_npu_4.catlass_dsl.cache_utils import JITCache
+
+    cache = JITCache()
+    monkeypatch.setattr(runtime, "compile_cache", cache)
+    yield cache
+    cache.clear()
+
+
 @pytest.fixture(scope="module")
 def requires_mxfp8():
     from flash_attn_npu_4.catlass_dsl.utils import catlass_version
