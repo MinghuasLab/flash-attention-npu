@@ -212,6 +212,11 @@ def _flash_attn_forward_impl(
             q, attn_mask, attn_mask_packed_keep, cu_seqlens_q, layout, causal,
             window_size_left, window_size_right, k_new, v_new,
         )
+        native_fwd = flash_attn_npu_3_950.tree_fwd
+        mask_args = (attn_mask, attn_mask_packed_keep, auto_kv_metadata)
+    else:
+        native_fwd = flash_attn_npu_3_950.fwd
+        mask_args = ()
     q, k, v = _prepare_forward_qkv(
         q, k, v, page_table, append_kv=k_new is not None or v_new is not None
     )
@@ -229,12 +234,7 @@ def _flash_attn_forward_impl(
     rotary_cos, rotary_sin = (_maybe_contiguous(x) for x in (rotary_cos, rotary_sin))
     seqlens_rotary = _maybe_contiguous(seqlens_rotary)
 
-    mask_args = ()
-    if attn_mask is not None or attn_mask_packed_keep is not None:
-        mask_args = (attn_mask, attn_mask_packed_keep)
-        if auto_kv_metadata:
-            mask_args += (auto_kv_metadata,)
-    out_t, softmax_lse = flash_attn_npu_3_950.fwd(
+    out_t, softmax_lse = native_fwd(
         q,
         k,
         v,

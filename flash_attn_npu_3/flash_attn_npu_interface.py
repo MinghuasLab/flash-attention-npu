@@ -327,6 +327,11 @@ def _flash_attn_forward(
             q, attn_mask, attn_mask_packed_keep, is_varlen_q, layout, causal,
             window_size_left, window_size_right, k_new, v_new,
         )
+        native_fwd = flash_attn_npu_3.tree_fwd
+        mask_args = (attn_mask, attn_mask_packed_keep)
+    else:
+        native_fwd = flash_attn_npu_3.fwd
+        mask_args = ()
 
     q, k, v = _prepare_forward_qkv(
         q, k, v, page_table, append_kv=k_new is not None or v_new is not None
@@ -342,7 +347,7 @@ def _flash_attn_forward(
     ]
     rotary_cos, rotary_sin = [maybe_contiguous(x) for x in (rotary_cos, rotary_sin)]
     seqlens_rotary = maybe_contiguous(seqlens_rotary)
-    out, softmax_lse = flash_attn_npu_3.fwd(
+    out, softmax_lse = native_fwd(
         q,
         k,
         v,
@@ -378,16 +383,19 @@ def _flash_attn_forward(
         pack_gqa,
         sm_margin,
         layout,
-        attn_mask,
-        attn_mask_packed_keep,
+        *mask_args,
     )
 
     return out, softmax_lse
 
 
 @_torch_register_fake_wrapper("flash_attn_npu_3::_flash_attn_forward")
-def _flash_attn_forward_dispatch_fake(*args, use_mask_context=False, **kwargs):
-    return _flash_attn_forward_fake(*args, **kwargs)
+def _flash_attn_forward_dispatch_fake(
+    *args, attn_mask=None, attn_mask_packed_keep=None, use_mask_context=False, **kwargs
+):
+    # Masks do not affect output shapes. The dispatcher can pass them positionally.
+    native_argcount = _flash_attn_forward_fake.__code__.co_argcount
+    return _flash_attn_forward_fake(*args[:native_argcount], **kwargs)
 
 
 def _flash_attn_forward_fake(
@@ -426,8 +434,6 @@ def _flash_attn_forward_fake(
     pack_gqa: Optional[bool] = None,
     sm_margin: int = 0,
     layout: int = _LAYOUT_BSND,
-    attn_mask: Optional[torch.Tensor] = None,
-    attn_mask_packed_keep: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Symbolic fake implementation of flash attention forward.

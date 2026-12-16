@@ -1,7 +1,6 @@
 // Copyright (c) 2026, Minghua Shen.
 #pragma once
 
-#include <utility>
 #include "../prepare.hpp"
 
 namespace fa3_mask {
@@ -27,8 +26,7 @@ inline PreparedMask Prepare910(const at::Tensor& q, const std::optional<at::Tens
                         "attn_mask_packed_keep must be an NPU tensor; no CPU tensors or NumPy arrays"});
 }
 
-// Keep the native fwd signature, including its optional tail, on the original module.
-inline std::vector<at::Tensor> Forward910(
+inline std::vector<at::Tensor> TreeForward910(
     at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_new_, std::optional<at::Tensor> v_new_,
     std::optional<at::Tensor> q_v_, std::optional<at::Tensor> out_, std::optional<at::Tensor> cu_seqlens_q_,
     std::optional<at::Tensor> cu_seqlens_k_, std::optional<at::Tensor> cu_seqlens_k_new_,
@@ -44,16 +42,8 @@ inline std::vector<at::Tensor> Forward910(
     std::optional<bool> pack_gqa_, int64_t sm_margin, int64_t layout, std::optional<at::Tensor> attn_mask_,
     std::optional<at::Tensor> attn_mask_packed_keep_)
 {
-    if (!attn_mask_.has_value() && !attn_mask_packed_keep_.has_value()) {
-        return ::mha_fwd(
-            std::move(q), std::move(k), std::move(v), std::move(k_new_), std::move(v_new_), std::move(q_v_),
-            std::move(out_), std::move(cu_seqlens_q_), std::move(cu_seqlens_k_), std::move(cu_seqlens_k_new_),
-            std::move(seqused_q_), std::move(seqused_k_), max_seqlen_q_, max_seqlen_k_, std::move(page_table_),
-            std::move(kv_batch_idx_), std::move(leftpad_k_), std::move(rotary_cos_), std::move(rotary_sin_),
-            std::move(seqlens_rotary_), std::move(q_descale_), std::move(k_descale_), std::move(v_descale_),
-            softmax_scale_, is_causal, window_size_left, window_size_right, attention_chunk, softcap,
-            is_rotary_interleaved, std::move(scheduler_metadata_), num_splits, pack_gqa_, sm_margin, layout);
-    }
+    TORCH_CHECK(attn_mask_.has_value() || attn_mask_packed_keep_.has_value(),
+                "tree_fwd requires attn_mask or attn_mask_packed_keep");
 
     const c10::OptionalDeviceGuard device_guard(device_of(q));
 
@@ -598,9 +588,9 @@ inline std::vector<at::Tensor> Forward910(
     return {out, softmaxlse};
 }
 
-inline void BindForward910(py::module_& m)
+inline void BindTreeForward910(py::module_& m)
 {
-    m.def("fwd", &Forward910, "Forward pass, with KV-cache",
+    m.def("tree_fwd", &TreeForward910, "Forward pass with a custom mask (Ascend 910)",
           py::arg("q"), py::arg("k"), py::arg("v"), py::arg("k_new"),
           py::arg("v_new"), py::arg("qv"), py::arg("out"), py::arg("cu_seqlens_q"), py::arg("cu_seqlens_k"),
           py::arg("cu_seqlens_k_new"), py::arg("seqused_q"), py::arg("seqused_k"), py::arg("max_seqlen_q"),

@@ -1,6 +1,7 @@
 # Copyright (c) 2026, Minghua Shen.
 
 import math
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -22,6 +23,14 @@ NUM_KV_HEADS = 2
 HEAD_SIZE = 64
 BLOCK_SIZE = 16 if IS_910 else 128
 MAX_KV = 64
+
+
+def _native_module():
+    if IS_910:
+        from flash_attn_npu_3.flash_attn_npu_interface import flash_attn_npu_3 as native
+    else:
+        from flash_attn_npu_3.flash_attn_npu_interface_950 import flash_attn_npu_3_950 as native
+    return native
 
 
 def _make_inputs(dtype, max_kv=MAX_KV, q_lengths=Q_LENGTHS, kv_lengths=KV_LENGTHS):
@@ -475,6 +484,31 @@ def test_custom_mask_none_varlen_backward_regression():
         assert torch.isfinite(tensor.grad.float()).all()
 
 
+def test_custom_mask_native_forward_routing(monkeypatch):
+    native = _native_module()
+    cpu = _make_inputs(torch.float16)
+    inputs = {name: tensor.npu() for name, tensor in cpu.items()}
+    metadata = _make_metadata(inputs)
+    plain = Mock(wraps=native.fwd)
+    tree = Mock(wraps=native.tree_fwd)
+    monkeypatch.setattr(native, "fwd", plain)
+    monkeypatch.setattr(native, "tree_fwd", tree)
+
+    _run_paged(inputs, None, metadata)
+    _run_paged(inputs, inputs["mask"], metadata)
+    _run_paged(inputs, _pack_keep(cpu["mask"]).npu(), metadata)
+    _run_paged(inputs, None, metadata)
+
+    assert plain.call_count == tree.call_count == 2
+    nargs = 35 if IS_910 else 36
+    assert all(len(call.args) == nargs for call in plain.call_args_list)
+    blocked, packed = (call.args[nargs:nargs + 2] for call in tree.call_args_list)
+    assert blocked[0].dtype == torch.int8 and blocked[1] is None
+    assert packed[0] is None and packed[1].dtype == torch.uint8
+    with pytest.raises(RuntimeError, match="tree_fwd requires"):
+        native.tree_fwd(*plain.call_args.args)
+
+
 @pytest.mark.skipif(not IS_910, reason="Ascend 910 native fwd signature")
 def test_native_fwd_accepts_legacy_35_arguments():
     import inspect
@@ -495,8 +529,8 @@ def test_native_fwd_accepts_legacy_35_arguments():
         layout=0,
     )
     args.apply_defaults()
-    # Legacy callers stop at layout and omit both optional mask arguments.
-    actual, _ = api.flash_attn_npu_3.fwd(*args.args[:35])
+    assert len(args.arguments) == 35
+    actual, _ = api.flash_attn_npu_3.fwd(*args.arguments.values())
     expected = _reference(cpu_inputs, torch.zeros_like(cpu_inputs["mask"]))
     _assert_close(actual, expected, torch.float16)
 
@@ -645,10 +679,7 @@ def test_custom_mask_split_kv_empty_request(
     monkeypatch, empty, head_size, num_splits, with_metadata
 ):
     # A request with no KV still needs one task to write its output.
-    if IS_910:
-        from flash_attn_npu_3.flash_attn_npu_interface import flash_attn_npu_3 as native
-    else:
-        from flash_attn_npu_3.flash_attn_npu_interface_950 import flash_attn_npu_3_950 as native
+    native = _native_module()
 
     q = torch.zeros((2, 4, head_size), dtype=torch.float16, device="npu")
     k = torch.zeros((16, 128, 1, head_size), dtype=q.dtype, device=q.device)
@@ -680,13 +711,13 @@ def test_custom_mask_split_kv_empty_request(
             num_splits=num_splits,
         )
         original_metadata = kwargs["scheduler_metadata"].clone()
-    original = native.fwd
+    original = native.tree_fwd
     prefilled = torch.empty_like(q)
 
     def prefill(query, key, value, k_new, v_new, qv, out, *args, **kw):
         return original(query, key, value, k_new, v_new, qv, prefilled.fill_(7), *args, **kw)
 
-    monkeypatch.setattr(native, "fwd", prefill)
+    monkeypatch.setattr(native, "tree_fwd", prefill)
     blocked = torch.ones((2, 2048), dtype=torch.int8)
     blocked[:, -1] = 0
     expected = torch.full_like(q, 9)
