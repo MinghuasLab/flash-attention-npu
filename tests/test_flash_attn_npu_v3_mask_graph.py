@@ -7,12 +7,12 @@ import pytest
 import torch
 
 from flash_attn_npu_3 import (
-    fa3_custom_mask,
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
     get_scheduler_metadata,
     is_ascend910,
 )
+from flash_attn_npu_3.custom_mask import fa3_custom_mask
 
 
 IS_910 = is_ascend910()

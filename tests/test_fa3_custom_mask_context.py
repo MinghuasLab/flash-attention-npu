@@ -5,8 +5,8 @@ import threading
 
 import pytest
 
-from flash_attn_npu_3 import fa3_custom_mask, flash_attn_with_kvcache
-from flash_attn_npu_3.custom_mask import _FA3_CUSTOM_MASK
+from flash_attn_npu_3 import flash_attn_with_kvcache
+from flash_attn_npu_3.custom_mask import _FA3_CUSTOM_MASK, fa3_custom_mask
 
 
 def test_custom_mask_public_signature_and_nested_exception_restore():
