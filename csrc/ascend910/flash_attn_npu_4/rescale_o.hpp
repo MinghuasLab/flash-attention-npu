@@ -126,6 +126,29 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
         }
     }
 
+#ifndef FA4_SKIP_IDENTITY_RESCALE
+#define FA4_SKIP_IDENTITY_RESCALE 0
+#endif
+#if FA4_SKIP_IDENTITY_RESCALE
+    __aicore__ inline bool AllFactorsOne(uint32_t offset, uint32_t rows)
+    {
+        // Directly inspect the active ring slot over real [0, rows) entries
+        // without touching vector masks or rounded padding lanes.
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        bool identity = true;
+        for (uint32_t i = 0; i < rows; ++i) {
+            if (dmUbTensor.GetValue(offset + i) != 1.0f) {
+                identity = false;
+                break;
+            }
+        }
+        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        return identity;
+    }
+#endif
+
     __aicore__ inline void InvalidLineLSEProcess(uint32_t qNThisSubBlock, int32_t invalidSuffixStartRow,
                                                  uint32_t qSBlockIdx, uint32_t inRowOffsetThisSubBlock,
                                                  uint32_t totalRowNum, int32_t invalidPrefixEndRow, uint32_t qSeqlen,
@@ -363,34 +386,40 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID6);
         if (!isFirstStackTile) {
             AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
-            AscendC::Brcb(tvUbTensor.ReinterpretCast<uint32_t>(),
-                          dmUbTensor[dmUbOffsetCurStackTile].ReinterpretCast<uint32_t>(),
-                          curRowNumRound / FLOAT_BLOCK_SIZE, AscendC::BrcbRepeatParams(1, 8));
-            AscendC::PipeBarrier<PIPE_V>();
             if (needRowLoop) {
                 AscendC::DataCopy(goUbTensor32, gUpdate,
                                   AscendC::DataCopyParams(1, curRowNum * embedRound / FLOAT_BLOCK_SIZE, 0, 0));
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
             }
-            // *** go = go * dm_block
-            for (uint32_t vmul_idx = 0; vmul_idx < embed / FLOAT_VECTOR_SIZE; ++vmul_idx) {
-                AscendC::Mul<float, false>(goUbTensor32[vmul_idx * FLOAT_VECTOR_SIZE],
-                                           goUbTensor32[vmul_idx * FLOAT_VECTOR_SIZE], tvUbTensor, (uint64_t)0,
-                                           curRowNum,
-                                           AscendC::BinaryRepeatParams(1, 1, 0, embedRound / FLOAT_BLOCK_SIZE,
-                                                                       embedRound / FLOAT_BLOCK_SIZE, 1));
+#if FA4_SKIP_IDENTITY_RESCALE
+            if (!AllFactorsOne(dmUbOffsetCurStackTile, curRowNum)) {
+#endif
+                AscendC::Brcb(tvUbTensor.ReinterpretCast<uint32_t>(),
+                              dmUbTensor[dmUbOffsetCurStackTile].ReinterpretCast<uint32_t>(),
+                              curRowNumRound / FLOAT_BLOCK_SIZE, AscendC::BrcbRepeatParams(1, 8));
+                AscendC::PipeBarrier<PIPE_V>();
+                // *** go = go * dm_block
+                for (uint32_t vmul_idx = 0; vmul_idx < embed / FLOAT_VECTOR_SIZE; ++vmul_idx) {
+                    AscendC::Mul<float, false>(goUbTensor32[vmul_idx * FLOAT_VECTOR_SIZE],
+                                               goUbTensor32[vmul_idx * FLOAT_VECTOR_SIZE], tvUbTensor, (uint64_t)0,
+                                               curRowNum,
+                                               AscendC::BinaryRepeatParams(1, 1, 0, embedRound / FLOAT_BLOCK_SIZE,
+                                                                           embedRound / FLOAT_BLOCK_SIZE, 1));
+                }
+                if (embed % FLOAT_VECTOR_SIZE > 0) {
+                    SetMask(embed % FLOAT_VECTOR_SIZE);
+                    AscendC::Mul<float, false>(goUbTensor32[embed / FLOAT_VECTOR_SIZE * FLOAT_VECTOR_SIZE],
+                                               goUbTensor32[embed / FLOAT_VECTOR_SIZE * FLOAT_VECTOR_SIZE], tvUbTensor,
+                                               (uint64_t)0, curRowNum,
+                                               AscendC::BinaryRepeatParams(1, 1, 0, embedRound / FLOAT_BLOCK_SIZE,
+                                                                           embedRound / FLOAT_BLOCK_SIZE, 1));
+                    AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
+                }
+                AscendC::PipeBarrier<PIPE_V>();
+#if FA4_SKIP_IDENTITY_RESCALE
             }
-            if (embed % FLOAT_VECTOR_SIZE > 0) {
-                SetMask(embed % FLOAT_VECTOR_SIZE);
-                AscendC::Mul<float, false>(goUbTensor32[embed / FLOAT_VECTOR_SIZE * FLOAT_VECTOR_SIZE],
-                                           goUbTensor32[embed / FLOAT_VECTOR_SIZE * FLOAT_VECTOR_SIZE], tvUbTensor,
-                                           (uint64_t)0, curRowNum,
-                                           AscendC::BinaryRepeatParams(1, 1, 0, embedRound / FLOAT_BLOCK_SIZE,
-                                                                       embedRound / FLOAT_BLOCK_SIZE, 1));
-                AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
-            }
-            AscendC::PipeBarrier<PIPE_V>();
+#endif
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             // *** go = lo + go
             AscendC::Add<float, false>(goUbTensor32, goUbTensor32, loUbTensor, (uint64_t)0,
