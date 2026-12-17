@@ -476,8 +476,7 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
             if (isFirstKvSTile) {
                 ComputeScaleAndMaxDn<ElementInput, ElementOutput, false, MAligendTileNum::Four>(
                     sAddr, lastMaxAddr, lastMaxStartAddr, pAddr, lastSumAddr, 128, 128, tailN, 32, scaleValue,
-                    softcapValue, 64, 65, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr,
-                    trackRescale);
+                    softcapValue, 64, 65, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr, trackRescale);
             } else {
                 ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::Four>(
                     sAddr, nowMaxAddr, lastMaxAddr, pAddr, nowSumAddr, 128, 128, tailN, 32, scaleValue, softcapValue,
@@ -521,28 +520,28 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
                 if (mAligned16TileNum == 0) {
                     ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::Zero>(
                         sAddr, nowMaxAddr, lastMaxAddr, pAddr, nowSumAddr, mRound, m, tailN, mFirstTile, scaleValue,
-                        softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold,
-                        expSkipUbAddr, trackRescale);
+                        softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr,
+                        trackRescale);
                 } else if (mAligned16TileNum == 1) {
                     ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::One>(
                         sAddr, nowMaxAddr, lastMaxAddr, pAddr, nowSumAddr, mRound, m, tailN, mFirstTile, scaleValue,
-                        softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold,
-                        expSkipUbAddr, trackRescale);
+                        softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr,
+                        trackRescale);
                 } else if (mAligned16TileNum == 2) {
                     ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::Two>(
                         sAddr, nowMaxAddr, lastMaxAddr, pAddr, nowSumAddr, mRound, m, tailN, mFirstTile, scaleValue,
-                        softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold,
-                        expSkipUbAddr, trackRescale);
+                        softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr,
+                        trackRescale);
                 } else if (mAligned16TileNum == 3) {
                     ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::Three>(
                         sAddr, nowMaxAddr, lastMaxAddr, pAddr, nowSumAddr, mRound, m, tailN, mFirstTile, scaleValue,
-                        softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold,
-                        expSkipUbAddr, trackRescale);
+                        softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr,
+                        trackRescale);
                 } else {
                     ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::Four>(
                         sAddr, nowMaxAddr, lastMaxAddr, pAddr, nowSumAddr, mRound, m, tailN, mFirstTile, scaleValue,
-                        softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold,
-                        expSkipUbAddr, trackRescale);
+                        softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr,
+                        trackRescale);
                 }
             }
         }

@@ -297,7 +297,7 @@ class FAIKernel950 {
         // Only freeze the online max when the output epilogue tracks rescale skips.
         const bool useRescaleThreshold = trackRescale && !d512;
         EpilogueOnlineSoftmax epilogueOnlineSoftmax(resource, ubPlan, scaleValue_, softcapValue_, useRescaleThreshold,
-                                                   trackRescale);
+                                                    trackRescale);
         EpilogueRescaleO epilogueRescaleO(resource, ubPlan, trackRescale);
         Epilogue::Block::InitOutputs950<ArchTag, ElementO> initOutputs(resource, ubPlan);
 #endif
