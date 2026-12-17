@@ -8,6 +8,10 @@ from functools import partial
 
 @dataclass(frozen=True, eq=False)
 class _Callback:
+    # On Python 3.9 and 3.10, dataclass tries to inspect the __wrapped__ property
+    # when generating a docstring. An explicit __doc__ also survives -OO.
+    __doc__ = "Select a native callback by execution mode."
+
     simt: object
     simd: object
     mode: str
