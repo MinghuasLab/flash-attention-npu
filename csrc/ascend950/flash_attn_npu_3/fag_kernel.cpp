@@ -2514,7 +2514,8 @@ class FlashAttentionScoreGrad950 {
         }
 
         // Reuse L1 dY from C2. Small D accumulates in L0C until flush;
-        // large D flushes each slice/task into the zero-initialized full workspace.
+        // large D flushes each slice to workspace, overwriting on the first
+        // contribution when skipDkvClear is set.
         // earlyDkvCast (TND D<=128): Fixpipe fp32→bf16/fp16 into user dk/dv.
         // Use dense TND output pitches (same as CastRegionRows / FagPost) —
         // input K/V may be padded/strided and must not drive the write pitch.
@@ -2566,8 +2567,8 @@ class FlashAttentionScoreGrad950 {
         auto dq = MakeGmTensor(dqWorkspaceGm_, block.qOffset, block.s1Extend, qkHeadDim_, qHeadNum_ * qkHeadDim_);
 
         // D<=128: waitResidentK on first task (C5 prefetched); later tasks hit
-        // resident K. D>128 streams K via DY scratch and accumulates each
-        // flushed slice/task into the zero-initialized full workspace.
+        // resident K. D>128 streams K via DY scratch. With skipDkvClear,
+        // initDkv disables atomic add for every slice of the first task.
         if (tiling_->dkCastInUb != 0) {
             // The previous dK slab can be reused only after both stores complete.
             if (block.flushDkv && dkUbPending_) {

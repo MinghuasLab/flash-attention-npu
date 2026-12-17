@@ -817,6 +817,18 @@ SHORT = (3,) * 512
             id="ragged_mla_b513",
         ),
         pytest.param(
+            (1, 3, 129, 256) * 128 + (383,),
+            (257, 5, 257, 384) * 128 + (384,),
+            4,
+            2,
+            192,
+            128,
+            torch.float16,
+            128**-0.5,
+            True,
+            id="ragged_mla_cross_b513",
+        ),
+        pytest.param(
             (257, 8, 257, 129) * 128 + (276,),
             (257, 8, 257, 129) * 128 + (276,),
             4,
@@ -913,6 +925,12 @@ def test_det_tnd_gradients(q_lengths, kv_lengths, hq, hkv, dqk, dv, dtype, scale
         out = out[0]
     upstream = dout.npu()
     first = torch.autograd.grad(out, inputs, upstream, retain_graph=True)
+    if dqk > dv:
+        # A zero upstream gradient after a nonzero backward must leave no stale slices.
+        zeros = torch.autograd.grad(out, inputs, torch.zeros_like(upstream), retain_graph=True)
+        for name, grad in zip(("dQ", "dK", "dV"), zeros):
+            assert torch.count_nonzero(grad).item() == 0, name
+
     for repeat in range(100):
         grads = torch.autograd.grad(out, inputs, upstream, retain_graph=repeat < 99)
         for name, grad, expected in zip(("dQ", "dK", "dV"), grads, first):

@@ -116,8 +116,8 @@ struct FAGTilingData {
     // casts each flushed tile directly to the output. FagPost still casts dQ.
     // 0: accumulate dK/dV in FP32 workspace and cast in FagPost.
     uint32_t earlyDkvCast = 0;
-    // 1: every KV column is visited and first Fixpipe overwrites (D<=128
-    // non-atomic dk/dv). FagPre may skip clearing the fp32 dk/dv workspaces.
+    // Every KV column is visited. Its first Fixpipe write overwrites all
+    // dK/dV slices, so FagPre may skip clearing their FP32 workspaces.
     uint32_t skipDkvClear = 0;
     uint32_t wideHeadOwn = 0;
     uint32_t wideDvDirect = 0;

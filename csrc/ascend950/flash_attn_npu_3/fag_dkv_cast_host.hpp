@@ -216,6 +216,9 @@ inline bool PlanTndRanges(const FAGInfo& info, FAGTilingData& t)
         t.tndPrefix[core] = b;
     }
     t.wideHeadOwn = 1;
+    // The checks above ensure column zero covers all dQ rows and every KV column
+    // has a first task. For Dqk=192 that task overwrites both dK slices (128 + 64)
+    // before any atomic adds. Dv=128 is accumulated in L0C and stored once.
     t.skipDkvClear = 1;
     return true;
 }
