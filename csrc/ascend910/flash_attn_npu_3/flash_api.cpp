@@ -835,7 +835,7 @@ std::vector<at::Tensor> mha_fwd(
     return {out, softmaxlse};
 }
 
-#include "../../fa3_custom_mask/ascend910/tree_host.hpp"
+#include "../../custom_mask/ascend910/tree_host.hpp"
 
 at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int64_t max_seqlen_k, int64_t num_heads_q,
                                   int64_t num_heads_kv, int64_t headdim, int64_t headdim_v, pybind11::object qkv_dtype,

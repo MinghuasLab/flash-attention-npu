@@ -1,25 +1,15 @@
 // Copyright (c) 2026, Minghua Shen.
 #pragma once
 
-#include "../prepare.hpp"
+#include "../common/prepare.hpp"
+#include "../common/validation.hpp"
 
 namespace fa3_mask {
 
 inline PreparedMask Prepare910(const at::Tensor& q, const std::optional<at::Tensor>& blocked,
                                const std::optional<at::Tensor>& packed, Call call)
 {
-    TORCH_CHECK(call.layout == 0,
-                "attn_mask/attn_mask_packed_keep is only supported with the TND (varlen packed) "
-                "layout; got layout code ", call.layout);
-    TORCH_CHECK(call.varlenQ, "attn_mask/attn_mask_packed_keep requires cu_seqlens_q (TND) layout");
-    // Varlen supplies its own cumulative KV offsets, even when it uses metadata.
-    TORCH_CHECK(call.paged || call.varlenKv || !call.explicitMetadata,
-                "custom mask does not support scheduler_metadata with a non-paged KV cache");
-    TORCH_CHECK(!call.append,
-                "attn_mask/attn_mask_packed_keep does not support append-KV (k_new/v_new) in this phase");
-    TORCH_CHECK(!call.causal && call.left < 0 && call.right < 0,
-                "attn_mask/attn_mask_packed_keep is the final effective mask and cannot be combined with causal "
-                "or window_size");
+    ValidateTreeCall(call);
     return PrepareRows(q, blocked, packed,
                        {32, "attn_mask must be an NPU tensor; no CPU tensors, NumPy arrays, host scalars "
                             "or mask_mod callbacks",
@@ -179,22 +169,7 @@ inline std::vector<at::Tensor> TreeForward910(
     if (paged_KV) {
         TORCH_CHECK(k.dim() == 4 && v.dim() == 4,
                     "paged KV cache must have shape (num_pages, page_size, num_heads, head_dim)");
-        TORCH_CHECK(k.size(0) == v.size(0) && k.size(1) == v.size(1) && k.size(2) == v.size(2),
-                    "paged key/value caches must have matching page, page-size, and head dimensions");
-        const int64_t keyPageElements = k.size(1) * k.size(2) * k.size(3);
-        const int64_t valuePageElements = v.size(1) * v.size(2) * v.size(3);
-        const bool keyBBND = k.stride(1) == k.size(2) * k.size(3) && k.stride(2) == k.size(3) && k.stride(3) == 1;
-        const bool valueBBND = v.stride(1) == v.size(2) * v.size(3) && v.stride(2) == v.size(3) && v.stride(3) == 1;
-        const bool keyBNBD = k.stride(1) == k.size(3) && k.stride(2) == k.size(1) * k.size(3) && k.stride(3) == 1;
-        const bool valueBNBD = v.stride(1) == v.size(3) && v.stride(2) == v.size(1) * v.size(3) && v.stride(3) == 1;
-        TORCH_CHECK((keyBBND && valueBBND) || (keyBNBD && valueBNBD),
-                    "paged key/value caches must use the same BBND or BNBD inner layout; only dimension 0 may "
-                    "otherwise be non-contiguous");
-        TORCH_CHECK(!(appendKV && keyBNBD && !keyBBND), "paged BNBD cache does not support append-KV updates yet");
-        TORCH_CHECK(k.size(0) <= 1 || k.stride(0) >= keyPageElements,
-                    "paged key cache first-axis stride must not overlap physical pages");
-        TORCH_CHECK(v.size(0) <= 1 || v.stride(0) >= valuePageElements,
-                    "paged value cache first-axis stride must not overlap physical pages");
+        ValidatePagedCacheLayout(k, v, appendKV);
     }
     // Keep the original 1..256 support tier and add 512 as a separate tier.
     // D=512 follows the same layout/KV routing matrix as the original path:
@@ -292,9 +267,7 @@ inline std::vector<at::Tensor> TreeForward910(
 
     if (scheduler_metadata_.has_value()) {
         auto schedMd = scheduler_metadata_.value();
-        TORCH_CHECK(schedMd.dtype() == at::kByte, "scheduler_metadata must be a byte tensor");
-        TORCH_CHECK(schedMd.is_contiguous(), "scheduler_metadata must be contiguous");
-        TORCH_CHECK(schedMd.device().type() == at::kPrivateUse1, "scheduler_metadata must be an NPU tensor");
+        ValidateMetadata(schedMd);
         // The 910 tree path uses the masked metadata layout without a triangular mask.
         int64_t kvSeqlenBound = 0;
         if (is_varlen_kv) {

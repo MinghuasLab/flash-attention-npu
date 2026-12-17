@@ -35,6 +35,7 @@
 #include "kernel_operator.h"
 #include "../../ascend910/flash_attn_npu_3/tilingdata.h"
 #include "tree_mask_split.h"
+#include "../common/sequence_length.hpp"
 
 namespace Fa3Tree910 {
 using namespace Catlass;
@@ -46,8 +47,6 @@ template <class BlockMmadQK, class BlockMmadPV, class EpilogueOnlineSoftmax, cla
           bool PAGED_CACHE_FLAG, bool FLASH_DECODE_FLAG, class CombineScale>
 class TreeInferKernel {
   public:
-    bool hasSeqUsedQ = false;
-    bool hasSeqUsedKv = false;
     using ArchTag = typename BlockMmadQK::ArchTag;
     using L1TileShape = typename BlockMmadQK::L1TileShape;
     using ElementQ = typename BlockMmadQK::ElementA;
@@ -113,26 +112,6 @@ class TreeInferKernel {
         bool lastStack;
     };
 
-    // Per-batch Q length: seqused_q when provided, else cu prefix diff.
-    __aicore__ inline uint32_t QSeqLenOf(uint32_t bIdx, AscendC::GlobalTensor<int32_t>& gCuSeq,
-                                         AscendC::GlobalTensor<int32_t>& gSeqUsed) const
-    {
-        if (hasSeqUsedQ) {
-            return static_cast<uint32_t>(gSeqUsed.GetValue(bIdx));
-        }
-        return static_cast<uint32_t>(gCuSeq.GetValue(bIdx + 1) - gCuSeq.GetValue(bIdx));
-    }
-
-    // Per-batch KV length: seqused_k when provided, else cu prefix diff.
-    __aicore__ inline uint32_t KvSeqLenOf(uint32_t bIdx, AscendC::GlobalTensor<int32_t>& gCuSeq,
-                                          AscendC::GlobalTensor<int32_t>& gSeqUsed) const
-    {
-        if (hasSeqUsedKv) {
-            return static_cast<uint32_t>(gSeqUsed.GetValue(bIdx));
-        }
-        return static_cast<uint32_t>(gCuSeq.GetValue(bIdx + 1) - gCuSeq.GetValue(bIdx));
-    }
-
     struct GlobalTensorBundle {
         AscendC::GlobalTensor<ElementQ>& gQ;
         AscendC::GlobalTensor<ElementK>& gK;
@@ -156,8 +135,6 @@ class TreeInferKernel {
     __aicore__ inline void operator()(FAIKernelParams const& params, GM_ADDR packedMask,
                                       uint64_t maskStride, uint64_t packedStride)
     {
-        hasSeqUsedQ = params.seqUsedQ != nullptr;
-        hasSeqUsedKv = params.seqUsedKv != nullptr;
         __gm__ FAInferTilingData* fATilingData =
             reinterpret_cast<__gm__ FAInferTilingData*>(params.tiling.tilingDataAddr);
         mm1OutSize = fATilingData->mm1OutSize;
@@ -204,14 +181,8 @@ class TreeInferKernel {
         gV.SetGlobalBuffer((__gm__ ElementK*)params.v);
         AscendC::GlobalTensor<int32_t> gBlockTable;
         gBlockTable.SetGlobalBuffer((__gm__ int32_t*)(params.blockTables));
-        AscendC::GlobalTensor<int32_t> gActualQseqlen;
-        gActualQseqlen.SetGlobalBuffer((__gm__ int32_t*)params.actualQseqlen);
-        AscendC::GlobalTensor<int32_t> gActualKvseqlen;
-        gActualKvseqlen.SetGlobalBuffer((__gm__ int32_t*)params.actualKvseqlen);
-        AscendC::GlobalTensor<int32_t> gSeqUsedQ;
-        gSeqUsedQ.SetGlobalBuffer((__gm__ int32_t*)params.seqUsedQ);
-        AscendC::GlobalTensor<int32_t> gSeqUsedKv;
-        gSeqUsedKv.SetGlobalBuffer((__gm__ int32_t*)params.seqUsedKv);
+        fa3_mask::SequenceLength<uint32_t> qLengths(params.actualQseqlen, params.seqUsedQ);
+        fa3_mask::SequenceLength<uint32_t, PAGED_CACHE_FLAG> kvLengths(params.actualKvseqlen, params.seqUsedKv);
         AscendC::GlobalTensor<ElementO> gO;
         gO.SetGlobalBuffer((__gm__ ElementO*)params.o);
         AscendC::GlobalTensor<ElementLse> gLse;
@@ -235,7 +206,7 @@ class TreeInferKernel {
         gOUpdate.SetGlobalBuffer(
             (__gm__ ElementOTmp*)(params.workSpace + Lsesize + Losize + mm1OutSize + smOnlineOutSize + mm2OutSize));
 
-        GlobalTensorBundle globalTensors{gQ, gK, gV, gBlockTable, gActualQseqlen, gActualKvseqlen, gO, gLse,
+        GlobalTensorBundle globalTensors{gQ, gK, gV, gBlockTable, qLengths.actual, kvLengths.actual, gO, gLse,
                                          gLseFD, gOFD, gS, gP, gOTmp, gOUpdate, gQv};
 
         // Token-major TND output, with independent token/head strides for paged K and V.
@@ -390,8 +361,8 @@ class TreeInferKernel {
                 // Only the tree kernel visits holes in the shared host/AICPU schedule.
                 const auto batches = fa_tree_mask::IncludeEmptyBatches(fATilingData, coreIdx, startBIdx, endBIdx);
                 for (uint32_t BIdx = batches.first; BIdx <= batches.last; BIdx++) {
-                    const uint32_t qSeqlenCur = QSeqLenOf(BIdx, gActualQseqlen, gSeqUsedQ);
-                    uint32_t kvSeqlenCur = static_cast<uint32_t>(gActualKvseqlen.GetValue(BIdx));
+                    const uint32_t qSeqlenCur = qLengths.Used(BIdx);
+                    uint32_t kvSeqlenCur = kvLengths.Physical(BIdx);
                     if ((BIdx < startBIdx || BIdx > endBIdx) && kvSeqlenCur != 0U) {
                         continue;
                     }
@@ -457,7 +428,7 @@ class TreeInferKernel {
             uint32_t curQNBlockNumCur = 0;
             uint32_t kvSeqlenCur = 0;
             // Resolve batch 0 Q length here since the firstBatchTaskNum seed skips the while advance for batch 0
-            uint32_t qSeqlenCur = QSeqLenOf(0, gActualQseqlen, gSeqUsedQ);
+            uint32_t qSeqlenCur = qLengths.Used(0);
             fa_fused::TaskShape fusedShape{};
             if (fusedTask) {
                 // TND has one Q length per batch, so no geometry is published in
@@ -469,7 +440,7 @@ class TreeInferKernel {
                 while (taskIdx >= curTotalTaskNumTmp) {
                     ++curBatchTmp;
                     preTotalTaskNumTmp = curTotalTaskNumTmp;
-                    qSeqlenCur = QSeqLenOf(curBatchTmp, gActualQseqlen, gSeqUsedQ);
+                    qSeqlenCur = qLengths.Used(curBatchTmp);
 
                     if (fusedTask) {
                         // Same rule the Host/AICPU used for firstBatchTaskNum: the
@@ -491,10 +462,8 @@ class TreeInferKernel {
                 }
 
                 if (curBatchTmp != cachedBatch) {
-                    kvSeqlenCur = static_cast<uint32_t>(gActualKvseqlen.GetValue(curBatchTmp));
-                    if constexpr (!PAGED_CACHE_FLAG) {
-                        kvSeqlenCur = KvSeqLenOf(curBatchTmp, gActualKvseqlen, gSeqUsedKv);
-                    }
+                    // 910 paged KV uses the cache lengths directly, even when seqused_k is present.
+                    kvSeqlenCur = PAGED_CACHE_FLAG ? kvLengths.Physical(curBatchTmp) : kvLengths.Used(curBatchTmp);
                     if (fusedTask) {
                         // The published geometry only ever covers a fixed Q length,
                         // so TND needs this batch's shape before mapping its tasks.
@@ -592,7 +561,7 @@ class TreeInferKernel {
             CombineScale combineScale;
             combineScale.init(resource);
             combineScale(qHeads, fATilingData->totalSplitNodeNum, embedV, fATilingData->splitInfo, gLseFD, gOFD, gO,
-                         gActualQseqlen, true, maxQSeqlen,
+                         qLengths.actual, true, maxQSeqlen,
                          (LSE_MODE == Epilogue::LseModeT::OUT_ONLY), gLse, totalQTokens);
 #endif
         }

@@ -5,7 +5,7 @@
 #include <optional>
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
-#include "../fa3_custom_mask.h"
+#include "width_check.hpp"
 #include "tree_launch.hpp"
 
 namespace fa3_mask {
@@ -32,18 +32,6 @@ struct PreparedMask {
     {
         widthCheck = CheckMetadataWidth(blockedWidth, packedBits, capacity, lengths, cuLengths);
     }
-};
-
-struct Call {
-    int64_t layout;
-    bool varlenQ;
-    bool paged;
-    bool varlenKv;
-    bool explicitMetadata;
-    bool append;
-    bool causal;
-    int64_t left;
-    int64_t right;
 };
 
 struct RowFormat {

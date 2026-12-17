@@ -7,7 +7,7 @@
 
 #include "../../profiling/fa_profiled_command.hpp"
 #include "mha_fwd.cpp"
-#include "../../fa3_custom_mask/ascend950/tree_host.hpp"
+#include "../../custom_mask/ascend950/tree_host.hpp"
 #include "mha_bwd.cpp"
 #include "fa_metadata_args.h"
 #include "combine_dispatch.hpp"

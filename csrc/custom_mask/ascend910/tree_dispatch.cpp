@@ -1,7 +1,7 @@
 // Copyright (c) 2026, Minghua Shen.
 
 #include "../../ascend910/flash_attn_npu_3/fwd_dispatch.hpp"
-#include "../tree_launch.hpp"
+#include "../common/tree_launch.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -15,7 +15,7 @@
 #include <vector>
 
 #include "tree_kernel.hpp"
-#include "../../fa3_mask_width_kernel.hpp"
+#include "../common/width_kernel.hpp"
 
 namespace fa3_mask {
 namespace {

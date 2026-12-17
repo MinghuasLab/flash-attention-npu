@@ -44,6 +44,7 @@
 #include "../../ascend950/flash_attn_npu_3/pv_matmul.hpp"
 #include "../../ascend950/flash_attn_npu_3/tilingdata.h"
 #include "tree_fd_combine.hpp"
+#include "../common/sequence_length.hpp"
 
 namespace fa3_mask {
 using namespace Catlass;
@@ -89,8 +90,6 @@ class TreeForwardKernel950 {
     using LayoutOTmp = layout::RowMajor;
 
     uint32_t otmpStages_ = 2U;
-    bool hasSeqUsedQ = false;
-    bool hasSeqUsedKv = false;
 
     __aicore__ inline TreeForwardKernel950() {}
 
@@ -124,28 +123,6 @@ class TreeForwardKernel950 {
         bool writePartial;
     };
 
-    // *Used* lengths from seqused when provided; cu stays the region layout.
-    __aicore__ inline int64_t GetQSeqLen(uint32_t bIdx, AscendC::GlobalTensor<int32_t>& gQSeq,
-                                         AscendC::GlobalTensor<int32_t>& gSeqUsedQ) const
-    {
-        if (hasSeqUsedQ) {
-            return static_cast<int64_t>(gSeqUsedQ.GetValue(bIdx));
-        }
-        return static_cast<int64_t>(gQSeq.GetValue(bIdx + 1) - gQSeq.GetValue(bIdx));
-    }
-
-    __aicore__ inline int64_t GetKvSeqLen(uint32_t bIdx, AscendC::GlobalTensor<int32_t>& gKvSeq,
-                                          AscendC::GlobalTensor<int32_t>& gSeqUsedKv) const
-    {
-        if (hasSeqUsedKv) {
-            return static_cast<int64_t>(gSeqUsedKv.GetValue(bIdx));
-        }
-        if constexpr (kvcacheType == CacheMode::normalCache) {
-            return static_cast<int64_t>(gKvSeq.GetValue(bIdx + 1) - gKvSeq.GetValue(bIdx));
-        }
-        return static_cast<int64_t>(gKvSeq.GetValue(bIdx));
-    }
-
     __aicore__ inline void operator()(FAIKernelParams const& params, const TreeMaskRows950& maskRows)
     {
         __gm__ FAInferTilingData* faiTilingData = reinterpret_cast<__gm__ FAInferTilingData*>(params.tiling);
@@ -155,16 +132,9 @@ class TreeForwardKernel950 {
         gK.SetGlobalBuffer((__gm__ ElementK*)params.k);
         AscendC::GlobalTensor<ElementK> gV;
         gV.SetGlobalBuffer((__gm__ ElementK*)params.v);
-        AscendC::GlobalTensor<int32_t> gActualQseqlen;
-        gActualQseqlen.SetGlobalBuffer((__gm__ int32_t*)params.actualQseqlen);
-        AscendC::GlobalTensor<int32_t> gActualKvseqlen;
-        gActualKvseqlen.SetGlobalBuffer((__gm__ int32_t*)params.actualKvseqlen);
-        AscendC::GlobalTensor<int32_t> gSeqUsedQ;
-        gSeqUsedQ.SetGlobalBuffer((__gm__ int32_t*)params.seqUsedQ);
-        AscendC::GlobalTensor<int32_t> gSeqUsedKv;
-        gSeqUsedKv.SetGlobalBuffer((__gm__ int32_t*)params.seqUsedKv);
-        hasSeqUsedQ = params.seqUsedQ != nullptr;
-        hasSeqUsedKv = params.seqUsedKv != nullptr;
+        SequenceLength<int64_t> qLengths(params.actualQseqlen, params.seqUsedQ);
+        SequenceLength<int64_t, kvcacheType != CacheMode::normalCache> kvLengths(params.actualKvseqlen,
+                                                                                 params.seqUsedKv);
         AscendC::GlobalTensor<int32_t> gBlockTable;
         gBlockTable.SetGlobalBuffer((__gm__ int32_t*)(params.blockTables));
         AscendC::GlobalTensor<ElementO> gO;
@@ -267,9 +237,9 @@ class TreeForwardKernel950 {
         int64_t kvHeadStrideV = 0;
         int64_t kvNumTokens;
         if constexpr (kvcacheType == CacheMode::normalCache) {
-            kvNumTokens = gActualKvseqlen.GetValue(batch_);
+            kvNumTokens = kvLengths.actual.GetValue(batch_);
         } else {
-            kvNumTokens = gActualKvseqlen.GetValue(batch_ - 1);
+            kvNumTokens = kvLengths.actual.GetValue(batch_ - 1);
         }
 
         strideQ = qHeads_ * embed_;
@@ -298,10 +268,10 @@ class TreeForwardKernel950 {
         uint32_t curBatch = 0;
         uint32_t cachedBatch = 0xFFFFFFFFU;
         // Used lengths drive task counts; physical (region) lengths drive offsets.
-        int64_t qSeqlen = GetQSeqLen(curBatch, gActualQseqlen, gSeqUsedQ);
-        int64_t qPhysicalSeqlen = faiTilingData->maxQSeqlen;
+        int64_t qSeqlen = qLengths.Used(curBatch);
+        int64_t qPhysicalSeqlen = qLengths.Physical(curBatch);
         int64_t kvSeqlen = 0;
-        int64_t kvPhysicalSeqlen = gActualKvseqlen.GetValue(curBatch);
+        int64_t kvPhysicalSeqlen = kvLengths.Physical(curBatch);
         uint32_t curTotalTaskNum = firstBatchTaskNum_;
         // Shared host/AICore decomposition: one geometry struct per batch, so
         // the task loop only decodes indexes instead of recomputing the tile
@@ -312,12 +282,6 @@ class TreeForwardKernel950 {
         fa950_task::Shape taskShape =
             fa950_task::MakeShape(static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_, qBaseTile_, batchCount, coreNum,
                                   false, false, false, tinyKvFusion);
-        qPhysicalSeqlen =
-            static_cast<int64_t>(gActualQseqlen.GetValue(curBatch + 1) - gActualQseqlen.GetValue(curBatch));
-        if constexpr (kvcacheType == CacheMode::normalCache) {
-            kvPhysicalSeqlen =
-                static_cast<int64_t>(gActualKvseqlen.GetValue(curBatch + 1) - gActualKvseqlen.GetValue(curBatch));
-        }
         uint32_t taskBegin = coreIdx;
         uint32_t taskEnd = totalTaskNum_;
         uint32_t taskStep = coreNum;
@@ -361,14 +325,9 @@ class TreeForwardKernel950 {
                 oBOffset += oBatchStride;
 
                 const int64_t previousQSeqlen = qSeqlen;
-                qSeqlen = GetQSeqLen(curBatch, gActualQseqlen, gSeqUsedQ);
-                kvPhysicalSeqlen = gActualKvseqlen.GetValue(curBatch);
-                qPhysicalSeqlen =
-                    static_cast<int64_t>(gActualQseqlen.GetValue(curBatch + 1) - gActualQseqlen.GetValue(curBatch));
-                if constexpr (kvcacheType == CacheMode::normalCache) {
-                    kvPhysicalSeqlen = static_cast<int64_t>(gActualKvseqlen.GetValue(curBatch + 1) -
-                                                            gActualKvseqlen.GetValue(curBatch));
-                }
+                qSeqlen = qLengths.Used(curBatch);
+                qPhysicalSeqlen = qLengths.Physical(curBatch);
+                kvPhysicalSeqlen = kvLengths.Physical(curBatch);
                 // All other geometry inputs are constant for this launch.
                 if (qSeqlen != previousQSeqlen) {
                     taskShape =
@@ -378,7 +337,7 @@ class TreeForwardKernel950 {
                 curTotalTaskNum += taskShape.totalTasks;
             }
             if (curBatch != cachedBatch) {
-                kvSeqlen = GetKvSeqLen(curBatch, gActualKvseqlen, gSeqUsedKv);
+                kvSeqlen = kvLengths.Used(curBatch);
                 cachedBatch = curBatch;
             }
             uint32_t taskIdxCurBatch = taskIdx - preTotalTaskNum;

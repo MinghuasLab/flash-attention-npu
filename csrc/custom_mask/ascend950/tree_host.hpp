@@ -1,22 +1,15 @@
 // Copyright (c) 2026, Minghua Shen.
 #pragma once
 
-#include "../prepare.hpp"
+#include "../common/prepare.hpp"
+#include "../common/validation.hpp"
 
 namespace fa3_mask {
 
 inline PreparedMask Prepare950(const at::Tensor& q, const std::optional<at::Tensor>& blocked,
                                const std::optional<at::Tensor>& packed, Call call, bool quantized, bool d512)
 {
-    TORCH_CHECK(call.layout == 0, "attn_mask/attn_mask_packed_keep is only supported with the TND layout; got layout ",
-                call.layout);
-    TORCH_CHECK(call.varlenQ, "attn_mask/attn_mask_packed_keep requires cu_seqlens_q (TND layout)");
-    TORCH_CHECK(call.paged || call.varlenKv || !call.explicitMetadata,
-                "custom mask does not support scheduler_metadata with a non-paged KV cache");
-    TORCH_CHECK(!call.append, "attn_mask/attn_mask_packed_keep does not support append-KV (k_new/v_new)");
-    TORCH_CHECK(!call.causal && call.left < 0 && call.right < 0,
-                "attn_mask/attn_mask_packed_keep is the final effective mask and cannot be combined with causal "
-                "or window_size");
+    ValidateTreeCall(call);
     TORCH_CHECK(!quantized, "950 backend custom mask does not support FP8 inputs yet");
     TORCH_CHECK(!d512, "950 backend custom mask does not support head_dim=512 yet");
     return PrepareRows(q, blocked, packed,
@@ -241,21 +234,7 @@ inline std::vector<at::Tensor> TreeForward950(
         TORCH_CHECK(q.size(0) == k.size(0), "query and key/value batch sizes must match in BSND layout");
     }
     if (paged_KV) {
-        TORCH_CHECK(k.size(0) == v.size(0) && k.size(1) == v.size(1) && k.size(2) == v.size(2),
-                    "paged key/value caches must have matching page, page-size, and head dimensions");
-        const auto isBBND = [](const at::Tensor& t) {
-            return t.stride(1) == t.size(2) * t.size(3) && t.stride(2) == t.size(3) && t.stride(3) == 1;
-        };
-        const auto isBNBD = [](const at::Tensor& t) {
-            return t.stride(1) == t.size(3) && t.stride(2) == t.size(1) * t.size(3) && t.stride(3) == 1;
-        };
-        TORCH_CHECK((isBBND(k) && isBBND(v)) || (isBNBD(k) && isBNBD(v)),
-                    "paged key/value caches must use the same BBND or BNBD inner layout; "
-                    "only dimension 0 may otherwise be non-contiguous");
-        TORCH_CHECK(k.size(0) <= 1 || k.stride(0) >= k.size(1) * k.size(2) * k.size(3),
-                    "paged key cache first-axis stride must not overlap physical pages");
-        TORCH_CHECK(v.size(0) <= 1 || v.stride(0) >= v.size(1) * v.size(2) * v.size(3),
-                    "paged value cache first-axis stride must not overlap physical pages");
+        ValidatePagedCacheLayout(k, v);
         TORCH_CHECK(num_blocks > 0 && max_num_blocks_per_seq > 0,
                     "paged KV cache and page_table must contain at least one block");
         TORCH_CHECK(page_table.size(0) == batch_size, "page_table batch dimension must match query batch size");
@@ -327,9 +306,7 @@ inline std::vector<at::Tensor> TreeForward950(
 
     if (scheduler_metadata_.has_value()) {
         auto schedMd = scheduler_metadata_.value();
-        TORCH_CHECK(schedMd.dtype() == at::kByte, "scheduler_metadata must be a byte tensor");
-        TORCH_CHECK(schedMd.is_contiguous(), "scheduler_metadata must be contiguous");
-        TORCH_CHECK(schedMd.device().type() == at::kPrivateUse1, "scheduler_metadata must be an NPU tensor");
+        ValidateMetadata(schedMd);
         const int64_t capacity = paged_KV ? static_cast<int64_t>(max_num_blocks_per_seq) * page_block_size
                                           : k.size(0);
         tree.CheckWidth(capacity, seqlens_k, cu_seqlens_k);

@@ -22,8 +22,8 @@ def schedule(tmp_path_factory):
 #include <cstdlib>
 #include <iostream>
 #include <vector>
-#include "fa_split.h"
-#include "tree_mask_split.h"
+#include "ascend910/flash_attn_npu_3/fa_split.h"
+#include "custom_mask/ascend910/tree_mask_split.h"
 
 int main(int argc, char **argv) {
     if (argc < 5 || (argc - 3) % 2 != 0) return 5;
@@ -67,7 +67,7 @@ int main(int argc, char **argv) {
 }
 """)
     binary = work / "schedule.exe"
-    include = root / "csrc/ascend910/flash_attn_npu_3"
+    include = root / "csrc"
     subprocess.run(
         [compiler, "-std=c++17", "-I", str(include), str(source), "-o", str(binary)], check=True
     )
