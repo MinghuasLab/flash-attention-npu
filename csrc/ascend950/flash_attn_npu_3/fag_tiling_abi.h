@@ -14,8 +14,8 @@ constexpr uint32_t DEFAULT_CONTINUOUS_BLOCK_NUM = 2;
 // TND BN2S2 round prefix table capacity (max batches + 1), matching opst
 // TND_SWIZZLE_PREFIX_NUM.
 constexpr uint32_t TND_SWIZZLE_PREFIX_NUM = 129;
-// Dense TND needs one end offset per sequence. Causal and column schedules
-// retain their smaller tables and existing selection limits.
+// Dense TND stores one prefix per sequence or per group of consecutive sequences.
+// The last entry is the exclusive end, including a partial final group.
 constexpr uint32_t TND_DENSE_PREFIX_NUM = 513;
 
 // VecDTM chunk size: the device epilogue (fag_epilogue_deterministic_add.hpp)
@@ -169,7 +169,7 @@ struct FAGTilingData {
     uint64_t detMaxRound = 0;     // total schedule rounds
     uint64_t dkPrivOffset = 0;    // per-core dk fp32 accumulation region
     uint64_t dvPrivOffset = 0;    // per-core dv fp32 accumulation region
-    // TND BN2S2: exclusive end round of each batch (prefix[B] = detMaxRound).
+    // HEAD_OWNED uses per-core batch boundaries. BN2S2 stores cumulative rounds or tile areas.
     int64_t tndPrefix[TND_DENSE_PREFIX_NUM] = {0};
     // TND causal (KIND_TND_CAUSAL): diagonal-band prefix tables p1/p2.
     int64_t tndCausalP1[TND_SWIZZLE_PREFIX_NUM] = {0};

@@ -107,8 +107,9 @@ inline bool CanUseTinyCausal(const FAGInfo& info, const FAGTilingData& t, const 
 {
     if (!info.deterministic || info.maskType != MaskType::CAUSAL || info.softcapValue > 0 || info.qSeqlen != 3 ||
         info.kvSeqlen != 3 || info.batch < 64 || info.qHeadNum != info.kvHeadNum || info.qkHeadDim != 128 ||
-        info.vHeadDim != 128 || q.scalar_type() != at::kBFloat16 || !lse.is_contiguous() ||
-        lse.scalar_type() != at::kFloat) {
+        info.vHeadDim != 128 ||
+        (q.scalar_type() != at::kBFloat16 && !(info.layout == Layout::TND && q.scalar_type() == at::kHalf)) ||
+        !lse.is_contiguous() || lse.scalar_type() != at::kFloat) {
         return false;
     }
     const bool bsnd = info.layout == Layout::BSND && lse.dim() == 3 && lse.size(0) == q.size(0) &&
@@ -162,11 +163,71 @@ inline bool CanStoreDetColumns(const FAGTilingData& tiling, const at::Tensor& k,
                         [&](const at::Tensor* r) { return dk.is_alias_of(*r) || dv.is_alias_of(*r); });
 }
 
+// Large batches can assign whole sequences to a core without a column table.
+inline bool MayPartitionTnd(const FAGInfo& info)
+{
+    if (info.layout != Layout::TND || !info.deterministic || info.hasUsedLengths || info.softcapValue != 0 ||
+        info.batch < TND_DENSE_PREFIX_NUM || info.aicNum >= TND_DENSE_PREFIX_NUM || info.vHeadDim != 128 ||
+        info.qSeqlen <= 128 || info.qSeqlen > 384 || info.kvSeqlen > 384) {
+        return false;
+    }
+    if (info.maskType == MaskType::NO_MASK) {
+        return info.qHeadNum == info.kvHeadNum && info.qkHeadDim == 128;
+    }
+    return info.maskType == MaskType::CAUSAL && info.qHeadNum == 2 * info.kvHeadNum &&
+           (info.qkHeadDim == 128 || info.qkHeadDim == 192);
+}
+
+// Partition by tile count, so periodic length patterns do not overload a
+// subset of cores. A core visits every column and group of each assigned head.
+inline bool PlanTndRanges(const FAGInfo& info, FAGTilingData& t)
+{
+    if (t.legacyVarlenSchedule || t.columnPlanKind || t.qTile != 128 || t.kvTile != 128) {
+        return false;
+    }
+    const auto tiles = [&](uint64_t b) {
+        return ((info.actualSeqQ[b] + 127) / 128) * ((info.actualSeqKv[b] + 127) / 128);
+    };
+    uint64_t total = 0;
+    uint64_t totalQ = 0;
+    uint64_t totalKv = 0;
+    for (uint64_t b = 0; b < info.batch; ++b) {
+        const int64_t q = info.actualSeqQ[b];
+        const int64_t kv = info.actualSeqKv[b];
+        // The first column initializes dQ and every KV column must be visited.
+        if (q <= 0 || q > kv || (info.maskType == MaskType::NO_MASK && q != kv)) {
+            return false;
+        }
+        totalQ += q;
+        totalKv += kv;
+        total += tiles(b);
+    }
+    if (totalQ != info.totalQ || totalKv != info.totalKv) {
+        return false;
+    }
+    uint64_t done = 0;
+    uint64_t b = 0;
+    t.tndPrefix[0] = 0;
+    for (uint32_t core = 1; core <= t.usedCoreNum; ++core) {
+        const uint64_t target = (total * core + t.usedCoreNum - 1) / t.usedCoreNum;
+        while (b < info.batch && done < target) {
+            done += tiles(b++);
+        }
+        t.tndPrefix[core] = b;
+    }
+    t.wideHeadOwn = 1;
+    t.skipDkvClear = 1;
+    return true;
+}
+
 inline bool MayOwnTndHeads(const FAGInfo& info)
 {
-    return info.layout == Layout::TND && info.deterministic && !info.hasUsedLengths && info.batch > 128 &&
-           info.batch <= 512 && info.qHeadNum == info.kvHeadNum && info.qkHeadDim == 128 && info.vHeadDim == 128 &&
-           info.softcapValue == 0 && info.maskType != MaskType::BAND && info.qSeqlen <= 384;
+    // Short-Q kernels map (batch, head) arithmetically. Only the encoder plan
+    // needs a bounded column table.
+    const bool canPlan = info.qSeqlen <= 16 || info.batch < TND_DENSE_PREFIX_NUM;
+    return info.layout == Layout::TND && info.deterministic && !info.hasUsedLengths && info.batch > 128 && canPlan &&
+           info.qHeadNum == info.kvHeadNum && info.qkHeadDim == 128 && info.vHeadDim == 128 && info.softcapValue == 0 &&
+           info.maskType != MaskType::BAND && info.qSeqlen <= 384;
 }
 
 inline bool HeadOwned(const FAGTilingData& t)
@@ -176,19 +237,23 @@ inline bool HeadOwned(const FAGTilingData& t)
 
 inline int64_t GetBackwardTiling(const FAGInfo& info, FAGTilingData& t, bool direct, bool bf16)
 {
-    if (bf16 && direct && MayOwnTndHeads(info) && info.actualSeqQ && info.actualSeqKv) {
+    const bool partition = MayPartitionTnd(info);
+    const bool shortHalf = info.batch >= TND_DENSE_PREFIX_NUM && info.qSeqlen <= 16 && info.kvSeqlen <= 16;
+    if (info.actualSeqQ && info.actualSeqKv && (partition || ((bf16 || shortHalf) && direct && MayOwnTndHeads(info)))) {
         // Build the private-workspace plan. Accept it only when every contribution to
         // a (batch, head) stays on one core, in the same traversal order on each launch.
         FAGInfo privatePlan = info;
         privatePlan.detSchedule = static_cast<uint32_t>(DetSchedule::HEAD_OWNED);
-        if (GetFAGTilingParam(privatePlan, t, direct) == 0 && (t.columnPlanKind == 3 || t.shortQ || t.shortBiDir)) {
-            return 0;
+        if (GetFAGTilingParam(privatePlan, t, direct) == 0) {
+            if (partition ? PlanTndRanges(info, t) : (t.columnPlanKind == 3 || t.shortQ || t.shortBiDir)) {
+                return 0;
+            }
         }
     }
     const auto status = GetFAGTilingParam(info, t, direct);
     if (status == 0 && info.deterministic && info.qkHeadDim == 192 && info.vHeadDim == 128) {
         // The generic BN2S2 kernel handles independent QK and V dimensions.
-        // Reject any other schedule before dispatching deterministic MLA.
+        // Head-owned MLA returned above. Check the fallback before dispatch.
         TORCH_CHECK(info.layout == Layout::TND && t.detSchedule == static_cast<uint32_t>(DetSchedule::BN2S2) &&
                         (t.detKind == fag_det_host::KIND_TND_GQA_DENSE || t.detKind == fag_det_host::KIND_TND_DENSE ||
                          t.detKind == fag_det_host::KIND_TND_CAUSAL || t.detKind == fag_det_host::KIND_GQA_CAUSAL ||
@@ -224,7 +289,7 @@ inline int64_t GetBackwardTiling(const FAGInfo& info, FAGTilingData& t, bool dir
 // A band, a used-length cap, or an unused packed tail can leave holes.
 inline bool AllowsDirectDkvSchedule(const FAGInfo& info)
 {
-    return info.layout == Layout::TND && (!info.deterministic || MayOwnTndHeads(info)) &&
+    return info.layout == Layout::TND && (!info.deterministic || MayOwnTndHeads(info) || MayPartitionTnd(info)) &&
            info.maskType != MaskType::BAND && info.softcapValue <= 0.0f && !info.hasUsedLengths &&
            info.qkHeadDim <= 128 && info.vHeadDim <= 128 && info.qkHeadDim % 16 == 0 && info.vHeadDim % 16 == 0;
 }
@@ -311,8 +376,10 @@ inline void ConfigureDetColumns(FagD512PartialLaunchArgs& args, const FAGTilingD
     if (args.detMlaColumns)
         return;
     args.headOwned = HeadOwned(t);
-    if (args.headOwned)
+    if (args.headOwned) {
+        args.plannedHeads = t.columnPlanKind == 3;
         return;
+    }
     const bool bf16 = q.scalar_type() == at::kBFloat16;
     const bool full = bf16 && !singleVec && !args.isSoftcap;
     const bool uniform = full && !args.seqUsedQ && !args.seqUsedKv;

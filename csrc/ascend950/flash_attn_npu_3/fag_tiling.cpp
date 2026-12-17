@@ -911,10 +911,12 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
                                  info.aicNum <= LEGACY_VARLEN_CORES && info.maskType == MaskType::CAUSAL &&
                                  info.kvHeadNum % 2 == 0;
         paddedTnd |= shortMlaGqa;
-        if (info.layout == Layout::TND && !paddedTnd && !uniformWideDense && !shortPackedHeads && !shortDenseCohorts &&
-            !shortUniformGqa) {
-            // TND schedule metadata uses fixed-size per-batch prefix arrays.
-            if (info.batch >= TND_DENSE_PREFIX_NUM || info.actualSeqQ == nullptr || info.actualSeqKv == nullptr) {
+        // A physical buffer can include unused tail rows. For large TND batches use the
+        // actual lengths even when the allocated shape looks like a uniform packed grid.
+        const bool groupedPrefix = info.batch >= TND_DENSE_PREFIX_NUM;
+        if (info.layout == Layout::TND && (groupedPrefix || (!paddedTnd && !uniformWideDense && !shortPackedHeads &&
+                                                             !shortDenseCohorts && !shortUniformGqa))) {
+            if (info.actualSeqQ == nullptr || info.actualSeqKv == nullptr) {
                 fprintf(stderr, "FAG950 det bn2s2 tnd: unsupported TND shape (B=%llu)\n",
                         (unsigned long long)info.batch);
                 return -1;
@@ -1013,43 +1015,21 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
             }
             // The MHA swizzle requires distinct dQ tiles within a round.
             // The flat fallback allows shared dK/dV across AICs.
+            // Avoid leaving over half the lanes idle on each round of a large MHA batch.
+            const bool sparseWave =
+                groupedPrefix && 2 * info.qHeadNum * CeilDivU64(info.kvSeqlen, tiling.kvTile) < info.aicNum;
             const bool flat =
                 !columnGqa &&
-                (gqa || !fag_det_host::TndDenseSafe(static_cast<int64_t>(info.batch), info.actualSeqQ, info.actualSeqKv,
-                                                    static_cast<int64_t>(info.kvHeadNum),
-                                                    static_cast<int64_t>(info.aicNum), tiling.qTile, tiling.kvTile));
-            int64_t* prefix = tiling.tndPrefix;
-            int64_t maxRound = 0;
+                (gqa || sparseWave ||
+                 !fag_det_host::TndDenseSafe(static_cast<int64_t>(info.batch), info.actualSeqQ, info.actualSeqKv,
+                                             static_cast<int64_t>(info.kvHeadNum), static_cast<int64_t>(info.aicNum),
+                                             tiling.qTile, tiling.kvTile));
             const uint64_t roundsPerColumn = columnGqa ? tilesPerColumn * tiling.groupSize : 0;
-            if (columnGqa) {
-                maxRound = static_cast<int64_t>(CeilDivU64(columns, info.aicNum) * roundsPerColumn);
-            } else if (flat) {
-                int64_t s1Max = 0;
-                int64_t s2Max = 0;
-                for (int64_t b = 0; b < static_cast<int64_t>(info.batch); ++b) {
-                    const int64_t s1Outer = (info.actualSeqQ[b] + tiling.qTile - 1) / tiling.qTile;
-                    const int64_t s2Outer = (info.actualSeqKv[b] + tiling.kvTile - 1) / tiling.kvTile;
-                    if (s1Outer <= 0 || s2Outer <= 0) {
-                        fprintf(stderr, "FAG950 det bn2s2 tnd: empty sequence\n");
-                        return -1;
-                    }
-                    prefix[b + 1] = prefix[b] + s1Outer * s2Outer;
-                    s1Max = s1Outer > s1Max ? s1Outer : s1Max;
-                    s2Max = s2Outer > s2Max ? s2Outer : s2Max;
-                }
-                const int64_t k = static_cast<int64_t>(info.aicNum);
-                const int64_t g = static_cast<int64_t>(tiling.groupSize);
-                const int64_t total = prefix[info.batch] * static_cast<int64_t>(info.kvHeadNum) * g;
-                maxRound = static_cast<int64_t>(
-                    std::max({CeilDivU64(total, k), static_cast<uint64_t>(s1Max * g), static_cast<uint64_t>(s2Max)}));
-            } else {
-                maxRound = fag_det_host::TndDensePrefix(
-                    static_cast<int64_t>(info.batch), info.actualSeqQ, info.actualSeqKv,
-                    static_cast<int64_t>(info.kvHeadNum), // g == 1
-                    static_cast<int64_t>(info.aicNum), tiling.qTile, tiling.kvTile, prefix);
-            }
-            if (maxRound <= 0) {
-                fprintf(stderr, "FAG950 det bn2s2 tnd: empty schedule\n");
+            const int64_t maxRound = columnGqa
+                                         ? static_cast<int64_t>(CeilDivU64(columns, info.aicNum) * roundsPerColumn)
+                                         : fag_det_host::TndDensePrefix(info, tiling, flat);
+            if (maxRound <= 0 || maxRound > std::numeric_limits<uint32_t>::max()) {
+                fprintf(stderr, "FAG950 det bn2s2 tnd: invalid round count\n");
                 return -1;
             }
             tiling.detKind = columnGqa ? fag_det_host::KIND_TND_GQA_COLUMN

@@ -284,13 +284,7 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
             }
             --fag_info.batch;
         }
-        // TND BN2S2: hand the per-batch lengths to the tiler, which
-        // serializes the round/area prefix table.  MHA needs the swizzle's
-        // intra-round uniqueness condition; GQA uses opst's flat partition.
-        // Causal TND reuses the dense schedule with the causal mask applied
-        // in the epilogue (masked blocks contribute exact zeros), same as
-        // the rectangular BSND causal path.
-        if (deterministic && tndAllNonEmpty && batch_size < FAGTiling950::TND_DENSE_PREFIX_NUM) {
+        if (deterministic && tndAllNonEmpty) {
             fag_info.actualSeqQ = actual_seq_q.data();
             fag_info.actualSeqKv = actual_seq_kv.data();
             fag_info.detSchedule = static_cast<uint32_t>(FAGTiling950::DetSchedule::BN2S2);

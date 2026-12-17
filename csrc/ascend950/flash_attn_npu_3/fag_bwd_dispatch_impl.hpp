@@ -23,12 +23,17 @@ void LaunchGenericKernel(const LaunchArgs& a)
 template <typename DType, Layout L, bool Deterministic>
 void LaunchGeneric(const LaunchArgs& a, bool singleVec)
 {
-    if constexpr (Deterministic && L == Layout::TND && std::is_same_v<DType, bfloat16_t>) {
+    if constexpr (Deterministic && L == Layout::TND) {
         if (a.headOwned) {
-            if (!singleVec)
-                return detail::LaunchGenericKernel<DType, L, false, true, false, false, true, true>(a);
-            return detail::WithBool(a.isCausal, [&](auto mask) {
-                detail::LaunchGenericKernel<DType, L, decltype(mask)::value, true, false, true, false, true>(a);
+            if constexpr (std::is_same_v<DType, bfloat16_t>) {
+                if (a.plannedHeads)
+                    return detail::LaunchGenericKernel<DType, L, false, true, false, false, true, true>(a);
+            }
+            return detail::WithBool(singleVec, [&](auto single) {
+                detail::WithBool(a.isCausal, [&](auto mask) {
+                    detail::LaunchGenericKernel<DType, L, decltype(mask)::value, true, false, decltype(single)::value,
+                                                false, true>(a);
+                });
             });
         }
     }
