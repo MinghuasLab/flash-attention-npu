@@ -318,7 +318,10 @@ class FAIKernel950 {
         coreIdx = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
         // The skip producer and consumer must agree, including on D512.
         const bool trackRescale = flashDecodeFlag_ == 0U && faiTilingData->maxKvSeqlen > 4096U;
-        EpilogueOnlineSoftmax epilogueOnlineSoftmax(resource, ubPlan, scaleValue_, softcapValue_, !d512, trackRescale);
+        // Only freeze the online max when the output epilogue tracks rescale skips.
+        const bool useRescaleThreshold = trackRescale && !d512;
+        EpilogueOnlineSoftmax epilogueOnlineSoftmax(resource, ubPlan, scaleValue_, softcapValue_, useRescaleThreshold,
+                                                    trackRescale);
         EpilogueRescaleO epilogueRescaleO(resource, ubPlan, trackRescale);
         Epilogue::Block::InitOutputs950<ArchTag, ElementO> initOutputs(resource, ubPlan);
 #endif
