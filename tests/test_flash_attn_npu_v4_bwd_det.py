@@ -10,7 +10,7 @@
 """
 FlashAttention v4 (Ascend950) 确定性反向测试。
 
-基础矩阵直接调用 _flash_attn_backward，六个 TND 工作负载另行覆盖公开 autograd 接口：
+基础矩阵直接调用 _flash_attn_backward，TND 工作负载另行覆盖公开 autograd 接口：
 - out / softmax_lse 由 torch 小算子参考前向（CPU fp32）算出再搬上 NPU；
 - 直接调用 _flash_attn_backward(deterministic=det) 跑反向。
 
@@ -680,6 +680,128 @@ SHORT = (3,) * 512
             True,
             id="ops_fwd_TND_01_adapted",
         ),
+        pytest.param(
+            SHORT + (3,),
+            SHORT + (3,),
+            2,
+            2,
+            128,
+            128,
+            torch.bfloat16,
+            128**-0.5,
+            True,
+            id="short_mha_b513",
+        ),
+        pytest.param(
+            (3,) * 1025,
+            (3,) * 1025,
+            2,
+            2,
+            128,
+            128,
+            torch.float16,
+            128**-0.5,
+            True,
+            id="short_fp16_b1025",
+        ),
+        pytest.param(
+            (128, 256, 128) * 171,
+            (128, 256, 128) * 171,
+            4,
+            2,
+            192,
+            128,
+            torch.bfloat16,
+            128**-0.5,
+            True,
+            id="ragged_mla_b513",
+        ),
+        pytest.param(
+            (1, 3, 129, 256) * 128 + (383,),
+            (257, 5, 257, 384) * 128 + (384,),
+            4,
+            2,
+            192,
+            128,
+            torch.float16,
+            128**-0.5,
+            True,
+            id="ragged_mla_cross_b513",
+        ),
+        pytest.param(
+            (257, 8, 257, 129) * 128 + (276,),
+            (257, 8, 257, 129) * 128 + (276,),
+            4,
+            4,
+            128,
+            128,
+            torch.bfloat16,
+            1.0,
+            False,
+            id="encoder_b513",
+        ),
+        pytest.param(
+            SHORT + (3,),
+            SHORT + (257,),
+            2,
+            2,
+            128,
+            128,
+            torch.bfloat16,
+            128**-0.5,
+            False,
+            id="short_cross_b513",
+        ),
+        pytest.param(
+            SHORT + (129,),
+            SHORT + (129,),
+            16,
+            16,
+            128,
+            128,
+            torch.bfloat16,
+            128**-0.5,
+            False,
+            id="ragged_mha_b513",
+        ),
+        pytest.param(
+            SHORT + (129,) + SHORT,
+            (5,) * 512 + (257,) + (7,) * 511 + (131,),
+            4,
+            2,
+            128,
+            128,
+            torch.float16,
+            128**-0.5,
+            True,
+            id="ragged_gqa_b1025",
+        ),
+        # Unequal Q/KV lengths and non-causal GQA exercise grouped prefixes
+        # with a partial last group instead of the per-core range schedule.
+        pytest.param(
+            SHORT + (129,),
+            SHORT + (128,),
+            16,
+            16,
+            128,
+            128,
+            torch.bfloat16,
+            128**-0.5,
+            False,
+            id="grouped_mha_b513",
+        ),
+        pytest.param(
+            SHORT + (129,) + SHORT,
+            (5,) * 512 + (257,) + (7,) * 511 + (131,),
+            4,
+            2,
+            128,
+            128,
+            torch.float16,
+            128**-0.5,
+            False,
+            id="grouped_gqa_b1025",
+        ),
     ],
 )
 def test_det_tnd_gradients(q_lengths, kv_lengths, hq, hkv, dqk, dv, dtype, scale, causal):
@@ -703,6 +825,12 @@ def test_det_tnd_gradients(q_lengths, kv_lengths, hq, hkv, dqk, dv, dtype, scale
         out = out[0]
     upstream = dout.npu()
     first = torch.autograd.grad(out, inputs, upstream, retain_graph=True)
+    if dqk > dv:
+        # A zero upstream gradient after a nonzero backward must leave no stale slices.
+        zeros = torch.autograd.grad(out, inputs, torch.zeros_like(upstream), retain_graph=True)
+        for name, grad in zip(("dQ", "dK", "dV"), zeros):
+            assert torch.count_nonzero(grad).item() == 0, name
+
     for repeat in range(100):
         grads = torch.autograd.grad(out, inputs, upstream, retain_graph=repeat < 99)
         for name, grad, expected in zip(("dQ", "dK", "dV"), grads, first):

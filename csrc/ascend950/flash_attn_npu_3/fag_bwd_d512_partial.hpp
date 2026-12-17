@@ -43,6 +43,7 @@ struct FagD512PartialLaunchArgs {
     bool useDetColumns{false};
     bool headOwned{false};
     bool detMlaColumns{false};
+    bool plannedHeads{false};
     uint32_t fixedDetDim{0};
     bool groupedDkInUb{false};
     uint32_t groupedHeadCount{0};

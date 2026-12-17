@@ -384,7 +384,7 @@ class FlashAttentionScoreGrad950 {
     {
         constexpr bool fixedTiny = IS_DTM && INPUT_LAYOUT == FAGTiling950::Layout::BSND;
         if constexpr ((fixedTiny || (SINGLE_VEC && !IS_DTM && INPUT_LAYOUT == FAGTiling950::Layout::TND)) &&
-                      IS_ATTEN_MASK && !IS_SOFTCAP && std::is_same_v<DataType, bfloat16_t>) {
+                      IS_ATTEN_MASK && !IS_SOFTCAP && (!fixedTiny || std::is_same_v<DataType, bfloat16_t>)) {
             const auto* tiling = reinterpret_cast<const __gm__ FAGTiling950::FAGTilingData*>(params.tiling);
             if (tiling->tinyVector != 0) {
 #ifdef __DAV_VEC__
@@ -1702,6 +1702,9 @@ class FlashAttentionScoreGrad950 {
         uint64_t taskId = 0;
         uint64_t kvGroupId = 0;
         const bool wideHeadOwn = !UseColumnPlan && tiling_->wideHeadOwn != 0;
+        const bool range =
+            wideHeadOwn && tiling_->detSchedule == static_cast<uint32_t>(FAGTiling950::DetSchedule::HEAD_OWNED);
+        const bool uniformHeads = wideHeadOwn && !range;
         const bool varlenSchedule = !UseColumnPlan && tiling_->legacyVarlenSchedule != 0;
         const bool splitGroups = tiling_->legacyVarlenSchedule == 2U;
         const uint32_t logicalHeads = splitGroups ? 2 * kvHeadNum_ : kvHeadNum_;
@@ -1728,17 +1731,19 @@ class FlashAttentionScoreGrad950 {
         bool hasPrefetched = false;
         FAGBlockInfo prevPrevBlock_{};
 
-        const uint32_t headStep = UseColumnPlan ? logicalHeads : (wideHeadOwn ? coreNum_ : 1U);
-        const uint32_t outerCount = UseColumnPlan ? tiling_->columnPlanCount[coreIdx] : batchNum_;
+        const uint32_t headStep = UseColumnPlan ? logicalHeads : (uniformHeads ? coreNum_ : 1U);
+        const uint32_t outerBegin = range ? static_cast<uint32_t>(tiling_->tndPrefix[coreIdx]) : 0;
+        const uint32_t outerEnd = range ? static_cast<uint32_t>(tiling_->tndPrefix[coreIdx + 1])
+                                        : (UseColumnPlan ? tiling_->columnPlanCount[coreIdx] : batchNum_);
         const bool encoderPlan = UseColumnPlan && tiling_->columnPlanKind == 3U;
         const uint32_t batchShift = encoderPlan ? 6U : 8U;
         const uint32_t headShift = encoderPlan ? 3U : 5U;
         const uint32_t colMask = (1U << headShift) - 1U;
-        for (uint32_t entryIdx = 0; entryIdx < outerCount; ++entryIdx) {
+        for (uint32_t entryIdx = outerBegin; entryIdx < outerEnd; ++entryIdx) {
             const uint32_t entry = UseColumnPlan ? tiling_->columnPlan[coreIdx][entryIdx] : 0U;
             const uint32_t batchIdx = UseColumnPlan ? entry >> batchShift : entryIdx;
             const uint32_t firstHead = UseColumnPlan ? ((entry >> headShift) & 7U)
-                                       : wideHeadOwn
+                                       : uniformHeads
                                            ? (coreNum_ + coreIdx - (batchIdx * logicalHeads) % coreNum_) % coreNum_
                                            : 0U;
             if (firstHead >= logicalHeads) {
@@ -1752,8 +1757,8 @@ class FlashAttentionScoreGrad950 {
                 GetPlannedBatchShape(batchIdx, qBatchStart, s1Length);
                 kvBatchStart = qBatchStart;
                 s2Length = s1Length;
-            } else if (wideHeadOwn) {
-                // Host proved every sequence covers a full 512-token packed span.
+            } else if (uniformHeads) {
+                // Host proved every sequence covers a full packed span.
                 s1Length = qSeqlen_;
                 s2Length = kvSeqlen_;
                 qBatchStart = static_cast<uint64_t>(batchIdx) * s1Length;
@@ -1925,7 +1930,7 @@ class FlashAttentionScoreGrad950 {
                             // Depth-2: freed slot is (t-2)%3 == (t+1)%3.
                             // Depth-1: freed slot is (t-1)%2 == (t+1)%2.
                             const bool canPrefetch = depth2 ? hasPrevPrev : hasPrev;
-                            const bool nextColumn = UseColumnPlan && block.flushDkv && entryIdx + 1 < outerCount;
+                            const bool nextColumn = UseColumnPlan && block.flushDkv && entryIdx + 1 < outerEnd;
                             if (canPrefetch && (taskInGroup + 1 < tasksInGroup || nextColumn)) {
                                 uint32_t nextGroupIdx = groupIdx;
                                 uint32_t nextS1Ord = s1Ord + 1;
@@ -2509,7 +2514,8 @@ class FlashAttentionScoreGrad950 {
         }
 
         // Reuse L1 dY from C2. Small D accumulates in L0C until flush;
-        // large D flushes each slice/task into the zero-initialized full workspace.
+        // large D flushes each slice to workspace, overwriting on the first
+        // contribution when skipDkvClear is set.
         // earlyDkvCast (TND D<=128): Fixpipe fp32→bf16/fp16 into user dk/dv.
         // Use dense TND output pitches (same as CastRegionRows / FagPost) —
         // input K/V may be padded/strided and must not drive the write pitch.
@@ -2561,8 +2567,8 @@ class FlashAttentionScoreGrad950 {
         auto dq = MakeGmTensor(dqWorkspaceGm_, block.qOffset, block.s1Extend, qkHeadDim_, qHeadNum_ * qkHeadDim_);
 
         // D<=128: waitResidentK on first task (C5 prefetched); later tasks hit
-        // resident K. D>128 streams K via DY scratch and accumulates each
-        // flushed slice/task into the zero-initialized full workspace.
+        // resident K. D>128 streams K via DY scratch. With skipDkvClear,
+        // initDkv disables atomic add for every slice of the first task.
         if (tiling_->dkCastInUb != 0) {
             // The previous dK slab can be reused only after both stores complete.
             if (block.flushDkv && dkUbPending_) {
@@ -3655,7 +3661,7 @@ __schedmode__(1) CATLASS_GLOBAL
                                                                    FAGTiling950::FAGTilingData>;
 #ifndef FAG_COLUMN_SCHEDULE_KERNEL
     static_assert(!HeadOwned || (IS_DETERMINISTIC && INPUT_LAYOUT == FAGTiling950::Layout::TND && !IS_SOFTCAP &&
-                                 (PlannedKernel != SINGLE_VEC)));
+                                 !(PlannedKernel && SINGLE_VEC)));
 #endif
     using FAGKernel950 =
         FlashAttentionScoreGrad950<DataType, BlockMmadSdP, BlockMmaddQKV, EpilogueScaledMaskSoftmax, EpilogueSubMul,

@@ -19,7 +19,9 @@
 #ifndef FLASH_ATTN_NPU_ASCEND950_V3_FAG_DET_SCHEDULE_HOST_HPP
 #define FLASH_ATTN_NPU_ASCEND950_V3_FAG_DET_SCHEDULE_HOST_HPP
 
+#include "fag_tiling_abi.h"
 #include <cstdint>
+#include <limits>
 
 namespace fag_det_host {
 
@@ -286,20 +288,38 @@ inline TndCausalParams ComputeTndCausalParams(int64_t batch, const int64_t* seqQ
     return out;
 }
 
-inline int64_t TndDensePrefix(int64_t batch, const int64_t* seqQ, const int64_t* seqKv, int64_t n1, int64_t k,
-                              int64_t qTile, int64_t kvTile, int64_t* prefix)
+// Store at most TND_DENSE_PREFIX_NUM endpoints. Each group covers step
+// sequences, except the last group which can be shorter. The swizzled MHA
+// schedule counts rounds, while the flat schedule counts tile areas per head.
+inline int64_t TndDensePrefix(const FAGTiling950::FAGInfo& info, FAGTiling950::FAGTilingData& t, bool flat)
 {
-    if (batch <= 0 || seqQ == nullptr || seqKv == nullptr || prefix == nullptr || n1 <= 0 || k <= 0 || qTile <= 0 ||
-        kvTile <= 0) {
+    const int64_t batch = static_cast<int64_t>(info.batch);
+    const int64_t heads = static_cast<int64_t>(info.qHeadNum);
+    const int64_t cores = static_cast<int64_t>(info.aicNum);
+    const int64_t step = HCeil(batch, FAGTiling950::TND_DENSE_PREFIX_NUM - 1);
+    int64_t total = 0;
+    int64_t minRounds = 0;
+    int64_t groups = 0;
+    t.tndPrefix[0] = 0;
+    for (int64_t b = 0; b < batch; ++b) {
+        const int64_t m = HCeil(info.actualSeqQ[b], t.qTile);
+        const int64_t n = HCeil(info.actualSeqKv[b], t.kvTile);
+        if (m <= 0 || n <= 0) {
+            return 0;
+        }
+        total += m * (flat ? n : HCeil(n * heads, cores));
+        if (b + 1 == (groups + 1) * step || b + 1 == batch) {
+            t.tndPrefix[++groups] = total;
+        }
+        minRounds = HMax(minRounds, HMax(m * t.groupSize, n));
+    }
+    if (!flat) {
+        return total;
+    }
+    if (total > (std::numeric_limits<int64_t>::max() - cores + 1) / heads) {
         return 0;
     }
-    prefix[0] = 0;
-    for (int64_t b = 0; b < batch; ++b) {
-        const int64_t s1Outer = HCeil(seqQ[b], qTile);
-        const int64_t s2Outer = HCeil(seqKv[b], kvTile);
-        prefix[b + 1] = prefix[b] + HCeil(n1 * s2Outer, k) * s1Outer;
-    }
-    return prefix[batch];
+    return HMax(HCeil(total * heads, cores), minRounds);
 }
 
 } // namespace fag_det_host

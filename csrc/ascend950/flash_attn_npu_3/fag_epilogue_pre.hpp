@@ -45,7 +45,9 @@ class FagPre {
                              tiling_->detKind == fag_det::KIND_PADDED_COLUMN ||
                              (tiling_->layout != static_cast<uint32_t>(FAGTiling950::Layout::TND) &&
                               tiling_->detKind == fag_det::KIND_TND_GQA_COLUMN);
-        if (tiling_->wideHeadOwn != 0 || fag_det::OwnsHead(tiling_->detKind) || grouped) {
+        // For wide heads, ownership alone does not guarantee a first-write overwrite.
+        const bool overwriteHead = tiling_->wideHeadOwn != 0 && tiling_->skipDkvClear != 0;
+        if (overwriteHead || fag_det::OwnsHead(tiling_->detKind) || grouped) {
             return;
         }
         constexpr uint32_t tileElements = 20U * 1024U;
@@ -69,7 +71,7 @@ class FagPre {
         // Skip dk/dv workspace clear when those regions are unused or overwritten:
         //   - detPrivDkv: first write overwrites the private column buffer
         //   - earlyDkvCast: Fixpipe writes bf16 outputs; dk/dv WS size is 0
-        //   - skipDkvClear: D<=128 full-coverage; first Fixpipe overwrites each column
+        //   - skipDkvClear: the first Fixpipe write covers every slice of each column
         if (tiling_->detPrivDkv == 0 && tiling_->earlyDkvCast == 0 && tiling_->skipDkvClear == 0) {
             ClearRegion(dkWorkspace_, dkCount, vectorCoreId, vectorCoreNum);
             if (tiling_->wideDvResident == 0 || tiling_->legacyVarlenSchedule == 2U) {
