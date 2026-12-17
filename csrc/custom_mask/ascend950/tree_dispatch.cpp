@@ -15,13 +15,11 @@ void Launch(const FwdLaunchArgs& a, const TreeArgs& t)
 {
     constexpr auto cache = Paged ? CacheMode::pagedCache : CacheMode::normalCache;
     constexpr auto page = Paged ? PageShape::BnBsND : PageShape::normalShape;
-    TreeFAInfer<DType, cache, page, Lse, Softcap>
-        <<<a.block_dim, nullptr, a.stream>>>(a.q_device, a.k_device, a.v_device, a.mask_device, a.block_table_device,
-                                             a.o_device, a.lse_device, a.q_seq_device, a.kv_seq_device,
-                                             a.seq_used_q_device, a.seq_used_kv_device, a.workspace_device,
-                                             a.tiling_device, a.scale_value, a.softcap_value, a.num_blocks,
-                                             a.max_num_blocks_per_batch, a.kv_seqlen_allocated, a.storage, t.mask,
-                                             t.packed, t.maskStride, t.packedStride);
+    TreeFAInfer<DType, cache, page, Lse, Softcap><<<a.block_dim, nullptr, a.stream>>>(
+        a.q_device, a.k_device, a.v_device, a.mask_device, a.block_table_device, a.o_device, a.lse_device,
+        a.q_seq_device, a.kv_seq_device, a.seq_used_q_device, a.seq_used_kv_device, a.workspace_device, a.tiling_device,
+        a.scale_value, a.softcap_value, a.num_blocks, a.max_num_blocks_per_batch, a.kv_seqlen_allocated, a.storage,
+        t.mask, t.packed, t.maskStride, t.packedStride);
 }
 
 template <class DType, bool Paged, bool Lse>

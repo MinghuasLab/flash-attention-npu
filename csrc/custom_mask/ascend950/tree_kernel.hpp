@@ -330,9 +330,8 @@ class TreeForwardKernel950 {
                 kvPhysicalSeqlen = kvLengths.Physical(curBatch);
                 // All other geometry inputs are constant for this launch.
                 if (qSeqlen != previousQSeqlen) {
-                    taskShape =
-                        fa950_task::MakeShape(static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_, qBaseTile_, batchCount,
-                                              coreNum, false, false, false, tinyKvFusion);
+                    taskShape = fa950_task::MakeShape(static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_, qBaseTile_,
+                                                      batchCount, coreNum, false, false, false, tinyKvFusion);
                 }
                 curTotalTaskNum += taskShape.totalTasks;
             }
@@ -499,10 +498,9 @@ class TreeForwardKernel950 {
                     uint64_t prefixSumL0BStages = l0BStagesIssued;
                     pvDesc.kShapeRow = kShapeRow;
                     pvDesc.vShapeCol = vShapeCol;
-                    blockMmadQK(gmKTensorTla, ubSTensorTla, gBlockTable[blockBOffset], actualBlockShapeQK,
-                                blockSize_, kvSTileIdx, pipelineTileSeq, 0, kvHeads_, kvNumTokens,
-                                kvBaseTile_, 0, 0, 0, qSBlockSize, qNBlockSize, qkReadyFlag,
-                                prefixSumL0AStages, prefixSumL0BStages);
+                    blockMmadQK(gmKTensorTla, ubSTensorTla, gBlockTable[blockBOffset], actualBlockShapeQK, blockSize_,
+                                kvSTileIdx, pipelineTileSeq, 0, kvHeads_, kvNumTokens, kvBaseTile_, 0, 0, 0,
+                                qSBlockSize, qNBlockSize, qkReadyFlag, prefixSumL0AStages, prefixSumL0BStages);
                     if (kvSTileRelIdx == kvSLoopCount - 1U) {
                         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
                     }
@@ -520,12 +518,11 @@ class TreeForwardKernel950 {
                     const uint32_t kvSStartIdx = kvSTileIdx * kvBaseTile_;
                     const uint32_t kvSEndIdx = kvSStartIdx + kvSTileSizeAct;
                     const uint64_t maskTokenBase = static_cast<uint64_t>(qBOffset / strideQ + qSOffset);
-                    epilogueOnlineSoftmax(
-                        l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId, l1PBufId,
-                        qkReadyFlag, softmaxReadyFlag, qSBlockSize, kvSStartIdx, kvSEndIdx, maskTokenBase,
-                        reinterpret_cast<__gm__ uint8_t*>(maskRows.treeMask),
-                        reinterpret_cast<__gm__ uint8_t*>(maskRows.packedMask),
-                        maskRows.treeMaskRowStride, maskRows.packedMaskRowStride);
+                    epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId, l1PBufId,
+                                          qkReadyFlag, softmaxReadyFlag, qSBlockSize, kvSStartIdx, kvSEndIdx,
+                                          maskTokenBase, reinterpret_cast<__gm__ uint8_t*>(maskRows.treeMask),
+                                          reinterpret_cast<__gm__ uint8_t*>(maskRows.packedMask),
+                                          maskRows.treeMaskRowStride, maskRows.packedMaskRowStride);
 #endif
                     ++tileIssued;
                 }
@@ -538,8 +535,7 @@ class TreeForwardKernel950 {
                     uint32_t pvReadyFlagId = ubOTmpBufId + UB_S_OTMP_BUF_STAGES + pL1BufNum_;
 #ifdef __DAV_CUBE__
                     uint32_t l1PBufId = pipelineTileSeqNow % pL1BufNum_;
-                    auto ubOTmpLayoutTla =
-                        tla::MakeLayout<ElementOTmp, LayoutOTmp>(pvDesc.rowNumRound, embedVRound);
+                    auto ubOTmpLayoutTla = tla::MakeLayout<ElementOTmp, LayoutOTmp>(pvDesc.rowNumRound, embedVRound);
                     auto ubOTmpTensorTla =
                         tla::MakeTensor(ubOTmpTensor[ubOTmpBufId], ubOTmpLayoutTla, Arch::PositionUB{});
                     uint32_t softmaxReadyFlagId = l1PBufId + UB_S_OTMP_BUF_STAGES;
@@ -547,10 +543,10 @@ class TreeForwardKernel950 {
                     Arch::CrossCoreFlag pvReadyFlag(pvReadyFlagId);
                     auto gmVLayoutTlaNow = tla::MakeLayout<ElementV, LayoutV>(pvDesc.kShapeRow, pvDesc.vShapeCol);
                     auto gmVTensorTlaNow = tla::MakeTensor(gV[pvDesc.gmOffsetV], gmVLayoutTlaNow, Arch::PositionGM{});
-                    blockMmadPV(gmVTensorTlaNow, ubOTmpTensorTla, gBlockTable[pvDesc.blockBOffset],
-                                actualBlockShapePV, blockSize_, pvDesc.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_,
-                                pvDesc.kvNumTokens, kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag,
-                                l0AStagesIssued, l0BStagesIssued, false);
+                    blockMmadPV(gmVTensorTlaNow, ubOTmpTensorTla, gBlockTable[pvDesc.blockBOffset], actualBlockShapePV,
+                                blockSize_, pvDesc.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_, pvDesc.kvNumTokens,
+                                kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag, l0AStagesIssued, l0BStagesIssued,
+                                false);
                     l0AStagesIssued += pvL0ATotalStages_;
                     l0BStagesIssued += pvL0BTotalStages_;
 #endif
@@ -796,7 +792,7 @@ __schedmode__(1) CATLASS_GLOBAL
     using LayoutMask = layout::RowMajor;
     constexpr auto cacheLayout = CacheLayout::nd;
     static_assert(kvcacheType == CacheMode::pagedCache ? kvcacheShape == PageShape::BnBsND
-                                                     : kvcacheShape == PageShape::normalShape,
+                                                       : kvcacheShape == PageShape::normalShape,
                   "TreeFAInfer accepts ND storage only");
     using L1TileShapeQK = Shape<Int<Q_BLK>, Int<128>, Int<128>>;
     using L0TileShapeQK = Shape<Int<128>, Int<128>, Int<128>>;
@@ -824,8 +820,8 @@ __schedmode__(1) CATLASS_GLOBAL
     using EpilogueRescaleO = Epilogue::Block::BlockEpilogue<DispatchPolicyRescaleO, ElementO, ElementOTmp, ElementS,
                                                             ElementV, TileCopyRescaleO, Arch::PositionL0C>;
 
-    using Kernel = TreeForwardKernel950<BlockMmadQK, EpilogueOnlineSoftmax, BlockMmadPV, EpilogueRescaleO,
-                                        kvcacheType, LseMode>;
+    using Kernel =
+        TreeForwardKernel950<BlockMmadQK, EpilogueOnlineSoftmax, BlockMmadPV, EpilogueRescaleO, kvcacheType, LseMode>;
     FAIKernelParams params{q,
                            k,
                            v,

@@ -324,8 +324,16 @@ def _flash_attn_forward(
 
     if attn_mask is not None or attn_mask_packed_keep is not None:
         attn_mask, attn_mask_packed_keep = validate_forward_910(
-            q, attn_mask, attn_mask_packed_keep, is_varlen_q, layout, causal,
-            window_size_left, window_size_right, k_new, v_new,
+            q,
+            attn_mask,
+            attn_mask_packed_keep,
+            is_varlen_q,
+            layout,
+            causal,
+            window_size_left,
+            window_size_right,
+            k_new,
+            v_new,
         )
         native_fwd = flash_attn_npu_3.tree_fwd
         mask_args = (attn_mask, attn_mask_packed_keep)
@@ -1642,7 +1650,9 @@ def flash_attn_with_kvcache(
     assert v_cache.stride(-1) == 1, "v_cache must have contiguous last dimension"
     if attn_mask is not None or attn_mask_packed_keep is not None:
         validate_cache_910(
-            attn_mask, attn_mask_packed_keep, cu_seqlens_q,
+            attn_mask,
+            attn_mask_packed_keep,
+            cu_seqlens_q,
         )
     if softmax_scale is None:
         softmax_scale = (q.shape[-1] + (qv.shape[-1] if qv is not None else 0)) ** (-0.5)

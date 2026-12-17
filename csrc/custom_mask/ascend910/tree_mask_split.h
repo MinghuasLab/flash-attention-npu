@@ -19,7 +19,7 @@ __forceinline__[host, aicore]
 #else
 inline
 #endif
-BatchRange IncludeEmptyBatches(TilingPtr tiling, uint32_t coreIdx, uint32_t start, uint32_t end)
+    BatchRange IncludeEmptyBatches(TilingPtr tiling, uint32_t coreIdx, uint32_t start, uint32_t end)
 {
     const uint32_t afterPrevious =
         coreIdx == 0U ? 0U : static_cast<uint32_t>(tiling->coreInfo[coreIdx - 1U].endBIdx) + 1U;

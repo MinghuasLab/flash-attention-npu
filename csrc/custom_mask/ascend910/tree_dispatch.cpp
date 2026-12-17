@@ -25,8 +25,8 @@ void LaunchTree(const FwdLaunchArgs& a, const TreeArgs& t)
 {
     Fa3Tree910::TreeInfer<DType, Paged, HasSoftcap><<<a.launchBlockDim, nullptr, a.aclStream>>>(
         a.fftsAddr, a.qDevice, a.kDevice, a.vDevice, a.blockTableDevice, a.oDevice, a.softmaxLseDevice, a.qSeqDevice,
-        a.kvSeqDevice, a.workspaceDevice, a.tiling, a.sequsedQDevice, a.sequsedKVDevice,
-        a.kv_seqlen_allocated, a.qvDevice, t.mask, t.packed, t.maskStride, t.packedStride);
+        a.kvSeqDevice, a.workspaceDevice, a.tiling, a.sequsedQDevice, a.sequsedKVDevice, a.kv_seqlen_allocated,
+        a.qvDevice, t.mask, t.packed, t.maskStride, t.packedStride);
 }
 
 template <class DType, bool Paged>

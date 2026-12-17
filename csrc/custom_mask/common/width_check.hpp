@@ -42,8 +42,8 @@ struct WidthCheck {
 
 // The scheduler does not know the user mask width. Page capacity can exceed
 // the last live token, and padding the mask for DMA must not extend coverage.
-inline WidthCheck CheckMetadataWidth(int64_t int8Width, int64_t packedBits, int64_t capacity,
-                                    const at::Tensor& lengths, const at::Tensor& cuLengths)
+inline WidthCheck CheckMetadataWidth(int64_t int8Width, int64_t packedBits, int64_t capacity, const at::Tensor& lengths,
+                                     const at::Tensor& cuLengths)
 {
     const auto width = int8Width && packedBits ? std::min(int8Width, packedBits) : std::max(int8Width, packedBits);
     if (capacity > 0 && width >= capacity) {

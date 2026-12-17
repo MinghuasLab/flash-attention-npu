@@ -4,8 +4,8 @@
 // Compiled once per FA3 backend in its vector kernel translation unit.
 namespace fa3_mask {
 
-CATLASS_GLOBAL void CheckWidth(GM_ADDR lengths, int64_t count, int64_t width, uint32_t cumulative,
-                               GM_ADDR output, int64_t outputBytes, GM_ADDR lse, int64_t lseBytes)
+CATLASS_GLOBAL void CheckWidth(GM_ADDR lengths, int64_t count, int64_t width, uint32_t cumulative, GM_ADDR output,
+                               int64_t outputBytes, GM_ADDR lse, int64_t lseBytes)
 {
 #if defined(__DAV_C220_VEC__) || defined(__DAV_VEC__)
     // Replay may update lengths independently of the mask. The valid path

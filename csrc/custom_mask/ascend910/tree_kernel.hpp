@@ -132,8 +132,8 @@ class TreeInferKernel {
 
     __aicore__ inline TreeInferKernel() {}
 
-    __aicore__ inline void operator()(FAIKernelParams const& params, GM_ADDR packedMask,
-                                      uint64_t maskStride, uint64_t packedStride)
+    __aicore__ inline void operator()(FAIKernelParams const& params, GM_ADDR packedMask, uint64_t maskStride,
+                                      uint64_t packedStride)
     {
         __gm__ FAInferTilingData* fATilingData =
             reinterpret_cast<__gm__ FAInferTilingData*>(params.tiling.tilingDataAddr);
@@ -206,8 +206,8 @@ class TreeInferKernel {
         gOUpdate.SetGlobalBuffer(
             (__gm__ ElementOTmp*)(params.workSpace + Lsesize + Losize + mm1OutSize + smOnlineOutSize + mm2OutSize));
 
-        GlobalTensorBundle globalTensors{gQ, gK, gV, gBlockTable, qLengths.actual, kvLengths.actual, gO, gLse,
-                                         gLseFD, gOFD, gS, gP, gOTmp, gOUpdate, gQv};
+        GlobalTensorBundle globalTensors{gQ,     gK,   gV, gBlockTable, qLengths.actual, kvLengths.actual, gO, gLse,
+                                         gLseFD, gOFD, gS, gP,          gOTmp,           gOUpdate,         gQv};
 
         // Token-major TND output, with independent token/head strides for paged K and V.
         strideQ = static_cast<uint64_t>(qHeads * embed);
@@ -293,8 +293,7 @@ class TreeInferKernel {
         uint32_t vPoolSize = vL1Stages * vSegLen * vSliceWidth * sizeof(ElementV);
         uint32_t pBufOffset = compactDecodeL1 ? (L1_QK_SIZE + qkKPoolSize) : L1_QK_SIZE;
         uint32_t vBufOffset = pBufOffset + kPVPoolSize;
-        uint32_t ndCopyL1Offset =
-            compactDecodeL1 ? (vBufOffset + vPoolSize) : (L1_QK_SIZE + kPVPoolSize + vPoolSize);
+        uint32_t ndCopyL1Offset = compactDecodeL1 ? (vBufOffset + vPoolSize) : (L1_QK_SIZE + kPVPoolSize + vPoolSize);
         blockMmadQK.init(resource, nDynNum, kDynNum, qL1Rows, qL1DynNum, kvStackLen, 0, ndCopyL1Offset);
         if (compactDecodeL1) {
             blockMmadPV.initCompactDecode(resource, pL1Rows, kvStackLen, pBufOffset, vBufOffset);
@@ -446,8 +445,7 @@ class TreeInferKernel {
                         // Same rule the Host/AICPU used for firstBatchTaskNum: the
                         // task count of a batch follows from its own Q length.
                         curTotalTaskNumTmp +=
-                            fa_fused::MakeTaskShape(qSeqlenCur, qHeads, kvHeads, batch, taskCoreNum, false)
-                                .totalTasks;
+                            fa_fused::MakeTaskShape(qSeqlenCur, qHeads, kvHeads, batch, taskCoreNum, false).totalTasks;
                     } else {
                         // GetQSBlockTile is a constant independent of kvSeqlen so the kv
                         // length is resolved in the cachedBatch gate below, not here. If this
@@ -467,8 +465,7 @@ class TreeInferKernel {
                     if (fusedTask) {
                         // The published geometry only ever covers a fixed Q length,
                         // so TND needs this batch's shape before mapping its tasks.
-                        fusedShape =
-                            fa_fused::MakeTaskShape(qSeqlenCur, qHeads, kvHeads, batch, taskCoreNum, false);
+                        fusedShape = fa_fused::MakeTaskShape(qSeqlenCur, qHeads, kvHeads, batch, taskCoreNum, false);
                     } else {
                         uint32_t curQNBlockTileCur = GetQNBlockTile(qSeqlenCur, groupSize);
                         uint32_t qNBlockNumPerGroupCur = CeilDiv(groupSize, curQNBlockTileCur);
@@ -561,8 +558,8 @@ class TreeInferKernel {
             CombineScale combineScale;
             combineScale.init(resource);
             combineScale(qHeads, fATilingData->totalSplitNodeNum, embedV, fATilingData->splitInfo, gLseFD, gOFD, gO,
-                         qLengths.actual, true, maxQSeqlen,
-                         (LSE_MODE == Epilogue::LseModeT::OUT_ONLY), gLse, totalQTokens);
+                         qLengths.actual, true, maxQSeqlen, (LSE_MODE == Epilogue::LseModeT::OUT_ONLY), gLse,
+                         totalQTokens);
 #endif
         }
     }
@@ -623,16 +620,15 @@ class TreeInferKernel {
         uint64_t vBOffset = 0;
         uint64_t blockBOffset = 0;
         if constexpr (!PAGED_CACHE_FLAG) {
-        kBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideK;
-        vBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideV;
+            kBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideK;
+            vBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideV;
         } else {
             blockBOffset = static_cast<uint64_t>(BIdx) * static_cast<uint64_t>(maxNumBlocksPerBatch);
         }
         const uint64_t lseBOffset = prevQSeqlenSum;
         const uint32_t lseHeadStride = totalQTokens;
 
-        uint32_t curQNBlockTile =
-            fusedHeadTile != 0U ? fusedHeadTile : GetQNBlockTile(qSeqlen, groupSize);
+        uint32_t curQNBlockTile = fusedHeadTile != 0U ? fusedHeadTile : GetQNBlockTile(qSeqlen, groupSize);
         uint32_t qNBlockNumPerGroup = CeilDiv(groupSize, curQNBlockTile);
         uint32_t curQSBlockTile = GetQSBlockTile(kvSeqlen);
         uint32_t curQSBlockNum = CeilDiv(qSeqlen, curQSBlockTile);
@@ -805,21 +801,20 @@ class TreeInferKernel {
                 LayoutK layoutQKSrc = mlaAbsorbed ? layoutKLatent : layoutKTemp;
                 const uint32_t qkStrideKV = mlaAbsorbed ? static_cast<uint32_t>(strideV) : strideK;
                 if constexpr (PAGED_CACHE_FLAG) {
-                    blockMmadQK(gQ[gmOffsetQ], gQKSrcLatent, gS[gmOffsetS],
-                                gBlockTable[blockBOffset], layoutQTemp, layoutQKSrc,
-                                layOutS, actualBlockShapeQK, kvSIdx, kvSLoopNumTotal, pagedBlockSize, qkStrideKV,
-                                false, gK[gmOffsetK], 0U, gBlockTable,
-                                0U, static_cast<uint32_t>(blockBOffset));
+                    blockMmadQK(gQ[gmOffsetQ], gQKSrcLatent, gS[gmOffsetS], gBlockTable[blockBOffset], layoutQTemp,
+                                layoutQKSrc, layOutS, actualBlockShapeQK, kvSIdx, kvSLoopNumTotal, pagedBlockSize,
+                                qkStrideKV, false, gK[gmOffsetK], 0U, gBlockTable, 0U,
+                                static_cast<uint32_t>(blockBOffset));
                 } else if (mlaAbsorbed) {
                     blockMmadQK(gQ[gmOffsetQ], gQKSrcLatent, gS[gmOffsetS], gBlockTable, layoutQTemp, layoutQKSrc,
-                                layOutS, actualBlockShapeQK, kvSIdx, kvSLoopNumTotal, pagedBlockSize, qkStrideKV,
-                                false, gK[gmOffsetK], 0U);
+                                layOutS, actualBlockShapeQK, kvSIdx, kvSLoopNumTotal, pagedBlockSize, qkStrideKV, false,
+                                gK[gmOffsetK], 0U);
                 } else if (segNum == 1U) {
                     // One head group per task: keep the upstream single-call
                     // instruction stream (the segment loop costs ~20% here).
-                    blockMmadQK(gQ[gmOffsetQ], gK[gmOffsetK], gS[gmOffsetS], gBlockTable, layoutQTemp,
-                                layoutKTemp, layOutS, actualBlockShapeQK, kvSIdx, kvSLoopNumTotal, pagedBlockSize,
-                                strideK, false, gK[gmOffsetK], 0U);
+                    blockMmadQK(gQ[gmOffsetQ], gK[gmOffsetK], gS[gmOffsetS], gBlockTable, layoutQTemp, layoutKTemp,
+                                layOutS, actualBlockShapeQK, kvSIdx, kvSLoopNumTotal, pagedBlockSize, strideK, false,
+                                gK[gmOffsetK], 0U);
                 } else {
                     LayoutQ layoutSegmentQ(segRows, embed);
                     LayoutS layoutSegmentS(segRows, desc.stackSeqTile, stackSeqTilePad);
@@ -828,10 +823,9 @@ class TreeInferKernel {
                         uint64_t kHeadOffset = static_cast<uint64_t>(seg) * kvHeadStrideK;
                         blockMmadQK(gQ[gmOffsetQ + static_cast<uint64_t>(seg * segN) * qHeadStride],
                                     gK[gmOffsetK + kHeadOffset], gS[gmOffsetS + seg * segRows * stackSeqTilePad],
-                                    gBlockTable, layoutSegmentQ, layoutKTemp, layoutSegmentS, segmentShapeQK,
-                                    kvSIdx, kvSLoopNumTotal, pagedBlockSize, strideK, false,
-                                    gK[gmOffsetK + kHeadOffset], 0U, AscendC::GlobalTensor<int32_t>(), 0, 0,
-                                    seg * segL1Stride);
+                                    gBlockTable, layoutSegmentQ, layoutKTemp, layoutSegmentS, segmentShapeQK, kvSIdx,
+                                    kvSLoopNumTotal, pagedBlockSize, strideK, false, gK[gmOffsetK + kHeadOffset], 0U,
+                                    AscendC::GlobalTensor<int32_t>(), 0, 0, seg * segL1Stride);
                     }
                 }
                 if (kvSIdx == kvEnd - 1) {
@@ -845,9 +839,9 @@ class TreeInferKernel {
                 const uint32_t kvSStartIdx = kvSIdx * kvStackLen;
                 epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], layOutP, layOutS, actualBlockShapeQK,
                                       softmaxTaskPlan, desc.firstStack, qSBlockSize, curStackTileMod,
-                                      desc.taskStateSlot, qkReady, softmaxPingPongFlag, gTreeMask,
-                                      treeMaskTokenBase, kvSStartIdx, treeMaskStride, gTreeMaskPacked,
-                                      treeMaskPackedStride, usePackedMask, totalTaskNum, FLASH_DECODE_FLAG && isSplitKV);
+                                      desc.taskStateSlot, qkReady, softmaxPingPongFlag, gTreeMask, treeMaskTokenBase,
+                                      kvSStartIdx, treeMaskStride, gTreeMaskPacked, treeMaskPackedStride, usePackedMask,
+                                      totalTaskNum, FLASH_DECODE_FLAG && isSplitKV);
                 if constexpr (FLASH_DECODE_FLAG) {
                     if (isSplitKV && desc.lastStack && softmaxTaskPlan.rowActualThisSubBlock != 0U) {
                         epilogueOnlineSoftmax.NormalizeMaskedSplit(desc.taskStateSlot, kvSeqlenCur);
@@ -871,12 +865,11 @@ class TreeInferKernel {
                 if constexpr (PAGED_CACHE_FLAG) {
                     // Delayed PV derives its page cursor from its own stack, not the current QK task.
                     blockMmadPV.resetBlockStart(pvDesc.kvSIdx, pagedBlockSize);
-                    blockMmadPV(gP[gmOffsetP], gV[task.gmOffsetV], gOTmp[gmOffsetOTmp],
-                                gBlockTable[task.blockBOffset], layoutPTemp,
-                                layoutVTemp, layoutOTmp, actualBlockShapePV, pvDesc.kvSIdx, kvSLoopNumTotal,
-                                pagedBlockSize, task.kvLength, strideV, blockStackNum, softmaxReady, false,
-                                gV[task.gmOffsetV], 0U, gBlockTable,
-                                0U, static_cast<uint32_t>(task.blockBOffset));
+                    blockMmadPV(gP[gmOffsetP], gV[task.gmOffsetV], gOTmp[gmOffsetOTmp], gBlockTable[task.blockBOffset],
+                                layoutPTemp, layoutVTemp, layoutOTmp, actualBlockShapePV, pvDesc.kvSIdx,
+                                kvSLoopNumTotal, pagedBlockSize, task.kvLength, strideV, blockStackNum, softmaxReady,
+                                false, gV[task.gmOffsetV], 0U, gBlockTable, 0U,
+                                static_cast<uint32_t>(task.blockBOffset));
                 } else if (task.qNBlockSize <= groupSize) {
                     // One head group per task: single PV call, same stream as before.
                     blockMmadPV(gP[gmOffsetP], gV[task.gmOffsetV], gOTmp[gmOffsetOTmp], gBlockTable, layoutPTemp,
@@ -893,13 +886,12 @@ class TreeInferKernel {
                     GemmCoord segmentShapePV{pvSegRows, embedV, pvDesc.stackSeqTile};
                     for (uint32_t seg = 0; seg < pvSegNum; ++seg) {
                         uint64_t vHeadOffset = static_cast<uint64_t>(seg) * kvHeadStrideV;
-                        blockMmadPV(gP[gmOffsetP + seg * pvSegRows * stackSeqTilePad],
-                                    gV[task.gmOffsetV + vHeadOffset],
+                        blockMmadPV(gP[gmOffsetP + seg * pvSegRows * stackSeqTilePad], gV[task.gmOffsetV + vHeadOffset],
                                     gOTmp[gmOffsetOTmp + seg * pvSegRows * embedRoundV], gBlockTable, layoutSegmentP,
                                     layoutVTemp, layoutSegmentO, segmentShapePV, pvDesc.kvSIdx, kvSLoopNumTotal,
-                                    pagedBlockSize, task.kvLength, strideV, blockStackNum, softmaxReady,
-                                    false, gV[task.gmOffsetV + vHeadOffset], 0U,
-                                    AscendC::GlobalTensor<int32_t>(), 0, 0, seg == 0);
+                                    pagedBlockSize, task.kvLength, strideV, blockStackNum, softmaxReady, false,
+                                    gV[task.gmOffsetV + vHeadOffset], 0U, AscendC::GlobalTensor<int32_t>(), 0, 0,
+                                    seg == 0);
                     }
                 }
                 Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(pvReady);
@@ -1005,9 +997,9 @@ class TreeInferKernel {
 };
 
 template <class DType, bool PagedCacheFlag, bool HAS_SOFTCAP>
-__global__ __aicore__ void TreeInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR blockTables,
-                                     GM_ADDR o, GM_ADDR lse, GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen,
-                                     GM_ADDR workspace, FAInferTilingParams tiling, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv,
+__global__ __aicore__ void TreeInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR blockTables, GM_ADDR o,
+                                     GM_ADDR lse, GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR workspace,
+                                     FAInferTilingParams tiling, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv,
                                      int64_t kvSeqlenAllocated, GM_ADDR qv, GM_ADDR mask, GM_ADDR packedMask,
                                      uint64_t maskStride, uint64_t packedStride)
 {
@@ -1066,19 +1058,20 @@ __global__ __aicore__ void TreeInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM
     using CombineScale = Epilogue::Block::CombineScale<OType, LseType, SplitInfoType>;
 
     // Keep the shared launch tiling and AICPU metadata ABI untouched.
-    FAIKernelParams params{q, k, v, mask, blockTables, actualQseqlen, actualKvseqlen, o, lse, workspace,
-                           tiling, nullptr, nullptr, seqUsedQ, seqUsedKv, kvSeqlenAllocated, qv};
+    FAIKernelParams params{q,         k,      v,       mask,    blockTables, actualQseqlen, actualKvseqlen,    o, lse,
+                           workspace, tiling, nullptr, nullptr, seqUsedQ,    seqUsedKv,     kvSeqlenAllocated, qv};
     if constexpr (PagedCacheFlag) {
         auto* data = reinterpret_cast<__gm__ FAInferTilingData*>(tiling.tilingDataAddr);
         if (data->flashDecodeFlag != 0U) {
-            TreeInferKernel<BlockMmadQK, BlockMmadPV, EpilogueOnlineSoftmax, EpilogueRescaleO, true, true,
-                            CombineScale> kernel;
+            TreeInferKernel<BlockMmadQK, BlockMmadPV, EpilogueOnlineSoftmax, EpilogueRescaleO, true, true, CombineScale>
+                kernel;
             kernel(params, packedMask, maskStride, packedStride);
             return;
         }
     }
     TreeInferKernel<BlockMmadQK, BlockMmadPV, EpilogueOnlineSoftmax, EpilogueRescaleO, PagedCacheFlag, false,
-                    CombineScale> kernel;
+                    CombineScale>
+        kernel;
     kernel(params, packedMask, maskStride, packedStride);
 }
 

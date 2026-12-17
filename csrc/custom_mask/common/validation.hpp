@@ -21,7 +21,8 @@ inline void ValidateTreeCall(const Call& call)
 {
     TORCH_CHECK(call.layout == 0,
                 "attn_mask/attn_mask_packed_keep is only supported with the TND (varlen packed) "
-                "layout; got layout code ", call.layout);
+                "layout; got layout code ",
+                call.layout);
     TORCH_CHECK(call.varlenQ, "attn_mask/attn_mask_packed_keep requires cu_seqlens_q (TND) layout");
     // Varlen supplies its own cumulative KV offsets, even when it uses metadata.
     TORCH_CHECK(call.paged || call.varlenKv || !call.explicitMetadata,

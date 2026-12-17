@@ -11,8 +11,9 @@ inline PreparedMask Prepare910(const at::Tensor& q, const std::optional<at::Tens
 {
     ValidateTreeCall(call);
     return PrepareRows(q, blocked, packed,
-                       {32, "attn_mask must be an NPU tensor; no CPU tensors, NumPy arrays, host scalars "
-                            "or mask_mod callbacks",
+                       {32,
+                        "attn_mask must be an NPU tensor; no CPU tensors, NumPy arrays, host scalars "
+                        "or mask_mod callbacks",
                         "attn_mask_packed_keep must be an NPU tensor; no CPU tensors or NumPy arrays"});
 }
 
@@ -20,14 +21,13 @@ inline std::vector<at::Tensor> TreeForward910(
     at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_new_, std::optional<at::Tensor> v_new_,
     std::optional<at::Tensor> q_v_, std::optional<at::Tensor> out_, std::optional<at::Tensor> cu_seqlens_q_,
     std::optional<at::Tensor> cu_seqlens_k_, std::optional<at::Tensor> cu_seqlens_k_new_,
-    std::optional<at::Tensor> seqused_q_, std::optional<at::Tensor> seqused_k_,
-    std::optional<int64_t> max_seqlen_q_, std::optional<int64_t> max_seqlen_k_,
-    std::optional<at::Tensor> page_table_, std::optional<at::Tensor> kv_batch_idx_,
-    std::optional<at::Tensor> leftpad_k_, std::optional<at::Tensor> rotary_cos_,
-    std::optional<at::Tensor> rotary_sin_, std::optional<at::Tensor> seqlens_rotary_,
-    std::optional<at::Tensor> q_descale_, std::optional<at::Tensor> k_descale_,
-    std::optional<at::Tensor> v_descale_, std::optional<float> softmax_scale_, bool is_causal,
-    int64_t window_size_left, int64_t window_size_right, int64_t attention_chunk, float softcap,
+    std::optional<at::Tensor> seqused_q_, std::optional<at::Tensor> seqused_k_, std::optional<int64_t> max_seqlen_q_,
+    std::optional<int64_t> max_seqlen_k_, std::optional<at::Tensor> page_table_,
+    std::optional<at::Tensor> kv_batch_idx_, std::optional<at::Tensor> leftpad_k_,
+    std::optional<at::Tensor> rotary_cos_, std::optional<at::Tensor> rotary_sin_,
+    std::optional<at::Tensor> seqlens_rotary_, std::optional<at::Tensor> q_descale_,
+    std::optional<at::Tensor> k_descale_, std::optional<at::Tensor> v_descale_, std::optional<float> softmax_scale_,
+    bool is_causal, int64_t window_size_left, int64_t window_size_right, int64_t attention_chunk, float softcap,
     bool is_rotary_interleaved, std::optional<at::Tensor> scheduler_metadata_, int64_t num_splits,
     std::optional<bool> pack_gqa_, int64_t sm_margin, int64_t layout, std::optional<at::Tensor> attn_mask_,
     std::optional<at::Tensor> attn_mask_packed_keep_)
@@ -563,13 +563,12 @@ inline std::vector<at::Tensor> TreeForward910(
 
 inline void BindTreeForward910(py::module_& m)
 {
-    m.def("tree_fwd", &TreeForward910, "Forward pass with a custom mask (Ascend 910)",
-          py::arg("q"), py::arg("k"), py::arg("v"), py::arg("k_new"),
-          py::arg("v_new"), py::arg("qv"), py::arg("out"), py::arg("cu_seqlens_q"), py::arg("cu_seqlens_k"),
-          py::arg("cu_seqlens_k_new"), py::arg("seqused_q"), py::arg("seqused_k"), py::arg("max_seqlen_q"),
-          py::arg("max_seqlen_k"), py::arg("page_table"), py::arg("kv_batch_idx"), py::arg("leftpad_k"),
-          py::arg("rotary_cos"), py::arg("rotary_sin"), py::arg("seqlens_rotary"), py::arg("q_descale"),
-          py::arg("k_descale"), py::arg("v_descale"), py::arg("softmax_scale"), py::arg("causal"),
+    m.def("tree_fwd", &TreeForward910, "Forward pass with a custom mask (Ascend 910)", py::arg("q"), py::arg("k"),
+          py::arg("v"), py::arg("k_new"), py::arg("v_new"), py::arg("qv"), py::arg("out"), py::arg("cu_seqlens_q"),
+          py::arg("cu_seqlens_k"), py::arg("cu_seqlens_k_new"), py::arg("seqused_q"), py::arg("seqused_k"),
+          py::arg("max_seqlen_q"), py::arg("max_seqlen_k"), py::arg("page_table"), py::arg("kv_batch_idx"),
+          py::arg("leftpad_k"), py::arg("rotary_cos"), py::arg("rotary_sin"), py::arg("seqlens_rotary"),
+          py::arg("q_descale"), py::arg("k_descale"), py::arg("v_descale"), py::arg("softmax_scale"), py::arg("causal"),
           py::arg("window_size_left"), py::arg("window_size_right"), py::arg("attention_chunk"), py::arg("softcap"),
           py::arg("rotary_interleaved"), py::arg("scheduler_metadata"), py::arg("num_splits"), py::arg("pack_gqa"),
           py::arg("sm_margin"), py::arg("layout"), py::arg("attn_mask") = py::none(),

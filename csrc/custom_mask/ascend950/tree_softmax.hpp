@@ -543,7 +543,6 @@ class TreeSoftmax {
             AscendC::RoundMode::CAST_ROUND,
         };
 
-
         Duplicate(minVreg, MIN_VALUE);
         RegTensor<float> paddingVreg;
         Duplicate(paddingVreg, -std::numeric_limits<float>::infinity());

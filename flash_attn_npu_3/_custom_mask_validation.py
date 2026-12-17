@@ -27,7 +27,11 @@ def _check_tensor(q, mask, label, dtype, *, detailed=False):
     if mask.dim() != 2:
         shape = ""
         if detailed:
-            shape = " [total_q, max_seqlen_k]" if dtype == torch.int8 else " [total_q, ceil(max_seqlen_k/8)]"
+            shape = (
+                " [total_q, max_seqlen_k]"
+                if dtype == torch.int8
+                else " [total_q, ceil(max_seqlen_k/8)]"
+            )
         raise RuntimeError(f"{label} must be 2-dimensional{shape}; got {mask.dim()}")
     if mask.dtype != dtype:
         raise RuntimeError(f"{label} must have dtype {dtype}; got {mask.dtype}")
@@ -49,23 +53,40 @@ def _check_cache_layout(label, cu_seqlens_q):
 
 
 def validate_forward_910(
-    q, attn_mask, attn_mask_packed_keep, is_varlen_q, layout, causal,
-    window_size_left, window_size_right, k_new, v_new,
+    q,
+    attn_mask,
+    attn_mask_packed_keep,
+    is_varlen_q,
+    layout,
+    causal,
+    window_size_left,
+    window_size_right,
+    k_new,
+    v_new,
 ):
     if attn_mask is None and attn_mask_packed_keep is None:
         return None, None
     name = "attn_mask" if attn_mask is not None else "attn_mask_packed_keep"
     _check_forward_options(
-        f"flash_attn_npu_3: {name}", is_varlen_q, layout, causal,
-        window_size_left, window_size_right, k_new, v_new,
+        f"flash_attn_npu_3: {name}",
+        is_varlen_q,
+        layout,
+        causal,
+        window_size_left,
+        window_size_right,
+        k_new,
+        v_new,
     )
     if attn_mask is not None:
         _check_tensor(q, attn_mask, "flash_attn_npu_3: attn_mask", torch.int8, detailed=True)
         attn_mask = attn_mask.contiguous()
     if attn_mask_packed_keep is not None:
         _check_tensor(
-            q, attn_mask_packed_keep, "flash_attn_npu_3: attn_mask_packed_keep",
-            torch.uint8, detailed=True,
+            q,
+            attn_mask_packed_keep,
+            "flash_attn_npu_3: attn_mask_packed_keep",
+            torch.uint8,
+            detailed=True,
         )
         attn_mask_packed_keep = attn_mask_packed_keep.contiguous()
     return attn_mask, attn_mask_packed_keep
@@ -78,14 +99,28 @@ def validate_cache_910(attn_mask, attn_mask_packed_keep, cu_seqlens_q):
 
 
 def validate_forward_950(
-    q, attn_mask, attn_mask_packed_keep, cu_seqlens_q, layout, causal,
-    window_size_left, window_size_right, k_new, v_new,
+    q,
+    attn_mask,
+    attn_mask_packed_keep,
+    cu_seqlens_q,
+    layout,
+    causal,
+    window_size_left,
+    window_size_right,
+    k_new,
+    v_new,
 ):
     name = "attn_mask" if attn_mask is not None else "attn_mask_packed_keep"
     label = f"flash_attn_npu_3_950: {name}"
     _check_forward_options(
-        label, cu_seqlens_q is not None, layout, causal,
-        window_size_left, window_size_right, k_new, v_new,
+        label,
+        cu_seqlens_q is not None,
+        layout,
+        causal,
+        window_size_left,
+        window_size_right,
+        k_new,
+        v_new,
     )
     if attn_mask is not None:
         _check_tensor(q, attn_mask, label, torch.int8)

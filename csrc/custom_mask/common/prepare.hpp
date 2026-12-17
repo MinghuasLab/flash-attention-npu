@@ -54,8 +54,8 @@ inline PreparedMask PrepareRows(const at::Tensor& q, const std::optional<at::Ten
     PreparedMask result;
     if (blocked.has_value()) {
         const auto& mask = blocked.value();
-        TORCH_CHECK(mask.dim() == 2, "attn_mask must be 2-dimensional [total_q, max_seqlen_k]; got ",
-                    mask.dim(), " dimensions");
+        TORCH_CHECK(mask.dim() == 2, "attn_mask must be 2-dimensional [total_q, max_seqlen_k]; got ", mask.dim(),
+                    " dimensions");
         TORCH_CHECK(mask.dtype() == torch::kInt8, "attn_mask must have dtype torch.int8; got ", mask.dtype());
         TORCH_CHECK(mask.is_contiguous(), "attn_mask must be contiguous");
         TORCH_CHECK(mask.device().type() == at::kPrivateUse1, format.blockedDeviceError);
@@ -71,8 +71,8 @@ inline PreparedMask PrepareRows(const at::Tensor& q, const std::optional<at::Ten
     if (packed.has_value()) {
         const auto& mask = packed.value();
         TORCH_CHECK(mask.dim() == 2,
-                    "attn_mask_packed_keep must be 2-dimensional [total_q, ceil(max_seqlen_k/8)]; got ",
-                    mask.dim(), " dimensions");
+                    "attn_mask_packed_keep must be 2-dimensional [total_q, ceil(max_seqlen_k/8)]; got ", mask.dim(),
+                    " dimensions");
         TORCH_CHECK(mask.dtype() == torch::kUInt8, "attn_mask_packed_keep must have dtype torch.uint8; got ",
                     mask.dtype());
         TORCH_CHECK(mask.is_contiguous(), "attn_mask_packed_keep must be contiguous");

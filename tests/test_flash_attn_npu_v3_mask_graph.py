@@ -502,7 +502,7 @@ def test_custom_mask_native_forward_routing(monkeypatch):
     assert plain.call_count == tree.call_count == 2
     nargs = 35 if IS_910 else 36
     assert all(len(call.args) == nargs for call in plain.call_args_list)
-    blocked, packed = (call.args[nargs:nargs + 2] for call in tree.call_args_list)
+    blocked, packed = (call.args[nargs : nargs + 2] for call in tree.call_args_list)
     assert blocked[0].dtype == torch.int8 and blocked[1] is None
     assert packed[0] is None and packed[1].dtype == torch.uint8
     with pytest.raises(RuntimeError, match="tree_fwd requires"):

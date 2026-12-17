@@ -347,8 +347,7 @@ class TreeDecodeCombine {
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
 
         NormalizeWeights((__ubuf__ float*)lseUb_.GetPhyAddr(), (__ubuf__ float*)weightUb_.GetPhyAddr(),
-                         (__ubuf__ float*)globalLseUb_.GetPhyAddr(), partialCount,
-                         rowCount, rowCountAlign);
+                         (__ubuf__ float*)globalLseUb_.GetPhyAddr(), partialCount, rowCount, rowCountAlign);
         // Publish VF stores before the O reduction or final LSE DMA reads UB.
         AscendC::PipeBarrier<PIPE_V>();
     }
@@ -356,8 +355,8 @@ class TreeDecodeCombine {
     // Only real partials participate. Aligned dummy entries have the same
     // LSE sentinel as a fully blocked split and would otherwise bias its weight.
     __simd_vf__ static inline void NormalizeWeights(__ubuf__ float* lse, __ubuf__ float* weights,
-                                                    __ubuf__ float* globalLse, uint32_t partialCount,
-                                                    uint32_t rowCount, uint32_t rowStride)
+                                                    __ubuf__ float* globalLse, uint32_t partialCount, uint32_t rowCount,
+                                                    uint32_t rowStride)
     {
         using namespace AscendC::MicroAPI;
         RegTensor<float> maxReg, sumReg, valueReg;

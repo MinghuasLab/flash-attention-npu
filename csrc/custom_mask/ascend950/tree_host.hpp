@@ -20,14 +20,13 @@ inline std::vector<at::Tensor> TreeForward950(
     at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_new_, std::optional<at::Tensor> v_new_,
     std::optional<at::Tensor> q_v_, std::optional<at::Tensor> out_, std::optional<at::Tensor> cu_seqlens_q_,
     std::optional<at::Tensor> cu_seqlens_k_, std::optional<at::Tensor> cu_seqlens_k_new_,
-    std::optional<at::Tensor> seqused_q_, std::optional<at::Tensor> seqused_k_,
-    std::optional<int64_t> max_seqlen_q_, std::optional<int64_t> max_seqlen_k_,
-    std::optional<at::Tensor> page_table_, std::optional<at::Tensor> kv_batch_idx_,
-    std::optional<at::Tensor> leftpad_k_, std::optional<at::Tensor> rotary_cos_,
-    std::optional<at::Tensor> rotary_sin_, std::optional<at::Tensor> seqlens_rotary_,
-    std::optional<at::Tensor> q_descale_, std::optional<at::Tensor> k_descale_,
-    std::optional<at::Tensor> v_descale_, std::optional<float> softmax_scale_, bool is_causal,
-    int64_t window_size_left, int64_t window_size_right, int64_t attention_chunk, float softcap,
+    std::optional<at::Tensor> seqused_q_, std::optional<at::Tensor> seqused_k_, std::optional<int64_t> max_seqlen_q_,
+    std::optional<int64_t> max_seqlen_k_, std::optional<at::Tensor> page_table_,
+    std::optional<at::Tensor> kv_batch_idx_, std::optional<at::Tensor> leftpad_k_,
+    std::optional<at::Tensor> rotary_cos_, std::optional<at::Tensor> rotary_sin_,
+    std::optional<at::Tensor> seqlens_rotary_, std::optional<at::Tensor> q_descale_,
+    std::optional<at::Tensor> k_descale_, std::optional<at::Tensor> v_descale_, std::optional<float> softmax_scale_,
+    bool is_causal, int64_t window_size_left, int64_t window_size_right, int64_t attention_chunk, float softcap,
     bool is_rotary_interleaved, std::optional<at::Tensor> scheduler_metadata_, int64_t num_splits,
     std::optional<bool> pack_gqa_, int64_t sm_margin, bool return_softmax_lse, int64_t layout,
     std::optional<at::Tensor> attn_mask_, std::optional<at::Tensor> attn_mask_packed_keep_, bool auto_kv_metadata)
@@ -259,12 +258,11 @@ inline std::vector<at::Tensor> TreeForward950(
     set_descale(k_descale_, kDescale);
     set_descale(v_descale_, vDescale);
 
-    PreparedMask tree = Prepare950(q, attn_mask_, attn_mask_packed_keep_,
-                                   {layout, is_varlen_q, paged_KV, is_varlen_kv,
-                                    scheduler_metadata_.has_value() && !auto_kv_metadata,
-                                    k_new_.has_value() || v_new_.has_value(), is_causal,
-                                    window_size_left, window_size_right},
-                                   quantMode != 0, d512_heads);
+    PreparedMask tree =
+        Prepare950(q, attn_mask_, attn_mask_packed_keep_,
+                   {layout, is_varlen_q, paged_KV, is_varlen_kv, scheduler_metadata_.has_value() && !auto_kv_metadata,
+                    k_new_.has_value() || v_new_.has_value(), is_causal, window_size_left, window_size_right},
+                   quantMode != 0, d512_heads);
 
     const auto out_dtype = quantMode == 1 ? at::kBFloat16 : q.scalar_type();
 
@@ -307,8 +305,7 @@ inline std::vector<at::Tensor> TreeForward950(
     if (scheduler_metadata_.has_value()) {
         auto schedMd = scheduler_metadata_.value();
         ValidateMetadata(schedMd);
-        const int64_t capacity = paged_KV ? static_cast<int64_t>(max_num_blocks_per_seq) * page_block_size
-                                          : k.size(0);
+        const int64_t capacity = paged_KV ? static_cast<int64_t>(max_num_blocks_per_seq) * page_block_size : k.size(0);
         tree.CheckWidth(capacity, seqlens_k, cu_seqlens_k);
         // The 950 scheduler lays out Tree metadata without a positional mask.
         constexpr bool hasMask = false;
@@ -537,9 +534,8 @@ inline std::vector<at::Tensor> TreeForward950(
 
 inline void BindTreeForward950(py::module_& m)
 {
-    m.def("tree_fwd", &TreeForward950, "Forward pass with a custom mask (Ascend 950)",
-          py::arg("q"), py::arg("k"), py::arg("v"),
-          py::arg("k_new"), py::arg("v_new"), py::arg("qv"), py::arg("out"), py::arg("cu_seqlens_q"),
+    m.def("tree_fwd", &TreeForward950, "Forward pass with a custom mask (Ascend 950)", py::arg("q"), py::arg("k"),
+          py::arg("v"), py::arg("k_new"), py::arg("v_new"), py::arg("qv"), py::arg("out"), py::arg("cu_seqlens_q"),
           py::arg("cu_seqlens_k"), py::arg("cu_seqlens_k_new"), py::arg("seqused_q"), py::arg("seqused_k"),
           py::arg("max_seqlen_q"), py::arg("max_seqlen_k"), py::arg("page_table"), py::arg("kv_batch_idx"),
           py::arg("leftpad_k"), py::arg("rotary_cos"), py::arg("rotary_sin"), py::arg("seqlens_rotary"),

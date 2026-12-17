@@ -87,7 +87,7 @@ class TreeSoftmax910 {
         // scalar and the predicate in separate blocks of vector scratch.
         auto visible = tvUbTensor.template ReinterpretCast<uint8_t>()[FLOAT_BLOCK_SIZE * sizeof(float)];
         AscendC::Compares<float, uint8_t, false>(visible, gmUbTensor[offset], TREE_MASK_VALUE, AscendC::CMPMODE::GT,
-                                                AscendC::MASK_PLACEHOLDER, 1, AscendC::UnaryRepeatParams{});
+                                                 AscendC::MASK_PLACEHOLDER, 1, AscendC::UnaryRepeatParams{});
         AscendC::Duplicate(tvUbTensor, static_cast<float>(static_cast<int64_t>(kvSeqlen)), FLOAT_BLOCK_SIZE);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::SetCmpMask(tvUbTensor);
@@ -160,8 +160,7 @@ class TreeSoftmax910 {
                 auto layoutOutputCurLoop = layoutOutput.GetTileLayout(MatrixCoord(rowNumCurLoop, columnNum));
                 core_.SubCoreCompute(gOutputCurLoop, layoutOutputCurLoop, rowOffsetCurLoop, isFirstStackTile, 0,
                                      (delayedRowLoopIdx == 0), (delayedRowLoopIdx == rowLoopNum - 1), columnNumRound,
-                                     pingpongFlag, curStackTileMod, taskStateSlot, isSplitKV,
-                                     BufferSyncMode::NoMask);
+                                     pingpongFlag, curStackTileMod, taskStateSlot, isSplitKV, BufferSyncMode::NoMask);
             }
             if (rowLoopIdx < rowLoopNum) {
                 softmaxPingPongFlag++;
@@ -229,8 +228,7 @@ class TreeSoftmax910 {
         const bool packedTile = usePackedMask && ((maskColBase & 7U) == 0U);
         const uint64_t stageRowStride = packedTile ? packedMaskRowStride : maskRowStride;
         const uint32_t stageColBase = packedTile ? (maskColBase / 8U) : maskColBase;
-        const uint32_t copyBytes =
-            packedTile ? (RoundUp(columnNumRound, 256U) / 8U) : RoundUp(columnNumRound, 32U);
+        const uint32_t copyBytes = packedTile ? (RoundUp(columnNumRound, 256U) / 8U) : RoundUp(columnNumRound, 32U);
         // A replay can supply a longer KV sequence. Never stage a partial
         // mask tile: the vector operations below consume the full tile.
         if (static_cast<uint64_t>(stageColBase) + copyBytes > stageRowStride) {

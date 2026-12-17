@@ -209,8 +209,16 @@ def _flash_attn_forward_impl(
         _validate_varlen_query(q, cu_seqlens_q, max_seqlen_q=max_seqlen_q)
     if attn_mask is not None or attn_mask_packed_keep is not None:
         validate_forward_950(
-            q, attn_mask, attn_mask_packed_keep, cu_seqlens_q, layout, causal,
-            window_size_left, window_size_right, k_new, v_new,
+            q,
+            attn_mask,
+            attn_mask_packed_keep,
+            cu_seqlens_q,
+            layout,
+            causal,
+            window_size_left,
+            window_size_right,
+            k_new,
+            v_new,
         )
         native_fwd = flash_attn_npu_3_950.tree_fwd
         mask_args = (attn_mask, attn_mask_packed_keep, auto_kv_metadata)
@@ -1418,7 +1426,13 @@ def flash_attn_with_kvcache(
     attn_mask, attn_mask_packed_keep = (None, None) if use_mask_context else _get_custom_masks()
     if attn_mask is not None or attn_mask_packed_keep is not None:
         validate_cache_950(
-            attn_mask, attn_mask_packed_keep, cu_seqlens_q, causal, window_size, k, v,
+            attn_mask,
+            attn_mask_packed_keep,
+            cu_seqlens_q,
+            causal,
+            window_size,
+            k,
+            v,
         )
 
     assert k_cache.stride(-1) == 1, "k_cache must have contiguous last dimension"
