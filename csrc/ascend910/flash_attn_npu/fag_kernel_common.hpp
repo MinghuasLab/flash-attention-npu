@@ -107,6 +107,8 @@ struct FAGTilingData {
     bool l1CustomMm12 = false;
     bool mm1IsNZOut = false;
     bool shortTndTaskSchedule = false;
+    // Elements per dS residual slot. Zero disables the residual on both AIC and AIV.
+    int64_t dsLoStride = 0;
 };
 
 constexpr uint32_t FAGV2_MAX_PARTITION_CUBES = 64;

@@ -184,7 +184,7 @@ static void ProcessTokensInfo(FAGTilingData& fagTilingData)
     }
 }
 
-void FillWorkSpaceTilingData(FAGTilingData& fagTilingData, bool allowDsLo)
+void FillWorkSpaceTilingData(FAGTilingData& fagTilingData)
 {
     // begin position
     size_t workspaceSize = MUL_CORE_SYNC_BUFFER;
@@ -217,15 +217,8 @@ void FillWorkSpaceTilingData(FAGTilingData& fagTilingData, bool allowDsLo)
          vectorCoreNum * fagTilingData.s1CvInner * fagTilingData.s2CvInner * FP32_BYTES * MATMUL_INPUT_NUM + GM_ALIGN) /
         GM_ALIGN * GM_ALIGN;
 
-    // dS lo 分量缓冲区（hi/lo 拆分，仅 S1/S2 各落在单个 tile 内时使用）：每个 cube core 两个 ping-pong 缓冲，
-    // 单个缓冲 qSeqlen * align16(kvSeqlen) * 2 个 fp16 元素（向上取整到 256，保证 512B 对齐）。
-    if (allowDsLo && fagTilingData.s1Outer == 1 && fagTilingData.s2Outer == 1) {
-        // 行步长与 hi 一致：align16(kvSeqlen) * 2 个 fp16 元素（沿用 fp32 槽位布局）。
-        const int64_t dsLoStride =
-            (static_cast<int64_t>(fagTilingData.qSeqlen) * ((fagTilingData.kvSeqlen + 15) / 16 * 16) * 2 + 255) / 256 *
-            256;
-        // AIC 侧按 aicNum * 双缓冲 * fp16 推进。与 cubeCoreNum * GM_DOUBLE_BUFFER * sizeof(ElementA) 相同。
-        workspaceSize += AlignTo(static_cast<int64_t>(fagTilingData.aicNum) * dsLoStride * DB_NUM * FP16_BYTES,
+    if (fagTilingData.dsLoStride != 0) {
+        workspaceSize += AlignTo(fagTilingData.aicNum * fagTilingData.dsLoStride * DB_NUM * FP16_BYTES,
                                  static_cast<int64_t>(GM_ALIGN));
     }
 
@@ -466,6 +459,7 @@ int64_t GetFAGTilingParam(const FAGInfo& fagInfo, uint32_t aicNum, uint32_t aivN
     fagTilingData.s1CvInner = SAMEAB_S1_BASE;
     fagTilingData.s2CvInner = SAMEAB_S2_BASE;
 
+    int64_t maxUsedQ, maxUsedKv;
     {
         // Block selection sees the used max; the tiling blob keeps the region max.
         const int64_t blobMaxQ = fagTilingData.qSeqlen;
@@ -489,6 +483,8 @@ int64_t GetFAGTilingParam(const FAGInfo& fagInfo, uint32_t aicNum, uint32_t aivN
             fagTilingData.s1CvInner = SAMEAB_S1_256;
             fagTilingData.s2CvInner = SAMEAB_S2_BASE;
         }
+        maxUsedQ = fagTilingData.qSeqlen;
+        maxUsedKv = fagTilingData.kvSeqlen;
         fagTilingData.qSeqlen = blobMaxQ;
         fagTilingData.kvSeqlen = blobMaxKv;
     }
@@ -607,7 +603,16 @@ int64_t GetFAGTilingParam(const FAGInfo& fagInfo, uint32_t aicNum, uint32_t aivN
         cerr << "get DoPostTiling fail." << endl;
         return -1;
     }
-    FillWorkSpaceTilingData(fagTilingData, fagInfo.allowDsLo);
+    // Padding outside seqused must not disable dS compensation. Keep physical
+    // outer counts and tails for scheduling. Only the live tile needs a residual.
+    fagTilingData.dsLoStride = 0;
+    if (fagInfo.allowDsLo && maxUsedQ > 0 && maxUsedKv > 0 && maxUsedQ <= fagTilingData.s1CvInner &&
+        maxUsedKv <= fagTilingData.s2CvInner) {
+        // Match the FP32 slot layout in 16-bit elements, aligned to 512 bytes.
+        const int64_t rowStride = ((maxUsedKv + 15) / 16) * 16 * 2;
+        fagTilingData.dsLoStride = ((maxUsedQ * rowStride + 255) / 256) * 256;
+    }
+    FillWorkSpaceTilingData(fagTilingData);
 
     return 0;
 }
