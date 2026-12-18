@@ -193,7 +193,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: atk-full-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.ATK_WORKSPACE }}
+          path: |
+            ${{ env.ATK_WORKSPACE }}/
+            !${{ env.ATK_WORKSPACE }}/**/inputs.pt
+            !${{ env.ATK_WORKSPACE }}/**/references.pt
+            !${{ env.ATK_WORKSPACE }}/**/actual.pt
           retention-days: 90
           if-no-files-found: ${{ steps.sweep.outcome == 'success' && 'error' || 'warn' }}
 
