@@ -532,18 +532,4 @@ inline std::vector<at::Tensor> TreeForward950(
     return {out, softmaxlse};
 }
 
-inline void BindTreeForward950(py::module_& m)
-{
-    m.def("tree_fwd", &TreeForward950, "Forward pass with a custom mask (Ascend 950)", py::arg("q"), py::arg("k"),
-          py::arg("v"), py::arg("k_new"), py::arg("v_new"), py::arg("qv"), py::arg("out"), py::arg("cu_seqlens_q"),
-          py::arg("cu_seqlens_k"), py::arg("cu_seqlens_k_new"), py::arg("seqused_q"), py::arg("seqused_k"),
-          py::arg("max_seqlen_q"), py::arg("max_seqlen_k"), py::arg("page_table"), py::arg("kv_batch_idx"),
-          py::arg("leftpad_k"), py::arg("rotary_cos"), py::arg("rotary_sin"), py::arg("seqlens_rotary"),
-          py::arg("q_descale"), py::arg("k_descale"), py::arg("v_descale"), py::arg("softmax_scale"), py::arg("causal"),
-          py::arg("window_size_left"), py::arg("window_size_right"), py::arg("attention_chunk"), py::arg("softcap"),
-          py::arg("rotary_interleaved"), py::arg("scheduler_metadata"), py::arg("num_splits"), py::arg("pack_gqa"),
-          py::arg("sm_margin"), py::arg("return_softmax_lse"), py::arg("layout"), py::arg("attn_mask") = py::none(),
-          py::arg("attn_mask_packed_keep") = py::none(), py::arg("auto_kv_metadata") = false);
-}
-
 } // namespace fa3_mask
