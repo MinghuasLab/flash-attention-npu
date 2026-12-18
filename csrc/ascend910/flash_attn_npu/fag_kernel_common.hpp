@@ -109,6 +109,9 @@ struct FAGTilingData {
     bool shortTndTaskSchedule = false;
     // Elements per dS residual slot. Zero disables the residual on both AIC and AIV.
     int64_t dsLoStride = 0;
+    // Compact (ragged TND) dropout mask.
+    uint32_t dropMaskCompact = 0;
+    uint64_t dropMaskMetaOffset = 0;
 };
 
 constexpr uint32_t FAGV2_MAX_PARTITION_CUBES = 64;
@@ -162,13 +165,15 @@ struct FAGv2TilingData {
     int64_t dropMaskMaxQ;
     int64_t dropMaskRowBytes;
     float dropoutScale;
+    uint32_t dropMaskCompact;
+    uint64_t dropMaskMetaOffset;
 };
 
 static_assert(offsetof(FAGv2TilingData, deterministic) == 160);
 static_assert(offsetof(FAGv2TilingData, kvPartitions) == 168);
 static_assert(offsetof(FAGv2TilingData, causalCuts) == 184);
 static_assert(offsetof(FAGv2TilingData, softmaxTilingData) == 1216);
-static_assert(sizeof(FAGv2TilingData) == 1240 + 2 * sizeof(SoftMaxTiling));
+static_assert(sizeof(FAGv2TilingData) == 1248 + 2 * sizeof(SoftMaxTiling));
 
 struct DBParams {
     int64_t blockId;
