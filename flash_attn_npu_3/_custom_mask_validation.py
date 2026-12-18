@@ -81,34 +81,3 @@ def validate_forward(
             q, attn_mask_packed_keep, "flash_attn_npu_3: attn_mask_packed_keep", torch.uint8
         )
     return attn_mask, attn_mask_packed_keep
-
-
-# Keep the existing interface imports. Only the 950 forward passes offsets instead of a flag.
-validate_cache_910 = validate_cache_950 = validate_cache
-validate_forward_910 = validate_forward
-
-
-def validate_forward_950(
-    q,
-    attn_mask,
-    attn_mask_packed_keep,
-    cu_seqlens_q,
-    layout,
-    causal,
-    window_size_left,
-    window_size_right,
-    k_new,
-    v_new,
-):
-    validate_forward(
-        q,
-        attn_mask,
-        attn_mask_packed_keep,
-        cu_seqlens_q is not None,
-        layout,
-        causal,
-        window_size_left,
-        window_size_right,
-        k_new,
-        v_new,
-    )

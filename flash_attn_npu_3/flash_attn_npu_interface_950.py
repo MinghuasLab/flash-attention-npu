@@ -11,7 +11,7 @@ from torch.utils import _python_dispatch
 
 # isort: off
 import flash_attn_npu_3_950
-from ._custom_mask_validation import validate_cache_950, validate_forward_950
+from ._custom_mask_validation import validate_cache, validate_forward
 from .custom_mask import _get_custom_masks
 # isort: on
 
@@ -294,11 +294,11 @@ def _flash_attn_forward_impl(
     if cu_seqlens_q is not None:
         _validate_varlen_query(q, cu_seqlens_q, max_seqlen_q=max_seqlen_q)
     if attn_mask is not None or attn_mask_packed_keep is not None:
-        validate_forward_950(
+        validate_forward(
             q,
             attn_mask,
             attn_mask_packed_keep,
-            cu_seqlens_q,
+            cu_seqlens_q is not None,
             layout,
             causal,
             window_size_left,
@@ -1645,7 +1645,7 @@ def flash_attn_with_kvcache(
     use_mask_context = torch.compiler.is_compiling()
     attn_mask, attn_mask_packed_keep = (None, None) if use_mask_context else _get_custom_masks()
     if attn_mask is not None or attn_mask_packed_keep is not None:
-        validate_cache_950(
+        validate_cache(
             attn_mask,
             attn_mask_packed_keep,
             cu_seqlens_q,

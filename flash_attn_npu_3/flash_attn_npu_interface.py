@@ -8,7 +8,7 @@ import torch
 # isort: off
 # We need to import the kernels after importing torch
 from . import flash_attn_npu_3  # Registers operators with PyTorch
-from ._custom_mask_validation import validate_cache_910, validate_forward_910
+from ._custom_mask_validation import validate_cache, validate_forward
 from .custom_mask import _get_custom_masks
 
 # isort: on
@@ -323,7 +323,7 @@ def _flash_attn_forward(
     _check_fwd_dimension(seqlen_q, "max_seqlen_q" if is_varlen_q else "seqlen_q")
 
     if attn_mask is not None or attn_mask_packed_keep is not None:
-        attn_mask, attn_mask_packed_keep = validate_forward_910(
+        attn_mask, attn_mask_packed_keep = validate_forward(
             q,
             attn_mask,
             attn_mask_packed_keep,
@@ -1649,7 +1649,7 @@ def flash_attn_with_kvcache(
     assert k_cache.stride(-1) == 1, "k_cache must have contiguous last dimension"
     assert v_cache.stride(-1) == 1, "v_cache must have contiguous last dimension"
     if attn_mask is not None or attn_mask_packed_keep is not None:
-        validate_cache_910(
+        validate_cache(
             attn_mask,
             attn_mask_packed_keep,
             cu_seqlens_q,
