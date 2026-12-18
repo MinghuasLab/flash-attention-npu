@@ -3,16 +3,18 @@
 import unittest
 from unittest.mock import patch
 
-from specs import SPACE, generate
+from specs import APIS, SPACE, generate
 
 
 class TestSchedulerSampling(unittest.TestCase):
-    def test_scheduler_excludes_append(self):
-        # The first append slot (case 16) used to exhaust every retry.
+    def test_metadata_is_covered_by_kvcache_without_append(self):
+        self.assertNotIn("scheduler", SPACE["case_counts"])
+        self.assertNotIn("scheduler", APIS)
         with patch.dict(SPACE, seed=796979369):
-            cases = generate("scheduler", cores=20)
-        self.assertEqual(len(cases), SPACE["case_counts"]["scheduler"])
-        for case in cases:
+            cases = generate("kvcache", cores=20)
+        metadata_cases = [case for case in cases if case["metadata"]]
+        self.assertTrue(metadata_cases)
+        for case in metadata_cases:
             with self.subTest(case_id=case["id"]):
                 self.assertTrue(case["metadata"])
                 self.assertFalse(case["append"])

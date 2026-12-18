@@ -178,7 +178,7 @@ def run_npu(spec):
         save_tensor(folder / "inputs.pt", context)
         save_tensor(folder / "actual.pt", actual)
         write_json(folder / "npu.json", dict(duration_s=time.monotonic() - started))
-        return actual["out"]
+        return actual
     except Exception:
         save_tensor(folder / "inputs.pt", context)
         write_json(

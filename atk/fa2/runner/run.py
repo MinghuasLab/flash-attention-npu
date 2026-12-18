@@ -20,6 +20,8 @@ import time
 
 import yaml
 
+from standard_accuracy import monitor_batch, require_standard
+
 from specs import ATK_ROOT, REFERENCE, REPORT, ROOT, RUNNER, APIS
 
 
@@ -110,6 +112,7 @@ def main():
     parser.add_argument("--shard-count", type=int, default=1)
     parser.add_argument("--repo", type=Path, required=True)
     args = parser.parse_args()
+    require_standard()
     if args.shard_count < 1 or not 0 <= args.shard_index < args.shard_count:
         parser.error("Invalid shard index/count")
     if args.case_id is not None and args.api == "all":
@@ -141,14 +144,15 @@ def main():
     if not args.resume and any((run_dir / "results").glob("*.json")):
         parser.error("Run directory already has results; use --resume or a new --run-dir")
     env["FLASH_ATTN_RUN_DIR"] = str(run_dir)
-    # Serialize all scripts using this physical card; no parallel NPU workers.
-    inherited_lock = os.environ.get("FLASH_ATTN_DEVICE_LOCK_FD")
-    lock = (
-        os.fdopen(os.dup(int(inherited_lock)), "a")
-        if inherited_lock
-        else open(f"/tmp/flash-attn-device-{args.device}.lock", "a")
-    )
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if os.environ.get("FLASH_ATTN_SKIP_DEVICE_LOCK") != "1":
+        # Serialize all scripts using this physical card; no parallel NPU workers.
+        inherited_lock = os.environ.get("FLASH_ATTN_DEVICE_LOCK_FD")
+        lock = (
+            os.fdopen(os.dup(int(inherited_lock)), "a")
+            if inherited_lock
+            else open(f"/tmp/flash-attn-device-{args.device}.lock", "a")
+        )
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     selected = []
     for api in APIS:
         if args.api not in ("all", api):
@@ -294,47 +298,17 @@ def main():
                 f"Starting {api} batch {batches + 1}: {len(batch)} cases; log={log_path}",
                 flush=True,
             )
+            abort_file = batch_file.with_suffix(".aborted")
             with log_path.open("w") as log:
                 proc = subprocess.Popen(
-                    command, cwd=run_dir, env=env, stdout=log, stderr=subprocess.STDOUT
+                    command,
+                    cwd=run_dir,
+                    env=env | {"FLASH_ATTN_BATCH_ABORT_FILE": str(abort_file)},
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
                 )
-                reported = set()
-                last_update = time.monotonic()
-                while True:
-                    for spec in batch:
-                        case_id = spec["id"]
-                        result_path = run_dir / "results" / f"{api}_{case_id:04d}.json"
-                        if case_id in reported or not result_path.exists():
-                            continue
-                        result = json.loads(result_path.read_text())
-                        status = result["status"]
-                        detail = ""
-                        if status != "passed":
-                            error = result.get("error") or {}
-                            failed = [
-                                name
-                                for name, metric in result.get("metrics", {}).items()
-                                if not metric.get("passed")
-                            ]
-                            detail = f"; stage={error.get('stage', 'comparison')}; failed_outputs={failed}; details={result_path}"
-                        print(
-                            f"[{api} {case_id:04d}] {status} ({len(reported) + 1}/{len(batch)} in batch){detail}",
-                            flush=True,
-                        )
-                        reported.add(case_id)
-                        last_update = time.monotonic()
-                    if proc.poll() is not None:
-                        break
-                    if time.monotonic() - last_update >= 20:
-                        print(
-                            f"[{api}] running: {len(reported)}/{len(batch)} results; elapsed={time.monotonic() - started:.1f}s; log={log_path}",
-                            flush=True,
-                        )
-                        last_update = time.monotonic()
-                    try:
-                        proc.wait(timeout=1)
-                    except subprocess.TimeoutExpired:
-                        pass
+                monitor_batch(proc, run_dir, batch, log_path)
+            interrupted = abort_file.is_file() or proc.returncode == 86
             pending = []
             for s in batch:
                 result_file = run_dir / "results" / f"{api}_{s['id']:04d}.json"
@@ -367,6 +341,12 @@ def main():
                             indent=2,
                         )
                     )
+                elif not result_file.exists() and interrupted:
+                    # Retry a started case whose comparison did not finish.
+                    history = run_dir / "history" / f"{api}_{s['id']:04d}_{time.time_ns()}"
+                    history.mkdir(parents=True)
+                    shutil.move(str(folder), str(history / "artifacts"))
+                    pending.append(s)
                 elif not result_file.exists():
                     result_file.write_text(
                         json.dumps(
@@ -398,7 +378,7 @@ def main():
             if pending:
                 queue.insert(0, pending)
                 print(
-                    f"Continuing {len(pending)} not-yet-launched cases in a fresh process",
+                    f"Continuing {len(pending)} cases without verdicts in a fresh process",
                     flush=True,
                 )
     summary = summarize(run_dir, selected)

@@ -227,7 +227,6 @@
     "fixed": 668,
     "varlen": 666,
     "kvcache": 1000,
-    "combine": 200,
-    "scheduler": 200
+    "combine": 200
   }
 }

@@ -19,7 +19,6 @@ def _fa3_reference():
 
 
 _FA3 = _fa3_reference()
-dual_metrics = _FA3.dual_metrics
 
 _ATTENTION = {
     "qkvpacked": "fixed",

@@ -19,7 +19,6 @@ def _fa3_reference():
 
 
 _FA3 = _fa3_reference()
-dual_metrics = _FA3.dual_metrics
 
 
 def _combine_reference(context, low_precision):
@@ -33,7 +32,7 @@ def _combine_reference(context, low_precision):
     while weight.ndim < partial.ndim:
         weight = weight.unsqueeze(-1)
     out = (weight * partial).sum(dim=0)
-    return {"out": out.to(dtype), "lse": merged.float()}
+    return {"out": out.to(dtype) if low_precision else out, "lse": merged}
 
 
 def compute_reference(context, low_precision=False):
