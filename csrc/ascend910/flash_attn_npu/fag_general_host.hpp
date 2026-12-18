@@ -10,6 +10,7 @@
 #include "torch_npu/csrc/framework/OpCommand.h"
 #include "third_party/op-plugin/op_plugin/include/ops.h"
 
+at::Tensor ReplayDropoutMaskBits(const std::optional<at::Tensor>& rng_state, int64_t mask_bits, float p_dropout);
 at::Tensor ReplayFagDropoutMask(const std::optional<at::Tensor>& rng_state, int64_t batch, int64_t q_heads,
                                 int64_t max_seqlen_q, int64_t mask_row_bytes, float p_dropout);
 
@@ -21,6 +22,7 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
                    int64_t max_seqlen_q, int64_t max_seqlen_k, float softmax_scale, float softcap, bool is_causal,
                    int64_t window_size_left, int64_t window_size_right, bool deterministic, float p_dropout,
                    const std::optional<at::Tensor>& rng_state, uint8_t* alibi_slopes_ptr,
-                   int64_t alibi_slopes_batch_stride, const at::Tensor* alibi_slopes);
+                   int64_t alibi_slopes_batch_stride, const at::Tensor* alibi_slopes,
+                   const std::optional<at::Tensor>& savedDropMask = std::nullopt);
 
 #endif
