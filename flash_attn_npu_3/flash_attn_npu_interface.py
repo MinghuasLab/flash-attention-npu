@@ -8,6 +8,8 @@ import torch
 # isort: off
 # We need to import the kernels after importing torch
 from . import flash_attn_npu_3  # Registers operators with PyTorch
+from ._custom_mask_validation import validate_cache_910, validate_forward_910
+from .custom_mask import _get_custom_masks
 
 # isort: on
 
@@ -301,7 +303,13 @@ def _flash_attn_forward(
     pack_gqa: Optional[bool] = None,
     sm_margin: int = 0,
     layout: int = _LAYOUT_BSND,
+    attn_mask: Optional[torch.Tensor] = None,
+    attn_mask_packed_keep: Optional[torch.Tensor] = None,
+    *,
+    use_mask_context: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    if use_mask_context:
+        attn_mask, attn_mask_packed_keep = _get_custom_masks()
     is_varlen_q = cu_seqlens_q is not None
     if is_varlen_q:
         _validate_varlen_query(q, cu_seqlens_q, max_seqlen_q=max_seqlen_q)
@@ -313,6 +321,25 @@ def _flash_attn_forward(
         batch_size, seqlen_q, _, _ = q.shape
     _check_fwd_dimension(batch_size, "batch_size")
     _check_fwd_dimension(seqlen_q, "max_seqlen_q" if is_varlen_q else "seqlen_q")
+
+    if attn_mask is not None or attn_mask_packed_keep is not None:
+        attn_mask, attn_mask_packed_keep = validate_forward_910(
+            q,
+            attn_mask,
+            attn_mask_packed_keep,
+            is_varlen_q,
+            layout,
+            causal,
+            window_size_left,
+            window_size_right,
+            k_new,
+            v_new,
+        )
+        native_fwd = flash_attn_npu_3.tree_fwd
+        mask_args = (attn_mask, attn_mask_packed_keep)
+    else:
+        native_fwd = flash_attn_npu_3.fwd
+        mask_args = ()
 
     q, k, v = _prepare_forward_qkv(
         q, k, v, page_table, append_kv=k_new is not None or v_new is not None
@@ -328,7 +355,7 @@ def _flash_attn_forward(
     ]
     rotary_cos, rotary_sin = [maybe_contiguous(x) for x in (rotary_cos, rotary_sin)]
     seqlens_rotary = maybe_contiguous(seqlens_rotary)
-    out, softmax_lse = flash_attn_npu_3.fwd(
+    out, softmax_lse = native_fwd(
         q,
         k,
         v,
@@ -364,12 +391,21 @@ def _flash_attn_forward(
         pack_gqa,
         sm_margin,
         layout,
+        *mask_args,
     )
 
     return out, softmax_lse
 
 
 @_torch_register_fake_wrapper("flash_attn_npu_3::_flash_attn_forward")
+def _flash_attn_forward_dispatch_fake(
+    *args, attn_mask=None, attn_mask_packed_keep=None, use_mask_context=False, **kwargs
+):
+    # Masks do not affect output shapes. The dispatcher can pass them positionally.
+    native_argcount = _flash_attn_forward_fake.__code__.co_argcount
+    return _flash_attn_forward_fake(*args[:native_argcount], **kwargs)
+
+
 def _flash_attn_forward_fake(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1011,7 +1047,12 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         deterministic=False,
         sm_margin=0,
         return_softmax=False,
+        attn_mask=None,
+        attn_mask_packed_keep=None,
     ):
+        custom_mask_is_used = attn_mask is not None or attn_mask_packed_keep is not None
+        if custom_mask_is_used and any(t.requires_grad for t in (q, k, v)):
+            raise RuntimeError("Custom masks only support inference; backward is not supported.")
         _validate_varlen_query(q, cu_seqlens_q)
         # The packed varlen query (cu_seqlens_q present) is always TND, never BNSD.
         layout = _LAYOUT_TND
@@ -1094,6 +1135,8 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             pack_gqa=pack_gqa,
             sm_margin=sm_margin,
             layout=layout,
+            attn_mask=attn_mask,
+            attn_mask_packed_keep=attn_mask_packed_keep,
         )
         # ctx.save_for_backward(q, k, v, out_padded, softmax_lse, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k)
         ctx.save_for_backward(
@@ -1153,6 +1196,8 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             dq,
             dk,
             dv,
+            None,
+            None,
             None,
             None,
             None,
@@ -1348,8 +1393,17 @@ def flash_attn_varlen_func(
     deterministic=False,
     sm_margin=0,
     return_attn_probs=False,
+    attn_mask=None,
+    attn_mask_packed_keep=None,
 ):
     """Run FlashAttention on packed variable-length sequences.
+
+    For packed TND input, the optional ``attn_mask`` is a contiguous int8
+    tensor of shape ``[total_q, max_seqlen_k]`` on the same NPU as the query.
+    A value of 1 blocks a token and 0 keeps it visible. All heads in a
+    GQA group share the token mask. This is the final effective mask and
+    cannot be combined with ``causal`` or ``window_size``. Custom masking
+    is forward-only.
 
     On Ascend 910, the backend warns once if a single-tile workload falls
     back from deterministic backward to the standard backward path.
@@ -1378,6 +1432,8 @@ def flash_attn_varlen_func(
         deterministic,
         sm_margin,
         return_attn_probs,
+        attn_mask,
+        attn_mask_packed_keep,
     )
 
 
@@ -1587,8 +1643,17 @@ def flash_attn_with_kvcache(
             logsumexp of each row of the matrix QK^T * scaling (e.g., log of the softmax
             normalization factor).
     """
+    use_mask_context = torch.compiler.is_compiling()
+    attn_mask, attn_mask_packed_keep = (None, None) if use_mask_context else _get_custom_masks()
+
     assert k_cache.stride(-1) == 1, "k_cache must have contiguous last dimension"
     assert v_cache.stride(-1) == 1, "v_cache must have contiguous last dimension"
+    if attn_mask is not None or attn_mask_packed_keep is not None:
+        validate_cache_910(
+            attn_mask,
+            attn_mask_packed_keep,
+            cu_seqlens_q,
+        )
     if softmax_scale is None:
         softmax_scale = (q.shape[-1] + (qv.shape[-1] if qv is not None else 0)) ** (-0.5)
     if cache_seqlens is not None and isinstance(cache_seqlens, int):
@@ -1653,6 +1718,9 @@ def flash_attn_with_kvcache(
         pack_gqa=pack_gqa,
         sm_margin=sm_margin,
         layout=layout,
+        attn_mask=attn_mask,
+        attn_mask_packed_keep=attn_mask_packed_keep,
+        use_mask_context=use_mask_context,
     )
     return (out, softmax_lse) if return_softmax_lse else out
 

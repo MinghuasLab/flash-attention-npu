@@ -26,6 +26,7 @@ def is_ascend950() -> bool:
 
 
 if is_ascend910():
+    from .custom_mask import fa3_custom_mask as fa3_custom_mask
     from .flash_attn_npu_interface import (
         flash_attn_combine as flash_attn_combine,
         flash_attn_func as flash_attn_func,
@@ -34,6 +35,7 @@ if is_ascend910():
         get_scheduler_metadata as get_scheduler_metadata,
     )
 elif is_ascend950():
+    from .custom_mask import fa3_custom_mask as fa3_custom_mask
     from .flash_attn_npu_interface_950 import (
         flash_attn_combine as flash_attn_combine,
         flash_attn_func as flash_attn_func,
