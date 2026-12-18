@@ -1,8 +1,9 @@
-name: NPU ATK Random Sweep
+name: Nightly-CI-Version-pipeline_fa
 
 on:
   schedule:
-    - cron: '0 18 * * 6'
+    - cron: '0 4 * * *'
+      timezone: 'Asia/Shanghai'
   workflow_dispatch:
     inputs:
       flavor:
@@ -146,6 +147,7 @@ jobs:
             if ! docker run --rm \
               --label "com.flash-attention-npu.ci.scope=$CI_CONTAINER_SCOPE" \
               -e FLASH_ATTN_BUILD_NPU="$FLASH_ATTN_BUILD_NPU" \
+              -e FLASH_ATTN_SKIP_DEVICE_LOCK=1 \
               --privileged \
               --network host \
               --ipc host \

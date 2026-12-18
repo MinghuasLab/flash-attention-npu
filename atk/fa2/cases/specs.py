@@ -21,7 +21,6 @@ PACKAGE = "flash_attn_npu"
 VERSION = "fa2"
 GENERATOR = "flash_fa2_cases"
 API_TYPE = "flash_fa2"
-ACCURACY = "flash_fa2_dual"
 SPACE = json.loads((ROOT / "sampling.json").read_text())
 APIS = {
     "qkvpacked": "flash_attn_qkvpacked_func",

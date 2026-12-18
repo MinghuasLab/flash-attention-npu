@@ -21,7 +21,6 @@ PACKAGE = "flash_attn_npu_4"
 VERSION = "fa4"
 GENERATOR = "flash_fa4_cases"
 API_TYPE = "flash_fa4"
-ACCURACY = "flash_fa4_dual"
 SPACE = json.loads((ROOT / "sampling.json").read_text())
 APIS = {
     "fixed": "flash_attn_func",

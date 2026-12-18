@@ -72,6 +72,7 @@ if ! command -v atk >/dev/null; then
   ATK_EXECUTABLE="$(command -v atk || true)"; export ATK_EXECUTABLE
   command -v atk >/dev/null || { echo "atk still unavailable" >&2; exit 2; }
 fi
+PYTHONPATH="$HARNESS_ROOT/../report${PYTHONPATH:+:$PYTHONPATH}" "$ATK_PYTHON" -c 'from standard_accuracy import require_standard; require_standard()'
 command -v npu-smi >/dev/null || echo "warning: npu-smi not on PATH (containers without driver tools); auto card-pick may need --device"
 
 # --- operator repo: clone/fetch the requested ref, or use a local checkout ---
@@ -166,10 +167,19 @@ if [ -n "$COUNT" ]; then
 fi
 "$ATK_PYTHON" "$AUDIT/generate.py" "${gen_args[@]}" 2>&1 | tee "$OUT/generate.log"
 mkdir -p "$OUT/manifests"
-for src in "$AUDIT"/manifests/*.json; do
-  [ -f "$src" ] || continue
-  cp "$src" "$OUT/manifests/"
-done
+# Only archive the APIs selected by this run's generator.
+"$ATK_PYTHON" - "$AUDIT/manifests" "$OUT/manifests" <<'PYEOF'
+import json
+from pathlib import Path
+import shutil
+import sys
+
+source, target = map(Path, sys.argv[1:])
+coverage = source / "coverage.json"
+for api in json.loads(coverage.read_text())["interfaces"]:
+    shutil.copyfile(source / f"{api}.json", target / f"{api}.json")
+shutil.copyfile(coverage, target / coverage.name)
+PYEOF
 
 # --- run ---
 if [ -n "$DEVICE" ]; then
@@ -177,14 +187,15 @@ if [ -n "$DEVICE" ]; then
 else
   RUNNER=(bash "$HARNESS_ROOT/run_auto.sh" --repo "$REPO" --api all)
 fi
-"${RUNNER[@]}" --run-dir "$OUT/run" 2>&1 | tee "$OUT/run.log" || true
+runner_status=0
+"${RUNNER[@]}" --run-dir "$OUT/run" 2>&1 | tee "$OUT/run.log" || runner_status=$?
 
 # --- summarize, classify failures, write seed logs ---
 "$ATK_PYTHON" - "$OUT" <<'PYEOF'
 import glob, json, os, sys, collections, datetime
 out = sys.argv[1]
 rows = []
-for f in glob.glob(f'{out}/run/**/results/*.json', recursive=True):
+for f in glob.glob(f'{out}/run/results/*.json'):
     r = json.load(open(f))
     if isinstance(r, dict) and 'id' in r:
         rows.append(r)
@@ -219,11 +230,10 @@ open(f'{out}/seed.log', 'w').write(line + '\n')
 print(open(f'{out}/report.txt').read())
 PYEOF
 
-summary=$(find "$OUT/run" -maxdepth 2 -name summary.json | head -1)
-[ -n "$summary" ] && cp "$summary" "$OUT/"
+[ -f "$OUT/run/summary.json" ] && cp "$OUT/run/summary.json" "$OUT/"
 mkdir -p "$(dirname "$SEED_LOG")"
 cat "$OUT/seed.log" >> "$SEED_LOG"
 
-read -r total passed _ < <("$ATK_PYTHON" -c "import json;s=json.load(open('$OUT/summary.json'));t=s['totals'];print(t['passed']+t['failed']+t['error'], t['passed'])" 2>/dev/null || echo "0 0")
+read -r total passed < <("$ATK_PYTHON" -c 'import json,sys; s=json.load(open(sys.argv[1])); print(s["expected"], s["totals"]["passed"])' "$OUT/run/summary.json" 2>/dev/null || echo "0 0")
 echo "ATK-CI done: total=$total passed=$passed  (seed log: $SEED_LOG)"
-[ "$total" = "$passed" ] && [ "$total" != "0" ]
+[ "$runner_status" = "0" ] && [ "$total" = "$passed" ] && [ "$total" != "0" ]

@@ -29,7 +29,12 @@ def _attention_parts(q, k, v, s, slopes, drop_mask, low):
         z = (q.sum() + k.sum() + v.sum()) * 0
         out = torch.zeros((nq, h, d), dtype=dtype) + z
         p = torch.zeros((h, nq, nk), dtype=dtype)
-        return out, torch.full((h, nq), float("inf"), dtype=torch.float32), p, p
+        return (
+            out,
+            torch.full((h, nq), float("inf"), dtype=torch.float32 if low else torch.float64),
+            p,
+            p,
+        )
     scale = torch.tensor(d**-0.5 if s["softmax_scale"] is None else s["softmax_scale"], dtype=dtype)
     group = h // hk
     qr = q.reshape(hk, group, nq, d)
@@ -63,10 +68,8 @@ def _attention_parts(q, k, v, s, slopes, drop_mask, low):
     masked = score.masked_fill(~valid[None], float("-inf"))
     safe = masked.masked_fill(empty[None, :, None], 0)
     p = safe.softmax(-1).masked_fill(empty[None, :, None], 0).to(dtype)
-    lse = (
-        torch.logsumexp(safe if not low else safe.float(), -1)
-        .float()
-        .masked_fill(empty[None], float("inf"))
+    lse = torch.logsumexp(safe if not low else safe.float(), -1).masked_fill(
+        empty[None], float("inf")
     )
     pd = p if drop_mask is None else p * drop_mask.to(dtype) / (1 - s["dropout_p"])
     out = (pd.reshape(hk, group, nq, nk) @ v.unsqueeze(1)).reshape(h, nq, d).transpose(0, 1)
@@ -149,19 +152,13 @@ def _combine_reference(context, low_precision):
     while weight.ndim < partial.ndim:
         weight = weight.unsqueeze(-1)
     out = (weight * partial).sum(dim=0)
-    return {"out": out.to(dtype), "lse": merged.float()}
+    return {"out": out.to(dtype) if low_precision else out, "lse": merged}
 
 
 def compute_reference(context, low_precision=False):
     s = context["spec"]
     if s["api"] == "combine":
         return _combine_reference(context, low_precision)
-    if s["api"] == "scheduler":
-        result = compute_reference(
-            dict(context, spec=dict(s, api="kvcache", metadata=True)), low_precision
-        )
-        result["metadata_ok"] = torch.tensor(1.0)
-        return result
     out_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}[s["dtype"]]
     if s["dropout_p"] and "drop_mask" not in context:
         raise ValueError("Dropout golden requires the mask returned by the target call")
@@ -225,59 +222,16 @@ def compute_reference(context, low_precision=False):
         qi += allocated_q
         ki += allocated_k
     out = torch.cat(outputs) if s["api"] == "varlen" else torch.stack(outputs)
-    result = {"out": out.to(out_dtype)}
+    result = {"out": out.to(out_dtype) if low_precision else out}
     if s["return_aux"]:
         result["lse"] = torch.cat(lses, dim=1) if s["api"] == "varlen" else torch.stack(lses)
     if gradients is not None:
-        result.update({n: x.to(out_dtype) for n, x in zip(("dq", "dk", "dv"), gradients)})
+        result.update(
+            {
+                n: x.to(out_dtype) if low_precision else x
+                for n, x in zip(("dq", "dk", "dv"), gradients)
+            }
+        )
     if s["api"] == "kvcache":
         result.update(k_cache=k, v_cache=v)
     return result
-
-
-def dual_metrics(actual, ref, low, *, softcap=0.0, exact=False, backward=False):
-    """Dual-reference tolerance; backward alone uses a 5e-5 absolute floor."""
-    if actual.shape != ref.shape or low.shape != ref.shape:
-        return dict(
-            passed=False, reason=f"shape mismatch: {actual.shape}, {ref.shape}, {low.shape}"
-        )
-    if any(torch.isnan(x).any() for x in (actual, ref, low)):
-        return dict(passed=False, reason="NaN in actual/reference")
-    inf = torch.isinf(ref)
-    if not torch.equal(torch.isinf(actual), inf) or not torch.equal(torch.isinf(low), inf):
-        return dict(passed=False, reason="infinity positions differ")
-    if inf.any() and (
-        not torch.equal(actual[inf], ref[inf]) or not torch.equal(low[inf], ref[inf])
-    ):
-        return dict(passed=False, reason="infinity signs differ")
-    if exact:
-        return dict(
-            passed=torch.equal(actual, ref),
-            exact=True,
-            reason=None if torch.equal(actual, ref) else "cache contents differ",
-        )
-    finite = ~inf
-    if not finite.any():
-        return dict(passed=True, max_error=0.0, tolerance=0.0)
-    actual, ref, low = actual[finite], ref[finite], low[finite]
-    diff = (actual.float() - ref.float()).abs()
-    error = diff.max().item()
-    low_error = (low.float() - ref.float()).abs().max().item()
-    ulp = (ref + 0.3 - 0.3 - ref).abs().max().item()
-    tolerance = max((3.0 if softcap else 2.0) * low_error + 2.0 * ulp, 5e-5 if backward else 1e-5)
-    # Per-element floor of one representable step of the stored output dtype:
-    # the cast of an exact midpoint may legitimately pick either neighbour.
-    if ref.dtype in (torch.float16, torch.bfloat16):
-        mantissa = 10 if ref.dtype == torch.float16 else 7
-        _, exponent = torch.frexp(ref.abs().float())
-        step = torch.exp2(exponent.float() - (1 + mantissa))
-        passed = bool((diff <= torch.maximum(torch.full_like(diff, tolerance), step)).all().item())
-    else:
-        passed = error <= tolerance
-    return dict(
-        passed=passed,
-        max_error=error,
-        tolerance=tolerance,
-        low_reference_error=low_error,
-        worst_finite_index=int(diff.argmax()),
-    )

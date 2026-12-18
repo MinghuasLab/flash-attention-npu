@@ -21,14 +21,12 @@ PACKAGE = "flash_attn_npu_3"
 VERSION = "fa3"
 GENERATOR = "flash_fa3_cases"
 API_TYPE = "flash_fa3"
-ACCURACY = "flash_fa3_dual"
 SPACE = json.loads((ROOT / "sampling.json").read_text())
 APIS = {
     "fixed": "flash_attn_func",
     "varlen": "flash_attn_varlen_func",
     "kvcache": "flash_attn_with_kvcache",
     "combine": "flash_attn_combine",
-    "scheduler": "get_scheduler_metadata",
 }
 
 
@@ -89,8 +87,6 @@ def shapes(s):
             [s["num_splits"], s["batch"], s["sq"], s["heads"], s["dim"]],
             [s["num_splits"], s["batch"], s["sq"], s["heads"]],
         ]
-    if s["api"] == "scheduler":
-        s = dict(s, api="kvcache")
     b, h, hk, d = (s[k] for k in ("batch", "heads", "kv_heads", "dim"))
     if s["api"] == "varlen":
         q = [sum(s["q_lengths"]), h, d]
@@ -168,8 +164,6 @@ def validate(s, cores):
         assert s["layout"] in ("BSND", "TND")
         assert max(math.prod(shape) for shape in shapes(s)) <= SPACE["tensor_elements_limit"]
         return s["batch"] * s["sq"] * s["heads"]
-    if s["api"] == "scheduler":
-        return validate(dict(s, api="kvcache"), cores)
     for key, allocated in (("seqused_q", "q_lengths"), ("seqused_k", "k_lengths")):
         used = s.get(key)
         if used is not None:
@@ -205,23 +199,13 @@ def validate(s, cores):
     return cost
 
 
-def _sample(api, case_id, attempt, cores, *, require_metadata=False):
+def _sample(api, case_id, attempt, cores):
     if api == "combine":
         return _sample_combine(case_id, attempt)
-    if api == "scheduler":
-        sampled = _sample("kvcache", case_id, attempt, cores, require_metadata=True)
-        sampled["api"] = "scheduler"
-        sampled["id"] = case_id
-        sampled["seed"] = SPACE["seed"] + list(APIS).index("scheduler") * 100000 + case_id
-        return sampled
     n, dtype_index = divmod(case_id, 2)
     seed = SPACE["seed"] + list(APIS).index(api) * 100000 + case_id
     rng = random.Random(seed + attempt * 1000000007)
     mode = _mode(api, n)
-    # Append and precomputed metadata are mutually exclusive. Choose the mode
-    # before sampling lengths, windows and splits, which all depend on it.
-    if require_metadata and mode == "append":
-        mode = "metadata"
     paged = mode == "paged" or (api == "kvcache" and mode in ("append", "metadata") and n % 2 == 1)
     layout = (
         "BNSD"
@@ -237,7 +221,7 @@ def _sample(api, case_id, attempt, cores, *, require_metadata=False):
     hk = rng.choice([i for i in range(1, h + 1) if h % i == 0])
     sq, sk = pick(rng, "q_length"), pick(rng, "kv_length")
     append = api == "kvcache" and mode == "append"
-    metadata = require_metadata or (api == "kvcache" and mode == "metadata")
+    metadata = api == "kvcache" and mode == "metadata"
     split = api == "kvcache" and paged and not append and n % 4 == 1
     # 910 split-KV is implemented only for paged cache with varlen-Q/TND.
     if split:

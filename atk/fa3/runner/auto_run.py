@@ -98,25 +98,26 @@ def main():
             idle_devices(subprocess.check_output(["npu-smi", "info"], text=True))
         )
         devices = sorted(available)
-    locks, selected = [], []
+    use_locks = os.environ.get("FLASH_ATTN_SKIP_DEVICE_LOCK") != "1"
+    locks, selected = {}, []
     for device in devices:
-        # Shared with the single-card runner. Pass the lock FD to its worker so
-        # the reservation survives across selection and subprocess startup.
-        lock = open(f"/tmp/flash-attn-device-{device}.lock", "a")
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            lock.close()
-            if args.resume:
-                p.error(f"Resume device {device} is reserved; retry when it is free")
-            continue
-        locks.append(lock)
+        if use_locks:
+            # Pass the reservation to the single-card runner to keep it across startup.
+            lock = open(f"/tmp/flash-attn-device-{device}.lock", "a")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock.close()
+                if args.resume:
+                    p.error(f"Resume device {device} is reserved; retry when it is free")
+                continue
+            locks[device] = lock
         selected.append(device)
         if len(selected) == (len(devices) if args.resume else (args.max_devices or len(devices))):
             break
     devices = selected
     if not devices:
-        p.error("No idle unreserved NPU found; retry when a card is free")
+        p.error("No available idle NPU found; retry when a card is free")
     if args.resume and devices != plan["devices"]:
         p.error("All original devices are required to preserve resume shards")
     plan = dict(devices=devices, repo=str(args.repo.resolve()), api=args.api, shards=len(devices))
@@ -127,9 +128,13 @@ def main():
     workers = []
     worker_logs = []
     try:
-        for index, (device, lock) in enumerate(zip(devices, locks)):
+        for index, device in enumerate(devices):
             env = os.environ.copy()
-            env["FLASH_ATTN_DEVICE_LOCK_FD"] = str(lock.fileno())
+            pass_fds = ()
+            if device in locks:
+                lock_fd = locks[device].fileno()
+                env["FLASH_ATTN_DEVICE_LOCK_FD"] = str(lock_fd)
+                pass_fds = (lock_fd,)
             command = [
                 sys.executable,
                 str(RUNNER / "run.py"),
@@ -159,7 +164,7 @@ def main():
                 subprocess.Popen(
                     command,
                     env=env,
-                    pass_fds=(lock.fileno(),),
+                    pass_fds=pass_fds,
                     stdout=log,
                     stderr=subprocess.STDOUT,
                 )
@@ -188,7 +193,7 @@ def main():
     finally:
         for log in worker_logs:
             log.close()
-        for lock in locks:
+        for lock in locks.values():
             lock.close()
     # Merge named outputs and case artifacts without copying large tensors.
     selection, device_map = [], {}

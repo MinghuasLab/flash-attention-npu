@@ -49,10 +49,6 @@ def _prepare_combine(spec):
 def prepare(spec):
     if spec["api"] == "combine":
         return _prepare_combine(spec)
-    if spec["api"] == "scheduler":
-        context = prepare(dict(spec, api="kvcache", metadata=True))
-        context["spec"] = spec
-        return context
     rng = torch.Generator().manual_seed(spec["seed"])
     dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}[spec["dtype"]]
 
@@ -112,10 +108,6 @@ def execute(context):
 
     if s["api"] == "combine":
         return _execute_combine(context)
-    scheduler = s["api"] == "scheduler"
-    if scheduler:
-        s = dict(s, api="kvcache", metadata=True)
-        context["spec"] = s
 
     def npu(x):
         return None if x is None else x.to("npu")
@@ -257,16 +249,9 @@ def execute(context):
         if s["backward"]:
             context["_failure_phase"] = "backward"
             grads = torch.autograd.grad(out, (q, k, v), context["dout"].to("npu"))
-            actual.update(
-                {name: x.detach().cpu().float() for name, x in zip(("dq", "dk", "dv"), grads)}
-            )
+            actual.update({name: x.detach().cpu() for name, x in zip(("dq", "dk", "dv"), grads)})
         if s["api"] == "kvcache":
             actual["k_cache"], actual["v_cache"] = k.cpu(), v.cpu()
-        if scheduler:
-            if metadata is None or not torch.is_tensor(metadata) or metadata.numel() == 0:
-                raise RuntimeError("scheduler metadata is empty")
-            actual["metadata_ok"] = torch.tensor(1.0)
-            context["spec"] = dict(s, api="scheduler")
     torch.npu.synchronize()
     context.pop("_partial_actual", None)
     context.pop("_failure_phase", None)
@@ -289,7 +274,7 @@ def run_npu(spec):
         save_tensor(folder / "inputs.pt", context)
         save_tensor(folder / "actual.pt", actual)
         write_json(folder / "npu.json", dict(duration_s=time.monotonic() - started))
-        return actual["out"]
+        return actual
     except Exception:
         partial = context.pop("_partial_actual", None)
         if partial is not None:

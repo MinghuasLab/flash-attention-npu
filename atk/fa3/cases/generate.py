@@ -12,7 +12,7 @@ from pathlib import Path
 import yaml
 
 from specs import (
-    ACCURACY,
+    REPORT,
     API_TYPE,
     APIS,
     GENERATOR,
@@ -24,6 +24,10 @@ from specs import (
     coverage,
     validate,
 )
+
+
+sys.path.insert(0, str(REPORT))
+from standard_accuracy import ACCURACY  # noqa: E402
 
 
 def design(api):
