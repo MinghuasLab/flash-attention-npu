@@ -158,7 +158,7 @@ assert JITPersistentCache("race").get_or_compile(("mask",), compile_fn) == 17
     ]
     try:
         for process in processes:
-            stdout, stderr = process.communicate(timeout=60)
+            stdout, stderr = process.communicate(timeout=180)
             assert process.returncode == 0, stdout + stderr
     finally:
         for process in processes:

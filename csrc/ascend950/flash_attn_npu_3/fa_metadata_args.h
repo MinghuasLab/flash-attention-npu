@@ -119,6 +119,7 @@ struct FAMetadataArgs {
     uint32_t kvCumulative;
     uint32_t pagedKV;
     uint32_t quantMode;
+    uint32_t numSplits;
 };
 
 #endif

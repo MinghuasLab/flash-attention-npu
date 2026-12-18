@@ -198,9 +198,12 @@ class FAIKernel950 {
         AscendC::GlobalTensor<float> gLse;
         gLse.SetGlobalBuffer((__gm__ float*)params.lse);
         AscendC::GlobalTensor<float> gPartialLse;
-        gPartialLse.SetGlobalBuffer((__gm__ float*)(params.workSpace + faiTilingData->fdPartialLseOffset));
         AscendC::GlobalTensor<float> gPartialO;
-        gPartialO.SetGlobalBuffer((__gm__ float*)(params.workSpace + faiTilingData->fdPartialOOffset));
+        flashDecodeFlag_ = params.workSpace != nullptr ? faiTilingData->flashDecodeFlag : 0U;
+        if (flashDecodeFlag_ != 0U) {
+            gPartialLse.SetGlobalBuffer((__gm__ float*)(params.workSpace + faiTilingData->fdPartialLseOffset));
+            gPartialO.SetGlobalBuffer((__gm__ float*)(params.workSpace + faiTilingData->fdPartialOOffset));
+        }
         AscendC::GlobalTensor<ElementMask> gMask;
         gMask.SetGlobalBuffer((__gm__ ElementMask*)params.mask);
         //tiling data
@@ -240,7 +243,6 @@ class FAIKernel950 {
         pL1BufNum_ = faiTilingData->pL1BufNum;
         windowSizeLeft_ = faiTilingData->windowSizeLeft;
         windowSizeRight_ = faiTilingData->windowSizeRight;
-        flashDecodeFlag_ = faiTilingData->flashDecodeFlag;
         fdCombineTaskNum_ = faiTilingData->fdCombineTaskNum;
         fdRowCapacity_ = faiTilingData->fdRowCapacity;
         fdLseSubStride_ = faiTilingData->fdLseSubStride;
@@ -367,7 +369,6 @@ class FAIKernel950 {
         int64_t qPhysicalSeqlen = faiTilingData->maxQSeqlen;
         int64_t kvSeqlen = 0;
         int64_t kvPhysicalSeqlen = gActualKvseqlen.GetValue(curBatch);
-        uint32_t curTotalTaskNum = firstBatchTaskNum_;
         // Shared host/AICore decomposition: one geometry struct per batch, so
         // the task loop only decodes indexes instead of recomputing the tile
         // rules on every core and every task.
@@ -376,9 +377,14 @@ class FAIKernel950 {
         // what pays off there, so allow cross-group fusion even for group == 1.
         // Must match host tiling / AICPU metadata exactly (task count contract).
         const bool tinyKvFusion = faiTilingData->maxKvSeqlen <= kvBaseTile_;
-        fa950_task::Shape taskShape =
-            fa950_task::MakeShape(static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_, qBaseTile_, batchCount, coreNum,
-                                  qFormat != Format::TND, false, FusedGroups, tinyKvFusion);
+        auto makeShape = [&](uint32_t rows) __aicore__ -> fa950_task::Shape {
+            return flashDecodeFlag_ != 0U
+                       ? fa950_task::FdShape(rows, qHeads_, kvHeads_, qBaseTile_, false)
+                       : fa950_task::MakeShape(rows, qHeads_, kvHeads_, qBaseTile_, batchCount, coreNum,
+                                               qFormat != Format::TND, false, FusedGroups, tinyKvFusion);
+        };
+        fa950_task::Shape taskShape = makeShape(static_cast<uint32_t>(qSeqlen));
+        uint32_t curTotalTaskNum = flashDecodeFlag_ != 0U ? taskShape.totalTasks : firstBatchTaskNum_;
         if constexpr (qFormat == Format::TND) {
             qPhysicalSeqlen =
                 static_cast<int64_t>(gActualQseqlen.GetValue(curBatch + 1) - gActualQseqlen.GetValue(curBatch));
@@ -398,12 +404,16 @@ class FAIKernel950 {
         int32_t fdFirstKvTileStart = -1;
         int32_t fdLastKvTileEnd = -1;
         if (flashDecodeFlag_ != 0U) {
-            fdBaseTaskStart = faiTilingData->fdDecodeSchedules[coreIdx].baseTaskStart;
-            fdBaseTaskEnd = faiTilingData->fdDecodeSchedules[coreIdx].baseTaskEnd;
-            fdFirstKvTileStart = faiTilingData->fdDecodeSchedules[coreIdx].firstKvTileStart;
-            fdLastKvTileEnd = faiTilingData->fdDecodeSchedules[coreIdx].lastKvTileEnd;
-            taskBegin = static_cast<uint32_t>(fdBaseTaskStart);
-            taskEnd = static_cast<uint32_t>(fdBaseTaskEnd);
+            // Inactive cores must still reach the cross-core barrier before combine.
+            taskBegin = taskEnd = 0U;
+            if (coreIdx < faiTilingData->fdActiveCoreNum) {
+                fdBaseTaskStart = faiTilingData->fdDecodeSchedules[coreIdx].baseTaskStart;
+                fdBaseTaskEnd = faiTilingData->fdDecodeSchedules[coreIdx].baseTaskEnd;
+                fdFirstKvTileStart = faiTilingData->fdDecodeSchedules[coreIdx].firstKvTileStart;
+                fdLastKvTileEnd = faiTilingData->fdDecodeSchedules[coreIdx].lastKvTileEnd;
+                taskBegin = static_cast<uint32_t>(fdBaseTaskStart);
+                taskEnd = static_cast<uint32_t>(fdBaseTaskEnd);
+            }
             taskStep = 1U;
         }
         // Cross-task pipelining state
@@ -471,9 +481,7 @@ class FAIKernel950 {
                 // equal actual lengths (including seqUsed) reuse the geometry
                 // instead of re-deriving the tile rules on every batch.
                 if (qSeqlen != previousQSeqlen) {
-                    taskShape =
-                        fa950_task::MakeShape(static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_, qBaseTile_, batchCount,
-                                              coreNum, qFormat != Format::TND, false, FusedGroups, tinyKvFusion);
+                    taskShape = makeShape(static_cast<uint32_t>(qSeqlen));
                 }
                 curTotalTaskNum += taskShape.totalTasks;
             }
@@ -482,42 +490,19 @@ class FAIKernel950 {
                 cachedBatch = curBatch;
             }
             uint32_t taskIdxCurBatch = taskIdx - preTotalTaskNum;
-            uint32_t qSTileIdx;
-            uint32_t kvHeadIdx;
-            uint32_t qNStartIdx;
-            uint32_t qNBlockSize;
-            uint32_t qRowStart;
-            uint32_t qRowsInTask;
-            if (flashDecodeFlag_ != 0U) {
-                // FD base blocks are enumerated by the classic host schedule.
-                uint32_t curQNBlockTile =
-                    GetQNBlockTile(static_cast<uint32_t>(qSeqlen), groupSize, qBaseTile_ < Q_M_TILE_MAX);
-                uint32_t qNBlockNumPerGroup = CeilDiv(groupSize, curQNBlockTile);
-                uint32_t qNTaskNum = qNBlockNumPerGroup * kvHeads_;
-                qSTileIdx = taskIdxCurBatch / qNTaskNum;
-                uint32_t qNBlockIdx = taskIdxCurBatch - qSTileIdx * qNTaskNum;
-                uint32_t qNBlockIdxInGroup = qNBlockIdx % qNBlockNumPerGroup;
-                kvHeadIdx = qNBlockIdx / qNBlockNumPerGroup;
-                qNStartIdx = kvHeadIdx * groupSize + qNBlockIdxInGroup * curQNBlockTile;
-                qNBlockSize = AscendC::Std::min(curQNBlockTile, groupSize - qNBlockIdxInGroup * curQNBlockTile);
-                qRowStart = qSTileIdx * qBaseTile_;
-                qRowsInTask = qSeqlen - qRowStart > qBaseTile_ ? qBaseTile_ : qSeqlen - qRowStart;
-            } else {
-                const fa950_task::Task geometry =
-                    fa950_task::Decode(taskShape, taskIdxCurBatch, static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_,
-                                       qBaseTile_, taskOrderMode_);
-                kvHeadIdx = geometry.headStart / groupSize;
-                qNStartIdx = geometry.headStart;
-                qNBlockSize = geometry.heads;
-                qRowStart = geometry.qStart;
-                qRowsInTask = geometry.qRows;
-                qSTileIdx = geometry.qStart / qBaseTile_;
-            }
+            const fa950_task::Task geometry =
+                fa950_task::Decode(taskShape, taskIdxCurBatch, static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_,
+                                   qBaseTile_, taskOrderMode_);
+            uint32_t kvHeadIdx = geometry.headStart / groupSize;
+            uint32_t qNStartIdx = geometry.headStart;
+            uint32_t qNBlockSize = geometry.heads;
+            uint32_t qRowsInTask = geometry.qRows;
+            uint32_t qSTileIdx = geometry.qStart / qBaseTile_;
             int64_t gmOffsetQ = 0;
             int64_t gmOffsetK = 0;
             int64_t gmOffsetV = 0;
             int64_t gmOffsetO = 0;
-            int64_t qSOffset = qSTileIdx * qBaseTile_;
+            int64_t qSOffset = geometry.qStart;
             gmOffsetQ = qBOffset + qSOffset * strideQ + qNStartIdx * qHeadStride;
             gmOffsetO = oBOffset + qSOffset * strideO + qNStartIdx * oHeadStride;
             uint32_t lseHeadStride = static_cast<uint32_t>(faiTilingData->maxQSeqlen);
@@ -1071,15 +1056,14 @@ class FAIKernel950 {
             }
         }
         ReleaseSyncFlags<4, 4, 4>();
-        if constexpr (!IsDN && qFormat == Format::TND && kvcacheType == CacheMode::pagedCache &&
-                      maskCategory != MaskCategory::MASK_SWA) {
+        if constexpr (!IsDN && maskCategory != MaskCategory::MASK_SWA) {
             if (flashDecodeFlag_ != 0U) {
                 // All launched AIC/AIV blocks join after their partial DMAs
                 // complete. Reuse the main kernel's UB only after this barrier.
                 AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::SyncAll<false>();
 #ifdef __DAV_VEC__
-                FlashDecodeCombine950<ElementO, LseMode> combine(resource);
+                FlashDecodeCombine950<ElementO, LseMode, 0, qFormat != Format::TND> combine(resource);
                 combine(params);
 #endif
             }
@@ -1279,13 +1263,11 @@ class FAIKernel950 {
 
 template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMode kvcacheType, PageShape kvcacheShape,
           MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap>
-// SyncAll<false> in the kernel body requires batch-mode scheduling; without it,
-// concurrent streams running other sync kernels can deadlock on core allocation.
-__schedmode__(1) CATLASS_GLOBAL
-    void FAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse,
-                 GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv, GM_ADDR workspace,
-                 GM_ADDR tiling, float scaleValue, float softcapValue, uint32_t numBlocks,
-                 uint32_t maxNumBlocksPerBatch, int64_t kvSeqlenAllocated, FwdStorageParams storage)
+__aicore__ inline void RunFAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o,
+                                  GM_ADDR lse, GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ,
+                                  GM_ADDR seqUsedKv, GM_ADDR workspace, GM_ADDR tiling, float scaleValue,
+                                  float softcapValue, uint32_t numBlocks, uint32_t maxNumBlocksPerBatch,
+                                  int64_t kvSeqlenAllocated, FwdStorageParams storage)
 {
     using ArchTag = Arch::Ascend950;
     using ElementQ = InDtype;
@@ -1378,12 +1360,36 @@ __schedmode__(1) CATLASS_GLOBAL
 
 template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMode kvcacheType, PageShape kvcacheShape,
           MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap>
+// SyncAll<false> in the kernel body requires batch-mode scheduling; without it,
+// concurrent streams running other sync kernels can deadlock on core allocation.
+__schedmode__(1) CATLASS_GLOBAL
+    void FAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse,
+                 GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv, GM_ADDR workspace,
+                 GM_ADDR tiling, float scaleValue, float softcapValue, uint32_t numBlocks,
+                 uint32_t maxNumBlocksPerBatch, int64_t kvSeqlenAllocated, FwdStorageParams storage)
+{
+    RunFAInfer<InDtype, SMDtype, qFormat, kvFormat, kvcacheType, kvcacheShape, maskCategory, cacheLayout, LseMode,
+               HasSoftcap>(q, k, v, mask, blockTables, o, lse, actualQseqlen, actualKvseqlen, seqUsedQ, seqUsedKv,
+                           workspace, tiling, scaleValue, softcapValue, numBlocks, maxNumBlocksPerBatch,
+                           kvSeqlenAllocated, storage);
+}
+
+template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMode kvcacheType, PageShape kvcacheShape,
+          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap>
 __schedmode__(1) CATLASS_GLOBAL
     void FAInferDn(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse,
                    GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv,
                    GM_ADDR workspace, GM_ADDR tiling, float scaleValue, float softcapValue, uint32_t numBlocks,
                    uint32_t maxNumBlocksPerBatch, int64_t kvSeqlenAllocated, FwdStorageParams storage)
 {
+    const auto* plan = reinterpret_cast<__gm__ const FAInferTilingData*>(tiling);
+    if (workspace != nullptr && plan->flashDecodeFlag != 0U) {
+        RunFAInfer<InDtype, SMDtype, qFormat, kvFormat, kvcacheType, kvcacheShape, maskCategory, cacheLayout, LseMode,
+                   HasSoftcap>(q, k, v, mask, blockTables, o, lse, actualQseqlen, actualKvseqlen, seqUsedQ, seqUsedKv,
+                               workspace, tiling, scaleValue, softcapValue, numBlocks, maxNumBlocksPerBatch,
+                               kvSeqlenAllocated, storage);
+        return;
+    }
     using ArchTag = Arch::Ascend950;
     using ElementQ = InDtype;
     using ElementK = InDtype;

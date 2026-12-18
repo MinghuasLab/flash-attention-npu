@@ -1635,19 +1635,17 @@ def flash_attn_with_kvcache(
             q, k_cache, v_cache, page_table, None
         )
 
-    # FlashDecode schedules depend on the runtime KV lengths and are produced
-    # by the host tiler.  Keep the upstream metadata path for normal FA, but
-    # do not pre-build metadata for explicit FD or for the narrow auto-FD
-    # candidate shape.
-    auto_fd_candidate = (
-        num_splits == 0
+    # FP8 still uses the host FlashDecode schedule for paged TND.
+    fp8_decode = (
+        q.dtype not in (torch.float16, torch.bfloat16)
+        and num_splits == 0
         and page_table is not None
         and cu_seqlens_q is not None
         and max_seqlen_q is not None
         and max_seqlen_q <= 16
     )
     empty_query = cu_seqlens_q is not None and q.shape[0] == 0 and max_seqlen_q == 0
-    use_host_tiling = num_splits > 1 or auto_fd_candidate or empty_query
+    use_host_tiling = num_splits > 1 or fp8_decode or empty_query
     if scheduler_metadata is None and not use_host_tiling:
         if cu_seqlens_q is not None:
             if max_seqlen_q is None:
@@ -1671,7 +1669,7 @@ def flash_attn_with_kvcache(
         else:
             page_size = None
             max_blocks = None
-        if cache_seqlens is not None:
+        if cache_seqlens is not None and (out_transposed or window_size[0] >= 0):
             max_seqlen_k_bound = int(cache_seqlens.max().item())
             # BNSD gives every head a max_q_seqlen-wide KV plane, so the per-batch KV
             # lengths must fit the allocated sequence dim. The host tiler enforces the

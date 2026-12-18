@@ -789,7 +789,7 @@ def test_flash_attn_varlen_metadata_flashdecode_matches_host_tiling():
 )
 def test_flashdecode_respects_num_splits(num_splits, expected_fd):
     """num_splits=1 disables FD; 0 is auto and values >1 request splitting."""
-    batch_size, q_seqlen, kv_seqlen = 1, 8, 2048
+    batch_size, q_seqlen, kv_seqlen = 1, 8, 4096
     num_heads, kv_heads, head_size = 32, 2, 128
     used_k = _int32_npu([kv_seqlen])
 
@@ -822,7 +822,7 @@ def test_flashdecode_respects_num_splits(num_splits, expected_fd):
 @pytest.mark.parametrize("metadata_path", [True, False])
 def test_flashdecode_is_independent_of_kv_storage_and_q_layout(metadata_path):
     """One logical FD shape must work for dense/paged KV and BSND/TND Q."""
-    batch_size, q_seqlen, kv_seqlen = 1, 8, 2048
+    batch_size, q_seqlen, kv_seqlen = 1, 8, 4096
     num_heads, kv_heads, head_size, page_size = 32, 2, 128, 128
     query = make_random_tensor(
         (batch_size, q_seqlen, num_heads, head_size), torch.float16, device="npu"

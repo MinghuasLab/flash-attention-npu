@@ -149,6 +149,12 @@ FA950_TASK_INLINE Shape MakeShape(uint32_t q, uint32_t heads, uint32_t kvHeads, 
     return s;
 }
 
+FA950_TASK_INLINE Shape FdShape(uint32_t q, uint32_t heads, uint32_t kvHeads, uint32_t qTile, bool quantized)
+{
+    // Each split reads one KV head. Keep the base grid independent of the active core count.
+    return MakeShape(q, heads, kvHeads, qTile, 1U, 1U, false, quantized, false);
+}
+
 FA950_TASK_INLINE Task Decode(const Shape& s, uint32_t index, uint32_t q, uint32_t heads, uint32_t kvHeads,
                               uint32_t qTile, uint32_t orderMode = 0U)
 {

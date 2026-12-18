@@ -107,6 +107,7 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     args.kvCumulative = kv_cumulative;
     args.pagedKV = page_size.has_value() ? 1u : 0u;
     args.quantMode = quant_mode;
+    args.numSplits = static_cast<uint32_t>(num_splits);
     // Schedule is scale/softcap independent; hasSoftcap is API parity only.
     (void)hasSoftcap;
     return GetSchedulerMetadataImpl(
