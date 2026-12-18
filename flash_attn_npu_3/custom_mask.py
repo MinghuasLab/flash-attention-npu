@@ -1,7 +1,9 @@
 # Copyright (c) 2026, Minghua Shen.
 
+import inspect
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import wraps
 
 import torch
 
@@ -9,7 +11,28 @@ import torch
 _FA3_CUSTOM_MASK = ContextVar("fa3_custom_mask", default=None)
 
 
+def _ignore_mask_args(func):
+    """Ignore mask arguments during shape inference and preserve the native signature."""
+    count = len(inspect.getfullargspec(func).args)
+
+    @wraps(func)
+    def wrapper(
+        *args, attn_mask=None, attn_mask_packed_keep=None, use_mask_context=False, **kwargs
+    ):
+        return func(*args[:count], **kwargs)
+
+    return wrapper
+
+
 def _get_custom_masks():
+    # Defer the context lookup so each compiled call sees its current mask.
+    if torch.compiler.is_compiling():
+        return None, None, True
+    attn_mask, attn_mask_packed_keep = _read_mask_context()
+    return attn_mask, attn_mask_packed_keep, False
+
+
+def _read_mask_context():
     mask = _FA3_CUSTOM_MASK.get()
     if mask is None:
         return None, None

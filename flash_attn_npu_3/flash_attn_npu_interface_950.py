@@ -12,7 +12,7 @@ from torch.utils import _python_dispatch
 # isort: off
 import flash_attn_npu_3_950
 from ._custom_mask_validation import validate_cache, validate_forward
-from .custom_mask import _get_custom_masks
+from .custom_mask import _get_custom_masks, _read_mask_context
 # isort: on
 
 if torch.__version__ >= "2.4.0":
@@ -290,7 +290,7 @@ def _flash_attn_forward_impl(
     auto_kv_metadata: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     if use_mask_context:
-        attn_mask, attn_mask_packed_keep = _get_custom_masks()
+        attn_mask, attn_mask_packed_keep = _read_mask_context()
     if cu_seqlens_q is not None:
         _validate_varlen_query(q, cu_seqlens_q, max_seqlen_q=max_seqlen_q)
     if attn_mask is not None or attn_mask_packed_keep is not None:
@@ -1642,8 +1642,7 @@ def flash_attn_with_kvcache(
             logsumexp of each row of the matrix QK^T * scaling (e.g., log of the softmax
             normalization factor).
     """
-    use_mask_context = torch.compiler.is_compiling()
-    attn_mask, attn_mask_packed_keep = (None, None) if use_mask_context else _get_custom_masks()
+    attn_mask, attn_mask_packed_keep, use_mask_context = _get_custom_masks()
     if attn_mask is not None or attn_mask_packed_keep is not None:
         validate_cache(
             attn_mask,

@@ -9,7 +9,7 @@ import torch
 # We need to import the kernels after importing torch
 from . import flash_attn_npu_3  # Registers operators with PyTorch
 from ._custom_mask_validation import validate_cache, validate_forward
-from .custom_mask import _get_custom_masks
+from .custom_mask import _get_custom_masks, _ignore_mask_args, _read_mask_context
 
 # isort: on
 
@@ -309,7 +309,7 @@ def _flash_attn_forward(
     use_mask_context: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     if use_mask_context:
-        attn_mask, attn_mask_packed_keep = _get_custom_masks()
+        attn_mask, attn_mask_packed_keep = _read_mask_context()
     is_varlen_q = cu_seqlens_q is not None
     if is_varlen_q:
         _validate_varlen_query(q, cu_seqlens_q, max_seqlen_q=max_seqlen_q)
@@ -398,14 +398,7 @@ def _flash_attn_forward(
 
 
 @_torch_register_fake_wrapper("flash_attn_npu_3::_flash_attn_forward")
-def _flash_attn_forward_dispatch_fake(
-    *args, attn_mask=None, attn_mask_packed_keep=None, use_mask_context=False, **kwargs
-):
-    # Masks do not affect output shapes. The dispatcher can pass them positionally.
-    native_argcount = _flash_attn_forward_fake.__code__.co_argcount
-    return _flash_attn_forward_fake(*args[:native_argcount], **kwargs)
-
-
+@_ignore_mask_args
 def _flash_attn_forward_fake(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1643,8 +1636,7 @@ def flash_attn_with_kvcache(
             logsumexp of each row of the matrix QK^T * scaling (e.g., log of the softmax
             normalization factor).
     """
-    use_mask_context = torch.compiler.is_compiling()
-    attn_mask, attn_mask_packed_keep = (None, None) if use_mask_context else _get_custom_masks()
+    attn_mask, attn_mask_packed_keep, use_mask_context = _get_custom_masks()
 
     assert k_cache.stride(-1) == 1, "k_cache must have contiguous last dimension"
     assert v_cache.stride(-1) == 1, "v_cache must have contiguous last dimension"
