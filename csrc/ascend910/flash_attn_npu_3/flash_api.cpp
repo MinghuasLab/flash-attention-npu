@@ -835,6 +835,8 @@ std::vector<at::Tensor> mha_fwd(
     return {out, softmaxlse};
 }
 
+#include "../../custom_mask/ascend910/tree_host.hpp"
+
 at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int64_t max_seqlen_k, int64_t num_heads_q,
                                   int64_t num_heads_kv, int64_t headdim, int64_t headdim_v, pybind11::object qkv_dtype,
                                   at::Tensor cache_seqlens, std::optional<at::Tensor> seqlens_q,
@@ -1583,6 +1585,8 @@ PYBIND11_MODULE(flash_attn_npu_3, m)
     m.def("_clear_device_mask_cache", &ClearDeviceTriuMaskCache);
     py::module_::import("atexit").attr("register")(m.attr("_clear_device_mask_cache"));
     m.def("fwd", &mha_fwd, "Forward pass, with KV-cache");
+    // Deprecated and no longer maintained.
+    m.def("tree_fwd", &fa3_mask::TreeForward910, "Custom-mask forward");
     m.def("bwd", &mha_bwd, "Backward pass", py::arg("dout"), py::arg("q"), py::arg("k"), py::arg("v"), py::arg("out"),
           py::arg("softmax_lse"), py::arg("dq"), py::arg("dk"), py::arg("dv"), py::arg("cu_seqlens_q"),
           py::arg("cu_seqlens_k"), py::arg("seqused_q"), py::arg("seqused_k"), py::arg("max_seqlen_q"),
