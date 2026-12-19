@@ -33,6 +33,41 @@ uint64_t CeilDivU64(uint64_t value, uint64_t divisor)
     return (value + divisor - 1) / divisor;
 }
 
+// Each sequence starts a fresh set of waves. Prefix space grows with batch,
+// independent of the number of 128-token tiles in a sequence.
+uint32_t PlanLongTnd(const FAGInfo& info, FAGTilingData& t)
+{
+    const bool causal = info.maskType == MaskType::CAUSAL;
+    if (info.qSeqlen < 32768 || info.fixpipeDkScaleExact || info.softcapValue != 0 || (causal && info.kvHeadNum % 2))
+        return 0;
+    const uint64_t heads = causal ? info.kvHeadNum / 2 : info.kvHeadNum;
+    constexpr uint64_t limit = std::numeric_limits<uint32_t>::max();
+    uint32_t end[TND_SWIZZLE_PREFIX_NUM] = {};
+    uint64_t tokens = 0;
+    for (uint32_t b = 0; b < info.batch; ++b) {
+        const int64_t length = info.actualSeqQ[b];
+        if (length < 8192 || length != info.actualSeqKv[b] || static_cast<uint64_t>(length) > info.qSeqlen)
+            return 0;
+        const uint64_t tiles = CeilDivU64(length, t.qTile);
+        const uint64_t waves = CeilDivU64(tiles * heads, info.aicNum);
+        const uint64_t span = (tiles + causal) * t.groupSize;
+        if (waves > (limit - end[b]) / span || waves > limit / info.aicNum)
+            return 0;
+        tokens += length;
+        end[b + 1] = end[b] + waves * span;
+    }
+    if (tokens != info.totalQ || tokens != info.totalKv)
+        return 0;
+
+    // Publish prefixes only after validating the entire packed input.
+    t.tndPrefix[0] = t.tndCausalP1[0] = 0;
+    for (uint32_t b = 0; b < info.batch; ++b) {
+        t.tndPrefix[b + 1] = t.tndPrefix[b] + info.actualSeqQ[b];
+        t.tndCausalP1[b + 1] = end[b + 1];
+    }
+    return end[info.batch];
+}
+
 // A seven-core cohort handles two KV heads. Every cohort repeats the same
 // collision-free row/column schedule; only the head base changes on device.
 void PlanShortPairs(FAGTilingData& t, bool causal, uint32_t cores)
@@ -872,7 +907,8 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
             shortUniformMha && info.maskType == MaskType::CAUSAL && heads == 32 && info.aicNum == 28;
         bool paddedTnd = bounded && paddedLengths && (wideMha || d128) && tiling.qTile == tiling.kvTile &&
                          (info.qSeqlen >= 1024 || shortPackedTriangle || shortCausalMha || shortPackedGqa);
-        const bool raggedColumn = paddedTnd && !uniformTnd &&
+        const uint32_t longRounds = optimizeGqaColumns && bounded && d128 && tiles128 ? PlanLongTnd(info, tiling) : 0;
+        const bool raggedColumn = !longRounds && paddedTnd && !uniformTnd &&
                                   (tiling.groupSize > 1 || wideMha || info.maskType == MaskType::NO_MASK) &&
                                   info.kvHeadNum % 2 == 0 &&
                                   CeilDivU64(info.batch * info.kvHeadNum * CeilDivU64(info.qSeqlen, tiling.qTile),
@@ -910,7 +946,7 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
                                  heads >= info.aicNum && heads <= TND_SWIZZLE_PREFIX_NUM &&
                                  info.aicNum <= LEGACY_VARLEN_CORES && info.maskType == MaskType::CAUSAL &&
                                  info.kvHeadNum % 2 == 0;
-        paddedTnd |= shortMlaGqa;
+        paddedTnd |= shortMlaGqa || longRounds;
         // A physical buffer can include unused tail rows. For large TND batches use the
         // actual lengths even when the allocated shape looks like a uniform packed grid.
         const bool groupedPrefix = info.batch >= TND_DENSE_PREFIX_NUM;
@@ -1413,6 +1449,13 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
         const bool densePair8 = fullPacked && uniformTnd && d128 && !causal && g == 4 && m == 8 && info.qSeqlen == 1024;
         if ((shortUniformGqa || densePair8) && k == 7 * (bh / 2) && bh % 2 == 0)
             PlanShortPairs(tiling, causal, k);
+        if (longRounds) {
+            tiling.detKind = fag_det_host::KIND_RAGGED_COLUMN;
+            tiling.detPrivDkv = tiling.detBufNum = 1;
+            tiling.detColumnRounds = 0; // per-sequence, instead of fixed, column rounds
+            tiling.usedCoreNum = info.aicNum;
+            tiling.detMaxRound = longRounds;
+        }
         const bool wideDenseColumns =
             (info.layout == Layout::BSND || uniformWideDense) && (info.qSeqlen <= 512 || info.qSeqlen >= 4096) &&
             (sel.kind == fag_det_host::KIND_DENSE_INDEX || sel.kind == fag_det_host::KIND_DENSE_SWIZZLE);

@@ -508,6 +508,11 @@ def test_fa_bwd_det_varlen(
         for name, layouts, lengths, hq, hkv, dim, causal, dtype in [
             ("head-dense", ("bsnd", "tnd"), (512,) * 7, 16, 16, 128, False, torch.bfloat16),
             ("head-causal", ("bsnd", "tnd"), (512,) * 7, 16, 16, 128, True, torch.bfloat16),
+            ("long-mha-causal", ("bsnd",), (8192,), 2, 2, 128, True, torch.bfloat16),
+            ("long-mha-full", ("bsnd",), (8192,), 1, 1, 128, False, torch.bfloat16),
+            ("long-gqa-full", ("bsnd",), (8192,), 2, 1, 128, False, torch.bfloat16),
+            ("ragged-causal", ("tnd-long",), (8193, 8319), 2, 2, 128, True, torch.bfloat16),
+            ("ragged-full", ("tnd-long",), (8319, 8193), 2, 1, 128, False, torch.bfloat16),
             ("gqa-fold", ("bsnd", "tnd"), (256,) * 2, 32, 16, 128, True, torch.bfloat16),
             ("gqa-columns", ("bsnd", "tnd-max-kv"), (1024,) * 7, 2, 1, 128, False, torch.bfloat16),
             ("balanced", ("bsnd",), (256,), 2, 1, 128, True, torch.bfloat16),
@@ -573,6 +578,10 @@ def test_det_column_gradients(layout, lengths, hq, hkv, dim, causal, dtype, kv_l
     if layout != "bsnd":
         # A conservative KV bound selects the packed GQA column planner.
         max_kv = max(kv_lengths) + (128 if layout == "tnd-max-kv" else 0)
+        # Conservative bounds exercise the long TND planner without a 32K-square CPU reference.
+        max_q = max(lengths)
+        if layout == "tnd-long":
+            max_q = max_kv = 32768
         offsets = torch.tensor(cu, dtype=torch.int32, device="npu")
         run = partial(
             run_bwd_varlen,
@@ -580,7 +589,7 @@ def test_det_column_gradients(layout, lengths, hq, hkv, dim, causal, dtype, kv_l
             lse.npu(),
             offsets,
             torch.tensor(cu_k, dtype=torch.int32, device="npu"),
-            max(lengths),
+            max_q,
             max_kv,
             scale,
             causal,

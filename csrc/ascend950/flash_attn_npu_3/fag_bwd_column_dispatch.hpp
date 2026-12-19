@@ -23,10 +23,10 @@
 
 namespace fag_bwd {
 template <typename T, Layout L, bool Masked, bool Softcap = false, unsigned HeadDim = 0, unsigned Group = 0,
-          bool Wide = false, unsigned PairGroups = 0>
+          bool Wide = false, unsigned PairGroups = 0, bool Long = false>
 void LaunchColumnKernel(const LaunchArgs& a)
 {
-    FlashAttentionV3Bwd950<T, L, Masked, true, Softcap, false, false, true, HeadDim, Group, Wide, PairGroups>
+    FlashAttentionV3Bwd950<T, L, Masked, true, Softcap, false, false, true, HeadDim, Group, Wide, PairGroups, Long>
         <<<a.launchBlockDim, nullptr, a.aclStream>>>(a.dout, a.q, a.k, a.v, a.out, a.mask, a.softmaxLse, a.cuSeqQ,
                                                      a.cuSeqKv, a.seqUsedQ, a.seqUsedKv, a.dq, a.dk, a.dv, a.workspace,
                                                      a.tiling);
@@ -66,6 +66,12 @@ bool TryLaunchBf16Columns(const LaunchArgs& a)
 template <typename T, Layout L>
 void LaunchDetColumns(const LaunchArgs& a)
 {
+    if constexpr (std::is_same_v<T, bfloat16_t>) {
+        if (a.longColumns)
+            return detail::WithBool(a.isCausal, [&](auto causal) {
+                LaunchColumnKernel<T, L, decltype(causal)::value, false, 0, 0, false, 0, true>(a);
+            });
+    }
     if constexpr (L == Layout::TND) {
         if (a.shortPair) {
             return detail::WithBool(a.isCausal, [&](auto masked) {

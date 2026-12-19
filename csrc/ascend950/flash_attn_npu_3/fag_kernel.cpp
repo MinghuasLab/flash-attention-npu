@@ -102,14 +102,16 @@ template <typename DataType, class BlockMmadSdP_, class BlockMmaddQKV_, class Ep
           bool SINGLE_VEC = false, bool PlannedKernel = false>
 #else
           bool SINGLE_VEC = false, bool PlannedKernel = false, unsigned HeadDim = 0, unsigned ColumnGroup = 0,
-          bool WideDenseSwizzle = false, unsigned PairGroups = 0>
+          bool WideDenseSwizzle = false, unsigned PairGroups = 0, bool Long = false>
 #endif
 class FlashAttentionScoreGrad950 {
   public:
 #ifdef FAG_COLUMN_SCHEDULE_KERNEL
     using PairTile = FAGTiling950::PairTile;
     static constexpr bool ShortFoldGqa = PairGroups == 2;
-    static constexpr bool PREFETCH_COLUMN_ROWS = ColumnGroup == 4 && INPUT_LAYOUT == FAGTiling950::Layout::TND;
+    static constexpr bool LongTnd = Long && INPUT_LAYOUT == FAGTiling950::Layout::TND;
+    static constexpr bool PREFETCH_COLUMN_ROWS =
+        Long || (ColumnGroup == 4 && INPUT_LAYOUT == FAGTiling950::Layout::TND);
 #endif /* FAG_COLUMN_SCHEDULE_KERNEL */
     using BlockMmadSdP = BlockMmadSdP_;
     using BlockMmaddQKV = BlockMmaddQKV_;
@@ -208,6 +210,10 @@ class FlashAttentionScoreGrad950 {
         kvBlockSize_ = (HeadDim || ColumnGroup || PlannedKernel) ? 128U : tiling_->kvTile;
 #endif
 #ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if constexpr (Long) {
+            qkHeadDim_ = vHeadDim_ = qBlockSize_ = kvBlockSize_ = 128;
+            earlyDkvCast_ = false;
+        }
         if constexpr (PairGroups == 4) {
             groupNum_ = 4;
             qkHeadDim_ = vHeadDim_ = qBlockSize_ = kvBlockSize_ = 128;
@@ -272,11 +278,27 @@ class FlashAttentionScoreGrad950 {
 #else
                 detBufNum_ = ColumnGroup || HeadDim || tiling_->detBufNum == 0 ? 1 : tiling_->detBufNum;
                 detPrivDkv_ = (ColumnGroup || HeadDim || tiling_->detPrivDkv != 0);
+                if constexpr (Long) {
+                    detKind_ = LongTnd         ? fag_det::KIND_RAGGED_COLUMN
+                               : IS_ATTEN_MASK ? fag_det::KIND_GQA_CAUSAL
+                                               : fag_det::KIND_TND_GQA_COLUMN;
+                    detPrivDkv_ = true;
+                    detBufNum_ = 1;
+                }
 #endif
                 dkPrivSlotElems_ = static_cast<uint64_t>(kvBlockSize_) * qkHeadDimAlign_;
                 dvPrivSlotElems_ = static_cast<uint64_t>(kvBlockSize_) * vHeadDimAlign_;
                 totalRounds_ = static_cast<uint32_t>(tiling_->detMaxRound);
 #ifdef FAG_COLUMN_SCHEDULE_KERNEL
+                if constexpr (Long && !LongTnd && IS_ATTEN_MASK) {
+                    const uint32_t m = qSeqlen_ / 128;
+                    if (batchNum_ * kvHeadNum_ == 2 && m >= coreNum_) {
+                        const uint32_t tail = m % coreNum_;
+                        pairedCols_ = m - tail;
+                        detColumnRounds_ = (m + tail + 1) * groupNum_;
+                        totalRounds_ = m / coreNum_ * detColumnRounds_ + tail * groupNum_;
+                    }
+                }
                 if constexpr (HeadDim != 0) {
                     const uint32_t heads = batchNum_ * kvHeadNum_, remainder = heads % coreNum_;
                     if (!earlyDkvCast_ && tiling_->detCastChunkRows && remainder && 4 * remainder <= coreNum_) {
@@ -421,7 +443,7 @@ class FlashAttentionScoreGrad950 {
         // (~1.20x → ~1.27x); keep them sequential on the full vector grid.
 #ifdef FAG_COLUMN_SCHEDULE_KERNEL
         // Every full row and column in the pair plan has a first-writer overwrite.
-        if constexpr (PairGroups != 4)
+        if constexpr (PairGroups != 4 && !Long)
 #endif
             epiloguePre_(vectorBlockIdx, vectorCoreNum, vWaitMte3Ping);
 #ifdef FAG_COLUMN_SCHEDULE_KERNEL
@@ -466,6 +488,8 @@ class FlashAttentionScoreGrad950 {
 #ifdef FAG_COLUMN_SCHEDULE_KERNEL
     CATLASS_DEVICE bool UseHeadDkSlot() const
     {
+        if constexpr (Long)
+            return true;
         return (HeadDim == 128 || tiling_->detHeadDkToUb) && !earlyDkvCast_ && tiling_->wideDvDirect &&
                !tiling_->dkCastInUb;
     }
@@ -896,7 +920,8 @@ class FlashAttentionScoreGrad950 {
     CATLASS_DEVICE void FillUniformTile(uint64_t id, uint32_t head, uint32_t group, uint32_t row, uint32_t col,
                                         FAGBlockInfo& block)
     {
-        const uint32_t length = Groups == 1 ? 512U : qSeqlen_;
+        const uint32_t length = Groups == 1 && !Long ? 512U : qSeqlen_;
+        const uint32_t groups = Long ? groupNum_ : Groups;
         const uint32_t batch = head / kvHeadNum_, h = head % kvHeadNum_;
         block.blockId = id;
         block.batchIdx = batch;
@@ -911,7 +936,7 @@ class FlashAttentionScoreGrad950 {
         block.firstHalfRealS1 = SINGLE_VEC ? 128 : 64;
         block.totalS1Start = static_cast<uint64_t>(batch) * length + block.s1Start;
         block.totalS2Start = static_cast<uint64_t>(batch) * length + block.s2Start;
-        block.qOffset = block.doutOffset = (block.totalS1Start * (kvHeadNum_ * Groups) + h * Groups + group) * Dim;
+        block.qOffset = block.doutOffset = (block.totalS1Start * (kvHeadNum_ * groups) + h * groups + group) * Dim;
         block.kOffset = block.vOffset = (block.totalS2Start * kvHeadNum_ + h) * Dim;
         block.loadKv = block.initDkv = block.flushDkv = true;
         block.detParity = 0;
@@ -962,6 +987,73 @@ class FlashAttentionScoreGrad950 {
             block.atomicDq = !(entry & PairTile::FirstDq);
             block.atomicSharedKv = !(entry & PairTile::FirstKv);
             block.waitStage = entry >> PairTile::WaitShift;
+            return true;
+        }
+        if constexpr (LongTnd) {
+            const uint32_t step = blockId / coreNum_;
+            if (step >= seqEnd_) {
+                seqStart_ = seqEnd_;
+                const uint32_t b = seqIdx_++;
+                seqEnd_ = tiling_->tndCausalP1[b + 1];
+                laneTokenStart_ = tiling_->tndPrefix[b];
+                laneLength_ = tiling_->tndPrefix[b + 1] - laneTokenStart_;
+                seqTiles_ = (laneLength_ + 127) / 128;
+                detColumnRounds_ = (seqTiles_ + IS_ATTEN_MASK) * groupNum_;
+            }
+            const uint32_t m = seqTiles_, local = step - seqStart_;
+            const uint32_t col = local / detColumnRounds_ * coreNum_ + coreIdxBn2s2_;
+            const uint32_t unit = col / m;
+            if (unit >= (IS_ATTEN_MASK ? kvHeadNum_ / 2 : kvHeadNum_))
+                return false;
+            const uint32_t j = col % m, x = j + local % detColumnRounds_ / groupNum_;
+            const bool second = IS_ATTEN_MASK && x >= m;
+            fag_det::Coord c{};
+            c.batch = seqIdx_ - 1;
+            c.n2 = IS_ATTEN_MASK ? 2 * unit + second : unit;
+            c.g = local % groupNum_;
+            c.s1 = IS_ATTEN_MASK ? (second ? 2 * m - 1 - x : x) : x % m;
+            c.s2 = second ? m - 1 - j : j;
+            FillBlockInfoBn2s2<true>(blockId, c, block);
+            // First wave containing this row, in decreasing column issue order.
+            const uint32_t lo = second ? m - 1 - c.s1 : 0;
+            const uint32_t hi = second ? m - 1 : c.s1;
+            block.atomicDq = j != Min(hi, lo + coreNum_ - 1 - (unit * m + lo) % coreNum_);
+            return true;
+        }
+        if constexpr (Long) {
+            // A folded pair uses m + 1 columns. Walk the second head in reverse
+            // to keep all dK/dV updates for a given column on the same core.
+            const uint32_t m = qSeqlen_ / 128;
+            const uint32_t step = blockId / coreNum_;
+            const uint32_t slot = (step / detColumnRounds_) * coreNum_ + coreIdxBn2s2_;
+            if (IS_ATTEN_MASK && pairedCols_) {
+                // Pair opposite columns from the full waves. The remaining
+                // bottom-right triangles fit into a single short folded wave.
+                const uint32_t t = step % detColumnRounds_ / groupNum_;
+                const bool tail = slot >= pairedCols_;
+                const uint32_t j = tail ? slot - pairedCols_ : slot;
+                if (tail && j > m - pairedCols_)
+                    return false;
+                const uint32_t x = (tail ? pairedCols_ : 0) + j + t;
+                const bool second = x >= m;
+                const uint32_t row = second ? 2 * m - 1 - x : x;
+                const uint32_t col = second ? (tail ? m - j : pairedCols_ - 1 - j) : (tail ? pairedCols_ : 0) + j;
+                FillUniformTile<128, 1>(blockId, second, step % groupNum_, row, col, block);
+                // Earliest wave containing this row, last eligible lane first.
+                const uint32_t first =
+                    second ? Min(row, pairedCols_ - 1) / coreNum_ * coreNum_ : Min(row, coreNum_ - 1);
+                block.atomicDq = col != first;
+                return true;
+            }
+            const uint32_t unit = slot / (m + IS_ATTEN_MASK);
+            if (unit >= batchNum_ * kvHeadNum_ / (IS_ATTEN_MASK ? 2 : 1))
+                return false;
+            const uint32_t col = slot % (m + IS_ATTEN_MASK);
+            const uint32_t row = col + (step % detColumnRounds_) / groupNum_;
+            const bool second = IS_ATTEN_MASK && row >= m;
+            const uint32_t head = unit * (IS_ATTEN_MASK ? 2 : 1) + second;
+            FillUniformTile<128, 1>(blockId, head, step % groupNum_, second ? 2 * m - 1 - row : row % m,
+                                    second ? m - col : col, block);
             return true;
         }
         if constexpr (WideDenseSwizzle) {
@@ -1256,7 +1348,8 @@ class FlashAttentionScoreGrad950 {
     {
 #ifdef __DAV_CUBE__
 #ifdef FAG_COLUMN_SCHEDULE_KERNEL
-        constexpr bool dpFirst = (ColumnGroup == 4 && (INPUT_LAYOUT == FAGTiling950::Layout::TND ||
+        constexpr bool dpFirst = Long ||
+                                 (ColumnGroup == 4 && (INPUT_LAYOUT == FAGTiling950::Layout::TND ||
                                                        INPUT_LAYOUT == FAGTiling950::Layout::BSND)) ||
                                  (ColumnGroup == 1 && INPUT_LAYOUT == FAGTiling950::Layout::BSND && IS_ATTEN_MASK);
 #endif /* FAG_COLUMN_SCHEDULE_KERNEL */
@@ -1282,9 +1375,9 @@ class FlashAttentionScoreGrad950 {
                                   !HeadDim && !ColumnGroup && tiling_->detDenseFirst == 5;
         const bool taggedFences = shortPair || sharedTail || (HeadDim && tailStart_ != ~0U);
         const bool headOwned = !ColumnGroup && (sharedTail || reverseHeads || HeadDim || fag_det::OwnsHead(detKind_));
-        const bool interleave = (ColumnGroup || (tiling_->wideDvDirect != 0 && detPrivDkv_));
+        const bool interleave = (Long || ColumnGroup || (tiling_->wideDvDirect != 0 && detPrivDkv_));
         mm12.reserveSecondC = KeepFirstDkSlice();
-        const bool groupedFence = ColumnGroup || detKind_ == fag_det::KIND_BALANCED_COLUMN ||
+        const bool groupedFence = Long || ColumnGroup || detKind_ == fag_det::KIND_BALANCED_COLUMN ||
                                   detKind_ == fag_det::KIND_GQA_CAUSAL || detKind_ == fag_det::KIND_RAGGED_COLUMN;
         const uint32_t fenceStride = groupedFence ? groupNum_ : 1;
 #endif
@@ -2796,7 +2889,9 @@ class FlashAttentionScoreGrad950 {
             atomicDq = block.s1BlockIdx != block.s2BlockIdx;
 #endif /* FAG_COLUMN_SCHEDULE_KERNEL */
 #ifdef FAG_COLUMN_SCHEDULE_KERNEL
-        if constexpr (ShortFoldGqa) {
+        if (LongTnd || (Long && IS_ATTEN_MASK && pairedCols_)) {
+            atomicDq = block.atomicDq;
+        } else if constexpr (ShortFoldGqa) {
             const bool second = ((block.batchIdx * kvHeadNum_ + block.n2Idx) & 1U) != 0;
             atomicDq = block.s1BlockIdx == 1U && block.s2BlockIdx == static_cast<uint32_t>(second);
         } else
@@ -3367,7 +3462,7 @@ class FlashAttentionScoreGrad950 {
                                        softcapInputScale_, softcapValue_, subBlockRealS1, subBlockIdx);
 #else
                                        softcapInputScale_, softcapValue_, subBlockRealS1, subBlockIdx,
-                                       PREFETCH_COLUMN_ROWS);
+                                       PREFETCH_COLUMN_ROWS, Long);
 #endif
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(vToMte2Event);
         }
@@ -3496,6 +3591,10 @@ class FlashAttentionScoreGrad950 {
     fag_det::Shape detShape_{};
     uint32_t detKind_ = 0;
     uint32_t detColumnRounds_ = 0;
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+    uint32_t pairedCols_ = 0;
+    uint32_t seqIdx_ = 0, seqTiles_ = 0, seqStart_ = 0, seqEnd_ = 0;
+#endif
     uint32_t detBufNum_ = 1;
     bool detPrivDkv_ = false;
     bool earlyDkvCast_ = false;
@@ -3614,7 +3713,7 @@ template <typename DataType, FAGTiling950::Layout INPUT_LAYOUT, bool IS_CAUSAL, 
           bool SINGLE_VEC = false, bool PlannedKernel = false, bool HeadOwned = false>
 #else
           bool SINGLE_VEC, bool PlannedKernel, bool ColumnSchedule, unsigned HeadDim = 0, unsigned ColumnGroup = 0,
-          bool WideDenseSwizzle = false, unsigned PairGroups = 0>
+          bool WideDenseSwizzle = false, unsigned PairGroups = 0, bool Long = false>
 #endif
 // SyncAll<false> requires batch-mode scheduling to avoid multi-stream deadlocks.
 __schedmode__(1) CATLASS_GLOBAL
@@ -3670,7 +3769,7 @@ __schedmode__(1) CATLASS_GLOBAL
                                    PlannedKernel>;
 #else
                                    INPUT_LAYOUT, IS_CAUSAL, IS_DETERMINISTIC, IS_SOFTCAP, SINGLE_VEC, PlannedKernel,
-                                   HeadDim, ColumnGroup, WideDenseSwizzle, PairGroups>;
+                                   HeadDim, ColumnGroup, WideDenseSwizzle, PairGroups, Long>;
 #endif
     FAGKernelParams params{dout,         q,        k,         v,  out, mask, softmax_lse, cu_seqlens_q,
                            cu_seqlens_k, seqUsedQ, seqUsedKv, dq, dk,  dv,   workspace,   tiling};

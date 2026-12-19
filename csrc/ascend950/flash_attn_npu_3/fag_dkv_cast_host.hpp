@@ -253,7 +253,9 @@ inline int64_t GetBackwardTiling(const FAGInfo& info, FAGTilingData& t, bool dir
             }
         }
     }
-    const auto status = GetFAGTilingParam(info, t, direct);
+    const bool bf16Columns = bf16 && info.deterministic && info.layout == Layout::TND &&
+                             info.detSchedule == static_cast<uint32_t>(DetSchedule::BN2S2);
+    const auto status = GetFAGTilingParam(info, t, direct, bf16Columns);
     if (status == 0 && info.deterministic && info.qkHeadDim == 192 && info.vHeadDim == 128) {
         // The generic BN2S2 kernel handles independent QK and V dimensions.
         // Head-owned MLA returned above. Check the fallback before dispatch.
@@ -362,6 +364,12 @@ inline void ConfigureDetStores(FAGTilingData& t, const FAGInfo& info, bool softc
         return;
     t.wideDvDirect = CanStoreDetColumns(t, k, v, dk, dv, {&q, &k, &v, &out, &dout, &dq, &lse}, cuQ, cuKv);
     t.earlyDkvCast = t.wideDvDirect && info.qkHeadDim == 128 && info.fixpipeDkScaleExact;
+    // A single causal pair can spread its short columns over the full grid.
+    // The workspace is already sized for info.aicNum private columns.
+    if (info.layout == Layout::BSND && t.detKind == fag_det_host::KIND_GQA_CAUSAL && t.batch * t.kvHeadNum == 2 &&
+        t.qSeqlen >= 8192 && t.qSeqlen % 128 == 0 && t.qSeqlen == t.kvSeqlen && t.qkHeadDim == 128 &&
+        t.vHeadDim == 128 && t.wideDvDirect)
+        t.usedCoreNum = info.aicNum;
     t.detHeadDkToUb = CanReuseHeadDpForDk(info, t);
     if (!softcap && (t.groupSize == 4 || t.detDenseFirst == 2) && t.detKind == fag_det_host::KIND_BALANCED_COLUMN &&
         CanCastDetDkInUb(t))
@@ -395,7 +403,22 @@ inline void ConfigureDetColumns(FagD512PartialLaunchArgs& args, const FAGTilingD
                 "FAG950 short-pair tiling requires TND layout");
     args.shortFoldGqa = uniform && UseShortFoldGqa(t);
     args.fixedDetDim = uniform ? OwnedHeadDimension(t) : 0;
-    args.useDetColumns = args.fixedDetDim || UseDetColumns(t);
+    const bool longKind =
+        t.maskType == static_cast<uint32_t>(MaskType::CAUSAL)
+            ? t.detKind == fag_det_host::KIND_GQA_CAUSAL
+            : t.maskType == static_cast<uint32_t>(MaskType::NO_MASK) &&
+                  (t.detKind == fag_det_host::KIND_DENSE_SWIZZLE || t.detKind == fag_det_host::KIND_TND_GQA_COLUMN);
+    // Reuse dP for dK after the last vector consumer. Long Full GQA visits
+    // all query heads of each row together, retaining exclusive KV ownership.
+    args.longColumns = uniform && longKind && t.layout == static_cast<uint32_t>(Layout::BSND) && t.detPrivDkv &&
+                       t.detBufNum == 1 && t.qkHeadDim == 128 && t.vHeadDim == 128 && t.qTile == 128 &&
+                       t.kvTile == 128 && t.wideDvDirect && !t.earlyDkvCast && !t.dkCastInUb &&
+                       t.qSeqlen == t.kvSeqlen && t.qSeqlen >= 8192 && t.qSeqlen % 128 == 0;
+    if (bf16 && t.detKind == fag_det_host::KIND_RAGGED_COLUMN && !t.detColumnRounds && t.qSeqlen >= 32768) {
+        TORCH_CHECK(uniform && t.wideDvDirect && !t.earlyDkvCast, "Invalid packed column outputs");
+        args.longColumns = true;
+    }
+    args.useDetColumns = args.longColumns || args.fixedDetDim || UseDetColumns(t);
 }
 
 } // namespace FAGTiling950
