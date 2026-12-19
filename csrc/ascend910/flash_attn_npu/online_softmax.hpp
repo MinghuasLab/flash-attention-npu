@@ -108,6 +108,8 @@ class BlockEpilogue<
         gDrop = gDrop_;
         strideDrop = strideDrop_;
         maxKvSeqlen = maxKvSeqlen_;
+        dropHeadStride = strideDrop_;
+        dropRowBytes = static_cast<uint32_t>(CeilDiv(maxKvSeqlen_, 8));
 
         lsUbTensor = resource.ubBuf.template GetBufferByByte<float>(LS_UB_TENSOR_OFFSET);
         lpUbTensor = resource.ubBuf.template GetBufferByByte<ElementOutput>(LP_UB_TENSOR_OFFSET);
@@ -134,6 +136,12 @@ class BlockEpilogue<
     __aicore__ inline void set_gmOffsetDrop(uint64_t gmOffsetDrop_)
     {
         gmOffsetDrop = gmOffsetDrop_;
+    }
+
+    __aicore__ inline void set_dropMaskLayout(uint64_t dropHeadStride_, uint32_t dropRowBytes_)
+    {
+        dropHeadStride = dropHeadStride_;
+        dropRowBytes = dropRowBytes_;
     }
 
     __aicore__ inline void SetVecMask(int32_t len)
@@ -615,7 +623,7 @@ class BlockEpilogue<
                                                   (columnNumPad - columnNumRound) / BLOCK_SIZE));
     }
 
-    __aicore__ inline void CopyDropMaskToUb(uint32_t qNOffset, uint32_t qSIdxCurBlock, uint32_t qSOffset,
+    __aicore__ inline void CopyDropMaskToUb(uint64_t qNOffset, uint32_t qSIdxCurBlock, uint64_t qSOffset,
                                             uint32_t rowNum, uint32_t columnNum, uint32_t qSBlockSize)
     {
         uint32_t rowsDone = 0;
@@ -624,11 +632,10 @@ class BlockEpilogue<
             AscendC::DataCopyPad(
                 dropUbTensor[rowsDone * ((columnNum > 256) ? 64 : 32)], gDrop[gmOffsetDrop + qNOffset + qSOffset],
                 AscendC::DataCopyExtParams(rowsCurHead, CeilDiv(columnNum, 8) * sizeof(ElementMask),
-                                           (CeilDiv(maxKvSeqlen, 8) - CeilDiv(columnNum, 8)) * sizeof(ElementMask), 0,
-                                           0),
+                                           (dropRowBytes - CeilDiv(columnNum, 8)) * sizeof(ElementMask), 0, 0),
                 AscendC::DataCopyPadExtParams<ElementMask>());
             rowsDone += rowsCurHead;
-            qNOffset += strideDrop;
+            qNOffset += dropHeadStride;
             qSIdxCurBlock = 0;
             qSOffset = 0;
         }
@@ -712,9 +719,9 @@ class BlockEpilogue<
         uint32_t stateRowOffset = taskStateSlot * 64 + rowOffset;
 
         if constexpr (HAS_DROPOUT_) {
-            uint32_t qNOffset = (rowOffsetIoGm / qSBlockSize) * strideDrop;
+            uint64_t qNOffset = static_cast<uint64_t>(rowOffsetIoGm / qSBlockSize) * dropHeadStride;
             uint32_t qSIdxCurBlock = rowOffsetIoGm % qSBlockSize;
-            uint32_t qSOffset = qSIdxCurBlock * CeilDiv(maxKvSeqlen, 8);
+            uint64_t qSOffset = static_cast<uint64_t>(qSIdxCurBlock) * dropRowBytes;
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
             CopyDropMaskToUb(qNOffset, qSIdxCurBlock, qSOffset, rowNumCurLoop, columnNum, qSBlockSize);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID3);
@@ -1324,6 +1331,8 @@ class BlockEpilogue<
     uint64_t stridePret;
     uint64_t gmOffsetDrop;
     uint64_t strideDrop;
+    uint64_t dropHeadStride;
+    uint32_t dropRowBytes;
     uint32_t maxKvSeqlen;
     AscendC::GlobalTensor<ElementOutput> gPret;
     AscendC::GlobalTensor<ElementMask> gDrop;
