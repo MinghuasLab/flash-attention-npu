@@ -285,7 +285,6 @@ def _flash_attn_forward_impl(
     layout: int,
     attn_mask: Optional[torch.Tensor] = None,
     attn_mask_packed_keep: Optional[torch.Tensor] = None,
-    *,
     use_mask_context: bool = False,
     auto_kv_metadata: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -438,7 +437,6 @@ def _flash_attn_forward_fake(
     layout,
     attn_mask=None,
     attn_mask_packed_keep=None,
-    *,
     use_mask_context=False,
     auto_kv_metadata=False,
 ):
