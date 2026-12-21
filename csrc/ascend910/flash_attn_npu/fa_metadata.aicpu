@@ -103,6 +103,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV2(void *args)
     tilingData->mm2OutSize = fa_metadata::Mm2OutSize(blockDim);
     tilingData->UpdateSize = fa_metadata::UpdateOutSize(blockDim);
     tilingData->workSpaceSize = fa_metadata::WorkSpaceSize(blockDim);
+    tilingData->shapeCoreNum = static_cast<uint32_t>(blockDim);
 
     const uint32_t groupSize = (metaArgs->numHeadsK == 0) ? 1u : (metaArgs->numHeads / metaArgs->numHeadsK);
     const bool fusedTask = metaArgs->pagedKV == 0U;

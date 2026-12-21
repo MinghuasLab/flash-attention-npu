@@ -37,6 +37,30 @@ FA950_TASK_INLINE uint32_t LegacyHeadTile(uint32_t rows, uint32_t group, uint32_
     return tile > 0U ? tile : 1U;
 }
 
+// Use wider head tiles for small-Q decode to avoid repeating a full KV sweep
+// for every query head. Odd tiles are useful only for a one-row decode when
+// they do not increase the number of head tasks.
+FA950_TASK_INLINE uint32_t HeadTile(uint32_t rows, uint32_t group, uint32_t qTile, bool allowOddHeadTile)
+{
+    uint32_t tile = rows == 0U ? 128U : (128U / rows) / 2U * 2U;
+    if (qTile < 128U && rows != 0U) {
+        const uint32_t capacity = qTile / rows;
+        tile = Min(tile, capacity);
+    }
+    tile = Min(tile, group);
+    if (tile > 2U) {
+        const uint32_t even = tile / 2U * 2U;
+        if (rows == 1U && allowOddHeadTile) {
+            if (CeilDiv(group, tile) >= CeilDiv(group, even)) {
+                tile = even;
+            }
+        } else {
+            tile = even;
+        }
+    }
+    return tile > 0U ? tile : 1U;
+}
+
 struct Task {
     uint32_t qStart, qRows, headStart, heads;
 };
@@ -45,6 +69,20 @@ struct Shape {
     uint32_t fullBlocks, fullHeadTile, fullHeadTasks, fullTasks;
     uint32_t tailRows, tailHeadTile, tailHeadTasks, totalTasks;
 };
+
+constexpr uint32_t TASK_ORDER_S_MAJOR = 1U;
+constexpr uint32_t TASK_ORDER_ALT_S = 2U;
+constexpr uint64_t TASK_ORDER_MIN_KV_BYTES = 192ULL << 20;
+
+FA950_TASK_INLINE uint32_t TaskOrderMode(uint32_t maskType, uint32_t kvHeads, uint32_t maxKvSeqlen,
+                                         uint32_t embeddingSize)
+{
+    const bool wide = 4ULL * kvHeads * maxKvSeqlen * embeddingSize >= TASK_ORDER_MIN_KV_BYTES;
+    if (maskType == 0U) {
+        return TASK_ORDER_S_MAJOR;
+    }
+    return maskType == 1U && wide ? TASK_ORDER_S_MAJOR | TASK_ORDER_ALT_S : 0U;
+}
 
 FA950_TASK_INLINE uint32_t HeadTasks(uint32_t heads, uint32_t group, uint32_t tile)
 {
@@ -58,13 +96,13 @@ FA950_TASK_INLINE Shape MakeShape(uint32_t q, uint32_t heads, uint32_t kvHeads, 
     const uint32_t group = heads / kvHeads;
     Shape s{};
     s.fullBlocks = quantized ? CeilDiv(q, qTile) : q / qTile;
-    s.fullHeadTile = quantized ? LegacyHeadTile(q, group, qTile) : 1U;
-    // Non-quantised full blocks always run one head per task, so the task count
-    // is exactly `heads`; skip the (equal) HeadTasks division on this hot path.
-    s.fullHeadTasks = quantized ? HeadTasks(heads, group, s.fullHeadTile) : heads;
+    s.fullHeadTile = quantized ? LegacyHeadTile(q, group, qTile) : HeadTile(q, group, qTile, true);
+    s.fullHeadTasks = HeadTasks(heads, group, s.fullHeadTile);
     s.fullTasks = s.fullBlocks * s.fullHeadTasks;
     s.tailRows = quantized ? 0U : q % qTile;
-    s.tailHeadTile = s.tailRows ? LegacyHeadTile(s.tailRows, group, qTile) : 1U;
+    s.tailHeadTile =
+        s.tailRows ? (quantized ? LegacyHeadTile(s.tailRows, group, qTile) : HeadTile(s.tailRows, group, qTile, true))
+                   : 1U;
     // On 950, serial segment GEMMs can outweigh vector fusion for a long-Q
     // tail. Keep cross-group fusion for short Q; GQA tails still merge within
     // their KV group. Cross-group fusion merges *distinct* KV heads, so for
@@ -111,15 +149,26 @@ FA950_TASK_INLINE Shape MakeShape(uint32_t q, uint32_t heads, uint32_t kvHeads, 
     return s;
 }
 
+FA950_TASK_INLINE Shape FdShape(uint32_t q, uint32_t heads, uint32_t kvHeads, uint32_t qTile, bool quantized)
+{
+    // Each split reads one KV head. Keep the base grid independent of the active core count.
+    return MakeShape(q, heads, kvHeads, qTile, 1U, 1U, false, quantized, false);
+}
+
 FA950_TASK_INLINE Task Decode(const Shape& s, uint32_t index, uint32_t q, uint32_t heads, uint32_t kvHeads,
-                              uint32_t qTile)
+                              uint32_t qTile, uint32_t orderMode = 0U)
 {
     const uint32_t group = heads / kvHeads;
     const bool tail = index >= s.fullTasks;
     const uint32_t tile = tail ? s.tailHeadTile : s.fullHeadTile;
-    const uint32_t headTask = tail ? index - s.fullTasks : index % s.fullHeadTasks;
+    const bool qFirst = (orderMode & TASK_ORDER_S_MAJOR) != 0U && s.fullBlocks > 1U;
+    const uint32_t headTask = tail ? index - s.fullTasks : (qFirst ? index / s.fullBlocks : index % s.fullHeadTasks);
+    uint32_t qBlock = tail ? s.fullBlocks : (qFirst ? index % s.fullBlocks : index / s.fullHeadTasks);
+    if (!tail && (orderMode & TASK_ORDER_ALT_S) != 0U && (headTask & 1U) != 0U) {
+        qBlock = s.fullBlocks - 1U - qBlock;
+    }
     Task t{};
-    t.qStart = (tail ? s.fullBlocks : index / s.fullHeadTasks) * qTile;
+    t.qStart = qBlock * qTile;
     t.qRows = Min(qTile, q - t.qStart);
     if (tile > group) {
         t.headStart = headTask * tile;

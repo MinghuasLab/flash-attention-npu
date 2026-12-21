@@ -7,8 +7,8 @@
 // ✅ MQA / GQA
 // ✅ Varlen Q (cu_seqlens_q + max_seqlen_q)
 // ✅ return_softmax_lse
-// ✅ num_splits (FlashDecode for paged KV + TND)
-// ✅ scheduler_metadata for non-FD execution
+// ✅ num_splits (FlashDecode)
+// ✅ scheduler_metadata for automatic FlashDecode and regular attention
 // ❌ pack_gqa, leftpad_k
 
 #include <algorithm>
@@ -109,8 +109,8 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     TORCH_CHECK(!k_new_.has_value() && !v_new_.has_value() && !q_v_.has_value() && !cu_seqlens_k_new_.has_value() &&
                     !kv_batch_idx_.has_value(),
                 "950 backend (v3) does not support KV-cache update inputs");
-    if (num_splits > 1) {
-        TORCH_CHECK(paged_KV && is_varlen_q, "950 backend (v3) num_splits>1 requires paged KV cache and "
+    if (num_splits > 1 && quantMode != 0) {
+        TORCH_CHECK(paged_KV && is_varlen_q, "950 backend (v3) FP8 num_splits>1 requires paged KV cache and "
                                              "TND varlen query");
     }
 
@@ -335,6 +335,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     at::Tensor mask_npu_tensor;
     bool is_local = false;
     bool flashDecodeEnabled = false;
+    bool metadataDecode = false;
     uint32_t launchBlockDim = blockDim;
 
     if (scheduler_metadata_.has_value()) {
@@ -365,6 +366,11 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         is_causal = maskDer.is_causal;
         is_local = maskDer.is_local;
         const bool hasMask = maskDer.maskType != 0u;
+        // The AICPU selects splits asynchronously. Reserve workspace only for eligible launches.
+        metadataDecode = quantMode == 0 && num_splits == 0 && !is_local && seqlen_q > 0 && seqlen_q <= 16 &&
+                         seqlen_q * (num_heads / num_heads_k) <= 128 &&
+                         static_cast<int64_t>(batch_size) * num_heads_k <= MAX_FD_COMBINE_TASK_NUM &&
+                         (kvSeqlenBound == 0 || kvSeqlenBound >= 1024);
         TORCH_CHECK(static_cast<uint64_t>(schedMd.nbytes()) == fa_metadata::MetadataBytesWithKv(hasMask, batch_size),
                     "scheduler_metadata buffer size must exactly match this call's "
                     "causal/window-derived layout");
@@ -438,11 +444,8 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
             min_q_seqlen = std::min(min_q_seqlen, q_len);
             max_q_seqlen = std::max(max_q_seqlen, q_len);
         }
-        const bool fd_shape_supported =
-            !is_local && paged_KV && is_varlen_q && min_q_seqlen > 0 && max_q_seqlen <= 16 && max_kv_seqlen >= 1024;
-        // The tiler applies the small-task gate after building the same merged
-        // Q-head tasks as the normal FA path.  Do not pre-gate with num_heads,
-        // which would over-count GQA/MQA tasks and incorrectly disable FD.
+        const bool fd_shape_supported = !is_local && (quantMode == 0 || (paged_KV && is_varlen_q)) &&
+                                        min_q_seqlen > 0 && max_q_seqlen <= 16 && max_kv_seqlen >= 1024;
         const bool flash_decode = num_splits != 1 && fd_shape_supported;
 
         fill_inference_context(ctx, scratch, q, k, v, is_varlen_q ? &cu_seqlen_q_cpu : nullptr,
@@ -488,7 +491,11 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         softmaxlse = at::empty({batch_size, num_heads, seqlen_q}, at::device(at::kPrivateUse1).dtype(at::kFloat));
     }
     at::Tensor workspace;
-    if (flashDecodeEnabled) {
+    if (metadataDecode) {
+        constexpr int64_t maxRows = 128;
+        const int64_t bytes = MAX_FD_PARTIAL_NUM * maxRows * (head_size_v + 1) * sizeof(float);
+        workspace = at::empty({bytes}, q.options().dtype(at::kByte));
+    } else if (flashDecodeEnabled) {
         workspace =
             at::empty({static_cast<int64_t>(tilingData.workSpaceSize)}, at::device(at::kPrivateUse1).dtype(at::kByte));
     }
@@ -510,7 +517,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     // pointer is used only by specializations that return softmax LSE.
     auto lseDev = return_softmax_lse ? static_cast<uint8_t*>(softmaxlse.data_ptr()) : oDev;
     uint8_t* wsDev = nullptr;
-    if (flashDecodeEnabled) {
+    if (workspace.defined()) {
         wsDev = static_cast<uint8_t*>(workspace.data_ptr());
     }
     auto tilDev = tilingDevice;

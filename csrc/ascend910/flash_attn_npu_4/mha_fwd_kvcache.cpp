@@ -267,6 +267,9 @@ class FAInferKernel {
 
         uint32_t coreIdx = AscendC::GetBlockIdx();
         uint32_t coreNum = AscendC::GetBlockNum();
+        // Fused task geometry is built from the full core count; the launch may
+        // use fewer cores (idle ones are not started).
+        taskCoreNum = fATilingData->shapeCoreNum != 0U ? fATilingData->shapeCoreNum : coreNum;
 #ifdef __DAV_C220_CUBE__
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
@@ -504,7 +507,7 @@ class FAInferKernel {
             fa_fused::TaskShape fusedShape{};
             if (fusedTask) {
                 if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
-                    fusedShape = fa_fused::MakeTaskShape(qSeqlenCur, qHeads, kvHeads, batch, coreNum, false);
+                    fusedShape = fa_fused::MakeTaskShape(qSeqlenCur, qHeads, kvHeads, batch, taskCoreNum, false);
                 } else {
                     fusedShape.normQBlocks = fATilingData->fusedNormQBlocks;
                     fusedShape.normHeadTile = fATilingData->fusedNormHeadTile;
@@ -515,7 +518,7 @@ class FAInferKernel {
                     fusedShape.tailHeadBlocks = fATilingData->fusedTailHeadBlocks;
                     fusedShape.totalTasks = fATilingData->fusedTotalTasks;
                     if (fusedShape.totalTasks == 0U) {
-                        fusedShape = fa_fused::MakeTaskShape(maxQSeqlen, qHeads, kvHeads, batch, coreNum, true);
+                        fusedShape = fa_fused::MakeTaskShape(maxQSeqlen, qHeads, kvHeads, batch, taskCoreNum, true);
                     }
                 }
             }
@@ -531,7 +534,8 @@ class FAInferKernel {
                     if (fusedTask) {
                         if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
                             curTotalTaskNumTmp +=
-                                fa_fused::MakeTaskShape(qSeqlenCur, qHeads, kvHeads, batch, coreNum, false).totalTasks;
+                                fa_fused::MakeTaskShape(qSeqlenCur, qHeads, kvHeads, batch, taskCoreNum, false)
+                                    .totalTasks;
                         } else {
                             curTotalTaskNumTmp += fusedShape.totalTasks;
                         }
@@ -558,7 +562,8 @@ class FAInferKernel {
                     cachedBatch = curBatchTmp;
                     if (fusedTask) {
                         if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
-                            fusedShape = fa_fused::MakeTaskShape(qSeqlenCur, qHeads, kvHeads, batch, coreNum, false);
+                            fusedShape =
+                                fa_fused::MakeTaskShape(qSeqlenCur, qHeads, kvHeads, batch, taskCoreNum, false);
                         }
                     }
                 }
@@ -1331,6 +1336,7 @@ class FAInferKernel {
     uint32_t embedRoundV;
     uint32_t groupSize;
     bool fusedTask = false;
+    uint32_t taskCoreNum = 0;
 
     Arch::ForwardResource910<ArchTag> resource;
     Arch::CrossCoreFlag qkReady{QK_READY_ID};
@@ -1385,7 +1391,7 @@ __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_A
     // Only BNSD can push the fused Q head pitch (maxQSeqlen * embed) past the
     // uint16_t Nd2NzParams::srcDValue limit; BSND / TND carry head_size there
     // (<= 256), so their QK block keeps the plain single-copy load.
-    using DispatchPolicyQK = Gemm::MmadAtlasA2FAIQKT<PagedCacheFlag, false, inLayout == FaiKenel::inputLayout::BNSD>;
+    using DispatchPolicyQK = Gemm::MmadAtlasA2FAIQKT<PagedCacheFlag, true, inLayout == FaiKenel::inputLayout::BNSD>;
     using QType = Gemm::GemmType<ElementQ, LayoutQ>;
     using KType = Gemm::GemmType<ElementK, LayoutK>;
     using SType = Gemm::GemmType<ElementS, LayoutS>;
@@ -1398,7 +1404,7 @@ __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_A
 
     using L1TileShapePV = GemmShape<128, 128, 256>;
     using L0TileShapePV = GemmShape<128, 128, 128>;
-    using DispatchPolicyPV = Gemm::MmadAtlasA2FAIPVT<PagedCacheFlag, false>;
+    using DispatchPolicyPV = Gemm::MmadAtlasA2FAIPVT<PagedCacheFlag, true>;
     using VType = Gemm::GemmType<ElementV, LayoutV>;
     using OTmpType = Gemm::GemmType<ElementOTmp, LayoutOTmp>;
     using BlockMmadPV = Gemm::Block::BlockMmad<DispatchPolicyPV, L1TileShapePV, L0TileShapePV, PType, VType, OTmpType>;

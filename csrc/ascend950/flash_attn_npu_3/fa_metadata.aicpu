@@ -15,7 +15,6 @@
 #include "tilingdata.h"
 #include "fwd_resource_plan.h"
 #include "fwd_tiling_policy.h"
-#include "fused_task.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -170,6 +169,8 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
     }
     tilingData->maxQSeqlen = maxQSeqlen;
     tilingData->maxKvSeqlen = maxKvSeqlen;
+    tilingData->taskOrderMode =
+        fa950_task::TaskOrderMode(metaArgs->maskType, metaArgs->numHeadsK, maxKvSeqlen, metaArgs->embeddingSize);
     tilingData->firstBatchTaskNum = firstBatchTaskNum;
     tilingData->totalTaskNum = totalTaskNum;
 
@@ -178,6 +179,15 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
     tilingData->smOnlineOutSize = fa_metadata::SmOnlineOutSize(blockDim);
     tilingData->pvOutSize = fa_metadata::Mm2OutSize(blockDim);
     tilingData->UpdateSize = fa_metadata::UpdateOutSize(blockDim);
+
+    if (metaArgs->quantMode == 0U && metaArgs->maskType != 4U && metaArgs->numSplits == 0U) {
+        fa950_fd::Build(
+            *tilingData, metaArgs->blockDim, metaArgs->numSplits,
+            [&](uint32_t i) {
+                return seqlensQ ? readLength(seqlensQ, i, metaArgs->qCumulative) : metaArgs->maxQSeqlen;
+            },
+            [&](uint32_t i) { return readLength(cacheSeqlens, i, metaArgs->kvCumulative); });
+    }
 
     AscendC::DataStoreBarrier();
     return 0;

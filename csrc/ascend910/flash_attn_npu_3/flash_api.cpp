@@ -671,7 +671,10 @@ std::vector<at::Tensor> mha_fwd(
             if (needCoreNum != 0) {
                 launchBlockDim = needCoreNum;
             }
+        } else if ((paged_KV || seqused_k_.has_value() || appendKV) && totalTaskNum > 0U) {
+            launchBlockDim = std::min(blockDim, totalTaskNum);
         }
+        tiling_cpu_ptr->shapeCoreNum = blockDim;
 
         uint64_t WORKSPACE_BLOCK_SIZE_DB = 128 * 512;
         uint64_t PRELANCH_NUM = 3;

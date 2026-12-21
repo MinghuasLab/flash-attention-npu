@@ -75,6 +75,8 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV4(void* args)
     tilingData->mm2OutSize = fa_metadata::Mm2OutSize(blockDim);
     tilingData->UpdateSize = fa_metadata::UpdateOutSize(blockDim);
     tilingData->workSpaceSize = fa_metadata::WorkSpaceSize(blockDim);
+    // Metadata launches every core; task geometry still uses the full core count.
+    tilingData->shapeCoreNum = static_cast<uint32_t>(blockDim);
 
     const uint32_t groupSize = (metaArgs->numHeadsK == 0) ? 1u : (metaArgs->numHeads / metaArgs->numHeadsK);
     const bool mlaDecodePerf = metaArgs->mlaDecodePerf != 0U;
@@ -116,7 +118,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadataV4(void* args)
         const uint32_t bd = metaArgs->blockDim;
         const uint32_t numTasks = metaArgs->batch * metaArgs->numHeadsK;
         const bool isLongSeq = (static_cast<double>(numTasks) <= 0.8 * bd) && (maxKvSeqlen >= bd * 512u);
-        const bool isShortSeq = (static_cast<double>(numTasks) <= 0.4 * bd) && (maxKvSeqlen >= 1024u);
+        const bool isShortSeq = (static_cast<double>(numTasks) <= 0.4 * bd) && (maxKvSeqlen >= 4096u);
         // FD scheduling depends on the logical attention shape plus isLocal.
         // Sliding-window valid keys sit in the last KV stacks; split-KV
         // combine of the empty prefix tiles is wrong (matches host !is_local).
