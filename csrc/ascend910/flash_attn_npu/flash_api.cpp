@@ -49,6 +49,7 @@
 #include <cmath>
 #include <unordered_map>
 #include <deque>
+#include <mutex>
 #include <tuple>
 
 // mha_fwd_kvcache.cpp / mha_varlen_bwd.cpp used to carry these using-directives
@@ -127,6 +128,41 @@ static FwdMaskDerivation DeriveFwdMask(bool causal, int64_t window_left, int64_t
     return derived;
 }
 
+// Tracks the runtime-field state of scheduler metadata buffers. AICPU-created
+// metadata starts clean; a forward patches dropout/paging fields into it and
+// marks it dirty. Cloned/copied metadata is intentionally treated as dirty
+// (unknown) and gets one cleanup patch so stale pointers cannot leak across
+// copies.
+struct SchedulerMetadataState {
+    bool dirty;
+    c10::weak_intrusive_ptr<c10::StorageImpl> storage;
+};
+
+static std::mutex g_schedulerMetadataMutex;
+static std::unordered_map<const c10::StorageImpl*, SchedulerMetadataState> g_schedulerMetadataStates;
+
+static void RememberSchedulerMetadataState(const at::Tensor& schedMd, bool dirty)
+{
+    const c10::StorageImpl* storagePtr = schedMd.storage().unsafeGetStorageImpl();
+    std::lock_guard<std::mutex> lock(g_schedulerMetadataMutex);
+    auto existing = g_schedulerMetadataStates.find(storagePtr);
+    if (existing != g_schedulerMetadataStates.end() && !existing->second.storage.expired() &&
+        existing->second.dirty == dirty) {
+        return;
+    }
+    if (g_schedulerMetadataStates.size() >= 64) {
+        for (auto it = g_schedulerMetadataStates.begin(); it != g_schedulerMetadataStates.end();) {
+            if (it->second.storage.expired()) {
+                it = g_schedulerMetadataStates.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    g_schedulerMetadataStates.insert_or_assign(storagePtr,
+                                               SchedulerMetadataState{dirty, schedMd.storage().getWeakStorageImpl()});
+}
+
 // Submit on the caller's stream so metadata is ordered relative to inputs and
 // same-stream consumers. Cross-stream consumers require an explicit dependency.
 template <typename Writer>
@@ -135,6 +171,7 @@ static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor
 {
     const int64_t bytes = static_cast<int64_t>(fa_metadata::MetadataBytes(args.maskType != 0));
     at::Tensor meta = at::empty({bytes}, at::device(at::kPrivateUse1).dtype(at::kByte));
+    RememberSchedulerMetadataState(meta, false);
     args.metaOutAddr = reinterpret_cast<uint64_t>(meta.data_ptr());
 
     c10_npu::NPUStream currentStream = c10_npu::getCurrentNPUStream();
@@ -190,8 +227,21 @@ static void PatchTilingRuntimeFields(const at::Tensor& schedMd, uint64_t tilingO
                                      std::optional<uint32_t> maxNumBlocksPerBatch = std::nullopt,
                                      uint8_t* dropMaskMetaDevice = nullptr, uint32_t dropMaskCompact = 0)
 {
-    if (dropMaskDevice == nullptr && !maxNumBlocksPerBatch.has_value()) {
-        return;
+    const bool hasRuntimeState = dropoutValue != 1.0f || pDevice != nullptr || dropMaskDevice != nullptr ||
+                                 dropMaskMetaDevice != nullptr || dropMaskCompact != 0 ||
+                                 maxNumBlocksPerBatch.has_value();
+    const c10::StorageImpl* metaStorage = schedMd.storage().unsafeGetStorageImpl();
+    // AICPU zeroes runtime fields when metadata is created; only a previous
+    // patch can leave them dirty. Remember which metadata buffers may be dirty
+    // so the common dropout-free path can avoid uploads while a reused buffer
+    // after a dropout call still gets cleared.
+    {
+        std::lock_guard<std::mutex> lock(g_schedulerMetadataMutex);
+        auto it = g_schedulerMetadataStates.find(metaStorage);
+        if (it != g_schedulerMetadataStates.end() && !it->second.storage.expired() && !it->second.dirty &&
+            !hasRuntimeState) {
+            return;
+        }
     }
     struct RuntimeFields {
         float dropoutValue;
@@ -224,26 +274,23 @@ static void PatchTilingRuntimeFields(const at::Tensor& schedMd, uint64_t tilingO
         schedMd.narrow(0, static_cast<int64_t>(tilingOffset), static_cast<int64_t>(sizeof(FAInferTilingData)));
     // Always write dropout state (including clearing it) so a cached scheduler
     // metadata buffer cannot retain a compact-mask pointer from an earlier call.
-    tilingView.narrow(0, offsetof(FAInferTilingData, dropoutValue), 4)
-        .view(torch::kFloat32)
-        .copy_(patchDev.narrow(0, offsetof(RuntimeFields, dropoutValue), 4).view(torch::kFloat32));
-    tilingView.narrow(0, offsetof(FAInferTilingData, pDevice), 8)
-        .view(torch::kInt64)
-        .copy_(patchDev.narrow(0, offsetof(RuntimeFields, pDevice), 8).view(torch::kInt64));
-    tilingView.narrow(0, offsetof(FAInferTilingData, dropMaskDevice), 8)
-        .view(torch::kInt64)
-        .copy_(patchDev.narrow(0, offsetof(RuntimeFields, dropMaskDevice), 8).view(torch::kInt64));
-    tilingView.narrow(0, offsetof(FAInferTilingData, dropMaskMetaDevice), 8)
-        .view(torch::kInt64)
-        .copy_(patchDev.narrow(0, offsetof(RuntimeFields, dropMaskMetaDevice), 8).view(torch::kInt64));
-    tilingView.narrow(0, offsetof(FAInferTilingData, dropMaskCompact), 4)
-        .view(torch::kInt32)
-        .copy_(patchDev.narrow(0, offsetof(RuntimeFields, dropMaskCompact), 4).view(torch::kInt32));
+    // Copy raw bytes so byte-order/dtype casts cannot alter pointer values.
+    constexpr int64_t kDropoutStateBytes = offsetof(RuntimeFields, dropMaskCompact) +
+                                           sizeof(RuntimeFields::dropMaskCompact) - offsetof(RuntimeFields, pDevice);
+    static_assert(kDropoutStateBytes == offsetof(FAInferTilingData, dropMaskCompact) +
+                                            sizeof(FAInferTilingData::dropMaskCompact) -
+                                            offsetof(FAInferTilingData, pDevice));
+    tilingView.narrow(0, offsetof(FAInferTilingData, dropoutValue), sizeof(RuntimeFields::dropoutValue))
+        .copy_(patchDev.narrow(0, offsetof(RuntimeFields, dropoutValue), sizeof(RuntimeFields::dropoutValue)));
+    tilingView.narrow(0, offsetof(FAInferTilingData, pDevice), kDropoutStateBytes)
+        .copy_(patchDev.narrow(0, offsetof(RuntimeFields, pDevice), kDropoutStateBytes));
     if (maxNumBlocksPerBatch.has_value()) {
-        tilingView.narrow(0, offsetof(FAInferTilingData, maxNumBlocksPerBatch), 4)
-            .view(torch::kInt32)
-            .copy_(patchDev.narrow(0, offsetof(RuntimeFields, maxNumBlocksPerBatch), 4).view(torch::kInt32));
+        tilingView
+            .narrow(0, offsetof(FAInferTilingData, maxNumBlocksPerBatch), sizeof(RuntimeFields::maxNumBlocksPerBatch))
+            .copy_(patchDev.narrow(0, offsetof(RuntimeFields, maxNumBlocksPerBatch),
+                                   sizeof(RuntimeFields::maxNumBlocksPerBatch)));
     }
+    RememberSchedulerMetadataState(schedMd, hasRuntimeState);
 }
 
 std::vector<at::Tensor> mha_fwd_kvcache(

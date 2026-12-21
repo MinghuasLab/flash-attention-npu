@@ -893,6 +893,97 @@ def test_flash_attn_varlen_func_metadata_dropout(metadata_spy):
     assert_fa_close(lse_npu, golden_lse_ref, golden_lse_pt, name="softmax_lse")
 
 
+@pytest.mark.golden_api("flash_attn_varlen_func")
+def test_flash_attn_varlen_metadata_reuse_clears_dropout():
+    """Reusing one scheduler_metadata buffer for dropout then no-dropout must
+    clear the compact dropout state instead of leaving stale device pointers."""
+    from flash_attn_npu import flash_attn_npu_interface as interface
+
+    lengths = [256, 128, 192, 64]
+    num_heads, kv_heads, head_size = 8, 2, 64
+    data_type = torch.bfloat16
+    max_seqlen = max(lengths)
+    q_offsets = _prefix_sums(lengths)
+    cu_seqlens = _int32_npu(q_offsets)
+    cache_seqlens = _int32_npu(lengths)
+    scale = 1.0 / (head_size**0.5)
+    query = make_random_tensor((q_offsets[-1], num_heads, head_size), data_type, device="npu")
+    key = make_random_tensor((q_offsets[-1], kv_heads, head_size), data_type, device="npu")
+    value = make_random_tensor((q_offsets[-1], kv_heads, head_size), data_type, device="npu")
+    meta = _metadata(
+        batch_size=len(lengths),
+        q_seqlen=max_seqlen,
+        kv_seqlen=max_seqlen,
+        num_heads=num_heads,
+        kv_heads=kv_heads,
+        head_size=head_size,
+        cache_seqlens=cache_seqlens,
+        data_type=data_type,
+        cu_seqlens_q=cu_seqlens,
+        is_causal=True,
+        softmax_scale=scale,
+    )
+
+    def _forward(dropout_p, return_softmax, metadata=meta):
+        return interface._flash_attn_varlen_forward_impl(
+            query,
+            key,
+            value,
+            cu_seqlens,
+            cu_seqlens,
+            max_seqlen,
+            max_seqlen,
+            dropout_p,
+            scale,
+            True,
+            return_softmax=return_softmax,
+            scheduler_metadata=metadata,
+        )
+
+    _forward(0.2, True)
+    torch.npu.synchronize()
+    tiling = _tiling_from_metadata(meta)
+    assert tiling.dropoutValue == pytest.approx(1.0 / (1.0 - 0.2), abs=1e-4)
+    assert tiling.pDevice != 0
+    assert tiling.dropMaskDevice != 0
+    assert tiling.dropMaskMetaDevice != 0
+    assert tiling.dropMaskCompact == 1
+
+    # A copy made while metadata is dirty must also be cleaned on first reuse.
+    cloned_meta = meta.clone()
+    torch.npu.synchronize()
+    assert _tiling_from_metadata(cloned_meta).dropMaskCompact == 1
+    _forward(0.0, False, metadata=cloned_meta)
+    torch.npu.synchronize()
+    cloned_tiling = _tiling_from_metadata(cloned_meta)
+    assert cloned_tiling.dropoutValue == 1.0
+    assert cloned_tiling.pDevice == 0
+    assert cloned_tiling.dropMaskDevice == 0
+    assert cloned_tiling.dropMaskMetaDevice == 0
+    assert cloned_tiling.dropMaskCompact == 0
+
+    _forward(0.0, False)
+    torch.npu.synchronize()
+    tiling = _tiling_from_metadata(meta)
+    assert tiling.dropoutValue == 1.0
+    assert tiling.pDevice == 0
+    assert tiling.dropMaskDevice == 0
+    assert tiling.dropMaskMetaDevice == 0
+    assert tiling.dropMaskCompact == 0
+
+    # A subsequent clean reuse must keep the cleared state.
+    out, lse, *_ = _forward(0.0, False)
+    torch.npu.synchronize()
+    tiling = _tiling_from_metadata(meta)
+    assert tiling.dropoutValue == 1.0
+    assert tiling.pDevice == 0
+    assert tiling.dropMaskDevice == 0
+    assert tiling.dropMaskMetaDevice == 0
+    assert tiling.dropMaskCompact == 0
+    assert out.shape == (q_offsets[-1], num_heads, head_size)
+    assert lse.shape == (num_heads, q_offsets[-1])
+
+
 @pytest.mark.golden_api("flash_attn_with_kvcache")
 @pytest.mark.parametrize(
     "data_type, batch_size, num_heads, kv_heads, q_seqlen, kv_seqlen, head_size, block_size, is_causal, window_size, softcap",
@@ -1166,6 +1257,8 @@ class _FAInferTilingData(ctypes.Structure):
         ("splitInfo", _SplitNode * 25),
         ("pDevice", ctypes.c_uint64),
         ("dropMaskDevice", ctypes.c_uint64),
+        ("dropMaskMetaDevice", ctypes.c_uint64),
+        ("dropMaskCompact", ctypes.c_uint32),
     ]
 
 
