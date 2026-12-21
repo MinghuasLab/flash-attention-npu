@@ -126,10 +126,14 @@ def test_new_source_or_abi_namespace_does_not_reuse(disk_cache, monkeypatch):
 
 
 def test_competing_processes_compile_once(tmp_path):
-    # Import the cache directly so neither worker initializes an NPU for this file-lock test.
+    # Run the file-lock race without site packages, torch or NPU initialization.
     worker = r"""
 import json, sys, time
 from pathlib import Path
+from types import SimpleNamespace
+
+# The fixed fingerprint and JSON artifacts below need no CATLASS version lookup.
+sys.modules["catlass_dsl.utils"] = SimpleNamespace(catlass_version=None)
 from catlass_dsl import persistent
 from catlass_dsl.cache_utils import JITPersistentCache
 persistent.source_fingerprint = lambda: "concurrent"
@@ -146,12 +150,11 @@ assert JITPersistentCache("race").get_or_compile(("mask",), compile_fn) == 17
         os.environ,
         FLASH_ATTENTION_CATLASS_DSL_CACHE_DIR=str(tmp_path),
         CATLASS_DSL_FORCE_RECOMPILE="0",
-        TORCH_DEVICE_BACKEND_AUTOLOAD="0",
     )
     log = tmp_path / "compile.log"
     processes = [
         subprocess.Popen(
-            [sys.executable, "-c", worker, str(log)],
+            [sys.executable, "-S", "-c", worker, str(log)],
             cwd=Path(persistent.__file__).resolve().parents[1],
             env=env,
             stdout=subprocess.PIPE,
