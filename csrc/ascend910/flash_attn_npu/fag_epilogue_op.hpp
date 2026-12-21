@@ -142,6 +142,8 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
     __gm__ uint8_t* workspaceBase = nullptr;
     uint64_t dropMaskMetaOffset = 0;
     uint32_t dropMaskCompact = 0;
+    uint32_t dropMaskValidRows = 0;
+    uint32_t dropMaskValidBytes = 0;
     int64_t d;
     int64_t value_d;
     int64_t dAlign;
@@ -940,8 +942,12 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
             dropCopyParams.rsv = 0;
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(dropMte2WaitV);
             if (validDropRows > 0 && validDropBytes > 0) {
-                AscendC::DataCopyPad(dropMaskU8, dropMaskGm[dropMaskOffset], dropCopyParams, {false, 0, 0, 0});
+                const uint8_t rightPadding = static_cast<uint8_t>(DROP_MASK_UB_ROW_STRIDE - validDropBytes);
+                AscendC::DataCopyPad(dropMaskU8, dropMaskGm[dropMaskOffset], dropCopyParams,
+                                     {true, 0, rightPadding, 0});
             }
+            dropMaskValidRows = validDropRows;
+            dropMaskValidBytes = validDropBytes;
 
             event_t dropVWaitMte2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE2_V));
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(dropVWaitMte2);
@@ -955,12 +961,18 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
             if (s2Extend == 256 && dropMaskCompact == 0U) {
                 AscendC::Select(vecDropBuffer, dropMaskU8, vecDropBuffer, static_cast<T2>(0.0f),
                                 AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, s1ExtendSubGraph * s2ExtendAlign);
-            } else {
-                for (uint32_t r = 0; r < s1ExtendSubGraph; r++) {
+            } else if (dropMaskValidRows > 0 && dropMaskValidBytes > 0) {
+                for (uint32_t r = 0; r < dropMaskValidRows; r++) {
                     AscendC::Select(vecDropBuffer[r * s2ExtendAlign], dropMaskU8[r * DROP_MASK_UB_ROW_STRIDE],
                                     vecDropBuffer[r * s2ExtendAlign], static_cast<T2>(0.0f),
                                     AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, s2ExtendAlign);
                 }
+                if (dropMaskValidRows < s1ExtendSubGraph) {
+                    AscendC::Duplicate(vecDropBuffer[dropMaskValidRows * s2ExtendAlign], static_cast<T2>(0.0f),
+                                       (s1ExtendSubGraph - dropMaskValidRows) * s2ExtendAlign);
+                }
+            } else {
+                AscendC::Duplicate(vecDropBuffer, static_cast<T2>(0.0f), s1ExtendSubGraph * s2ExtendAlign);
             }
         }
 
@@ -1052,15 +1064,21 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(vWaitMte2);
 
         if constexpr (IS_DROP == ENABLE) {
-            if (s2Extend == 256) {
+            if (s2Extend == 256 && dropMaskCompact == 0U) {
                 AscendC::Select(vecClc1Buffer, dropMaskU8, vecClc1Buffer, static_cast<T2>(0.0f),
                                 AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, s1ExtendSubGraph * s2ExtendAlign);
-            } else {
-                for (uint32_t r = 0; r < s1ExtendSubGraph; r++) {
+            } else if (dropMaskValidRows > 0 && dropMaskValidBytes > 0) {
+                for (uint32_t r = 0; r < dropMaskValidRows; r++) {
                     AscendC::Select(vecClc1Buffer[r * s2ExtendAlign], dropMaskU8[r * DROP_MASK_UB_ROW_STRIDE],
                                     vecClc1Buffer[r * s2ExtendAlign], static_cast<T2>(0.0f),
                                     AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, s2ExtendAlign);
                 }
+                if (dropMaskValidRows < s1ExtendSubGraph) {
+                    AscendC::Duplicate(vecClc1Buffer[dropMaskValidRows * s2ExtendAlign], static_cast<T2>(0.0f),
+                                       (s1ExtendSubGraph - dropMaskValidRows) * s2ExtendAlign);
+                }
+            } else {
+                AscendC::Duplicate(vecClc1Buffer, static_cast<T2>(0.0f), s1ExtendSubGraph * s2ExtendAlign);
             }
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(dropMte2WaitV);
             AscendC::PipeBarrier<PIPE_V>();
@@ -1767,8 +1785,21 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
             offset = (head * dropMaskMaxQ + qRow) * dropMaskRowBytes + kByte;
         }
         const auto mask = unifiedBuffer.GetWithOffset<uint8_t>(DROP_MASK_UB_SIZE, DROP_MASK_UB_OFFSET);
+        constexpr uint32_t maskWordsPerRow = BLOCK_SIZE / sizeof(uint16_t);
         if (copyRows == 0 || copyBytes == 0) {
+            if (s1Extend > 0) {
+                auto maskWords = mask.template ReinterpretCast<uint16_t>();
+                AscendC::Duplicate<uint16_t>(maskWords, static_cast<uint16_t>(0),
+                                             static_cast<uint32_t>(s1Extend) * maskWordsPerRow);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
             return;
+        }
+        if (copyRows < static_cast<uint32_t>(s1Extend)) {
+            auto tailWords = mask[copyRows * BLOCK_SIZE].template ReinterpretCast<uint16_t>();
+            AscendC::Duplicate<uint16_t>(tailWords, static_cast<uint16_t>(0),
+                                         (static_cast<uint32_t>(s1Extend) - copyRows) * maskWordsPerRow);
+            AscendC::PipeBarrier<PIPE_V>();
         }
         const DataCopyExtParams copyParams{static_cast<uint16_t>(copyRows), copyBytes, rowBytes - copyBytes, 0, 0};
         AscendC::DataCopyPad(mask, dropMaskGm[offset], copyParams,

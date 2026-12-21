@@ -28,6 +28,8 @@ inline CompactDropMaskLayout BuildCompactDropMaskLayout(const int32_t* cu_q, con
         const int64_t q_len = static_cast<int64_t>(cu_q[b + 1]) - static_cast<int64_t>(cu_q[b]);
         const int64_t k_len = static_cast<int64_t>(cu_k[b + 1]) - static_cast<int64_t>(cu_k[b]);
         TORCH_CHECK(q_len >= 0 && k_len >= 0, "dropout compact mask: negative sequence length at batch ", b);
+        TORCH_CHECK(q_len <= std::numeric_limits<uint32_t>::max(),
+                    "dropout compact mask: query sequence length too large at batch ", b);
         const uint64_t row_bytes = (static_cast<uint64_t>(k_len) + 7U) / 8U;
         TORCH_CHECK(row_bytes <= std::numeric_limits<uint32_t>::max(),
                     "dropout compact mask: sequence length too large at batch ", b);

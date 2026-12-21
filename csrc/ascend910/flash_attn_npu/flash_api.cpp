@@ -1148,6 +1148,8 @@ std::vector<at::Tensor> mha_varlen_fwd(
         uint64_t num_elems;
         int64_t drop_mask_bit_num;
         if (compactDropMask) {
+            TORCH_CHECK(cu_seqlens_k.numel() == cu_seqlens_q.numel(),
+                        "cu_seqlens_k must have batch_size + 1 entries for compact dropout mask");
             cu_seqlens_q_cpu_cache = cu_seqlens_q.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
             cu_seqlens_k_cpu_cache = cu_seqlens_k.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
             cu_seqlens_q_cpu_ptr = cu_seqlens_q_cpu_cache.data_ptr<int32_t>();
@@ -1514,6 +1516,8 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
         has_dropout && bwdBatch > 0 && max_seqlen_q > 0 && max_seqlen_k > 0 && !(uniformQ && uniformK);
     CompactDropMaskLayout compactLayout;
     if (compactDropMask) {
+        TORCH_CHECK(seqlens_k.numel() == seqlens_q.numel(),
+                    "cu_seqlens_k must have batch_size + 1 entries for compact dropout mask");
         auto cu_q_cpu = seqlens_q.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
         auto cu_k_cpu = seqlens_k.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
         compactLayout = BuildCompactDropMaskLayout(static_cast<const int32_t*>(cu_q_cpu.data_ptr()),
