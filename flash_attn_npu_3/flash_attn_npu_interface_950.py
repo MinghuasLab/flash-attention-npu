@@ -11,6 +11,8 @@ from torch.utils import _python_dispatch
 
 # isort: off
 import flash_attn_npu_3_950
+from ._custom_mask_validation import validate_cache, validate_forward
+from .custom_mask import _get_custom_masks, _read_mask_context
 # isort: on
 
 if torch.__version__ >= "2.4.0":
@@ -281,9 +283,33 @@ def _flash_attn_forward_impl(
     sm_margin: int,
     return_softmax_lse: bool,
     layout: int,
+    attn_mask: Optional[torch.Tensor] = None,
+    attn_mask_packed_keep: Optional[torch.Tensor] = None,
+    use_mask_context: bool = False,
+    auto_kv_metadata: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    if use_mask_context:
+        attn_mask, attn_mask_packed_keep = _read_mask_context()
     if cu_seqlens_q is not None:
         _validate_varlen_query(q, cu_seqlens_q, max_seqlen_q=max_seqlen_q)
+    if attn_mask is not None or attn_mask_packed_keep is not None:
+        validate_forward(
+            q,
+            attn_mask,
+            attn_mask_packed_keep,
+            cu_seqlens_q is not None,
+            layout,
+            causal,
+            window_size_left,
+            window_size_right,
+            k_new,
+            v_new,
+        )
+        native_fwd = flash_attn_npu_3_950.tree_fwd
+        mask_args = (attn_mask, attn_mask_packed_keep, auto_kv_metadata)
+    else:
+        native_fwd = flash_attn_npu_3_950.fwd
+        mask_args = ()
     q, k, v = _prepare_forward_qkv(
         q, k, v, page_table, append_kv=k_new is not None or v_new is not None
     )
@@ -301,7 +327,7 @@ def _flash_attn_forward_impl(
     rotary_cos, rotary_sin = (_maybe_contiguous(x) for x in (rotary_cos, rotary_sin))
     seqlens_rotary = _maybe_contiguous(seqlens_rotary)
 
-    out_t, softmax_lse = flash_attn_npu_3_950.fwd(
+    out_t, softmax_lse = native_fwd(
         q,
         k,
         v,
@@ -338,6 +364,7 @@ def _flash_attn_forward_impl(
         sm_margin,
         return_softmax_lse,
         layout,
+        *mask_args,
     )
 
     return out_t, softmax_lse
@@ -408,6 +435,10 @@ def _flash_attn_forward_fake(
     sm_margin,
     return_softmax_lse,
     layout,
+    attn_mask=None,
+    attn_mask_packed_keep=None,
+    use_mask_context=False,
+    auto_kv_metadata=False,
 ):
     is_varlen_q = cu_seqlens_q is not None
     if is_varlen_q:
@@ -1609,6 +1640,18 @@ def flash_attn_with_kvcache(
             logsumexp of each row of the matrix QK^T * scaling (e.g., log of the softmax
             normalization factor).
     """
+    attn_mask, attn_mask_packed_keep, use_mask_context = _get_custom_masks()
+    if attn_mask is not None or attn_mask_packed_keep is not None:
+        validate_cache(
+            attn_mask,
+            attn_mask_packed_keep,
+            cu_seqlens_q,
+            causal,
+            window_size,
+            k,
+            v,
+        )
+
     assert k_cache.stride(-1) == 1, "k_cache must have contiguous last dimension"
     assert v_cache.stride(-1) == 1, "v_cache must have contiguous last dimension"
 
@@ -1646,7 +1689,11 @@ def flash_attn_with_kvcache(
     )
     empty_query = cu_seqlens_q is not None and q.shape[0] == 0 and max_seqlen_q == 0
     use_host_tiling = num_splits > 1 or fp8_decode or empty_query
+    auto_kv_metadata = False
     if scheduler_metadata is None and not use_host_tiling:
+        # Only caller-supplied metadata is unsupported for a masked non-paged cache.
+        # Under torch.compile the mask is resolved later, inside the custom op.
+        auto_kv_metadata = page_table is None and cu_seqlens_q is not None
         if cu_seqlens_q is not None:
             if max_seqlen_q is None:
                 raise ValueError("max_seqlen_q must be provided when cu_seqlens_q is provided")
@@ -1728,6 +1775,8 @@ def flash_attn_with_kvcache(
                 k_descale,
                 v_descale,
                 scheduler_metadata,
+                attn_mask,
+                attn_mask_packed_keep,
             )
         )
     ):
@@ -1769,6 +1818,10 @@ def flash_attn_with_kvcache(
         sm_margin=sm_margin,
         return_softmax_lse=return_softmax_lse,
         layout=layout,
+        attn_mask=attn_mask,
+        attn_mask_packed_keep=attn_mask_packed_keep,
+        use_mask_context=use_mask_context,
+        auto_kv_metadata=auto_kv_metadata,
     )
     return (out, softmax_lse) if return_softmax_lse else out
 
