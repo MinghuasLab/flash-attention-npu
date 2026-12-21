@@ -950,6 +950,8 @@ src_ascend910_v3 += glob.glob(
 src_ascend910_v3 += glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_3", "combine_kernel.cpp"), recursive=True
 )
+tree_dir = os.path.join(this_dir, "csrc", "custom_mask")
+src_ascend910_v3.append(os.path.join(tree_dir, "ascend910", "tree_dispatch.cpp"))
 ascend950_v3_dir = os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3")
 ascend950_bwd_entry = os.path.join(ascend950_v3_dir, "fag_bwd_dispatch_entry.cpp")
 ascend950_d512_bwd = os.path.join(ascend950_v3_dir, "fag_bwd_d512_partial.cpp")
@@ -963,6 +965,7 @@ src_ascend950_v3 += [ascend950_bwd_entry, ascend950_d512_bwd]
 src_ascend950_v3 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "combine_kernel.cpp"), recursive=True
 )
+src_ascend950_v3.append(os.path.join(tree_dir, "ascend950", "tree_dispatch.cpp"))
 src_ascend910_v4 = glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_4", "flash_api.cpp"), recursive=True
 )
