@@ -167,18 +167,6 @@ FA950_PLAN_INLINE constexpr uint32_t QueryTile(uint32_t d, uint32_t dv, uint32_t
                : 128U;
 }
 
-FA950_PLAN_INLINE constexpr uint32_t QueryTileForTasks(uint32_t d, uint32_t dv, uint32_t maxQ, uint64_t fullQ128Tasks,
-                                                       uint32_t cores)
-{
-    if (IsD512(d, dv)) {
-        return 128U;
-    }
-    // Larger tiles reduce independent Q work. Keep several complete waves so
-    // tail tasks and the single-PV-buffer latency do not dominate small inputs.
-    // Count only full Q tiles; ragged/empty sequences must not inflate occupancy.
-    return dv > 128U && fullQ128Tasks < uint64_t(cores) * 4U ? 64U : QueryTile(d, dv, maxQ);
-}
-
 // Place alternating L1 copies in separate 256 KiB banks to reduce concurrent
 // MTE1 reads and MTE2 writes contending for the same bank. Fall back to the
 // legacy contiguous layout when the split layout does not fit.

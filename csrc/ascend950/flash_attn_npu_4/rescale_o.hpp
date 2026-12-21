@@ -160,10 +160,8 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
             glSlotByteOff_[i] = off + 2U * fa950_stats::STATS_SLOT_BYTES;
         }
         SetStatsSlot(0U);
-        if (ub.lseBytes != 0U) {
-            lseOutUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(ub.lse);
-            hasLseScratch_ = true;
-        }
+        lseOutUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(ub.lseBytes != 0U ? ub.lse : ub.mask),
+        hasLseScratch_ = true;
     }
 
     template <uint32_t MODE, pipe_t PIPE>

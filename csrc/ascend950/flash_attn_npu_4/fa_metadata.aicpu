@@ -578,23 +578,8 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
     tilingData->localWindowSize = 0;
     tilingData->splitMode = metadataArgs->numSplits == 0 ? 0 : (metadataArgs->numSplits == 1 ? 1 : 2);
     tilingData->requestedNumSplits = metadataArgs->numSplits;
-    uint64_t fullQ128Tasks = 0U;
-    for (uint32_t bi = 0; bi < metadataArgs->batch; ++bi) {
-        const uint32_t qLen = metadataArgs->isVarlen
-            ? (metadataArgs->hasSequsedQ ? static_cast<uint32_t>(seqlensQ[bi])
-                 : static_cast<uint32_t>(cuSeqlensQ[bi + 1] - cuSeqlensQ[bi]))
-            : metadataArgs->maxQSeqlen;
-        const uint32_t kLen = metadataArgs->isVarlenKv
-            ? static_cast<uint32_t>(seqlensK[bi + 1] - seqlensK[bi])
-            : static_cast<uint32_t>(seqlensK[bi]);
-        const uint32_t active = fa950_plan::ActiveQueryRows(qLen, kLen, metadataArgs->maskType != 0,
-                                                           metadataArgs->windowSizeRight);
-        fullQ128Tasks += uint64_t(active / 128U) * metadataArgs->numHeads;
-    }
     tilingData->qBaseTile = metadataArgs->quantMode == 1 ? 128U :
-        fa950_plan::SelectQueryTile(metadataArgs->embeddingSize, metadataArgs->embeddingSizeV,
-            metadataArgs->maxQSeqlen, fullQ128Tasks, metadataArgs->blockDim, metadataArgs->maskType == 2,
-            metadataArgs->windowSizeLeft, metadataArgs->windowSizeRight);
+        fa950_plan::QueryTile(metadataArgs->embeddingSize, metadataArgs->embeddingSizeV, metadataArgs->maxQSeqlen);
 
     tilingData->quantMode = metadataArgs->quantMode;
     tilingData->kvBaseTile = metadataArgs->quantMode == 1 ? 256U : fa950_task::KV_TILE;
@@ -622,8 +607,8 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
     tilingData->workSpaceSize = fa_metadata::WorkSpaceSize(metadataArgs->blockDim);
 
     uint32_t maxQSeqlen = 0;
-    uint32_t maxKvSeqlen = 0;
     uint32_t minQSeqlen = 0xFFFFFFFFU;
+    uint32_t maxKvSeqlen = 0U;
     uint32_t totalTaskNum = 0;
     uint32_t firstBatchTaskNum = 0;
     const uint32_t groupSize = metadataArgs->numHeadsK == 0 ? 1 : metadataArgs->numHeads / metadataArgs->numHeadsK;
