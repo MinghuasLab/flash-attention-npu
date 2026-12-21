@@ -145,6 +145,9 @@ _CACHE_LOCK = RLock()
 
 
 def _version(t):
+    # Inference tensors raise on _version; skip the exception on the hot path.
+    if t.is_inference():
+        return None
     try:
         return t._version
     except RuntimeError:
