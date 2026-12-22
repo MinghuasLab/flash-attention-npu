@@ -21,6 +21,7 @@
 #   --harness    local ATK harness dir (default: the copy this script lives in)
 #   --device     single physical NPU id; omit to auto-pick idle cards
 #   --no-build   skip the flavor build (local debug with a prebuilt .so)
+#   ATK_WHEEL_SITE can point to an installed wheel with --no-build.
 #   --seed-log   append one summary line per run to this file
 #                (default <harness>/runs/seed_history.log)
 #
@@ -107,18 +108,33 @@ export ATK_VERSION
 echo "ATK-CI flavor=$FLAVOR version=$ATK_VERSION build=$BUILD_VERSION npu=$NPU"
 
 # --- build the selected generation ---
+OPERATOR_PATH="$REPO"
+if [ -n "${ATK_WHEEL_SITE:-}" ]; then
+  [ "$NO_BUILD" -eq 1 ] || { echo "ATK_WHEEL_SITE requires --no-build" >&2; exit 2; }
+  OPERATOR_PATH="$(cd "$ATK_WHEEL_SITE" && pwd)"
+  export ATK_WHEEL_SITE="$OPERATOR_PATH"
+fi
 if [ "$NO_BUILD" -eq 0 ]; then
   (cd "$REPO" && FLASH_ATTN_BUILD_VERSION="$BUILD_VERSION" FLASH_ATTN_BUILD_NPU="$NPU" \
     "$ATK_PYTHON" setup.py build_ext --inplace) 2>&1 | tee "$OUT/build.log"
 fi
 shopt -s nullglob
 SO=""
-for candidate in "$REPO/$SO_PREFIX"*.so; do
+for candidate in "$OPERATOR_PATH/$SO_PREFIX"*.so; do
   SO="$candidate"
   break
 done
 shopt -u nullglob
-[ -n "$SO" ] || { echo "no built .so matching $REPO/${SO_PREFIX}*.so" >&2; exit 2; }
+[ -n "$SO" ] || { echo "no built .so matching $OPERATOR_PATH/${SO_PREFIX}*.so" >&2; exit 2; }
+if [ -n "${ATK_WHEEL_SITE:-}" ]; then
+  package="${SO_PREFIX%%/*}"
+  package="${package%_950}"
+  [ -f "$OPERATOR_PATH/$package/__init__.py" ] || {
+    echo "installed wheel is missing package $package" >&2
+    exit 2
+  }
+  echo "ATK extension from installed wheel: $SO"
+fi
 
 AUDIT="$(cd -- "$HARNESS_ROOT/../$ATK_VERSION/cases" && pwd)"
 {

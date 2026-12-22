@@ -125,11 +125,13 @@ def main():
         ATK_BIND_CPU_TYPE="0",
         TVM_TEST_DATA_ROOT_PATH=str(ROOT / ".cache" / "tvm"),
     )
-    env["PYTHONPATH"] = (
-        ":".join(str(p) for p in (ROOT, RUNNER, REFERENCE, REPORT, args.repo))
-        + ":"
-        + env.get("PYTHONPATH", "")
+    wheel_site = env.get("ATK_WHEEL_SITE")
+    operator_path = Path(wheel_site) if wheel_site else args.repo
+    harness_paths = (ROOT, RUNNER, REFERENCE, REPORT)
+    import_paths = (
+        (operator_path, *harness_paths) if wheel_site else (*harness_paths, operator_path)
     )
+    env["PYTHONPATH"] = ":".join(str(p) for p in import_paths) + ":" + env.get("PYTHONPATH", "")
     run_dir = (
         args.run_dir
         or ROOT
@@ -181,12 +183,16 @@ def main():
             ["git", "-C", str(args.repo), "rev-parse", "HEAD"], text=True
         ).strip(),
     )
-    source_files = [
-        args.repo / "flash_attn_npu_3" / "flash_attn_npu_interface.py",
-        *sorted((args.repo / "flash_attn_npu_3").glob("*.so")),
-    ]
+    if wheel_site:
+        source_files = sorted(operator_path.rglob("*.so"))
+        inventory["wheel_site"] = str(operator_path)
+    else:
+        source_files = [
+            args.repo / "flash_attn_npu_3" / "flash_attn_npu_interface.py",
+            *sorted((args.repo / "flash_attn_npu_3").glob("*.so")),
+        ]
     inventory["operator_sha256"] = {
-        str(p.relative_to(args.repo)): hashlib.sha256(p.read_bytes()).hexdigest()
+        str(p.relative_to(operator_path)): hashlib.sha256(p.read_bytes()).hexdigest()
         for p in source_files
     }
     project_files = [
@@ -203,7 +209,7 @@ def main():
     if args.resume and inventory_file.exists():
         previous = json.loads(inventory_file.read_text())
         for name, digest in previous.get("operator_sha256", {}).items():
-            current_digest = hashlib.sha256((args.repo / name).read_bytes()).hexdigest()
+            current_digest = hashlib.sha256((operator_path / name).read_bytes()).hexdigest()
             if current_digest != digest:
                 parser.error("Operator changed since this run; use a new run directory")
         previous["resume_count"] = previous.get("resume_count", 0) + 1
