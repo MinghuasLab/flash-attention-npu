@@ -351,7 +351,7 @@ class FAInferKernel {
             vL1Stages = DOUBLE_BUFFER;
             kPVDynNum = kvStackLen;
         } else if (compactDecodeL1) {
-            qL1Rows = 64U;
+            // Q holds all fused segments (Q_TILE_CEIL rows). P holds one segment at a time.
             pL1Rows = 64U;
             pL1Stages = 1U;
             kPVDynNum = kvStackLen;

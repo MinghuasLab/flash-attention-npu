@@ -105,7 +105,8 @@ def validate(s, cores):
         assert s["api"] in CACHE and s["page_size"] in (128, 256, 512)
         assert max(s["k_lengths"]) <= s["capacity"]
     assert s["heads"] % s["kv_heads"] == 0
-    assert (1 <= s["dim"] <= 256 or s["dim"] == 512) and 1 <= s["batch"] <= 32
+    # Reject unsupported draws here so valid frozen seeds keep their sampling sequence.
+    assert 1 <= s["dim"] <= 256 and 1 <= s["batch"] <= 32
     if s["api"] in QKV_PACKED:
         assert s["heads"] == s["kv_heads"] and s["q_lengths"] == s["k_lengths"]
     assert max(s["q_lengths"]) <= 2048 and sum(s["q_lengths"]) > 0

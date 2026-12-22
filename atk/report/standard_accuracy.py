@@ -39,7 +39,12 @@ def require_standard():
 
 
 def case_spec(config):
-    return json.loads(next(item.range_values for item in config.inputs if item.name == "case_spec"))
+    spec = json.loads(next(item.range_values for item in config.inputs if item.name == "case_spec"))
+    # ATK loop copies retain the original ID in default_seed and the frozen spec.
+    # Give each copy its own RNG seed and artifact directory, keeping the first run intact.
+    if config.id != spec["id"] and config.default_seed == spec["id"]:
+        spec.update(id=config.id, seed=config.id)
+    return spec
 
 
 def register_case_reporting(case_dir, write_json):
@@ -77,6 +82,10 @@ def numeric_outputs(spec, outputs):
         for name in ("out", "lse"):
             if name in values:
                 values[name] = values[name][:, used] if name == "lse" else values[name][used]
+    # KV-cache LSE uses +inf for fully masked rows. Compare the sentinel
+    # positions exactly in collect_metrics and avoid inf - inf in error ratios.
+    if "k_cache" in outputs and "lse" in values:
+        values["lse"] = values["lse"].masked_fill(torch.isposinf(values["lse"]), 0)
     return values
 
 
@@ -196,6 +205,11 @@ def collect_metrics(actual, references, results):
                 metric[key] = native_ratios[native]
         if not same_shape:
             metric["reason"] = "Named output shapes differ"
+        elif name == "lse" and "k_cache" in actual:
+            mask = torch.isposinf(high[name])
+            if not all(torch.equal(torch.isposinf(x[name]), mask) for x in (actual, low)):
+                metric["passed"] = False
+                metric["reason"] = "KV-cache LSE +inf positions differ"
         metrics[name] = metric
     if set(metrics) != set(names):
         raise ValueError("ATK report is missing one or more numerical output verdicts")

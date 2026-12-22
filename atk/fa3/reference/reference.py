@@ -46,18 +46,11 @@ def _attention_parts(q, k, v, s, slopes, drop_mask, low):
     if slopes is not None:
         distance = (row + nk - nq - col).abs().to(dtype)
         score = score - slopes.to(dtype)[:, None, None] * distance[None]
-    # Match the 910 backend's NormalizeAttentionWindow using the declared bound,
-    # not each sequence's effective length (seqused can be shorter).
-    bound = s.get("capacity", nk) if s.get("api") == "kvcache" else s.get("max_k", nk)
+    # Apply the bottom-right window directly. Negative sides are unlimited,
+    # and a finite right window can still mask rows when Q is longer than KV.
     left, right = s["window"]
-    if bound > 0:
-        left = -1 if left >= bound else left
-        right = -1 if right >= bound else right
     if s["causal"]:
         right = 0
-    if (left >= 0 or right >= 0) and not (left < 0 and right == 0):
-        left = bound if left < 0 else left
-        right = bound if right < 0 else right
     center = row + nk - nq
     valid = torch.ones((nq, nk), dtype=torch.bool)
     if left >= 0:

@@ -477,7 +477,9 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
             // Compact decode: P stays resident in its own L1 buffer while the
             // output head-dim slices reuse it. V keeps the normal two-stage,
             // 128-column slice stream so the KV stack length stays 512.
-            Arch::CrossCoreWaitFlag(softmaxFlag);
+            if (firstSegment) {
+                Arch::CrossCoreWaitFlag(softmaxFlag);
+            }
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(4U);
             const LayoutAInL1 layoutPInL1 = LayoutAInL1::template MakeLayout<ElementA>(rowNum, stackSeqTile);
             auto layoutPTile = layoutA.GetTileLayout(MakeCoord(rowNum, stackSeqTile));
