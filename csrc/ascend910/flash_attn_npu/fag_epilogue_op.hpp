@@ -22,6 +22,7 @@
 #include "kernel_operator.h"
 #include "fag_kernel_common.hpp"
 #include "fag_common/common_header.h"
+#include "drop_mask_compact.h"
 #include "fag_sfmg.h"
 #include "alibi.hpp"
 
@@ -138,6 +139,11 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
     int64_t s2;
     int64_t dropMaskMaxQ;
     int64_t dropMaskMaxK;
+    __gm__ uint8_t* workspaceBase = nullptr;
+    uint64_t dropMaskMetaOffset = 0;
+    uint32_t dropMaskCompact = 0;
+    uint32_t dropMaskValidRows = 0;
+    uint32_t dropMaskValidBytes = 0;
     int64_t d;
     int64_t value_d;
     int64_t dAlign;
@@ -294,6 +300,9 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
         s2 = tilingData->kvSeqlen;
         dropMaskMaxQ = tilingData->dropMaskMaxQ;
         dropMaskMaxK = tilingData->dropMaskMaxK;
+        workspaceBase = workspace;
+        dropMaskMetaOffset = tilingData->dropMaskMetaOffset;
+        dropMaskCompact = tilingData->dropMaskCompact;
         d = tilingData->qkHeadDim;
         value_d = tilingData->vHeadDim;
         t1 = tilingData->t1;
@@ -625,19 +634,45 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
     }
 
     CATLASS_DEVICE
-    int64_t GetDropMaskOffset(const DBParams& dbParam, int64_t curS1Idx, uint32_t s2VBegin, uint32_t dropMaskS2Stride)
+    int64_t GetDropMaskOffset(const DBParams& dbParam, int64_t curS1Idx, uint32_t s2VBegin, uint32_t dropMaskS2Stride,
+                              uint32_t maskRowBytes, uint32_t& rowBytesOut, uint32_t& validRowsOut,
+                              uint32_t& validBytesOut)
     {
-        // Drop mask layout: bit-packed (bit 1 = keep), ceil(max_seqlen_k/8)
-        // bytes per row, rows indexed per (batch, head) block padded to
-        // max_seqlen_q rows (s1 = max_seqlen_q; s1Pos is the row within the
-        // batch for both BSND and TND). s2VBegin is always a multiple of 8
-        // (s2CvInner/s2VecSize are 16-aligned, s2CvExtend is 8-aligned).
-        int64_t qHeadNumLocal = n2 * g;
+        // Drop mask layout: bit-packed (bit 1 = keep). Dense rows are padded
+        // to max_seqlen_q; ragged-TND compact rows use per-sample metadata
+        // (qSeqlen rows, ceil(K_b/8) bytes per row) stored at the workspace
+        // tail. s2VBegin is always a multiple of 8 (s2CvInner/s2VecSize are
+        // 16-aligned, s2CvExtend is 8-aligned).
         int64_t headIdx = dbParam.n2Idx * g + dbParam.gIdx;
         int64_t s1Pos = dbParam.s1oIdx * s1CvInner + curS1Idx * s1VecSize;
+        const int64_t kByte = static_cast<int64_t>(s2VBegin / 8);
+        if (dropMaskCompact != 0U) {
+            __gm__ const DropMaskBatchMeta* metaPtr =
+                reinterpret_cast<__gm__ const DropMaskBatchMeta*>(workspaceBase + dropMaskMetaOffset);
+            const int64_t qLen = static_cast<int64_t>(metaPtr[dbParam.bIdx].qSeqlen);
+            const uint32_t metaRowBytes = metaPtr[dbParam.bIdx].rowBytes;
+            rowBytesOut = metaRowBytes;
+            int64_t validRows = qLen > s1Pos ? qLen - s1Pos : 0;
+            if (validRows > static_cast<int64_t>(s1ExtendSubGraph)) {
+                validRows = s1ExtendSubGraph;
+            }
+            validRowsOut = static_cast<uint32_t>(validRows);
+            uint32_t validBytes = 0;
+            if (kByte >= 0 && kByte < static_cast<int64_t>(metaRowBytes)) {
+                const uint32_t remaining = metaRowBytes - static_cast<uint32_t>(kByte);
+                validBytes = remaining < maskRowBytes ? remaining : maskRowBytes;
+            }
+            validBytesOut = validBytes;
+            return static_cast<int64_t>(metaPtr[dbParam.bIdx].baseBytes) +
+                   (headIdx * qLen + s1Pos) * static_cast<int64_t>(metaRowBytes) + kByte;
+        }
+        rowBytesOut = dropMaskS2Stride;
+        validRowsOut = s1ExtendSubGraph;
+        validBytesOut = maskRowBytes;
+        const int64_t qHeadNumLocal = n2 * g;
         return ((dbParam.bIdx * qHeadNumLocal + headIdx) * dropMaskMaxQ + s1Pos) *
                    static_cast<int64_t>(dropMaskS2Stride) +
-               static_cast<int64_t>(s2VBegin / 8);
+               kByte;
     }
 
     CATLASS_DEVICE
@@ -892,17 +927,27 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
             // full-tile Select; smaller rows go through the per-row loop.
             uint32_t maskRowBytes = CeilDiv(s2Extend, 8);
             uint32_t dropMaskS2Stride = CeilDiv(dropMaskMaxK, 8);
-            int64_t dropMaskOffset = GetDropMaskOffset(dbParam, curS1Idx, s2VBegin, dropMaskS2Stride);
+            uint32_t dropMaskRowStride = dropMaskS2Stride;
+            uint32_t validDropRows = s1ExtendSubGraph;
+            uint32_t validDropBytes = maskRowBytes;
+            int64_t dropMaskOffset = GetDropMaskOffset(dbParam, curS1Idx, s2VBegin, dropMaskS2Stride, maskRowBytes,
+                                                       dropMaskRowStride, validDropRows, validDropBytes);
             LocalTensor<uint8_t> dropMaskU8 =
                 unifiedBuffer.GetWithOffset<uint8_t>(8 * 1024 / sizeof(uint8_t), ubBufferOffset + U8Begin);
             AscendC::DataCopyExtParams dropCopyParams;
-            dropCopyParams.blockCount = static_cast<uint16_t>(s1ExtendSubGraph);
-            dropCopyParams.blockLen = maskRowBytes;
-            dropCopyParams.srcStride = dropMaskS2Stride - maskRowBytes;
+            dropCopyParams.blockCount = static_cast<uint16_t>(validDropRows);
+            dropCopyParams.blockLen = validDropBytes;
+            dropCopyParams.srcStride = dropMaskRowStride - validDropBytes;
             dropCopyParams.dstStride = 0;
             dropCopyParams.rsv = 0;
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(dropMte2WaitV);
-            AscendC::DataCopyPad(dropMaskU8, dropMaskGm[dropMaskOffset], dropCopyParams, {false, 0, 0, 0});
+            if (validDropRows > 0 && validDropBytes > 0) {
+                const uint8_t rightPadding = static_cast<uint8_t>(DROP_MASK_UB_ROW_STRIDE - validDropBytes);
+                AscendC::DataCopyPad(dropMaskU8, dropMaskGm[dropMaskOffset], dropCopyParams,
+                                     {true, 0, rightPadding, 0});
+            }
+            dropMaskValidRows = validDropRows;
+            dropMaskValidBytes = validDropBytes;
 
             event_t dropVWaitMte2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE2_V));
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(dropVWaitMte2);
@@ -913,15 +958,21 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
             AscendC::Muls(vecDropBuffer, simpleSoftmaxResBuf, static_cast<float>(1.0f / keepProb),
                           s1ExtendSubGraph * s2ExtendAlign);
             AscendC::PipeBarrier<PIPE_V>();
-            if (s2Extend == 256) {
+            if (s2Extend == 256 && dropMaskCompact == 0U) {
                 AscendC::Select(vecDropBuffer, dropMaskU8, vecDropBuffer, static_cast<T2>(0.0f),
                                 AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, s1ExtendSubGraph * s2ExtendAlign);
-            } else {
-                for (uint32_t r = 0; r < s1ExtendSubGraph; r++) {
+            } else if (dropMaskValidRows > 0 && dropMaskValidBytes > 0) {
+                for (uint32_t r = 0; r < dropMaskValidRows; r++) {
                     AscendC::Select(vecDropBuffer[r * s2ExtendAlign], dropMaskU8[r * DROP_MASK_UB_ROW_STRIDE],
                                     vecDropBuffer[r * s2ExtendAlign], static_cast<T2>(0.0f),
                                     AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, s2ExtendAlign);
                 }
+                if (dropMaskValidRows < s1ExtendSubGraph) {
+                    AscendC::Duplicate(vecDropBuffer[dropMaskValidRows * s2ExtendAlign], static_cast<T2>(0.0f),
+                                       (s1ExtendSubGraph - dropMaskValidRows) * s2ExtendAlign);
+                }
+            } else {
+                AscendC::Duplicate(vecDropBuffer, static_cast<T2>(0.0f), s1ExtendSubGraph * s2ExtendAlign);
             }
         }
 
@@ -1013,15 +1064,21 @@ class BlockEpilogue<EpilogueAtlasA2SameAbVec<INPUT_LAYOUT_, IS_DROP_, IS_ATTEN_M
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(vWaitMte2);
 
         if constexpr (IS_DROP == ENABLE) {
-            if (s2Extend == 256) {
+            if (s2Extend == 256 && dropMaskCompact == 0U) {
                 AscendC::Select(vecClc1Buffer, dropMaskU8, vecClc1Buffer, static_cast<T2>(0.0f),
                                 AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, s1ExtendSubGraph * s2ExtendAlign);
-            } else {
-                for (uint32_t r = 0; r < s1ExtendSubGraph; r++) {
+            } else if (dropMaskValidRows > 0 && dropMaskValidBytes > 0) {
+                for (uint32_t r = 0; r < dropMaskValidRows; r++) {
                     AscendC::Select(vecClc1Buffer[r * s2ExtendAlign], dropMaskU8[r * DROP_MASK_UB_ROW_STRIDE],
                                     vecClc1Buffer[r * s2ExtendAlign], static_cast<T2>(0.0f),
                                     AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, s2ExtendAlign);
                 }
+                if (dropMaskValidRows < s1ExtendSubGraph) {
+                    AscendC::Duplicate(vecClc1Buffer[dropMaskValidRows * s2ExtendAlign], static_cast<T2>(0.0f),
+                                       (s1ExtendSubGraph - dropMaskValidRows) * s2ExtendAlign);
+                }
+            } else {
+                AscendC::Duplicate(vecClc1Buffer, static_cast<T2>(0.0f), s1ExtendSubGraph * s2ExtendAlign);
             }
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(dropMte2WaitV);
             AscendC::PipeBarrier<PIPE_V>();
@@ -1481,6 +1538,9 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
     int64_t dropMaskMaxQ = 0;
     int64_t dropMaskRowBytes = 0;
     float dropoutScale = 1.0f;
+    __gm__ uint8_t* workspaceBase = nullptr;
+    uint64_t dropMaskMetaOffset = 0;
+    uint32_t dropMaskCompact = 0;
 
     int32_t s1Extend;
     int32_t s2Extend;
@@ -1565,6 +1625,9 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
             dropMaskMaxQ = tilingData->dropMaskMaxQ;
             dropMaskRowBytes = tilingData->dropMaskRowBytes;
             dropoutScale = tilingData->dropoutScale;
+            workspaceBase = workspace;
+            dropMaskMetaOffset = tilingData->dropMaskMetaOffset;
+            dropMaskCompact = tilingData->dropMaskCompact;
             pipe->InitBuffer(unifiedBuffer, DROPOUT_TOTAL_SIZE);
         } else {
             pipe->InitBuffer(unifiedBuffer, TOTAL_SIZE);
@@ -1689,16 +1752,58 @@ class BlockEpilogue<EpilogueAtlasA2FAGOp<MASK_TYPE_, HAS_SOFTCAP_, HAS_ALIBI_>, 
     CATLASS_DEVICE
     void CopyDropMask(const VecBlockInfo& blockInfo)
     {
-        const int64_t head = static_cast<int64_t>(blockInfo.batchIdx) * nheads_k * g + blockInfo.nheadsIdx;
         const int64_t qRow = static_cast<int64_t>(blockInfo.SeqQIdx) * S1_CUBESIZE + curSeqQIdx * s1VecSize;
         const int64_t kByte = static_cast<int64_t>(blockInfo.SeqKIdx) * S2_CUBESIZE / 8;
-        const int64_t offset = (head * dropMaskMaxQ + qRow) * dropMaskRowBytes + kByte;
         const uint32_t tileRowBytes = (s2Extend + 7) / 8;
+        int64_t offset = 0;
+        uint32_t rowBytes = static_cast<uint32_t>(dropMaskRowBytes);
+        uint32_t copyRows = static_cast<uint32_t>(s1Extend);
+        uint32_t copyBytes = tileRowBytes;
+        if (dropMaskCompact != 0U) {
+            __gm__ const DropMaskBatchMeta* metaPtr =
+                reinterpret_cast<__gm__ const DropMaskBatchMeta*>(workspaceBase + dropMaskMetaOffset);
+            const int64_t qLen = static_cast<int64_t>(metaPtr[blockInfo.batchIdx].qSeqlen);
+            rowBytes = metaPtr[blockInfo.batchIdx].rowBytes;
+            offset = static_cast<int64_t>(metaPtr[blockInfo.batchIdx].baseBytes) +
+                     (static_cast<int64_t>(blockInfo.nheadsIdx) * qLen + qRow) * static_cast<int64_t>(rowBytes) + kByte;
+            if (qRow >= qLen) {
+                copyRows = 0;
+            } else {
+                const int64_t remainingRows = qLen - qRow;
+                if (remainingRows < static_cast<int64_t>(copyRows)) {
+                    copyRows = static_cast<uint32_t>(remainingRows);
+                }
+            }
+            if (kByte >= 0 && kByte < static_cast<int64_t>(rowBytes)) {
+                const uint32_t remainingBytes = rowBytes - static_cast<uint32_t>(kByte);
+                copyBytes = remainingBytes < tileRowBytes ? remainingBytes : tileRowBytes;
+            } else {
+                copyBytes = 0;
+            }
+        } else {
+            const int64_t head = static_cast<int64_t>(blockInfo.batchIdx) * nheads_k * g + blockInfo.nheadsIdx;
+            offset = (head * dropMaskMaxQ + qRow) * dropMaskRowBytes + kByte;
+        }
         const auto mask = unifiedBuffer.GetWithOffset<uint8_t>(DROP_MASK_UB_SIZE, DROP_MASK_UB_OFFSET);
-        const DataCopyExtParams copyParams{static_cast<uint16_t>(s1Extend), tileRowBytes,
-                                           static_cast<uint32_t>(dropMaskRowBytes - tileRowBytes), 0, 0};
+        constexpr uint32_t maskWordsPerRow = BLOCK_SIZE / sizeof(uint16_t);
+        if (copyRows == 0 || copyBytes == 0) {
+            if (s1Extend > 0) {
+                auto maskWords = mask.template ReinterpretCast<uint16_t>();
+                AscendC::Duplicate<uint16_t>(maskWords, static_cast<uint16_t>(0),
+                                             static_cast<uint32_t>(s1Extend) * maskWordsPerRow);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            return;
+        }
+        if (copyRows < static_cast<uint32_t>(s1Extend)) {
+            auto tailWords = mask[copyRows * BLOCK_SIZE].template ReinterpretCast<uint16_t>();
+            AscendC::Duplicate<uint16_t>(tailWords, static_cast<uint16_t>(0),
+                                         (static_cast<uint32_t>(s1Extend) - copyRows) * maskWordsPerRow);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        const DataCopyExtParams copyParams{static_cast<uint16_t>(copyRows), copyBytes, rowBytes - copyBytes, 0, 0};
         AscendC::DataCopyPad(mask, dropMaskGm[offset], copyParams,
-                             {true, 0, static_cast<uint8_t>(BLOCK_SIZE - tileRowBytes), 0});
+                             {true, 0, static_cast<uint8_t>(BLOCK_SIZE - copyBytes), 0});
     }
 
     CATLASS_DEVICE

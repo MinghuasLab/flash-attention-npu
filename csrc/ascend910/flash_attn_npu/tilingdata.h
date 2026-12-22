@@ -67,6 +67,8 @@ struct FAInferTilingData {
     splitNode splitInfo[25];
     __gm__ uint8_t* pDevice = nullptr;
     __gm__ uint8_t* dropMaskDevice = nullptr;
+    __gm__ uint8_t* dropMaskMetaDevice = nullptr;
+    uint32_t dropMaskCompact = 0;
     // fuseTask geometry for the fixed-layout (BSND/BNSD) path, computed once on
     // the Host (or AICPU) so the AICore only reads it instead of re-running
     // HeadTile/MakeTaskShape (gcd + divides) in every core. All zero means
@@ -213,6 +215,14 @@ struct FAInferTilingData {
     __gm__ uint8_t* get_dropMaskDevice() const
     {
         return dropMaskDevice;
+    }
+    __gm__ uint8_t* get_dropMaskMetaDevice() const
+    {
+        return dropMaskMetaDevice;
+    }
+    uint32_t get_dropMaskCompact() const
+    {
+        return dropMaskCompact;
     }
     uint32_t get_flashDecodeFlag() const
     {
@@ -394,6 +404,14 @@ struct FAInferTilingData {
     void set_dropMaskDevice(__gm__ uint8_t* value)
     {
         dropMaskDevice = value;
+    }
+    void set_dropMaskMetaDevice(__gm__ uint8_t* value)
+    {
+        dropMaskMetaDevice = value;
+    }
+    void set_dropMaskCompact(uint32_t value)
+    {
+        dropMaskCompact = value;
     }
     void set_flashDecodeFlag(uint32_t value)
     {

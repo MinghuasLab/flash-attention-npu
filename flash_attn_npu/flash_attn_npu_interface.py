@@ -1882,13 +1882,13 @@ def flash_attn_with_kvcache(
 
 # Real metadata contract:
 #   all mask types:
-#       shape = (2456,)
+#       shape = (2464,)
 #   dtype  = torch.uint8
 #   device = NPU
 #   stride = (1,)
 # Schema matches the V2 910 pybind signature in flash_api.cpp
 # (not the V3/V4 parameter lists).
-_SCHEDULER_METADATA_TILING_BYTES = 2456
+_SCHEDULER_METADATA_TILING_BYTES = 2464
 
 
 @torch.library.custom_op(

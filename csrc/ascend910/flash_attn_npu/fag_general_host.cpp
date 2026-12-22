@@ -2,6 +2,7 @@
 
 #include "../../profiling/fa_dispatch_profile.hpp"
 #include "fag_general_host.hpp"
+#include "drop_mask_compact_host.hpp"
 #include "../attention_window.h"
 
 #include <cstring>
@@ -22,18 +23,23 @@
 #include "fag_general_dispatch.hpp"
 #include "device_triu_mask.h"
 
-at::Tensor ReplayFagDropoutMask(const std::optional<at::Tensor>& rng_state, int64_t batch, int64_t q_heads,
-                                int64_t max_seqlen_q, int64_t mask_row_bytes, float p_dropout)
+at::Tensor ReplayDropoutMaskBits(const std::optional<at::Tensor>& rng_state, int64_t mask_bits, float p_dropout)
 {
     TORCH_CHECK(rng_state.has_value(), "Attention backward requires rng_state when p_dropout > 0.");
     const at::Tensor& state = *rng_state;
     TORCH_CHECK(state.is_cpu() && state.scalar_type() == at::kLong && state.numel() == 2 && state.is_contiguous(),
                 "rng_state must be a contiguous CPU tensor of 2 int64 values (seed, offset).");
     const auto* seed_offset = state.const_data_ptr<int64_t>();
-    // Preserve the forward bit layout [batch, q_heads, max_seqlen_q, mask_row_bytes].
-    const int64_t mask_bits = batch * q_heads * max_seqlen_q * mask_row_bytes * 8;
     return at_npu::native::npu_dropout_gen_mask(torch::empty({0}, at::device(at::kPrivateUse1).dtype(at::kFloat)),
                                                 {mask_bits}, p_dropout, seed_offset[0], seed_offset[1], false, false);
+}
+
+at::Tensor ReplayFagDropoutMask(const std::optional<at::Tensor>& rng_state, int64_t batch, int64_t q_heads,
+                                int64_t max_seqlen_q, int64_t mask_row_bytes, float p_dropout)
+{
+    // Preserve the forward bit layout [batch, q_heads, max_seqlen_q, mask_row_bytes].
+    const int64_t mask_bits = batch * q_heads * max_seqlen_q * mask_row_bytes * 8;
+    return ReplayDropoutMaskBits(rng_state, mask_bits, p_dropout);
 }
 
 std::vector<at::Tensor>
@@ -43,7 +49,8 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
                    int64_t max_seqlen_q, int64_t max_seqlen_k, float softmax_scale, float softcap, bool is_causal,
                    int64_t window_size_left, int64_t window_size_right, bool deterministic, float p_dropout,
                    const std::optional<at::Tensor>& rng_state, uint8_t* alibi_slopes_ptr,
-                   int64_t alibi_slopes_batch_stride, const at::Tensor* alibi_slopes)
+                   int64_t alibi_slopes_batch_stride, const at::Tensor* alibi_slopes,
+                   const std::optional<at::Tensor>& savedDropMask)
 {
     const c10::OptionalDeviceGuard device_guard(device_of(q));
     auto aclStream = c10_npu::getCurrentNPUStream().stream(false);
@@ -153,8 +160,24 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
     bool has_alibi = alibi_slopes_ptr != nullptr;
     fagInfo.alibiSlopesBatchStride = alibi_slopes_batch_stride;
 
+    if (is_varlen_q) {
+        TORCH_CHECK(static_cast<int64_t>(cu_seqlens_k_tensor.size(0)) ==
+                        static_cast<int64_t>(cu_seqlens_q_tensor.size(0)),
+                    "launch_fag_general: cu_seqlens_q and cu_seqlens_k must have the same length");
+    }
     const bool uniformPrefixes = is_varlen_q && batch_size > 0 && max_seqlen_q > 0 && max_seqlen_k > 0 &&
                                  qsizes[0] == batch_size * max_seqlen_q && ksizes[0] == batch_size * max_seqlen_k;
+    const bool compactDropMask =
+        is_varlen_q && has_dropout && batch_size > 0 && max_seqlen_q > 0 && max_seqlen_k > 0 && !uniformPrefixes;
+    at::Tensor cu_seqlens_q_cpu, cu_seqlens_k_cpu;
+    CompactDropMaskLayout compactLayout;
+    if (compactDropMask) {
+        cu_seqlens_q_cpu = cu_seqlens_q_tensor.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
+        cu_seqlens_k_cpu = cu_seqlens_k_tensor.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
+        compactLayout =
+            BuildCompactDropMaskLayout(static_cast<const int32_t*>(cu_seqlens_q_cpu.data_ptr()),
+                                       static_cast<const int32_t*>(cu_seqlens_k_cpu.data_ptr()), batch_size, nheads);
+    }
     uint32_t aivNum = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAiv();
     uint64_t ubSize = 0;
     platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
@@ -162,7 +185,7 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
     auto key = std::make_tuple(q.get_device(), stream.id(), batch_size, qsizes[0], ksizes[0], nheads, nheads_k,
                                q_headdim, v_headdim, max_seqlen_q, max_seqlen_k, fagInfo.scaleValue, softcap, p_dropout,
                                fagInfo.maskType, window_size_left, window_size_right, deterministic,
-                               alibi_slopes_batch_stride, blockDim, aivNum, ubSize);
+                               alibi_slopes_batch_stride, blockDim, aivNum, ubSize, compactDropMask);
     struct Entry {
         decltype(key) key;
         at::Tensor tensor;
@@ -195,8 +218,13 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
             fagInfo.qSeqlenList = uniformQ.data();
             fagInfo.kvSeqlenList = uniformK.data();
         } else if (is_varlen_q) {
-            cu_seqlens_q_cpu_for_tiling = cu_seqlens_q_tensor.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
-            cu_seqlens_k_cpu_for_tiling = cu_seqlens_k_tensor.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
+            if (compactDropMask) {
+                cu_seqlens_q_cpu_for_tiling = cu_seqlens_q_cpu;
+                cu_seqlens_k_cpu_for_tiling = cu_seqlens_k_cpu;
+            } else {
+                cu_seqlens_q_cpu_for_tiling = cu_seqlens_q_tensor.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
+                cu_seqlens_k_cpu_for_tiling = cu_seqlens_k_tensor.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
+            }
             fagInfo.qSeqlenList = static_cast<int32_t*>(cu_seqlens_q_cpu_for_tiling.data_ptr()) + 1;
             fagInfo.kvSeqlenList = static_cast<int32_t*>(cu_seqlens_k_cpu_for_tiling.data_ptr()) + 1;
         }
@@ -205,6 +233,8 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
         TORCH_CHECK(tilingStatus == 0, "launch_fag_general: GetFAGTilingParam failed.");
         fagTilingData.dropMaskMaxQ = max_seqlen_q;
         fagTilingData.dropMaskMaxK = max_seqlen_k;
+        fagTilingData.dropMaskCompact = compactDropMask ? 1U : 0U;
+        fagTilingData.dropMaskMetaOffset = fagTilingData.workspaceSize;
         fagTilingData.actualSeqQlen.clear();
         fagTilingData.actualSeqKvlen.clear();
         auto tiling_cpu_tensor = at::empty({static_cast<long>(tilingSize)}, at::device(c10::kCPU).dtype(at::kByte));
@@ -219,8 +249,14 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
     }
 
     TORCH_CHECK(workspaceSize > 0, "launch_fag_general: invalid workspace size from tiling.");
+    const uint64_t metaBytes =
+        compactDropMask ? static_cast<uint64_t>(compactLayout.meta.size() * sizeof(DropMaskBatchMeta)) : 0ULL;
     at::Tensor workspace_tensor =
-        at::empty({static_cast<long>(workspaceSize)}, at::device(at::kPrivateUse1).dtype(at::kByte));
+        at::empty({static_cast<long>(workspaceSize + metaBytes)}, at::device(at::kPrivateUse1).dtype(at::kByte));
+    if (compactDropMask && metaBytes > 0) {
+        auto metaCpu = CompactDropMaskMetaCpu(compactLayout);
+        workspace_tensor.narrow(0, static_cast<int64_t>(workspaceSize), static_cast<int64_t>(metaBytes)).copy_(metaCpu);
+    }
 
     at::Tensor mask_gpu_tensor;
     if (has_attn_mask) {
@@ -278,8 +314,21 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
 
     at::Tensor drop_mask_npu_tensor;
     if (has_dropout) {
-        drop_mask_npu_tensor =
-            ReplayFagDropoutMask(rng_state, batch_size, nheads, max_seqlen_q, (max_seqlen_k + 7) / 8, p_dropout);
+        if (compactDropMask) {
+            if (savedDropMask.has_value()) {
+                const auto& mask = *savedDropMask;
+                TORCH_CHECK(mask.device() == q.device() && mask.scalar_type() == at::kByte && mask.is_contiguous() &&
+                                mask.numel() >= static_cast<int64_t>(compactLayout.totalBytes),
+                            "launch_fag_general: invalid compact saved dropout mask");
+                drop_mask_npu_tensor = mask;
+            } else {
+                drop_mask_npu_tensor =
+                    ReplayDropoutMaskBits(rng_state, static_cast<int64_t>(compactLayout.totalBytes * 8ULL), p_dropout);
+            }
+        } else {
+            drop_mask_npu_tensor =
+                ReplayFagDropoutMask(rng_state, batch_size, nheads, max_seqlen_q, (max_seqlen_k + 7) / 8, p_dropout);
+        }
     }
 
     // FAGGeneral backward kernel launches live in

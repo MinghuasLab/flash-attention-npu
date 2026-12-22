@@ -32,6 +32,7 @@
 #include "kernel_common.hpp"
 #include "kernel_operator.h"
 #include "tilingdata.h"
+#include "drop_mask_compact.h"
 using namespace Catlass;
 using namespace KernelCommon;
 
@@ -167,6 +168,9 @@ class FAInferKernel {
         dropoutValue = fATilingData->dropoutValue;
         maxQSeqlen = fATilingData->maxQSeqlen;
         maxKvSeqlen = fATilingData->maxKvSeqlen;
+        dropMaskCompactFlag = dropoutValue > 0.0f ? fATilingData->dropMaskCompact : 0U;
+        dropMaskMetaDevice = fATilingData->dropMaskMetaDevice;
+        cachedDropMetaBatch = 0xFFFFFFFFU;
         kvNewSeqlen = fATilingData->kvNewSeqlen;
         kvCacheSeqlen = fATilingData->kvCacheSeqlen;
 
@@ -769,8 +773,23 @@ class FAInferKernel {
 
         uint64_t gmOffsetPret = static_cast<uint64_t>(BIdx * qHeads + qNStartIdx) * stridePret +
                                 static_cast<uint64_t>(qSBlockIdx * curQSBlockTile) * maxKvSeqlen;
-        uint64_t gmOffsetDrop = static_cast<uint64_t>(BIdx * qHeads + qNStartIdx) * strideDrop +
-                                static_cast<uint64_t>(qSBlockIdx * curQSBlockTile) * CeilDiv(maxKvSeqlen, 8);
+        uint32_t dropRowBytes = static_cast<uint32_t>(CeilDiv(maxKvSeqlen, 8));
+        uint64_t dropHeadStride = strideDrop;
+        uint64_t dropSampleBase = static_cast<uint64_t>(BIdx * qHeads) * strideDrop;
+        if (dropMaskCompactFlag != 0U) {
+            if (BIdx != cachedDropMetaBatch) {
+                __gm__ const DropMaskBatchMeta* metaPtr =
+                    reinterpret_cast<__gm__ const DropMaskBatchMeta*>(dropMaskMetaDevice);
+                cachedDropMetaBatch = BIdx;
+                cachedDropMetaBase = metaPtr[BIdx].baseBytes;
+                cachedDropMetaRowBytes = metaPtr[BIdx].rowBytes;
+            }
+            dropRowBytes = cachedDropMetaRowBytes;
+            dropHeadStride = static_cast<uint64_t>(qSeqlen) * dropRowBytes;
+            dropSampleBase = cachedDropMetaBase;
+        }
+        uint64_t gmOffsetDrop = dropSampleBase + static_cast<uint64_t>(qNStartIdx) * dropHeadStride +
+                                static_cast<uint64_t>(qSBlockIdx * curQSBlockTile) * dropRowBytes;
 
         uint32_t qSBlockSize =
             (qSBlockIdx == (curQSBlockNum - 1U)) ? (qSeqlen - qSBlockIdx * curQSBlockTile) : curQSBlockTile;
@@ -1017,6 +1036,7 @@ class FAInferKernel {
                     isAppendBlock ? kvSeqlenOld + kvSIdxLocal * MAX_KV_STACK_LEN : kvSIdx * MAX_KV_STACK_LEN;
                 uint32_t kvSEndIdx = kvSStartIdx + desc.stackSeqTile;
                 epilogueOnlineSoftmax.set_gmOffsetPret(gmOffsetPret + kvSStartIdx);
+                epilogueOnlineSoftmax.set_dropMaskLayout(dropHeadStride, dropRowBytes);
                 epilogueOnlineSoftmax.set_gmOffsetDrop(gmOffsetDrop + kvSStartIdx / 8);
                 if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_CAUSAL) {
                     int64_t triUp = static_cast<int64_t>(noSkipKvS) - static_cast<int64_t>(qSBlockSize);
@@ -1251,6 +1271,11 @@ class FAInferKernel {
     bool hasActualKvSeqlen;
     uint64_t stridePret;
     uint64_t strideDrop;
+    uint32_t dropMaskCompactFlag;
+    __gm__ uint8_t* dropMaskMetaDevice;
+    uint32_t cachedDropMetaBatch;
+    uint64_t cachedDropMetaBase;
+    uint32_t cachedDropMetaRowBytes;
     uint32_t embedRound;
     uint32_t embedRoundV;
     uint32_t groupSize;

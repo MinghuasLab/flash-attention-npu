@@ -29,6 +29,7 @@
 #include "fag_common/common_header.h"
 #include "fag_tiling.cpp"
 #include "fag_general_host.hpp"
+#include "drop_mask_compact_host.hpp"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "torch_npu/csrc/core/npu/NPUFormat.h"
 #include "torch_npu/csrc/aten/NPUGeneratorImpl.h"
@@ -48,6 +49,7 @@
 #include <cmath>
 #include <unordered_map>
 #include <deque>
+#include <mutex>
 #include <tuple>
 
 // mha_fwd_kvcache.cpp / mha_varlen_bwd.cpp used to carry these using-directives
@@ -126,6 +128,41 @@ static FwdMaskDerivation DeriveFwdMask(bool causal, int64_t window_left, int64_t
     return derived;
 }
 
+// Tracks the runtime-field state of scheduler metadata buffers. AICPU-created
+// metadata starts clean; a forward patches dropout/paging fields into it and
+// marks it dirty. Cloned/copied metadata is intentionally treated as dirty
+// (unknown) and gets one cleanup patch so stale pointers cannot leak across
+// copies.
+struct SchedulerMetadataState {
+    bool dirty;
+    c10::weak_intrusive_ptr<c10::StorageImpl> storage;
+};
+
+static std::mutex g_schedulerMetadataMutex;
+static std::unordered_map<const c10::StorageImpl*, SchedulerMetadataState> g_schedulerMetadataStates;
+
+static void RememberSchedulerMetadataState(const at::Tensor& schedMd, bool dirty)
+{
+    const c10::StorageImpl* storagePtr = schedMd.storage().unsafeGetStorageImpl();
+    std::lock_guard<std::mutex> lock(g_schedulerMetadataMutex);
+    auto existing = g_schedulerMetadataStates.find(storagePtr);
+    if (existing != g_schedulerMetadataStates.end() && !existing->second.storage.expired() &&
+        existing->second.dirty == dirty) {
+        return;
+    }
+    if (g_schedulerMetadataStates.size() >= 64) {
+        for (auto it = g_schedulerMetadataStates.begin(); it != g_schedulerMetadataStates.end();) {
+            if (it->second.storage.expired()) {
+                it = g_schedulerMetadataStates.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    g_schedulerMetadataStates.insert_or_assign(storagePtr,
+                                               SchedulerMetadataState{dirty, schedMd.storage().getWeakStorageImpl()});
+}
+
 // Submit on the caller's stream so metadata is ordered relative to inputs and
 // same-stream consumers. Cross-stream consumers require an explicit dependency.
 template <typename Writer>
@@ -134,6 +171,7 @@ static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor
 {
     const int64_t bytes = static_cast<int64_t>(fa_metadata::MetadataBytes(args.maskType != 0));
     at::Tensor meta = at::empty({bytes}, at::device(at::kPrivateUse1).dtype(at::kByte));
+    RememberSchedulerMetadataState(meta, false);
     args.metaOutAddr = reinterpret_cast<uint64_t>(meta.data_ptr());
 
     c10_npu::NPUStream currentStream = c10_npu::getCurrentNPUStream();
@@ -186,16 +224,32 @@ static at::Tensor GetCachedVarlenTiling(const at::Tensor& tilingCpu)
 // The copies run on the current stream after the AICPU metadataDone event.
 static void PatchTilingRuntimeFields(const at::Tensor& schedMd, uint64_t tilingOffset, float dropoutValue,
                                      uint8_t* pDevice, uint8_t* dropMaskDevice,
-                                     std::optional<uint32_t> maxNumBlocksPerBatch = std::nullopt)
+                                     std::optional<uint32_t> maxNumBlocksPerBatch = std::nullopt,
+                                     uint8_t* dropMaskMetaDevice = nullptr, uint32_t dropMaskCompact = 0)
 {
-    if (dropMaskDevice == nullptr && !maxNumBlocksPerBatch.has_value()) {
-        return;
+    const bool hasRuntimeState = dropoutValue != 1.0f || pDevice != nullptr || dropMaskDevice != nullptr ||
+                                 dropMaskMetaDevice != nullptr || dropMaskCompact != 0 ||
+                                 maxNumBlocksPerBatch.has_value();
+    const c10::StorageImpl* metaStorage = schedMd.storage().unsafeGetStorageImpl();
+    // AICPU zeroes runtime fields when metadata is created; only a previous
+    // patch can leave them dirty. Remember which metadata buffers may be dirty
+    // so the common dropout-free path can avoid uploads while a reused buffer
+    // after a dropout call still gets cleared.
+    {
+        std::lock_guard<std::mutex> lock(g_schedulerMetadataMutex);
+        auto it = g_schedulerMetadataStates.find(metaStorage);
+        if (it != g_schedulerMetadataStates.end() && !it->second.storage.expired() && !it->second.dirty &&
+            !hasRuntimeState) {
+            return;
+        }
     }
     struct RuntimeFields {
         float dropoutValue;
         uint32_t maxNumBlocksPerBatch;
         uint64_t pDevice;
         uint64_t dropMaskDevice;
+        uint64_t dropMaskMetaDevice;
+        uint32_t dropMaskCompact;
     };
     // The Host2Device staging copy is async and reads the source after this function
     // returns; static + same-stream serialization keeps it alive and safe.
@@ -209,6 +263,8 @@ static void PatchTilingRuntimeFields(const at::Tensor& schedMd, uint64_t tilingO
     fields.maxNumBlocksPerBatch = maxNumBlocksPerBatch.value_or(0);
     fields.pDevice = reinterpret_cast<uint64_t>(pDevice);
     fields.dropMaskDevice = reinterpret_cast<uint64_t>(dropMaskDevice);
+    fields.dropMaskMetaDevice = reinterpret_cast<uint64_t>(dropMaskMetaDevice);
+    fields.dropMaskCompact = dropMaskCompact;
 
     at::Tensor patchCpu = torch::from_blob(&fields, {static_cast<int64_t>(sizeof(RuntimeFields))},
                                            at::TensorOptions().dtype(torch::kUInt8));
@@ -216,22 +272,25 @@ static void PatchTilingRuntimeFields(const at::Tensor& schedMd, uint64_t tilingO
 
     auto tilingView =
         schedMd.narrow(0, static_cast<int64_t>(tilingOffset), static_cast<int64_t>(sizeof(FAInferTilingData)));
-    if (dropMaskDevice != nullptr) {
-        tilingView.narrow(0, offsetof(FAInferTilingData, dropoutValue), 4)
-            .view(torch::kFloat32)
-            .copy_(patchDev.narrow(0, offsetof(RuntimeFields, dropoutValue), 4).view(torch::kFloat32));
-        tilingView.narrow(0, offsetof(FAInferTilingData, pDevice), 8)
-            .view(torch::kInt64)
-            .copy_(patchDev.narrow(0, offsetof(RuntimeFields, pDevice), 8).view(torch::kInt64));
-        tilingView.narrow(0, offsetof(FAInferTilingData, dropMaskDevice), 8)
-            .view(torch::kInt64)
-            .copy_(patchDev.narrow(0, offsetof(RuntimeFields, dropMaskDevice), 8).view(torch::kInt64));
-    }
+    // Always write dropout state (including clearing it) so a cached scheduler
+    // metadata buffer cannot retain a compact-mask pointer from an earlier call.
+    // Copy raw bytes so byte-order/dtype casts cannot alter pointer values.
+    constexpr int64_t kDropoutStateBytes = offsetof(RuntimeFields, dropMaskCompact) +
+                                           sizeof(RuntimeFields::dropMaskCompact) - offsetof(RuntimeFields, pDevice);
+    static_assert(kDropoutStateBytes == offsetof(FAInferTilingData, dropMaskCompact) +
+                                            sizeof(FAInferTilingData::dropMaskCompact) -
+                                            offsetof(FAInferTilingData, pDevice));
+    tilingView.narrow(0, offsetof(FAInferTilingData, dropoutValue), sizeof(RuntimeFields::dropoutValue))
+        .copy_(patchDev.narrow(0, offsetof(RuntimeFields, dropoutValue), sizeof(RuntimeFields::dropoutValue)));
+    tilingView.narrow(0, offsetof(FAInferTilingData, pDevice), kDropoutStateBytes)
+        .copy_(patchDev.narrow(0, offsetof(RuntimeFields, pDevice), kDropoutStateBytes));
     if (maxNumBlocksPerBatch.has_value()) {
-        tilingView.narrow(0, offsetof(FAInferTilingData, maxNumBlocksPerBatch), 4)
-            .view(torch::kInt32)
-            .copy_(patchDev.narrow(0, offsetof(RuntimeFields, maxNumBlocksPerBatch), 4).view(torch::kInt32));
+        tilingView
+            .narrow(0, offsetof(FAInferTilingData, maxNumBlocksPerBatch), sizeof(RuntimeFields::maxNumBlocksPerBatch))
+            .copy_(patchDev.narrow(0, offsetof(RuntimeFields, maxNumBlocksPerBatch),
+                                   sizeof(RuntimeFields::maxNumBlocksPerBatch)));
     }
+    RememberSchedulerMetadataState(schedMd, hasRuntimeState);
 }
 
 std::vector<at::Tensor> mha_fwd_kvcache(
@@ -1068,14 +1127,47 @@ std::vector<at::Tensor> mha_varlen_fwd(
     auto rng_state = torch::empty({2}, at::device(c10::kCPU).dtype(torch::kInt64));
 
     bool has_dropout = p_dropout > 0.0f;
+    const bool fusedTask = !paged_KV;
+    // Valid packed prefixes sum to batch*max only when every segment reaches
+    // max. Equal Q/K lengths keep the original dense mask layout; ragged TND
+    // packs each sample's Hq*Q_b rows at ceil(K_b/8) bytes per row.
+    const bool uniformQ = fusedTask && static_cast<int64_t>(T) == static_cast<int64_t>(batch_size) * max_seqlen_q;
+    const bool uniformK = fusedTask &&
+                          static_cast<int64_t>(k.size(0)) == static_cast<int64_t>(batch_size) * max_seqlen_k &&
+                          cu_seqlens_k.numel() == cu_seqlens_q.numel();
+    const bool compactDropMask =
+        has_dropout && fusedTask && max_seqlen_q > 0 && max_seqlen_k > 0 && !(uniformQ && uniformK);
+
+    at::Tensor cu_seqlens_q_cpu_cache, cu_seqlens_k_cpu_cache;
+    const int32_t* cu_seqlens_q_cpu_ptr = nullptr;
+    const int32_t* cu_seqlens_k_cpu_ptr = nullptr;
+    at::Tensor drop_mask_meta_npu_tensor;
+    uint8_t* drop_mask_meta_device_ptr = nullptr;
     at::Tensor drop_mask_npu_tensor;
     if (has_dropout) {
-        uint64_t num_elems = static_cast<uint64_t>(batch_size) * num_heads * max_seqlen_q * max_seqlen_k;
+        uint64_t num_elems;
+        int64_t drop_mask_bit_num;
+        if (compactDropMask) {
+            TORCH_CHECK(cu_seqlens_k.numel() == cu_seqlens_q.numel(),
+                        "cu_seqlens_k must have batch_size + 1 entries for compact dropout mask");
+            cu_seqlens_q_cpu_cache = cu_seqlens_q.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
+            cu_seqlens_k_cpu_cache = cu_seqlens_k.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
+            cu_seqlens_q_cpu_ptr = cu_seqlens_q_cpu_cache.data_ptr<int32_t>();
+            cu_seqlens_k_cpu_ptr = cu_seqlens_k_cpu_cache.data_ptr<int32_t>();
+            const CompactDropMaskLayout layout =
+                BuildCompactDropMaskLayout(cu_seqlens_q_cpu_ptr, cu_seqlens_k_cpu_ptr, batch_size, num_heads);
+            drop_mask_meta_npu_tensor = UploadCompactDropMaskMeta(layout, q);
+            drop_mask_meta_device_ptr = static_cast<uint8_t*>(const_cast<void*>(drop_mask_meta_npu_tensor.data_ptr()));
+            num_elems = layout.totalElements;
+            drop_mask_bit_num = static_cast<int64_t>(layout.totalBytes * 8ULL);
+        } else {
+            num_elems = static_cast<uint64_t>(batch_size) * num_heads * max_seqlen_q * max_seqlen_k;
+            drop_mask_bit_num =
+                static_cast<int64_t>(batch_size) * num_heads * max_seqlen_q * ((max_seqlen_k + 7) / 8 * 8);
+        }
         at::Generator gen = gen_.has_value() ? gen_.value() : at_npu::detail::getDefaultNPUGenerator();
         std::lock_guard<std::mutex> lock(gen.mutex());
         auto [seed, offset] = gen.get<at_npu::NPUGeneratorImpl>()->philox_engine_inputs(num_elems);
-        int64_t drop_mask_bit_num =
-            static_cast<int64_t>(batch_size) * num_heads * max_seqlen_q * ((max_seqlen_k + 7) / 8 * 8);
         drop_mask_npu_tensor =
             at_npu::native::npu_dropout_gen_mask(torch::empty({0}, at::device(at::kPrivateUse1).dtype(at::kFloat)),
                                                  {drop_mask_bit_num}, p_dropout, seed, offset, false, false);
@@ -1117,7 +1209,8 @@ std::vector<at::Tensor> mha_varlen_fwd(
             schedMd, fa_metadata::TilingOffset(hasMask), 1.0f / (1.0f - p_dropout),
             return_softmax ? static_cast<uint8_t*>(const_cast<void*>(p.data_ptr())) : nullptr,
             has_dropout ? static_cast<uint8_t*>(const_cast<void*>(drop_mask_npu_tensor.data_ptr())) : nullptr,
-            paged_KV ? std::optional<uint32_t>(static_cast<uint32_t>(max_num_blocks_per_seq)) : std::nullopt);
+            paged_KV ? std::optional<uint32_t>(static_cast<uint32_t>(max_num_blocks_per_seq)) : std::nullopt,
+            drop_mask_meta_device_ptr, compactDropMask ? 1U : 0U);
     } else {
         at::Tensor tiling_cpu_tensor =
             at::empty({static_cast<int64_t>(sizeof(FAInferTilingData))}, at::device(c10::kCPU).dtype(at::kByte));
@@ -1151,6 +1244,8 @@ std::vector<at::Tensor> mha_varlen_fwd(
         tiling_cpu_ptr->set_pDevice(return_softmax ? static_cast<uint8_t*>(const_cast<void*>(p.data_ptr())) : nullptr);
         tiling_cpu_ptr->set_dropMaskDevice(
             has_dropout ? static_cast<uint8_t*>(const_cast<void*>(drop_mask_npu_tensor.data_ptr())) : nullptr);
+        tiling_cpu_ptr->set_dropMaskMetaDevice(drop_mask_meta_device_ptr);
+        tiling_cpu_ptr->set_dropMaskCompact(compactDropMask ? 1U : 0U);
 
         uint64_t WORKSPACE_BLOCK_SIZE_DB =
             static_cast<uint64_t>(fa_split::Q_TILE_CEIL) * 512; // 工作空间块大小 ，每次计算128 * 512
@@ -1169,12 +1264,7 @@ std::vector<at::Tensor> mha_varlen_fwd(
         tiling_cpu_ptr->set_UpdateSize(UpdateSize);
         tiling_cpu_ptr->set_workSpaceSize(workSpaceSize);
 
-        const bool fusedTask = !paged_KV;
         tiling_cpu_ptr->set_fusedTask(fusedTask ? 1U : 0U);
-        // For valid packed inputs, sum(q_lengths) == batch * max_q implies
-        // every sequence reaches the declared upper bound. Count this common
-        // uniform case directly on Host without copying prefix sums to CPU.
-        const bool uniformQ = fusedTask && static_cast<int64_t>(T) == static_cast<int64_t>(batch_size) * max_seqlen_q;
         if (uniformQ) {
             const uint32_t tasksPerBatch =
                 fa_fused::MakeTaskShape(max_seqlen_q, num_heads, num_heads_k, batch_size, blockDim, false).totalTasks;
@@ -1183,13 +1273,18 @@ std::vector<at::Tensor> mha_varlen_fwd(
         } else {
             // Always read current Q lengths: pointer identity or unchanged tensor
             // shape does not guarantee that the sequence lengths are unchanged.
-            at::Tensor cu_seqlens_q_cpu_tensor = cu_seqlens_q.to(at::Device(at::kCPU));
-            const int32_t* cu_seqlens_q_cpu = cu_seqlens_q_cpu_tensor.data_ptr<int32_t>();
-            at::Tensor cu_seqlens_k_cpu_tensor;
+            if (cu_seqlens_q_cpu_ptr == nullptr) {
+                cu_seqlens_q_cpu_cache = cu_seqlens_q.to(at::Device(at::kCPU));
+                cu_seqlens_q_cpu_ptr = cu_seqlens_q_cpu_cache.data_ptr<int32_t>();
+            }
+            const int32_t* cu_seqlens_q_cpu = cu_seqlens_q_cpu_ptr;
             const int32_t* cu_seqlens_k_cpu = nullptr;
             if (!fusedTask) {
-                cu_seqlens_k_cpu_tensor = cu_seqlens_k.to(at::Device(at::kCPU));
-                cu_seqlens_k_cpu = cu_seqlens_k_cpu_tensor.data_ptr<int32_t>();
+                if (cu_seqlens_k_cpu_ptr == nullptr) {
+                    cu_seqlens_k_cpu_cache = cu_seqlens_k.to(at::Device(at::kCPU));
+                    cu_seqlens_k_cpu_ptr = cu_seqlens_k_cpu_cache.data_ptr<int32_t>();
+                }
+                cu_seqlens_k_cpu = cu_seqlens_k_cpu_ptr;
             }
             uint32_t totalTaskNum = 0;
             const uint32_t groupSize = num_heads / num_heads_k;
@@ -1417,6 +1512,17 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
     const bool uniformK = bwdBatch > 0 && max_seqlen_k > 0 && ksizes[0] == bwdBatch * max_seqlen_k &&
                           seqlens_k.numel() == seqlens_q.numel();
     const bool uniformEqualPrefixes = uniformQ && uniformK && max_seqlen_q == max_seqlen_k;
+    const bool compactDropMask =
+        has_dropout && bwdBatch > 0 && max_seqlen_q > 0 && max_seqlen_k > 0 && !(uniformQ && uniformK);
+    CompactDropMaskLayout compactLayout;
+    if (compactDropMask) {
+        TORCH_CHECK(seqlens_k.numel() == seqlens_q.numel(),
+                    "cu_seqlens_k must have batch_size + 1 entries for compact dropout mask");
+        auto cu_q_cpu = seqlens_q.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
+        auto cu_k_cpu = seqlens_k.to(at::Device(at::kCPU)).to(at::kInt).contiguous();
+        compactLayout = BuildCompactDropMaskLayout(static_cast<const int32_t*>(cu_q_cpu.data_ptr()),
+                                                   static_cast<const int32_t*>(cu_k_cpu.data_ptr()), bwdBatch, nheads);
+    }
     // The causal kernel requires matching Q and K prefixes. Check tensor identity
     // and uniform lengths before comparing prefix values.
     const bool unequalCausalPrefixes =
@@ -1444,10 +1550,10 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
             .contiguous();
     };
     if (is_local || requires_general_dropout || !supportedOptDim || unequalCausalPrefixes) {
-        auto result = launch_fag_general(dout, q, k, v, out, softmax_lse, dq, dk, dv, seqlens_q, seqlens_k,
-                                         max_seqlen_q, max_seqlen_k, softmax_scale, softcap, local_is_causal,
-                                         local_window_size_left, local_window_size_right, deterministic, p_dropout,
-                                         rng_state, alibi.ptr, alibi.batchStride, fa_profile::Tensor(alibi_slopes_));
+        auto result = launch_fag_general(
+            dout, q, k, v, out, softmax_lse, dq, dk, dv, seqlens_q, seqlens_k, max_seqlen_q, max_seqlen_k,
+            softmax_scale, softcap, local_is_causal, local_window_size_left, local_window_size_right, deterministic,
+            p_dropout, rng_state, alibi.ptr, alibi.batchStride, fa_profile::Tensor(alibi_slopes_), savedDropMask);
         if (return_softmax_d) {
             result[3] = makeSoftmaxD();
         } else {
@@ -1551,7 +1657,7 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
         q.get_device(), bwdStream.id(), fagInfo.seqQShapeSize, sum_of_list, ksizes[0], nheads, nheads_k, headdim,
         softmax_scale, softcap, alibi.batchStride, blockDim, deterministic, fagInfo.writeFirstDq, fagInfo.writeFirstDkv,
         fagInfo.directDkv, fagInfo.balanceFull, fagInfo.planCausalCuts, fagInfo.planDenseCuts, fagInfo.directDq,
-        fagInfo.dropMaskMaxQ, fagInfo.dropMaskRowBytes, fagInfo.dropoutScale);
+        fagInfo.dropMaskMaxQ, fagInfo.dropMaskRowBytes, fagInfo.dropoutScale, compactDropMask);
     struct BwdTilingEntry {
         decltype(tilingKey) key;
         at::Tensor tensor;
@@ -1572,6 +1678,9 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
         auto tiling_cpu_tensor = at::empty({tilingSize}, at::device(c10::kCPU).dtype(at::kByte));
         FAGTiling::GetFATilingParam(fagInfo, blockDim,
                                     reinterpret_cast<int64_t*>(tiling_cpu_tensor.data_ptr<uint8_t>()), workspaceSize);
+        auto* tilingHost = reinterpret_cast<FAGv2TilingData*>(tiling_cpu_tensor.data_ptr<uint8_t>());
+        tilingHost->dropMaskCompact = compactDropMask ? 1U : 0U;
+        tilingHost->dropMaskMetaOffset = workspaceSize;
         tiling_gpu_tensor = tiling_cpu_tensor.to(q.device());
         // Each immutable entry is initialized and consumed on its keyed stream.
         // Dynamic prefixes are still read by every kernel invocation.
@@ -1582,7 +1691,13 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
 
     // alloc workspace
     const auto workspaceOptions = at::device(at::kPrivateUse1).dtype(at::kByte);
-    at::Tensor workspace_tensor = at::empty({static_cast<int64_t>(workspaceSize)}, workspaceOptions);
+    const uint64_t metaBytes =
+        compactDropMask ? static_cast<uint64_t>(compactLayout.meta.size() * sizeof(DropMaskBatchMeta)) : 0ULL;
+    at::Tensor workspace_tensor = at::empty({static_cast<int64_t>(workspaceSize + metaBytes)}, workspaceOptions);
+    if (compactDropMask && metaBytes > 0) {
+        auto metaCpu = CompactDropMaskMetaCpu(compactLayout);
+        workspace_tensor.narrow(0, static_cast<int64_t>(workspaceSize), static_cast<int64_t>(metaBytes)).copy_(metaCpu);
+    }
 
     // alloc custom attn_mask
     at::Tensor mask_gpu_tensor;
@@ -1633,12 +1748,18 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
 
     at::Tensor drop_mask_npu_tensor;
     if (has_dropout) {
+        const int64_t expectedMaskBytes = compactDropMask
+                                              ? static_cast<int64_t>(compactLayout.totalBytes)
+                                              : bwdBatch * nheads * fagInfo.dropMaskMaxQ * fagInfo.dropMaskRowBytes;
         if (savedDropMask.has_value()) {
             const auto& mask = *savedDropMask;
             TORCH_CHECK(mask.device() == q.device() && mask.scalar_type() == at::kByte && mask.is_contiguous() &&
-                            mask.numel() >= bwdBatch * nheads * fagInfo.dropMaskMaxQ * fagInfo.dropMaskRowBytes,
+                            mask.numel() >= expectedMaskBytes,
                         "mha_varlen_bwd: invalid saved dropout mask");
             drop_mask_npu_tensor = mask;
+        } else if (compactDropMask) {
+            drop_mask_npu_tensor =
+                ReplayDropoutMaskBits(rng_state, static_cast<int64_t>(compactLayout.totalBytes * 8ULL), p_dropout);
         } else {
             drop_mask_npu_tensor = ReplayFagDropoutMask(rng_state, bwdBatch, nheads, fagInfo.dropMaskMaxQ,
                                                         fagInfo.dropMaskRowBytes, p_dropout);
