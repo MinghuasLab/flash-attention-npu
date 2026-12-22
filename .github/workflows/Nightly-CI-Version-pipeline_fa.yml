@@ -2,7 +2,7 @@ name: Nightly-CI-Version-pipeline_fa
 
 on:
   schedule:
-    - cron: '0 4 * * *'
+    - cron: '0 6 * * *'
       timezone: 'Asia/Shanghai'
   workflow_dispatch:
     inputs:
@@ -91,6 +91,85 @@ jobs:
       - name: Initialize required CATLASS submodule
         run: bash "$CI_HELPERS_DIR/ci/init_submodules.sh" "$CI_HELPERS_DIR"
 
+      - name: Prepare image with daily CANN from OBS
+        if: github.event_name == 'schedule'
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy || true
+          packages="$(python3 "$CI_HELPERS_DIR/ci/nightly_cann.py" "$FLASH_ATTN_BUILD_NPU")"
+          IFS=$'\t' read -r toolkit_url toolkit_etag ops_url ops_etag <<< "$packages"
+          echo "CANN toolkit: $toolkit_url"
+          echo "CANN ops: $ops_url"
+          work="$RUNNER_TEMP/fa-$CI_CONTAINER_SCOPE"
+          mkdir -p "$work/context" "$work/wheels"
+          docker build --network host --iidfile "$work/image-id" \
+            --build-arg "BASE_IMAGE=$CI_DOCKER_IMAGE" \
+            --build-arg "TOOLKIT_URL=$toolkit_url" --build-arg "TOOLKIT_ETAG=$toolkit_etag" \
+            --build-arg "OPS_URL=$ops_url" --build-arg "OPS_ETAG=$ops_etag" \
+            -f "$CI_HELPERS_DIR/ci/Dockerfile.nightly" "$work/context"
+          echo "CI_DOCKER_IMAGE=$(cat "$work/image-id")" >> "$GITHUB_ENV"
+          echo "NIGHTLY_WHEEL_DIR=$work/wheels" >> "$GITHUB_ENV"
+
+      - name: Build Nightly wheel
+        if: github.event_name == 'schedule'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mount_args=()
+          for path in /usr/local/dcmi /etc/ascend_install.info; do
+            if [ -e "$path" ]; then
+              mount_args+=(-v "$path:$path:ro")
+            fi
+          done
+          docker run --rm --privileged --network host --ipc host --entrypoint bash \
+            --label "com.flash-attention-npu.ci.scope=$CI_CONTAINER_SCOPE" \
+            -e FLASH_ATTN_BUILD_NPU -e FLASH_ATTN_BUILD_VERSION=all -e FLASH_ATTN_FORCE_BUILD=TRUE \
+            -e "FLASH_ATTN_LOCAL_VERSION=nightly${GITHUB_RUN_ID}a${GITHUB_RUN_ATTEMPT}" \
+            "${mount_args[@]}" \
+            -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+            -v "$CI_HELPERS_DIR:/ws/operator:ro" -v "$NIGHTLY_WHEEL_DIR:/ws/wheels" \
+            "$CI_DOCKER_IMAGE" -ec '
+              if [ -f /usr/local/Ascend/ascend-toolkit/set_env.sh ]; then
+                source /usr/local/Ascend/ascend-toolkit/set_env.sh
+              else
+                source /usr/local/Ascend/cann/set_env.sh
+              fi
+              src=$(mktemp -d)
+              cp -a /ws/operator/. "$src/"
+              cd "$src"
+              git config --global --add safe.directory "$src"
+              python3 setup.py bdist_wheel --dist-dir /ws/wheels
+              wheels=(/ws/wheels/*.whl)
+              test "${#wheels[@]}" -eq 1
+              chmod a+r "${wheels[0]}"'
+
+      - name: Upload Nightly wheel artifact
+        if: github.event_name == 'schedule'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-wheel-${{ matrix.arch }}
+          path: ${{ env.NIGHTLY_WHEEL_DIR }}/*.whl
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Archive Nightly wheel to staging OBS
+        if: >-
+          github.event_name == 'schedule' && github.repository == 'MinghuasLab/flash-attention-npu' &&
+          github.ref == 'refs/heads/main'
+        continue-on-error: true
+        shell: bash
+        env:
+          OBS_BUCKET: ascend-ci-artifacts-staging
+          OBS_ENDPOINT: https://obs.cn-southwest-2.myhuaweicloud.com
+          OBS_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
+          OBS_SK: ${{ secrets.CI_ARTIFACTS_STAGING_SK }}
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/obs-sdk-$CI_CONTAINER_SCOPE"
+          python3 -m pip install --target "$sdk" esdk-obs-python==3.26.6
+          PYTHONPATH="$sdk" python3 "$CI_HELPERS_DIR/ci/nightly_obs.py" "$NIGHTLY_WHEEL_DIR"
+
       - name: Run ATK sweep
         id: sweep
         shell: bash
@@ -120,6 +199,10 @@ jobs:
           flavors="$ATK_FLAVORS"
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$ATK_FLAVOR" != all ]; then
             flavors="$ATK_FLAVOR"
+          fi
+          wheel_args=()
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            wheel_args=(-e NIGHTLY_TEST_WHEEL=1 -v "$NIGHTLY_WHEEL_DIR:/ws/nightly-wheels:ro")
           fi
           status=0
           for flavor in $flavors; do
@@ -152,6 +235,7 @@ jobs:
               --network host \
               --ipc host \
               "${mount_args[@]}" \
+              "${wheel_args[@]}" \
               -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
               -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
               -v "$CI_HELPERS_DIR:/ws/operator" \
@@ -170,6 +254,15 @@ jobs:
                   exit 1;
                 fi;
                 git config --global --add safe.directory /ws/operator;
+                if [ "${NIGHTLY_TEST_WHEEL:-0}" = 1 ]; then
+                  wheels=(/ws/nightly-wheels/*.whl)
+                  test "${#wheels[@]}" -eq 1 && test -f "${wheels[0]}" || exit 1
+                  ATK_WHEEL_SITE="$(mktemp -d)"
+                  ATK_PYTHON="$(command -v python3)"
+                  export ATK_WHEEL_SITE ATK_PYTHON
+                  "$ATK_PYTHON" -m pip install --no-deps --no-index --target "$ATK_WHEEL_SITE" "${wheels[0]}"
+                  set -- "$@" --no-build
+                fi
                 bash /ws/operator/atk/ci.sh "$@"' \
               bash "${entry_args[@]}"; then
               status=1
@@ -214,3 +307,33 @@ jobs:
               bash -c 'find /ws -mindepth 1 -delete'
             rmdir "$ATK_WORKSPACE"
           fi
+
+  publish:
+    name: Publish Nightly wheels to latest
+    needs: atk-random
+    if: >-
+      github.event_name == 'schedule' && github.repository == 'MinghuasLab/flash-attention-npu' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nightly-wheel-*
+          path: wheels
+          merge-multiple: true
+
+      - name: Install OBS SDK
+        run: python3 -m pip install --target "$RUNNER_TEMP/nightly-obs-sdk" esdk-obs-python==3.26.6
+
+      - name: Upload wheels to latest
+        env:
+          OBS_BUCKET: ${{ vars.NIGHTLY_OBS_PUBLISH_BUCKET || 'ascend-artifcat-packages' }}
+          OBS_ENDPOINT: ${{ vars.NIGHTLY_OBS_PUBLISH_ENDPOINT || 'https://obs.cn-north-4.myhuaweicloud.com' }}
+          OBS_AK: ${{ secrets.NIGHTLY_OBS_AK }}
+          OBS_SK: ${{ secrets.NIGHTLY_OBS_SK }}
+        run: |
+          PYTHONPATH="$RUNNER_TEMP/nightly-obs-sdk" python3 ci/nightly_obs.py --publish wheels

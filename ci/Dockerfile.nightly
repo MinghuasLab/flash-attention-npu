@@ -1,0 +1,31 @@
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+
+USER root
+ARG TOOLKIT_URL
+ARG TOOLKIT_ETAG
+ARG OPS_URL
+ARG OPS_ETAG
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# Install inside the image. The runner's driver is mounted only at runtime.
+RUN set -eu; \
+    if ! command -v xz >/dev/null; then \
+        apt-get update && apt-get install -y --no-install-recommends xz-utils; \
+        rm -rf /var/lib/apt/lists/*; \
+    fi; \
+    rm -rf /usr/local/Ascend/ascend-toolkit /usr/local/Ascend/cann*; \
+    for package in toolkit ops; do \
+        if [ "$package" = toolkit ]; then url="$TOOLKIT_URL"; etag="$TOOLKIT_ETAG"; \
+        else url="$OPS_URL"; etag="$OPS_ETAG"; fi; \
+        installer="/tmp/${url##*/}"; \
+        curl --fail --silent --show-error --retry 3 -H "If-Match: $etag" "$url" -o "$installer"; \
+        chmod +x "$installer"; \
+        "$installer" --install --quiet --install-path=/usr/local/Ascend || { \
+            tail -n 80 /var/log/ascend_seclog/*install.log 2>/dev/null || true; exit 1; \
+        }; \
+        rm "$installer"; \
+    done; \
+    test -f /usr/local/Ascend/ascend-toolkit/set_env.sh || \
+        test -f /usr/local/Ascend/cann/set_env.sh
