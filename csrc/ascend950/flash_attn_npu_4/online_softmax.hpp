@@ -470,7 +470,7 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
         WaitCrossCoreSync<4, PIPE_V>(qkReadyFlag);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubSBufId + 2);
 
-        const float dnThreshold = useRescaleThreshold_ ? rescaleThreshold : 0.0f;
+        const float dnThreshold = useRescaleThreshold_ && n >= SM_ROW_MAX_ELEM_NUM ? rescaleThreshold : 0.0f;
         // Full KV tiles need no runtime partition division or tail dispatch.
         if (m == 128U) {
             if (isFirstKvSTile) {
