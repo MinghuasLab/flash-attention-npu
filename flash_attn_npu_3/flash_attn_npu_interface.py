@@ -817,8 +817,16 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
         dout, q, k, v, out, head_size_og, head_size_v_og = _pad_bwd_headdim(
             dout, q, k, v, out, ctx.head_size_og
         )
-        # Native gradients require dense BSND buffers even for packed input.
-        dq, dk, dv = (x.new_empty(x.shape) for x in (q, k, v))
+        if ctx.ndim == 5:
+            qkv_shape = q.shape[:-2] + (3, *q.shape[-2:])
+            dqkv = torch.empty(qkv_shape, dtype=q.dtype, device=q.device)
+            dq, dk, dv = dqkv.unbind(dim=-3)
+        else:
+            num_heads_q = q.shape[2]
+            num_heads_k = k.shape[2]
+            qkv_shape = q.shape[:-2] + (num_heads_q + num_heads_k * 2, *q.shape[-1:])
+            dqkv = torch.empty(qkv_shape, dtype=q.dtype, device=q.device)
+            dq, dk, dv = dqkv.split([num_heads_q, num_heads_k, num_heads_k], dim=-2)
         _flash_attn_backward(
             dout,
             q,
@@ -844,8 +852,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
             ctx.sm_margin,
             original_qk_gt_v=head_size_og > head_size_v_og,
         )
-        pack = torch.stack if ctx.ndim == 5 else torch.cat
-        dqkv = pack((dq, dk, dv), dim=2)[..., :head_size_og]
+        dqkv = dqkv[..., :head_size_og]  # We could have padded the head dimension
         return dqkv, None, None, None, None, None, None, None, None, None, None, None, None
 
 
@@ -938,9 +945,6 @@ class FlashAttnFunc(torch.autograd.Function):
             layout=layout,
         )
         # ctx.save_for_backward(q, k, v, out_padded, softmax_lse)
-        # Backward consumes logical BSND views even when forward read BNSD.
-        if out_transposed:
-            q, k, v = (x.transpose(1, 2) for x in (q, k, v))
         ctx.save_for_backward(q, k, v, out, softmax_lse)
         ctx.softmax_scale = softmax_scale
         ctx.causal = causal
@@ -959,7 +963,7 @@ class FlashAttnFunc(torch.autograd.Function):
         dout, q, k, v, out, head_size_og, head_size_v_og = _pad_bwd_headdim(
             dout, q, k, v, out, ctx.head_size_og
         )
-        dq, dk, dv = (torch.empty_like(x, memory_format=torch.contiguous_format) for x in (q, k, v))
+        dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
         _flash_attn_backward(
             dout,
             q,

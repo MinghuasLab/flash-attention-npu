@@ -900,9 +900,6 @@ class FlashAttnFunc(torch.autograd.Function):
             layout=layout,
         )
 
-        # Backward consumes logical BSND views even when forward read BNSD.
-        if out_transposed:
-            q, k, v = (x.transpose(1, 2) for x in (q, k, v))
         ctx.save_for_backward(q, k, v, out, softmax_lse)
         ctx.softmax_scale = softmax_scale
         ctx.causal = causal
