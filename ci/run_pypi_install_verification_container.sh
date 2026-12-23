@@ -3,11 +3,6 @@
 
 # Host-side launcher for the existing pre-provisioned release matrix images.
 #
-# Outbound proxy for the pip/index traffic inside the container is resolved
-# like the other CI workflows (ci/docker_proxy.sh reading
-# $GOLDEN_CACHE_HOST_DIR/proxy.conf). CI_PIP_PROXY overrides it; leaving both
-# unset runs with a direct connection. pip and urllib pick up the proxy from
-# the HTTP_PROXY/HTTPS_PROXY environment variables automatically.
 
 set -euo pipefail
 
@@ -45,21 +40,9 @@ if [ -n "${CI_PIP_PROXY:-}" ]; then
     -e HTTP_PROXY="$CI_PIP_PROXY" -e HTTPS_PROXY="$CI_PIP_PROXY"
     -e http_proxy="$CI_PIP_PROXY" -e https_proxy="$CI_PIP_PROXY"
   )
-  echo "index proxy (CI_PIP_PROXY): $CI_PIP_PROXY"
-elif [ -f "$script_dir/docker_proxy.sh" ]; then
-  # shellcheck source=ci/docker_proxy.sh
-  # shellcheck disable=SC1091
-  source "$script_dir/docker_proxy.sh"
-  git_proxy_init "${GOLDEN_CACHE_HOST_DIR:-/home/FA_NPU_CI_DATA}"
-  if [ -n "${GIT_PROXY_URL:-}" ]; then
-    proxy_args=(
-      -e HTTP_PROXY="$GIT_PROXY_URL" -e HTTPS_PROXY="$GIT_PROXY_URL"
-      -e http_proxy="$GIT_PROXY_URL" -e https_proxy="$GIT_PROXY_URL"
-    )
-    echo "index proxy (proxy.conf): $GIT_PROXY_URL"
-  else
-    echo "index proxy: none; connecting directly"
-  fi
+  echo "index proxy: enabled (CI_PIP_PROXY)"
+else
+  echo "index proxy: none; connecting directly"
 fi
 
 log_scope="${CI_CONTAINER_SCOPE:-pypi-verify-$$}"
@@ -88,7 +71,5 @@ docker run --rm \
   -e MATRIX_CANN_INSTALL_VERSION -e MATRIX_CONDA_ENV -e MATRIX_NPU \
   -e MATRIX_BUILD_VERSION -e MATRIX_ABI -e MATRIX_ARCH \
   -e PIP_RETRIES -e PIP_TIMEOUT \
-  -e HTTP_PROXY -e HTTPS_PROXY -e ALL_PROXY -e NO_PROXY \
-  -e http_proxy -e https_proxy -e all_proxy -e no_proxy \
   "${proxy_args[@]}" \
   "$CI_DOCKER_IMAGE" bash /tmp/verify_pypi_install.sh

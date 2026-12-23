@@ -3,7 +3,8 @@
 
 # Install a flash-attn-npu sdist from a local file, TestPyPI, or PyPI, force a
 # source build in a pre-provisioned Ascend/CANN environment, then import the
-# native extensions selected by the release matrix.
+# native extensions selected by the release matrix. The archive must hash to
+# EXPECTED_SDIST_SHA256; pip enforces this in hash-checking mode.
 
 set -euo pipefail
 
@@ -11,11 +12,13 @@ log() { printf '[pypi-verify] %s\n' "$*"; }
 die() { printf '[pypi-verify][ERROR] %s\n' "$*" >&2; exit 1; }
 require() { [ -n "${!1:-}" ] || die "$1 is required"; }
 
-for variable in PACKAGE_VERSION PACKAGE_INDEX MATRIX_NAME MATRIX_PY_TAG MATRIX_TORCH_VERSION \
-  MATRIX_TORCH_NPU_VERSION MATRIX_CANN_VERSION MATRIX_CANN_INSTALL_VERSION \
+for variable in PACKAGE_VERSION PACKAGE_INDEX EXPECTED_SDIST_SHA256 MATRIX_NAME MATRIX_PY_TAG \
+  MATRIX_TORCH_VERSION MATRIX_TORCH_NPU_VERSION MATRIX_CANN_VERSION MATRIX_CANN_INSTALL_VERSION \
   MATRIX_CONDA_ENV MATRIX_NPU MATRIX_BUILD_VERSION MATRIX_ABI MATRIX_ARCH; do
   require "$variable"
 done
+[[ "$EXPECTED_SDIST_SHA256" =~ ^[0-9a-f]{64}$ ]] ||
+  die "EXPECTED_SDIST_SHA256 must be 64 lowercase hex digits"
 
 case "$PACKAGE_INDEX" in
   local)
@@ -97,13 +100,7 @@ fi
 export FLASH_ATTN_FORCE_CXX11_ABI="$actual_abi"
 
 log "repository=$PACKAGE_INDEX package=flash-attn-npu==$PACKAGE_VERSION matrix=$MATRIX_NAME npu=$MATRIX_NPU arch=$MATRIX_ARCH cann=$MATRIX_CANN_VERSION torch=$MATRIX_TORCH_VERSION"
-if [ "$PACKAGE_INDEX" != "local" ]; then
-  if [ -n "${EXPECTED_SDIST_SHA256:-}" ]; then
-    log "expected sdist sha256=$EXPECTED_SDIST_SHA256"
-  else
-    log "no local build artifact hash supplied; verifying the currently published sdist"
-  fi
-fi
+log "expected sdist sha256=$EXPECTED_SDIST_SHA256"
 
 # Wait for the release metadata to become visible. Only index visibility is
 # retried; compiler and installation failures fail immediately.
@@ -156,16 +153,17 @@ else:
 PY
 fi
 
-# Ensure the requested package is actually installed from the selected source:
-# the local sdist file for the pre-upload gate, otherwise the index.
+# Install from the selected source: the local sdist file for the pre-upload
+# gate, otherwise the index. pip runs in hash-checking mode, so it refuses any
+# archive whose SHA256 differs from EXPECTED_SDIST_SHA256.
 python3 -m pip uninstall -y flash-attn-npu >/dev/null 2>&1 || true
 index_args=()
 if [ "$PACKAGE_INDEX" = "local" ]; then
   log "Pre-upload gate: installing the local sdist $SDIST_FILE"
-  install_spec="$SDIST_FILE"
+  requirement="flash-attn-npu @ file://${SDIST_FILE}"
 else
   log "Installing sdist from $INDEX_URL (binary distributions disabled)"
-  install_spec="flash-attn-npu==${PACKAGE_VERSION}"
+  requirement="flash-attn-npu==${PACKAGE_VERSION}"
   index_args=(--index-url "$INDEX_URL" --no-binary=flash-attn-npu)
 fi
 python3 -m pip install \
@@ -175,9 +173,10 @@ python3 -m pip install \
   --no-cache-dir \
   --retries "${PIP_RETRIES:-5}" \
   --timeout "${PIP_TIMEOUT:-30}" \
+  --require-hashes \
   "${index_args[@]}" \
   --verbose \
-  "$install_spec"
+  -r <(printf '%s --hash=sha256:%s\n' "$requirement" "$EXPECTED_SDIST_SHA256")
 
 python3 - "$PACKAGE_VERSION" "$MATRIX_NPU" "$MATRIX_BUILD_VERSION" <<'PY'
 import importlib
