@@ -1,6 +1,6 @@
 # Copyright (c) 2026, Minghua Shen.
 
-"""fa2 golden: unpack packed tensors, then use the fa3 attention reference."""
+"""Use the FA3 attention reference for FA2."""
 
 from __future__ import annotations
 
@@ -21,11 +21,7 @@ def _fa3_reference():
 _FA3 = _fa3_reference()
 
 _ATTENTION = {
-    "qkvpacked": "fixed",
-    "kvpacked": "fixed",
     "fixed": "fixed",
-    "varlen_qkvpacked": "varlen",
-    "varlen_kvpacked": "varlen",
     "varlen": "varlen",
     "kvcache": "kvcache",
     "scheduler": "kvcache",

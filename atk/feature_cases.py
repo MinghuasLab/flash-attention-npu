@@ -7,6 +7,10 @@ import json
 import random
 
 
+# Preserve the original per-API seed ranges when rerunning frozen FA2 cases.
+FA2_SEED_INDEX = {"fixed": 2, "varlen": 5, "kvcache": 6, "scheduler": 7}
+
+
 # These are the public paths used by the runners. FA2 scheduler consumes
 # metadata with dense KV cache, whereas FA4 scheduler calls varlen attention.
 _BNSD_FORWARD = {
@@ -20,8 +24,8 @@ def _bnsd_limit(version, s):
     api = s["api"]
     if version == 2 and s.get("arch", 910) != 910:
         return "requires the FA2 910 backend"
-    if api not in _BNSD_FORWARD[version] or s.get("qkvpacked"):
-        return "requires unpacked fixed-length attention or dense KV cache"
+    if api not in _BNSD_FORWARD[version]:
+        return "requires fixed-length attention or dense KV cache"
     if s.get("backward"):
         # FA3/4 direct backward has a separate contract. ATK calls autograd.
         return "is forward-only through this public interface"
@@ -66,10 +70,9 @@ def validate_layout(version, s):
         raise ValueError(
             f"{label}: invalid layout={s['layout']}, page_layout={s.get('page_layout')}"
         )
-    # Scope this to the public Packed inputs, before the operator slices them.
-    packed = s["api"].endswith("kvpacked") or s.get("qkvpacked")
-    if packed and (s.get("strided") or s.get("page_layout") == "BNBD"):
-        raise ValueError(f"{label}: Packed cases require contiguous inputs")
+    # Never replay a legacy Packed case as plain Q/K/V or KV cache.
+    if s["api"].endswith("kvpacked") or s.get("qkvpacked"):
+        raise ValueError(f"{label}: KV/QKV Packed interfaces are excluded from ATK")
     if s["layout"] == "BNSD":
         reason = _bnsd_limit(version, s)
         if reason:
@@ -89,8 +92,6 @@ def _sample(version, arch, api, case_id, seed):
     cache = api == "kvcache" or (version == 2 and api == "scheduler")
     qlens = [rng.randint(1, sq) for _ in range(b)] if packed else [sq] * b
     klens = [rng.randint(8, sk) for _ in range(b)] if packed or cache else [sk] * b
-    if "qkvpacked" in api:
-        klens, hk = qlens.copy(), h
     s = dict(
         api=api,
         id=case_id,
@@ -267,7 +268,8 @@ def _sample(version, arch, api, case_id, seed):
 def generate_features(version, arch, api, space):
     if version == 2 and arch != 910:
         raise ValueError("FA2 has no Ascend 950 package")
-    base = space["seed"] + version * 1000000 + list(space["case_counts"]).index(api) * 100000
+    index = FA2_SEED_INDEX[api] if version == 2 else list(space["case_counts"]).index(api)
+    base = space["seed"] + version * 1000000 + index * 100000
     cases = []
     for i in range(space["case_counts"][api]):
         s = _sample(version, arch, api, i, base + i)

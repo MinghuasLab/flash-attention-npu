@@ -224,11 +224,7 @@
     256
   ],
   "case_counts": {
-    "qkvpacked": 64,
-    "kvpacked": 64,
     "fixed": 64,
-    "varlen_qkvpacked": 64,
-    "varlen_kvpacked": 64,
     "varlen": 64,
     "kvcache": 64,
     "scheduler": 64

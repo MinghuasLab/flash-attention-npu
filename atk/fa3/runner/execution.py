@@ -82,18 +82,6 @@ def execute(context):
         kwargs.update(deterministic=s["deterministic"], return_attn_probs=s["return_aux"])
 
         def call(**extra):
-            if s.get("qkvpacked"):
-                from flash_attn_npu_3.flash_attn_npu_interface import flash_attn_qkvpacked_func
-
-                packed = (
-                    torch.stack((q, k, v), dim=2)
-                    if s["heads"] == s["kv_heads"]
-                    else torch.cat((q, k, v), dim=2)
-                )
-                args = {
-                    k: v for k, v in kwargs.items() if k not in ("num_splits", "pack_gqa", "qv")
-                }
-                return flash_attn_qkvpacked_func(packed, num_heads_q=s["heads"], **args)
             return flash_attn_func(q, k, v, **(kwargs | extra))
     elif s["api"] == "varlen":
         cuq = torch.tensor(

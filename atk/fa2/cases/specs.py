@@ -1,6 +1,6 @@
 # Copyright (c) 2026, Minghua Shen.
 
-"""Sampling for the eight public fa2 entry points."""
+"""Sampling for FA2 attention, KV cache and scheduler metadata."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent
 VERSION_ROOT = ROOT.parent
 ATK_ROOT = VERSION_ROOT.parent
 sys.path.insert(0, str(ATK_ROOT))
-from feature_cases import validate_layout  # noqa: E402
+from feature_cases import FA2_SEED_INDEX, validate_layout  # noqa: E402
 
 RUNNER = VERSION_ROOT / "runner"
 REFERENCE = VERSION_ROOT / "reference"
@@ -27,17 +27,11 @@ GENERATOR = "flash_fa2_cases"
 API_TYPE = "flash_fa2"
 SPACE = json.loads((ROOT / "sampling.json").read_text())
 APIS = {
-    "qkvpacked": "flash_attn_qkvpacked_func",
-    "kvpacked": "flash_attn_kvpacked_func",
     "fixed": "flash_attn_func",
-    "varlen_qkvpacked": "flash_attn_varlen_qkvpacked_func",
-    "varlen_kvpacked": "flash_attn_varlen_kvpacked_func",
     "varlen": "flash_attn_varlen_func",
     "kvcache": "flash_attn_with_kvcache",
     "scheduler": "get_scheduler_metadata",
 }
-QKV_PACKED = {"qkvpacked", "varlen_qkvpacked"}
-VARLEN = {"varlen", "varlen_qkvpacked", "varlen_kvpacked"}
 CACHE = {"kvcache", "scheduler"}
 
 
@@ -79,11 +73,11 @@ def _window(rng, sq, sk, kind):
 def shapes(s):
     validate_layout(2, s)
     b, h, hk, d = (s[k] for k in ("batch", "heads", "kv_heads", "dim"))
-    packed = s["api"] in VARLEN
-    q = [sum(s["q_lengths"]), h, d] if packed else [b, s["sq"], h, d]
+    varlen = s["api"] == "varlen"
+    q = [sum(s["q_lengths"]), h, d] if varlen else [b, s["sq"], h, d]
     if s["paged"]:
         k = [b * s["pages_per_batch"], s["page_size"], hk, d]
-    elif packed:
+    elif varlen:
         k = [sum(s["k_lengths"]), hk, d]
     else:
         k = [b, s["capacity"], hk, d]
@@ -91,13 +85,7 @@ def shapes(s):
 
 
 def _family(api):
-    if api in QKV_PACKED:
-        return "qkv"
-    if api in VARLEN:
-        return "varlen"
-    if api in CACHE:
-        return "cache"
-    return "fixed"
+    return "cache" if api in CACHE else api
 
 
 def validate(s, cores):
@@ -115,8 +103,6 @@ def validate(s, cores):
     assert s["heads"] % s["kv_heads"] == 0
     # Reject unsupported draws here so valid frozen seeds keep their sampling sequence.
     assert 1 <= s["dim"] <= 256 and 1 <= s["batch"] <= 32
-    if s["api"] in QKV_PACKED:
-        assert s["heads"] == s["kv_heads"] and s["q_lengths"] == s["k_lengths"]
     assert max(s["q_lengths"]) <= 2048 and sum(s["q_lengths"]) > 0
     assert max(s["k_lengths"]) <= 16384
     assert max(math.prod(shape) for shape in input_shapes) <= SPACE["tensor_elements_limit"]
@@ -127,20 +113,17 @@ def validate(s, cores):
 
 def _sample(api, case_id, attempt, cores):
     n, dtype_index = divmod(case_id, 2)
-    seed = SPACE["seed"] + list(APIS).index(api) * 100000 + case_id
+    seed = SPACE["seed"] + FA2_SEED_INDEX[api] * 100000 + case_id
     rng = random.Random(seed + attempt * 1000000007)
     batch = min(pick(rng, "batch"), 8)
     heads = min(pick(rng, "heads"), 32)
     dim = pick(rng, "head_dim")
     seq_q = min(pick(rng, "q_length"), 256)
-    seq_k = seq_q if api in QKV_PACKED else min(pick(rng, "kv_length"), 256)
-    if api in QKV_PACKED:
-        kv_heads = heads
-    else:
-        kv_heads = rng.choice([i for i in range(1, heads + 1) if heads % i == 0])
+    seq_k = min(pick(rng, "kv_length"), 256)
+    kv_heads = rng.choice([i for i in range(1, heads + 1) if heads % i == 0])
     q_lengths = [seq_q] * batch
-    k_lengths = [seq_q if api in QKV_PACKED else seq_k] * batch
-    layout = "TND" if api in VARLEN else "BSND"
+    k_lengths = [seq_k] * batch
+    layout = "TND" if api == "varlen" else "BSND"
     paged = api in CACHE and n % 2 == 1
     page_size = (128, 256, 512)[(n // 2) % 3] if paged else 256
     pages = max(1, (max(k_lengths) + page_size - 1) // page_size) if paged else 1

@@ -56,7 +56,7 @@ def test_frozen_bnsd_and_direct_casegen(version):
     s = FEATURES["_sample"](version, 910, "fixed", 6, 42)
     s.update(layout="BNSD", backward=False, kv_heads=2)
     specs.validate(s, cores=24)
-    for option in ("backward", "paged", "append", "strided", "qkvpacked", "flex", "block_scales"):
+    for option in ("backward", "paged", "append", "strided", "flex", "block_scales"):
         invalid = dict(s, **{option: True})
         with pytest.raises(ValueError, match="BNSD"):
             specs.validate(invalid, cores=24)
@@ -83,32 +83,13 @@ def test_bnsd_cache_left_window(version, api):
         specs.validate(dict(s, arch=950), cores=24)
 
 
-@pytest.mark.parametrize(
-    "version,api",
-    [
-        (2, "qkvpacked"),
-        (2, "kvpacked"),
-        (2, "varlen_qkvpacked"),
-        (2, "varlen_kvpacked"),
-        (3, "fixed"),
-    ],
-)
-def test_packed_requires_contiguous_inputs(version, api):
-    specs = SPECS[version]
-    s = FEATURES["_sample"](version, 910, api, 4, 42)
-    if version == 3:
-        s.update(
-            qkvpacked=True,
-            kv_heads=s["heads"],
-            k_lengths=s["q_lengths"],
-            capacity=s["sq"],
-            sk=s["sq"],
-            max_k=s["sq"],
-        )
-    specs.validate(s, cores=24)
-    for option in (dict(strided=True), dict(page_layout="BNBD")):
-        with pytest.raises(ValueError, match="Packed cases require contiguous inputs"):
-            specs.validate(dict(s, **option), cores=24)
-    # Keep the independent Q/K/V strided tests.
-    plain = "varlen" if api.startswith("varlen") else "fixed"
-    specs.validate(dict(s, api=plain, qkvpacked=False, strided=True), cores=24)
+def test_legacy_packed_manifests_are_not_replayed_as_plain_attention():
+    specs = SPECS[2]
+    assert set(specs.APIS) == set(specs.SPACE["case_counts"]) == set(FEATURES["FA2_SEED_INDEX"])
+    s = FEATURES["_sample"](2, 910, "fixed", 0, 42)
+    for api in ("qkvpacked", "kvpacked", "varlen_qkvpacked", "varlen_kvpacked"):
+        assert api not in specs.APIS
+        with pytest.raises(ValueError, match="Packed interfaces are excluded"):
+            specs.shapes(dict(s, api=api))
+    with pytest.raises(ValueError, match="Packed interfaces are excluded"):
+        SPECS[3].shapes(dict(s, qkvpacked=True))

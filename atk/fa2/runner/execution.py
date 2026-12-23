@@ -15,7 +15,7 @@ from pathlib import Path
 
 import torch
 
-from specs import ROOT, VARLEN, shapes
+from specs import ROOT, shapes
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import flash_atk as common_inputs  # noqa: E402
@@ -80,27 +80,8 @@ def execute(context):
     api = spec["api"]
 
     def invoke():
-        if api == "qkvpacked":
-            return ops.flash_attn_qkvpacked_func(torch.stack((q, k, v), dim=2), **common)
-        if api == "kvpacked":
-            return ops.flash_attn_kvpacked_func(q, torch.stack((k, v), dim=2), **common)
         if api == "fixed":
             return ops.flash_attn_func(q, k, v, **common)
-        if api == "varlen_qkvpacked":
-            cu = _cu(spec["q_lengths"], "npu")
-            return ops.flash_attn_varlen_qkvpacked_func(
-                torch.stack((q, k, v), dim=1), cu, spec["max_q"], **common
-            )
-        if api == "varlen_kvpacked":
-            return ops.flash_attn_varlen_kvpacked_func(
-                q,
-                torch.stack((k, v), dim=1),
-                _cu(spec["q_lengths"], "npu"),
-                _cu(spec["k_lengths"], "npu"),
-                spec["max_q"],
-                spec["max_k"],
-                **common,
-            )
         if api == "varlen":
             return ops.flash_attn_varlen_func(
                 q,
@@ -161,7 +142,7 @@ def execute(context):
     torch.npu.manual_seed(spec["seed"])
     if spec["dropout_p"]:
         tools = _dropout_tools()
-        with tools.capture_forward_rng("varlen" if api in VARLEN else "fixed") as states:
+        with tools.capture_forward_rng(api) as states:
             result = invoke()
         if not states:
             raise RuntimeError("Forward did not return dropout RNG metadata")
