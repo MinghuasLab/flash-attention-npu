@@ -492,7 +492,7 @@ class FAIKernel950 {
             uint32_t taskIdxCurBatch = taskIdx - preTotalTaskNum;
             const fa950_task::Task geometry =
                 fa950_task::Decode(taskShape, taskIdxCurBatch, static_cast<uint32_t>(qSeqlen), qHeads_, kvHeads_,
-                                   qBaseTile_, taskOrderMode_);
+                                   qBaseTile_, taskOrderMode_, coreNum, curBatch);
             uint32_t kvHeadIdx = geometry.headStart / groupSize;
             uint32_t qNStartIdx = geometry.headStart;
             uint32_t qNBlockSize = geometry.heads;

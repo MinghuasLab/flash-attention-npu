@@ -474,7 +474,7 @@ inline void Build(FAInferTilingData& tiling, uint32_t cores, uint32_t splits, Qu
         const uint32_t tiles = fa950_task::CeilDiv(kv, tiling.kvBaseTile);
         for (uint32_t i = 0; i < shape.totalTasks; ++i) {
             const auto task = fa950_task::Decode(shape, i, q, tiling.numHeads, tiling.kvHeads, tiling.qBaseTile,
-                                                 tiling.taskOrderMode);
+                                                 tiling.taskOrderMode, cores, batch);
             bases[count++] = {tiles, task.qRows * task.heads, batch, task.qStart, task.qRows, task.headStart};
         }
     }

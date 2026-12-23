@@ -199,7 +199,8 @@ void FAInferTiling::FillBasicTilingData(FAInferTilingData& faTilingData)
     faTilingData.set_innerPrec(0);
     faTilingData.set_actSeqAval(0);
     // Same helper the metadata kernel uses, so both cannot disagree.
-    faTilingData.set_taskOrderMode(fa950_task::TaskOrderMode(static_cast<uint32_t>(faInfo_.maskType), faInfo_.kvHeads,
+    faTilingData.set_taskOrderMode(fa950_task::TaskOrderMode(static_cast<uint32_t>(faInfo_.maskType),
+                                                             static_cast<uint32_t>(faInfo_.maxQSeqlen),
                                                              faInfo_.maxKvSeqlen, faInfo_.embeddingSize));
     faTilingData.set_qBaseTile(qBaseTile_);
     faTilingData.set_kvBaseTile(kvBaseTile_);
@@ -515,7 +516,8 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
                                                                    faInfo_.maxKvSeqlen <= tiling.kvBaseTile);
         for (uint32_t taskIdx = 0; taskIdx < taskShape.totalTasks; ++taskIdx) {
             const auto task =
-                fa950_task::Decode(taskShape, taskIdx, groupSize, faInfo_.kvHeads, tiling.get_taskOrderMode());
+                fa950_task::Decode(taskShape, taskIdx, groupSize, faInfo_.kvHeads, tiling.get_taskOrderMode(),
+                                   blockNum_, static_cast<uint32_t>(batchIdx));
             const uint32_t qStart = task.qTileIndex * tiling.qBaseTile;
             const uint32_t qRows = std::min(tiling.qBaseTile, qLen - qStart);
             bases.push_back(
@@ -669,6 +671,7 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
         fa950_task::MultiTileBudget(maxBudget, groupSize, faInfo_.maxKvSeqlen > faTilingData.kvBaseTile);
     bool hasCrossHeadTasks = false;
     bool uniformTaskCount = true;
+    uint32_t firstQSeqlen = 0U;
     const uint32_t coreStartLimit =
         faInfo_.kvSeqlenList != nullptr
             ? (blockNum_ < MAX_CORE_START_NUM ? static_cast<uint32_t>(blockNum_) : MAX_CORE_START_NUM)
@@ -704,8 +707,9 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
                 : taskShape.totalTasks;
         if (batchIdx == 0) {
             faTilingData.set_firstBatchTaskNum(batchTasks);
+            firstQSeqlen = qSeqlen;
         } else {
-            uniformTaskCount &= batchTasks == faTilingData.firstBatchTaskNum;
+            uniformTaskCount &= batchTasks == faTilingData.firstBatchTaskNum && qSeqlen == firstQSeqlen;
         }
         const uint32_t nextTotalTaskNum = totalTaskNum + batchTasks;
         while (nextCore < coreStartLimit && nextCore < nextTotalTaskNum) {
