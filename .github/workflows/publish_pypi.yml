@@ -45,6 +45,7 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       source_sha: ${{ steps.release.outputs.source_sha }}
       verification_matrix: ${{ steps.matrix.outputs.matrix }}
+      build_matrix: ${{ steps.matrix.outputs.build_matrix }}
     steps:
       - name: Checkout requested source ref
         uses: actions/checkout@v4
@@ -137,8 +138,11 @@ jobs:
                   raise SystemExit(f"Expected build_version=all, got {row['name']}")
 
           compact = json.dumps({'include': selected}, separators=(',', ':'))
+          # The sdist is built once, on the first of these runners.
+          build = json.dumps({'include': selected[:1]}, separators=(',', ':'))
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               output.write(f'matrix={compact}\n')
+              output.write(f'build_matrix={build}\n')
           for row in selected:
               print(
                   f"Selected {row['npu']} / {row['arch']} / CANN {row['cann_version']} / "
@@ -147,13 +151,28 @@ jobs:
           PY
 
   build_sdist:
-    name: Build and inspect source distribution
+    name: Build source distribution
     needs: prepare
     if: ${{ inputs.publish_test_pypi || inputs.publish_pypi }}
-    runs-on: ubuntu-latest
+    strategy:
+      matrix: ${{ fromJSON(needs.prepare.outputs.build_matrix) }}
+    runs-on: ${{ fromJSON(matrix.runs_on) }}
+    timeout-minutes: 60
+    env:
+      CI_CONTAINER_SCOPE: pypi-sdist-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.name }}
+      CI_DOCKER_IMAGE: ${{ matrix.image }}
+      MATRIX_CONDA_ENV: ${{ matrix.conda_env }}
     outputs:
       sdist_sha256: ${{ steps.build.outputs.sdist_sha256 }}
     steps:
+      - name: Remove leftovers from the persistent workspace
+        run: |
+          set -euo pipefail
+          # The workspace persists across jobs; root-owned build output left by
+          # an earlier job would block checkout, so it is removed as root.
+          docker run --rm --user 0:0 --entrypoint bash -v "$PWD:/workspace" "$CI_DOCKER_IMAGE" \
+            -c 'rm -rf /workspace/build /workspace/dist || exit 1; chmod -R a+rwX /workspace 2>/dev/null || true'
+
       - name: Checkout validated source commit
         uses: actions/checkout@v4
         with:
@@ -164,22 +183,33 @@ jobs:
       - name: Initialize CATLASS submodule
         run: bash ci/init_submodules.sh "$PWD"
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
       - name: Build sdist
         id: build
         env:
-          FLASH_ATTN_SKIP_NPU_BUILD: "TRUE"
           EXPECTED_VERSION: ${{ needs.prepare.outputs.package_version }}
         run: |
           set -euo pipefail
-          python -m pip install --upgrade build twine
-          rm -rf dist && mkdir -p dist
-          python -m build --sdist --outdir dist
-          python -m twine check dist/*.tar.gz
+          docker image inspect "$CI_DOCKER_IMAGE" >/dev/null
+          rm -rf dist
+          mkdir -p dist
+          # The source is streamed into the container. Only the archive is
+          # written to dist/, owned by the runner user, so nothing of this
+          # build stays in the persistent workspace once the job removes dist/.
+          tar -C "$PWD" --exclude=.git --exclude=./build --exclude=./dist --exclude='*.egg-info' -cf - . |
+            docker run --rm -i --network none --user 0:0 \
+              --label "com.flash-attention-npu.ci.scope=$CI_CONTAINER_SCOPE" \
+              -v "$PWD/dist:/out" \
+              -e MATRIX_CONDA_ENV \
+              "$CI_DOCKER_IMAGE" bash -c '
+                set -euo pipefail
+                source /opt/conda/etc/profile.d/conda.sh
+                conda activate "$MATRIX_CONDA_ENV"
+                mkdir /src
+                tar -xf - -C /src
+                cd /src
+                FLASH_ATTN_SKIP_NPU_BUILD=TRUE python3 setup.py sdist --dist-dir /out
+                python3 -m twine check /out/*.tar.gz
+                chown --reference=/out /out/*.tar.gz'
           # Exactly one archive named for the release version; its SHA256
           # pins the verification jobs to these bytes.
           mapfile -t archives < <(find dist -maxdepth 1 -type f -name '*.tar.gz')
@@ -208,6 +238,19 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Remove build output from the workspace
+        if: always()
+        run: rm -rf dist
+
+      - name: Clean up release containers
+        if: always()
+        run: |
+          if [ -f ci/cleanup_ci_containers.sh ]; then
+            bash ci/cleanup_ci_containers.sh
+          else
+            echo "cleanup script not found; skipping cleanup"
+          fi
+
   verify_local:
     name: Verify local install (${{ matrix.npu }} / ${{ matrix.arch }})
     needs: [prepare, build_sdist]
@@ -223,6 +266,14 @@ jobs:
       CI_DOCKER_CPUS: ${{ matrix.npu == '950' && '16' || '' }}
       CI_DOCKER_IMAGE: ${{ matrix.image }}
     steps:
+      - name: Remove leftovers from the persistent workspace
+        run: |
+          set -euo pipefail
+          # The workspace persists across jobs; root-owned build output left by
+          # an earlier job would block checkout, so it is removed as root.
+          docker run --rm --user 0:0 --entrypoint bash -v "$PWD:/workspace" "$CI_DOCKER_IMAGE" \
+            -c 'rm -rf /workspace/build /workspace/dist || exit 1; chmod -R a+rwX /workspace 2>/dev/null || true'
+
       - name: Checkout verification script
         uses: actions/checkout@v4
         with:
@@ -262,6 +313,19 @@ jobs:
           MATRIX_ARCH: ${{ matrix.arch }}
         run: bash ci/run_pypi_install_verification_container.sh
 
+      - name: Remove build output from the workspace
+        if: always()
+        run: rm -rf dist
+
+      - name: Clean up release containers
+        if: always()
+        run: |
+          if [ -f ci/cleanup_ci_containers.sh ]; then
+            bash ci/cleanup_ci_containers.sh
+          else
+            echo "cleanup script not found; skipping cleanup"
+          fi
+
   publish_testpypi:
     name: Publish sdist to TestPyPI
     needs: [prepare, build_sdist, verify_local]
@@ -278,11 +342,14 @@ jobs:
         with:
           name: python-sdist
           path: dist/
-      - name: Confirm only sdist will be uploaded
+      - name: Confirm the verified sdist will be uploaded
+        env:
+          EXPECTED_SDIST_SHA256: ${{ needs.build_sdist.outputs.sdist_sha256 }}
         run: |
           set -euo pipefail
           test "$(find dist -maxdepth 1 -type f -name '*.tar.gz' | wc -l)" -eq 1
           test "$(find dist -maxdepth 1 -type f -name '*.whl' | wc -l)" -eq 0
+          test "$(sha256sum dist/*.tar.gz | awk '{print $1}')" = "$EXPECTED_SDIST_SHA256"
       - name: Publish to TestPyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -304,6 +371,14 @@ jobs:
       CI_DOCKER_CPUS: ${{ matrix.npu == '950' && '16' || '' }}
       CI_DOCKER_IMAGE: ${{ matrix.image }}
     steps:
+      - name: Remove leftovers from the persistent workspace
+        run: |
+          set -euo pipefail
+          # The workspace persists across jobs; root-owned build output left by
+          # an earlier job would block checkout, so it is removed as root.
+          docker run --rm --user 0:0 --entrypoint bash -v "$PWD:/workspace" "$CI_DOCKER_IMAGE" \
+            -c 'rm -rf /workspace/build /workspace/dist || exit 1; chmod -R a+rwX /workspace 2>/dev/null || true'
+
       - name: Checkout verification script
         uses: actions/checkout@v4
         with:
@@ -337,6 +412,15 @@ jobs:
           MATRIX_ARCH: ${{ matrix.arch }}
         run: bash ci/run_pypi_install_verification_container.sh
 
+      - name: Clean up release containers
+        if: always()
+        run: |
+          if [ -f ci/cleanup_ci_containers.sh ]; then
+            bash ci/cleanup_ci_containers.sh
+          else
+            echo "cleanup script not found; skipping cleanup"
+          fi
+
   publish_pypi:
     name: Publish sdist to PyPI
     needs: [prepare, build_sdist, verify_local, verify_testpypi]
@@ -356,11 +440,14 @@ jobs:
         with:
           name: python-sdist
           path: dist/
-      - name: Confirm only sdist will be uploaded
+      - name: Confirm the verified sdist will be uploaded
+        env:
+          EXPECTED_SDIST_SHA256: ${{ needs.build_sdist.outputs.sdist_sha256 }}
         run: |
           set -euo pipefail
           test "$(find dist -maxdepth 1 -type f -name '*.tar.gz' | wc -l)" -eq 1
           test "$(find dist -maxdepth 1 -type f -name '*.whl' | wc -l)" -eq 0
+          test "$(sha256sum dist/*.tar.gz | awk '{print $1}')" = "$EXPECTED_SDIST_SHA256"
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -381,6 +468,14 @@ jobs:
       CI_DOCKER_CPUS: ${{ matrix.npu == '950' && '16' || '' }}
       CI_DOCKER_IMAGE: ${{ matrix.image }}
     steps:
+      - name: Remove leftovers from the persistent workspace
+        run: |
+          set -euo pipefail
+          # The workspace persists across jobs; root-owned build output left by
+          # an earlier job would block checkout, so it is removed as root.
+          docker run --rm --user 0:0 --entrypoint bash -v "$PWD:/workspace" "$CI_DOCKER_IMAGE" \
+            -c 'rm -rf /workspace/build /workspace/dist || exit 1; chmod -R a+rwX /workspace 2>/dev/null || true'
+
       - name: Checkout verification script
         uses: actions/checkout@v4
         with:
@@ -413,3 +508,12 @@ jobs:
           MATRIX_ABI: ${{ matrix.abi }}
           MATRIX_ARCH: ${{ matrix.arch }}
         run: bash ci/run_pypi_install_verification_container.sh
+
+      - name: Clean up release containers
+        if: always()
+        run: |
+          if [ -f ci/cleanup_ci_containers.sh ]; then
+            bash ci/cleanup_ci_containers.sh
+          else
+            echo "cleanup script not found; skipping cleanup"
+          fi

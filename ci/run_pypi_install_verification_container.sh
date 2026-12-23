@@ -2,7 +2,6 @@
 # Copyright (c) 2026, Minghua Shen.
 
 # Host-side launcher for the existing pre-provisioned release matrix images.
-#
 
 set -euo pipefail
 

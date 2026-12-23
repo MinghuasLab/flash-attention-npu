@@ -91,7 +91,8 @@ export FLASH_ATTN_PYTHON_ABI_TAG="$MATRIX_PY_TAG"
 export FLASH_ATTN_PLATFORM_TAG="linux_${MATRIX_ARCH}"
 export FLASH_ATTN_SKIP_SUBMODULE_INIT=1
 export FLASH_ATTN_FORCE_BUILD=TRUE
-unset FLASH_ATTN_SKIP_NPU_BUILD FLASH_ATTN_LOCAL_VERSION PIP_NO_INDEX PIP_FIND_LINKS || true
+unset FLASH_ATTN_SKIP_NPU_BUILD FLASH_ATTN_LOCAL_VERSION PIP_NO_INDEX PIP_FIND_LINKS \
+  PIP_INDEX_URL PIP_EXTRA_INDEX_URL || true
 
 actual_abi="$(python3 -c 'import torch; print(str(bool(torch._C._GLIBCXX_USE_CXX11_ABI)).upper())')"
 if [ "${MATRIX_ABI^^}" != "DETECTED" ] && [ "${MATRIX_ABI^^}" != "$actual_abi" ]; then
@@ -114,6 +115,7 @@ import urllib.error
 import urllib.request
 
 url = sys.argv[1]
+expected_sha256 = os.environ.get('EXPECTED_SDIST_SHA256', '').strip().lower()
 last_error = None
 for attempt in range(1, 19):
     try:
@@ -123,22 +125,25 @@ for attempt in range(1, 19):
         with urllib.request.urlopen(request, timeout=20) as response:
             payload = json.load(response)
         sdists = [item for item in payload.get('urls', []) if item.get('packagetype') == 'sdist']
-        if len(sdists) != 1:
+        # Incomplete metadata is treated like a 404: keep waiting.
+        if len(sdists) == 0:
+            last_error = 'package metadata is visible, but no sdist is listed yet'
+        elif len(sdists) > 1:
             raise SystemExit(f'Expected exactly one sdist for this version, found {len(sdists)}: {url}')
-        sdist = sdists[0]
-        published_sha256 = sdist.get('digests', {}).get('sha256', '').lower()
-        if not published_sha256:
-            raise SystemExit(f'sdist metadata does not contain a SHA256 digest: {url}')
-        expected_sha256 = os.environ.get('EXPECTED_SDIST_SHA256', '').strip().lower()
-        if expected_sha256 and published_sha256 != expected_sha256:
-            raise SystemExit(
-                f'sdist SHA256 mismatch: index={published_sha256 or "missing"}, '
-                f'expected build artifact={expected_sha256}'
-            )
-        print(f"Found sdist: {sdist.get('filename')} (sha256={published_sha256 or 'missing'})")
-        if expected_sha256:
-            print('[pypi-verify] Registry sdist SHA256 matches the current build artifact')
-        break
+        else:
+            sdist = sdists[0]
+            published_sha256 = sdist.get('digests', {}).get('sha256', '').lower()
+            if not published_sha256:
+                last_error = 'sdist is listed without a SHA256 digest yet'
+            elif published_sha256 != expected_sha256:
+                raise SystemExit(
+                    f'sdist SHA256 mismatch: index={published_sha256}, '
+                    f'expected build artifact={expected_sha256}'
+                )
+            else:
+                print(f"Found sdist: {sdist.get('filename')} (sha256={published_sha256})")
+                print('[pypi-verify] Registry sdist SHA256 matches the current build artifact')
+                break
     except urllib.error.HTTPError as error:
         last_error = f'HTTP {error.code}: {error.reason}'
         if error.code not in (404, 429, 500, 502, 503, 504):
