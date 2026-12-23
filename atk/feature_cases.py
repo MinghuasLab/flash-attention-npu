@@ -7,6 +7,71 @@ import json
 import random
 
 
+# These are the public paths used by the runners. FA2 scheduler consumes
+# metadata with dense KV cache, whereas FA4 scheduler calls varlen attention.
+_BNSD_FORWARD = {
+    2: {"fixed", "kvcache", "scheduler"},
+    3: {"fixed", "kvcache"},
+    4: {"fixed"},
+}
+
+
+def _bnsd_limit(version, s):
+    api = s["api"]
+    if version == 2 and s.get("arch", 910) != 910:
+        return "requires the FA2 910 backend"
+    if api not in _BNSD_FORWARD[version] or s.get("qkvpacked"):
+        return "requires unpacked fixed-length attention or dense KV cache"
+    if s.get("backward"):
+        # FA3/4 direct backward has a separate contract. ATK calls autograd.
+        return "is forward-only through this public interface"
+    if s.get("paged") or s.get("append") or s.get("page_layout"):
+        return "cannot use paged KV or append-KV"
+    if s.get("flex") or s.get("block_scales"):
+        return "is unavailable for the public Flex and MXFP8 paths"
+    if s.get("strided"):
+        return "cannot also request an independently strided input"
+    if (
+        s.get("seqused_q") is not None
+        or s.get("seqused_k") is not None
+        or s.get("q_packed")
+        or s.get("kv_packed")
+        or s.get("custom_mask")
+        or len(set(s["q_lengths"])) != 1
+    ):
+        return "requires dense Q/K/V without packed or variable-length arguments"
+    if not s["sq"] or not s["capacity"]:
+        return "requires nonempty storage for stride detection"
+    if version == 2 and min(s["heads"], s["kv_heads"], s["sq"], s["capacity"]) <= 1:
+        return "requires non-singleton head and sequence axes for FA2 stride detection"
+
+    # On 910 these two cache paths normalize the left window against K.size(1)
+    # (KV heads for BNSD) instead of K.size(2). A finite window can disappear.
+    wrong_bound = (version == 2 and api == "scheduler") or (
+        version == 3 and api == "kvcache" and not s["metadata"]
+    )
+    if (
+        s.get("arch", 910) == 910
+        and wrong_bound
+        and s["kv_heads"] - 1 <= s["window"][0] < s["capacity"] - 1
+    ):
+        return "would lose the left window on this 910 cache path"
+    return None
+
+
+def validate_layout(version, s):
+    """Check generated and frozen specs before constructing ATK tensors."""
+    label = f"FA{version} {s['api']} id={s.get('id', '?')}"
+    if s["layout"] not in ("TND", "BSND", "BNSD") or s.get("page_layout") == "BNSD":
+        raise ValueError(
+            f"{label}: invalid layout={s['layout']}, page_layout={s.get('page_layout')}"
+        )
+    if s["layout"] == "BNSD":
+        reason = _bnsd_limit(version, s)
+        if reason:
+            raise ValueError(f"{label}: BNSD {reason}. Regenerate with --replace-manifests.")
+
+
 def _sample(version, arch, api, case_id, seed):
     rng = random.Random(seed)
     n, parity = divmod(case_id, 2)
@@ -101,6 +166,8 @@ def _sample(version, arch, api, case_id, seed):
             window=[-1, -1],
             softcap=0.0,
         )
+        if api == "fixed" and n % 20 == 0:
+            s["layout"] = "BNSD"
     elif arch == 950 and version == 4 and n % 5 == 1 and api != "scheduler":
         s.update(
             dim=128,
@@ -134,10 +201,10 @@ def _sample(version, arch, api, case_id, seed):
         s.update(paged=True, num_splits=2)
     elif packed and n % 4 == 0:
         s.update(seqused_q=[max(1, k - 1) for k in qlens], seqused_k=[k - 1 for k in klens])
+    elif api == "fixed" and n % 3 == 0:
+        s["layout"] = "BNSD"
     elif api != "scheduler":
         s.update(backward=True, deterministic=bool(n % 2))
-        if api == "fixed" and n % 3 == 0:
-            s["layout"] = "BNSD"
     if arch == 950 and version == 3 and cache and n % 6 == 5:
         s.update(dtype="fp8", dim=128, softcap=0.0, window=[-1, -1])
     if arch == 910 and version == 3 and cache and n % 6 == 3 and not s["metadata"]:
@@ -148,6 +215,7 @@ def _sample(version, arch, api, case_id, seed):
         not cache
         and not s["paged"]
         and api in ("fixed", "varlen")
+        and s["layout"] != "BNSD"
         and n % 7 == 5
         and s["dtype"] != "fp8"
     ):
@@ -185,6 +253,10 @@ def _sample(version, arch, api, case_id, seed):
         pages_per_batch=pages,
         capacity=pages * 128 if s["paged"] else max(klens),
     )
+    # Only new draws choose a layout. Never rewrite a frozen request.
+    if (cache and n % 6 == 2) or (version == 2 and api == "fixed" and not s["backward"]):
+        if _bnsd_limit(version, s) is None:
+            s["layout"] = "BNSD"
     return s
 
 
@@ -195,6 +267,7 @@ def generate_features(version, arch, api, space):
     cases = []
     for i in range(space["case_counts"][api]):
         s = _sample(version, arch, api, i, base + i)
+        validate_layout(version, s)
         key = json.dumps({k: v for k, v in s.items() if k not in ("id", "seed")}, sort_keys=True)
         s["configuration_sha256"] = hashlib.sha256(key.encode()).hexdigest()
         cases.append(s)

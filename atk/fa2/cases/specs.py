@@ -8,12 +8,16 @@ import hashlib
 import json
 import math
 import random
+import sys
 from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 VERSION_ROOT = ROOT.parent
 ATK_ROOT = VERSION_ROOT.parent
+sys.path.insert(0, str(ATK_ROOT))
+from feature_cases import validate_layout  # noqa: E402
+
 RUNNER = VERSION_ROOT / "runner"
 REFERENCE = VERSION_ROOT / "reference"
 REPORT = ATK_ROOT / "report"
@@ -73,6 +77,7 @@ def _window(rng, sq, sk, kind):
 
 
 def shapes(s):
+    validate_layout(2, s)
     b, h, hk, d = (s[k] for k in ("batch", "heads", "kv_heads", "dim"))
     packed = s["api"] in VARLEN
     q = [sum(s["q_lengths"]), h, d] if packed else [b, s["sq"], h, d]
@@ -96,6 +101,7 @@ def _family(api):
 
 
 def validate(s, cores):
+    input_shapes = shapes(s)
     assert 0 <= s["dropout_p"] < 1
     assert s["softcap"] >= 0
     if s["backward"]:
@@ -113,7 +119,7 @@ def validate(s, cores):
         assert s["heads"] == s["kv_heads"] and s["q_lengths"] == s["k_lengths"]
     assert max(s["q_lengths"]) <= 2048 and sum(s["q_lengths"]) > 0
     assert max(s["k_lengths"]) <= 16384
-    assert max(math.prod(shape) for shape in shapes(s)) <= SPACE["tensor_elements_limit"]
+    assert max(math.prod(shape) for shape in input_shapes) <= SPACE["tensor_elements_limit"]
     cost = sum(q * k * s["heads"] for q, k in zip(s["q_lengths"], s["k_lengths"]))
     assert cost <= SPACE["attention_elements_limit"]
     return cost
@@ -206,4 +212,5 @@ def coverage(cases):
     return {
         "dtype": dict(Counter(s["dtype"] for s in cases)),
         "mode": dict(Counter(s["mode"] for s in cases)),
+        "layout": dict(Counter(s["layout"] for s in cases)),
     }

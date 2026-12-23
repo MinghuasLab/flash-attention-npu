@@ -8,12 +8,16 @@ import hashlib
 import json
 import math
 import random
+import sys
 from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 VERSION_ROOT = ROOT.parent
 ATK_ROOT = VERSION_ROOT.parent
+sys.path.insert(0, str(ATK_ROOT))
+from feature_cases import validate_layout  # noqa: E402
+
 RUNNER = VERSION_ROOT / "runner"
 REFERENCE = VERSION_ROOT / "reference"
 REPORT = ATK_ROOT / "report"
@@ -76,6 +80,7 @@ def input_names(spec):
 
 
 def shapes(s):
+    validate_layout(4, s)
     if s["api"] == "combine":
         if s["layout"] == "TND":
             length = sum(s["q_lengths"])
@@ -210,10 +215,11 @@ def _sample_attention(api, case_id, attempt):
 
 
 def validate(s, cores):
+    input_shapes = shapes(s)
     assert s["dropout_p"] == 0
     if s["api"] == "combine":
         assert 1 <= s["num_splits"] <= 256 and not s["backward"]
-        assert max(math.prod(shape) for shape in shapes(s)) <= SPACE["tensor_elements_limit"]
+        assert max(math.prod(shape) for shape in input_shapes) <= SPACE["tensor_elements_limit"]
         return sum(s["q_lengths"]) * s["heads"]
     if s["paged"]:
         assert s["api"] in ("varlen", "scheduler")
@@ -227,7 +233,7 @@ def validate(s, cores):
         assert all(min(s.get("seqused_" + side) or s[side + "_lengths"]) > 0 for side in ("q", "k"))
     assert s["heads"] % s["kv_heads"] == 0 and (1 <= s["dim"] <= 256 or s["dim"] == 512)
     assert sum(s["q_lengths"]) > 0 and max(s["k_lengths"]) <= 16384
-    assert max(math.prod(shape) for shape in shapes(s)) <= SPACE["tensor_elements_limit"]
+    assert max(math.prod(shape) for shape in input_shapes) <= SPACE["tensor_elements_limit"]
     return sum(q * k * s["heads"] for q, k in zip(s["q_lengths"], s["k_lengths"]))
 
 
@@ -262,4 +268,5 @@ def coverage(cases):
     return {
         "dtype": dict(Counter(s["dtype"] for s in cases)),
         "mode": dict(Counter(s["mode"] for s in cases)),
+        "layout": dict(Counter(s["layout"] for s in cases)),
     }

@@ -8,12 +8,16 @@ import hashlib
 import json
 import math
 import random
+import sys
 from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 VERSION_ROOT = ROOT.parent
 ATK_ROOT = VERSION_ROOT.parent
+sys.path.insert(0, str(ATK_ROOT))
+from feature_cases import validate_layout  # noqa: E402
+
 RUNNER = VERSION_ROOT / "runner"
 REFERENCE = VERSION_ROOT / "reference"
 REPORT = ATK_ROOT / "report"
@@ -76,6 +80,7 @@ def input_names(spec):
 
 
 def shapes(s):
+    validate_layout(3, s)
     if s["api"] == "combine":
         if s["layout"] == "TND":
             length = sum(s["q_lengths"])
@@ -155,10 +160,11 @@ def has_empty_sequence(s):
 
 
 def validate(s, cores):
+    input_shapes = shapes(s)
     if s["api"] == "combine":
         assert 1 <= s["num_splits"] <= 256 and s["dropout_p"] == 0 and not s["backward"]
         assert s["layout"] in ("BSND", "TND")
-        assert max(math.prod(shape) for shape in shapes(s)) <= SPACE["tensor_elements_limit"]
+        assert max(math.prod(shape) for shape in input_shapes) <= SPACE["tensor_elements_limit"]
         return s["batch"] * s["sq"] * s["heads"]
     for key, allocated in (("seqused_q", "q_lengths"), ("seqused_k", "k_lengths")):
         used = s.get(key)
@@ -173,7 +179,7 @@ def validate(s, cores):
     assert min(s["k_lengths"]) >= 0 and max(s["k_lengths"]) <= 16384
     cost = sum(q * k * s["heads"] for q, k in zip(s["q_lengths"], s["k_lengths"]))
     assert cost <= SPACE["attention_elements_limit"]
-    assert max(math.prod(shape) for shape in shapes(s)) <= SPACE["tensor_elements_limit"]
+    assert max(math.prod(shape) for shape in input_shapes) <= SPACE["tensor_elements_limit"]
     if s["dropout_p"]:
         assert (
             s["batch"] * s["heads"] * s["max_q"] * s["max_k"] <= SPACE["attention_elements_limit"]
@@ -202,17 +208,8 @@ def _sample(api, case_id, attempt, cores):
     seed = SPACE["seed"] + list(APIS).index(api) * 100000 + case_id
     rng = random.Random(seed + attempt * 1000000007)
     mode = _mode(api, n)
-    paged = mode == "paged" or (api == "kvcache" and mode in ("append", "metadata") and n % 2 == 1)
-    layout = (
-        "BNSD"
-        if (api == "fixed" and mode == "bnsd") or (api == "kvcache" and mode == "dense" and n % 2)
-        else "BSND"
-    )
-    if api == "kvcache":
-        paged = n % 2 == 1
-        layout = "TND" if (n // 2) % 2 else "BSND"
-    if api == "varlen":
-        layout = "TND"
+    paged = api == "kvcache" and n % 2 == 1
+    layout = "TND" if api == "varlen" or (api == "kvcache" and (n // 2) % 2) else "BSND"
     b, h, d = pick(rng, "batch"), pick(rng, "heads"), pick(rng, "head_dim")
     hk = rng.choice([i for i in range(1, h + 1) if h % i == 0])
     sq, sk = pick(rng, "q_length"), pick(rng, "kv_length")
@@ -222,7 +219,6 @@ def _sample(api, case_id, attempt, cores):
     # 910 split-KV is implemented only for paged cache with varlen-Q/TND.
     if split:
         layout = "TND"
-    if split:
         sq, sk = rng.choice(SPACE["decode_q"]), rng.choice(SPACE["split_kv"])
         if sq * (h // hk) > 128:
             hk = h
@@ -232,6 +228,12 @@ def _sample(api, case_id, attempt, cores):
     # Keep equality and both rectangular directions, not just independent lengths.
     if n % 7 == 0 and not split:
         sk = sq
+    if mode == "bnsd":
+        # Empty storage has no BNSD stride signature. Retain the empty case.
+        if sq and sk:
+            layout = "BNSD"
+        else:
+            mode = "bsnd"
     varied = api == "varlen" and n % 3 != 0
     qlens = [rng.randint(0, sq) for _ in range(b)] if varied else [sq] * b
     klens = [rng.randint(0, sk) for _ in range(b)] if varied else [sk] * b

@@ -97,7 +97,11 @@ def npu(x):
 
 
 def operand(x, spec):
-    if spec["layout"] == "BNSD" or (spec.get("page_layout") == "BNBD" and x.ndim == 4):
+    if spec["layout"] == "BNSD":
+        # contiguous() can preserve BSND strides on singleton axes. Materialize
+        # canonical BNSD strides before exposing the logical BSND view.
+        result = x.transpose(1, 2).to("npu", memory_format=torch.contiguous_format).transpose(1, 2)
+    elif spec.get("page_layout") == "BNBD" and x.ndim == 4:
         result = x.transpose(1, 2).contiguous().to("npu").transpose(1, 2)
     elif spec.get("strided"):
         result = torch.stack([x, x], dim=-2).to("npu")[..., 0, :]

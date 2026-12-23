@@ -28,6 +28,7 @@ from specs import (
 
 sys.path.insert(0, str(REPORT))
 from standard_accuracy import ACCURACY  # noqa: E402
+from feature_cases import generate_features  # noqa: E402
 
 
 def design(api):
@@ -123,7 +124,8 @@ def main():
     for api in APIS:
         count = SPACE["case_counts"][api]
         p = ROOT / "manifests" / f"{api}.json"
-        if p.exists() and not args.replace_manifests:
+        reuse = p.exists() and not args.replace_manifests
+        if reuse:
             cases = json.loads(p.read_text())
             if any(s.get("arch") != args.features for s in cases):
                 parser.error(
@@ -131,13 +133,9 @@ def main():
                 )
         else:
             if args.features:
-                sys.path.insert(0, str(ROOT.parents[1]))
-                from feature_cases import generate_features
-
                 cases = generate_features(3, args.features, api, SPACE)
             else:
                 cases = generate(api, args.cores)
-            p.write_text(json.dumps(cases, indent=2))
         assert len(cases) == count
         assert len({x["configuration_sha256"] for x in cases}) == count
         for s in cases:
@@ -145,6 +143,8 @@ def main():
         cov = coverage(cases)
         if not args.features:
             assert cov["dtype"] == {"fp16": count // 2, "bf16": count // 2}
+        if not reuse:
+            p.write_text(json.dumps(cases, indent=2))
         all_coverage["interfaces"][api] = cov
         config = ROOT / "configs" / f"{api}.yaml"
         config.write_text(yaml.safe_dump(design(api), sort_keys=False))

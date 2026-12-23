@@ -40,8 +40,27 @@ FLASH_ATTN_BUILD_NPU=910 bash atk/ci.sh fa3 --features 910 --repo "$PWD" \
 
 Flex 扩展样例在 `fa4/runner/flex_features.py` 定义设备回调。自定义算子逻辑需要提供等价的 PyTorch `score_mod_ref` 或 `mask_mod_ref` 交给参考函数。参考实现不会自动翻译任意 TLA 程序。FP8 Benchmark 用于模拟舍入和缩放，仍需在 950 上核验硬件细节。
 
+## BNSD 用例范围
+
+ATK 的 `layout="BNSD"` 指 Q、K、V 按 `[B,N,S,D]` 存储，以 `[B,S,N,D]` 转置视图传入公开接口。只有实际能按 BNSD 读取的组合才计入覆盖。下表适用于 FA2 的 910 后端，以及 FA3、FA4 的 910 和 950 原生后端。
+
+| ATK 调用路径 | FA2 | FA3 | FA4 |
+|---|---|---|---|
+| `fixed` 定长独立 Q/K/V 前向 | 支持 | 支持 | 支持 |
+| `fixed` 经公开接口触发 autograd 反向 | 拦截 | 拦截 | 拦截 |
+| `kvcache` 四维 Q、非分页、无追加 | 支持 | 支持 | 无此入口 |
+| `scheduler` 生成元数据后的实际计算 | 仅非分页缓存前向 | 随 `kvcache` 校验 | 拦截，走变长接口 |
+| 变长、QKV/KV Packed、Combine、分页 KV、Append-KV | 均不生成 BNSD | 均不生成 BNSD | 均不生成 BNSD |
+
+- `get_scheduler_metadata` 本身只接收尺寸和调度参数。分页缓存的 `page_layout="BNBD"` 独立于稠密 Q/K/V 布局。950 的 FA4 Flex 和 MXFP8 公开路径会整理成连续 BSND 或 TND，不计入 BNSD 覆盖。
+- FA2 的反向明确拒绝 BNSD。FA3/4 底层直接反向可以接收具有 BNSD 存储的 BSND 视图，但当前公开前向保存了换轴后的 Q/K/V，不能直接用于这条 autograd 路径。
+- 空存储、FA2 的单头或单 token 输入无法触发预期的布局检测。扩展采样还会将任意跨步输入和 BNSD 分开测试。
+- 910 上 FA2 带调度信息的缓存和 FA3 不带调度信息的缓存存在已知窗口问题。主机侧按 KV 头数判断左窗口是否覆盖全序列，当 `kv_heads - 1 <= window[0] < capacity - 1` 时会把有限窗口当作无限。ATK 对这两个组合单独报错，其他路径仍覆盖局部窗口。算子修复后应复核此限制。
+
+生成器在写入清单前校验。复用旧清单或直接运行 `atk case` 时也会检查布局。非法组合会报告版本、接口、ID 和原因，使用 `--replace-manifests` 可重新生成清单。
+
 ## CPU 单元测试
 
 ```bash
-python -m pytest -q atk/test_reference_features.py
+python -m pytest -q atk/test_reference_features.py atk/test_case_layout.py
 ```
