@@ -25,7 +25,15 @@ class FlashCases(CaseGenerator):
             InputCaseConfig(
                 name=name,
                 type="tensor",
-                dtype=spec["dtype"],
+                dtype=(
+                    "fp32"
+                    if name == "lse_partial"
+                    else spec.get("partial_dtype", "fp32")
+                    if name == "out_partial"
+                    else "fp8e4m3"
+                    if spec["dtype"] == "fp8"
+                    else spec["dtype"]
+                ),
                 shape=shape,
                 range_values=[-1, 1],
                 align_32B=True,

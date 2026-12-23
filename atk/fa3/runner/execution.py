@@ -7,6 +7,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import sys
 import time
 import traceback
 from contextlib import nullcontext
@@ -16,7 +17,9 @@ import torch
 
 from specs import ROOT, has_empty_sequence, shapes
 from reference import effective_k_lengths
-from dropout_mask import capture_forward_rng, decode_signed_mask, regenerate_mask
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import flash_atk as common_inputs  # noqa: E402
 
 
 def case_dir(spec):
@@ -38,59 +41,8 @@ def write_json(path, value):
     tmp.replace(path)
 
 
-def _prepare_combine(spec):
-    rng = torch.Generator().manual_seed(spec["seed"])
-    partial_shape, lse_shape = shapes(spec)
-    out_partial = torch.randn(partial_shape, generator=rng)
-    lse_partial = torch.randn(lse_shape, generator=rng)
-    return dict(spec=spec, out_partial=out_partial, lse_partial=lse_partial)
-
-
 def prepare(spec):
-    if spec["api"] == "combine":
-        return _prepare_combine(spec)
-    rng = torch.Generator().manual_seed(spec["seed"])
-    dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}[spec["dtype"]]
-
-    def tensor(shape):
-        dist = spec["distribution"]
-        if dist == "zeros":
-            x = torch.zeros(shape)
-        elif dist.startswith("uniform"):
-            bound = 1 if dist == "uniform1" else 5
-            x = (torch.rand(shape, generator=rng) * 2 - 1) * bound
-        else:
-            x = torch.randn(shape, generator=rng) * (0.1 if dist == "normal01" else 1.0)
-        return x.to(dtype)
-
-    q, k, v = [tensor(shape) for shape in shapes(spec)]
-    context = dict(spec=spec, q=q, k=k, v=v, alibi=None, block_table=None)
-    if spec["alibi"] != "none":
-        shape = (spec["heads"],) if spec["alibi"] == "head" else (spec["batch"], spec["heads"])
-        context["alibi"] = torch.rand(shape, generator=rng)
-    if spec["paged"]:
-        count = spec["batch"] * spec["pages_per_batch"]
-        indices = torch.randperm(count, generator=rng) if spec["shuffled"] else torch.arange(count)
-        context["block_table"] = indices.int().reshape(spec["batch"], spec["pages_per_batch"])
-    if spec["append"]:
-        shape = (spec["batch"], spec["new_length"], spec["kv_heads"], spec["dim"])
-        context["k_new"], context["v_new"] = tensor(shape), tensor(shape)
-    if spec["backward"]:
-        context["dout"] = torch.randn(q.shape, generator=rng).to(dtype)
-    return context
-
-
-def _execute_combine(context):
-    import torch_npu  # noqa: F401
-    from flash_attn_npu_3 import flash_attn_combine
-
-    spec = context["spec"]
-    dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}[spec["dtype"]]
-    out, lse = flash_attn_combine(
-        context["out_partial"].to("npu"), context["lse_partial"].to("npu"), out_dtype=dtype
-    )
-    torch.npu.synchronize()
-    return {"out": out.detach().cpu(), "lse": lse.detach().cpu()}
+    return common_inputs.prepare_inputs(spec, shapes)
 
 
 def execute(context):
@@ -100,6 +52,7 @@ def execute(context):
 
     import torch_npu  # noqa: F401
     from flash_attn_npu_3 import (
+        flash_attn_combine,
         flash_attn_func,
         flash_attn_varlen_func,
         flash_attn_with_kvcache,
@@ -107,28 +60,40 @@ def execute(context):
     )
 
     if s["api"] == "combine":
-        return _execute_combine(context)
-
-    def npu(x):
-        return None if x is None else x.to("npu")
-
-    def operand(x):
-        if s["layout"] == "BNSD":
-            return x.transpose(1, 2).contiguous().to("npu").transpose(1, 2)
-        return x.to("npu").requires_grad_(s["backward"])
-
-    q, k, v = [operand(context[name]) for name in ("q", "k", "v")]
+        return common_inputs.execute_combine(context, flash_attn_combine, 3)
+    npu = common_inputs.npu
+    q, k, v = [common_inputs.operand(context[name], s) for name in ("q", "k", "v")]
     kwargs = dict(
         softmax_scale=s["softmax_scale"],
         causal=s["causal"],
         window_size=tuple(s["window"]),
         softcap=s["softcap"],
         pack_gqa=s.get("pack_gqa"),
+        num_splits=s["num_splits"],
+        qv=common_inputs.operand(context["qv"], s) if "qv" in context else None,
+        **{
+            key: npu(context[key])
+            for key in ("q_descale", "k_descale", "v_descale")
+            if key in context
+        },
     )
+    custom = nullcontext()
     if s["api"] == "fixed":
         kwargs.update(deterministic=s["deterministic"], return_attn_probs=s["return_aux"])
 
         def call(**extra):
+            if s.get("qkvpacked"):
+                from flash_attn_npu_3.flash_attn_npu_interface import flash_attn_qkvpacked_func
+
+                packed = (
+                    torch.stack((q, k, v), dim=2)
+                    if s["heads"] == s["kv_heads"]
+                    else torch.cat((q, k, v), dim=2)
+                )
+                args = {
+                    k: v for k, v in kwargs.items() if k not in ("num_splits", "pack_gqa", "qv")
+                }
+                return flash_attn_qkvpacked_func(packed, num_heads_q=s["heads"], **args)
             return flash_attn_func(q, k, v, **(kwargs | extra))
     elif s["api"] == "varlen":
         cuq = torch.tensor(
@@ -147,11 +112,21 @@ def execute(context):
             }
         )
 
+        for key in ("attn_mask", "attn_mask_packed_keep"):
+            if key in context:
+                kwargs[key] = npu(context[key])
+
         def call(**extra):
             return flash_attn_varlen_func(
                 q, k, v, cuq, cuk, s["max_q"], s["max_k"], **(kwargs | extra)
             )
     else:
+        if s.get("custom_mask"):
+            from flash_attn_npu_3.custom_mask import fa3_custom_mask
+
+            custom = fa3_custom_mask(
+                npu(context.get("attn_mask", context.get("attn_mask_packed_keep")))
+            )
         lengths = s["old_lengths"] if s["append"] else effective_k_lengths(s)
         context["resolved_cache_lengths"] = list(lengths)
         gpu_lengths = torch.tensor(lengths, dtype=torch.int32, device="npu")
@@ -159,8 +134,11 @@ def execute(context):
         metadata = None
         cuq = cuk_new = None
         if s["layout"] == "TND":
-            cuq = torch.arange(s["batch"] + 1, dtype=torch.int32, device="npu") * s["sq"]
-            q = q.flatten(0, 1)
+            cuq = npu([0, *itertools.accumulate(s["q_lengths"])])
+            if q.ndim == 4:
+                q = q.flatten(0, 1)
+                if kwargs["qv"] is not None:
+                    kwargs["qv"] = kwargs["qv"].flatten(0, 1)
             if s["append"]:
                 cuk_new = (
                     torch.arange(s["batch"] + 1, dtype=torch.int32, device="npu") * s["new_length"]
@@ -175,6 +153,7 @@ def execute(context):
                 s["dim"],
                 gpu_lengths,
                 qkv_dtype=q.dtype,
+                headdim_v=v.size(-1),
                 cu_seqlens_q=cuq,
                 cu_seqlens_k_new=cuk_new,
                 max_seqlen_k_new=s["new_length"],
@@ -184,6 +163,7 @@ def execute(context):
                 has_softcap=s["softcap"] > 0,
                 num_splits=s["num_splits"],
             )
+
         kwargs.update(
             k=npu(context.get("k_new")),
             v=npu(context.get("v_new")),
@@ -205,51 +185,22 @@ def execute(context):
             return flash_attn_with_kvcache(q, k, v, **(kwargs | extra))
 
     torch.npu.manual_seed(s["seed"])
-    before = torch.npu.get_rng_state() if s["dropout_p"] else None
     with torch.enable_grad():
-        with capture_forward_rng(s["api"]) if s["dropout_p"] else nullcontext([]) as rng_states:
+        with custom:
             result = call()
         out = result[0] if s["return_aux"] else result
-        if s["api"] == "kvcache" and s["layout"] == "TND":
-            out = out.reshape_as(context["q"])
+        if s["api"] == "kvcache" and s["layout"] == "TND" and context["q"].ndim == 4:
+            out = out.reshape(*context["q"].shape[:-1], v.size(-1))
         actual = {"out": out.detach().cpu()}
         if s["return_aux"]:
             lse = result[1].detach().cpu()
-            if s["api"] == "kvcache" and s["layout"] == "TND":
+            if s["api"] == "kvcache" and s["layout"] == "TND" and context["q"].ndim == 4:
                 lse = lse.reshape(s["heads"], s["batch"], s["sq"]).permute(1, 0, 2).contiguous()
             actual["lse"] = lse
-        if s["dropout_p"]:
-            if s["return_aux"]:
-                mask = result[2]
-            else:
-                after = torch.npu.get_rng_state()
-                torch.npu.set_rng_state(before)
-                with torch.no_grad():
-                    mask = call(return_attn_probs=True)[2]
-                torch.npu.set_rng_state(after)
-            if not rng_states:
-                raise RuntimeError("Forward did not return dropout RNG metadata")
-            seed, offset = [int(value) for value in rng_states[0].tolist()]
-            returned = mask.detach().cpu()
-            keep = decode_signed_mask(returned)
-            raw_mask = regenerate_mask(s, seed, offset)
-            nonzero = returned != 0
-            if not torch.equal(keep[nonzero], raw_mask[nonzero]):
-                raise RuntimeError(
-                    "Returned nonzero dropout signs disagree with the target RNG mask"
-                )
-            context["drop_mask"] = raw_mask
-            context["dropout_rng_state"] = dict(seed=seed, offset=offset)
-            context["dropout_mask_diagnostics"] = dict(
-                returned_nonzero_count=int(nonzero.sum()),
-                kept_zero_count=int(((returned == 0) & keep & raw_mask).sum()),
-                returned_nonzero_sign_mismatches=0,
-            )
         context["_partial_actual"] = actual
         if s["backward"]:
             context["_failure_phase"] = "backward"
-            grads = torch.autograd.grad(out, (q, k, v), context["dout"].to("npu"))
-            actual.update({name: x.detach().cpu() for name, x in zip(("dq", "dk", "dv"), grads)})
+            actual.update(common_inputs.gradients(context, out, q, k, v))
         if s["api"] == "kvcache":
             actual["k_cache"], actual["v_cache"] = k.cpu(), v.cpu()
     torch.npu.synchronize()

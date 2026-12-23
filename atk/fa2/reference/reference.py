@@ -34,7 +34,7 @@ _ATTENTION = {
 
 def compute_reference(context, low_precision=False):
     spec = context["spec"]
-    mapped = dict(spec, api=_ATTENTION[spec["api"]])
+    mapped = dict(spec, version=2, api=_ATTENTION[spec["api"]])
     if spec["api"] == "scheduler":
         mapped["metadata"] = True
     context = dict(context, spec=mapped, alibi=context.get("alibi"))

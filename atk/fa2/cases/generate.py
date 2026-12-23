@@ -88,6 +88,12 @@ def main():
         default=None,
         help="total case count override, split across APIs proportionally",
     )
+    parser.add_argument(
+        "--features",
+        type=int,
+        choices=(910, 950),
+        help="sample extended features for this architecture",
+    )
     args = parser.parse_args()
     if args.seed is not None:
         SPACE["seed"] = args.seed
@@ -115,15 +121,26 @@ def main():
         p = ROOT / "manifests" / f"{api}.json"
         if p.exists() and not args.replace_manifests:
             cases = json.loads(p.read_text())
+            if any(s.get("arch") != args.features for s in cases):
+                parser.error(
+                    "Frozen cases use a different profile. Use --replace-manifests to regenerate."
+                )
         else:
-            cases = generate(api, args.cores)
+            if args.features:
+                sys.path.insert(0, str(ROOT.parents[1]))
+                from feature_cases import generate_features
+
+                cases = generate_features(2, args.features, api, SPACE)
+            else:
+                cases = generate(api, args.cores)
             p.write_text(json.dumps(cases, indent=2))
         assert len(cases) == count
         assert len({x["configuration_sha256"] for x in cases}) == count
         for s in cases:
             validate(s, args.cores)
         cov = coverage(cases)
-        assert cov["dtype"] == {"fp16": count // 2, "bf16": count // 2}
+        if not args.features:
+            assert cov["dtype"] == {"fp16": count // 2, "bf16": count // 2}
         all_coverage["interfaces"][api] = cov
         config = ROOT / "configs" / f"{api}.yaml"
         config.write_text(yaml.safe_dump(design(api), sort_keys=False))

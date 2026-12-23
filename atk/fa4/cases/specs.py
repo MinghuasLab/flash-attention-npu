@@ -88,13 +88,15 @@ def shapes(s):
             [s["num_splits"], s["batch"], s["sq"], s["heads"]],
         ]
     b, h, hk, d = (s[k] for k in ("batch", "heads", "kv_heads", "dim"))
-    if s["api"] == "varlen" or s["api"] == "scheduler":
-        return [
-            [sum(s["q_lengths"]), h, d],
-            [sum(s["k_lengths"]), hk, d],
-            [sum(s["k_lengths"]), hk, d],
-        ]
-    return [[b, s["sq"], h, d], [b, s["sk"], hk, d], [b, s["sk"], hk, d]]
+    packed = s["api"] in ("varlen", "scheduler")
+    q = [sum(s["q_lengths"]), h, d] if packed and s.get("q_packed", True) else [b, s["sq"], h, d]
+    if s["paged"]:
+        k = [b * s["pages_per_batch"], s["page_size"], hk, d]
+    elif packed and s.get("kv_packed", True):
+        k = [sum(s["k_lengths"]), hk, d]
+    else:
+        k = [b, s["capacity"], hk, d]
+    return [q, k, [*k[:-1], s.get("dim_v", d)]]
 
 
 def _sample_combine(case_id, attempt):
@@ -208,10 +210,22 @@ def _sample_attention(api, case_id, attempt):
 
 
 def validate(s, cores):
-    assert s["dropout_p"] == 0 and not s["backward"] and not s["paged"]
-    assert s["heads"] % s["kv_heads"] == 0 and (1 <= s["dim"] <= 256 or s["dim"] == 512)
+    assert s["dropout_p"] == 0
     if s["api"] == "combine":
-        assert 2 <= s["num_splits"] <= 4
+        assert 1 <= s["num_splits"] <= 256 and not s["backward"]
+        assert max(math.prod(shape) for shape in shapes(s)) <= SPACE["tensor_elements_limit"]
+        return sum(s["q_lengths"]) * s["heads"]
+    if s["paged"]:
+        assert s["api"] in ("varlen", "scheduler")
+    if s["backward"]:
+        assert (
+            s["api"] != "combine"
+            and not s["paged"]
+            and not s.get("qv")
+            and not s.get("learnable_sink")
+        )
+        assert all(min(s.get("seqused_" + side) or s[side + "_lengths"]) > 0 for side in ("q", "k"))
+    assert s["heads"] % s["kv_heads"] == 0 and (1 <= s["dim"] <= 256 or s["dim"] == 512)
     assert sum(s["q_lengths"]) > 0 and max(s["k_lengths"]) <= 16384
     assert max(math.prod(shape) for shape in shapes(s)) <= SPACE["tensor_elements_limit"]
     return sum(q * k * s["heads"] for q, k in zip(s["q_lengths"], s["k_lengths"]))

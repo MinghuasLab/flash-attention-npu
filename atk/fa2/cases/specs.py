@@ -74,16 +74,15 @@ def _window(rng, sq, sk, kind):
 
 def shapes(s):
     b, h, hk, d = (s[k] for k in ("batch", "heads", "kv_heads", "dim"))
-    if s.get("paged") and s["api"] in CACHE:
+    packed = s["api"] in VARLEN
+    q = [sum(s["q_lengths"]), h, d] if packed else [b, s["sq"], h, d]
+    if s["paged"]:
         k = [b * s["pages_per_batch"], s["page_size"], hk, d]
-        return [[b, s["sq"], h, d], k, k]
-    if s["api"] in VARLEN or (s["api"] == "scheduler" and s["layout"] == "TND"):
-        return [
-            [sum(s["q_lengths"]), h, d],
-            [sum(s["k_lengths"]), hk, d],
-            [sum(s["k_lengths"]), hk, d],
-        ]
-    return [[b, s["sq"], h, d], [b, s["capacity"], hk, d], [b, s["capacity"], hk, d]]
+    elif packed:
+        k = [sum(s["k_lengths"]), hk, d]
+    else:
+        k = [b, s["capacity"], hk, d]
+    return [q, k, [*k[:-1], s.get("dim_v", d)]]
 
 
 def _family(api):
@@ -97,12 +96,15 @@ def _family(api):
 
 
 def validate(s, cores):
-    assert s["dropout_p"] in (0.0, 0.1) and not s["backward"]
-    assert s["softcap"] in (0.0, 30.0)
+    assert 0 <= s["dropout_p"] < 1
+    assert s["softcap"] >= 0
+    if s["backward"]:
+        assert s["api"] not in CACHE and not s["paged"]
+        assert min(s["q_lengths"] + s["k_lengths"]) > 0
     if s["api"] in CACHE:
         assert s["dropout_p"] == 0.0
     if s["paged"]:
-        assert s["api"] in CACHE and s["page_size"] in (128, 256, 512)
+        assert (s["api"] in CACHE or s["api"] == "varlen") and s["page_size"] in (128, 256, 512)
         assert max(s["k_lengths"]) <= s["capacity"]
     assert s["heads"] % s["kv_heads"] == 0
     # Reject unsupported draws here so valid frozen seeds keep their sampling sequence.

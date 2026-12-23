@@ -71,22 +71,91 @@ def numeric_names(outputs):
     return sorted(name for name in outputs if not name.endswith("_cache") and name != "metadata_ok")
 
 
-def numeric_outputs(spec, outputs):
+def valid_outputs(spec, outputs):
     import torch
 
     values = {name: outputs[name] for name in numeric_names(outputs)}
-    if spec["api"] == "varlen" and spec.get("seqused_q") is not None:
+    if spec["api"] in ("varlen", "scheduler") and spec.get("seqused_q") is not None:
         used = torch.cat(
             [torch.arange(n) < u for n, u in zip(spec["q_lengths"], spec["seqused_q"])]
         )
         for name in ("out", "lse"):
             if name in values:
-                values[name] = values[name][:, used] if name == "lse" else values[name][used]
-    # KV-cache LSE uses +inf for fully masked rows. Compare the sentinel
-    # positions exactly in collect_metrics and avoid inf - inf in error ratios.
-    if "k_cache" in outputs and "lse" in values:
-        values["lse"] = values["lse"].masked_fill(torch.isposinf(values["lse"]), 0)
+                tensor = values[name]
+                if name == "lse":
+                    if tensor.ndim == 3:
+                        tensor = tensor.transpose(0, 1).flatten(1)
+                    values[name] = tensor[:, used]
+                else:
+                    values[name] = tensor.reshape(-1, *tensor.shape[-2:])[used]
     return values
+
+
+def finite_domain(name, actual, high, low):
+    """Separate signed Inf/NaN agreement from finite numerical ratios."""
+    finite = actual.isfinite() & high.isfinite() & low.isfinite()
+    same_high = (actual == high) | (actual.isnan() & high.isnan())
+    same_low = (actual == low) | (actual.isnan() & low.isnan())
+    # LSE sentinels are structural. A NaN in just one reference is also
+    # a failure, even when the remaining two tensors happen to be identical.
+    strict = (name == "lse") | actual.isnan() | high.isnan() | low.isnan()
+    strict |= high.isinf() & low.isinf()
+    # Only the stored FP16/BF16 result may cross an overflow boundary.
+    # An incorrect Benchmark infinity cannot hide behind a matching Golden.
+    match = same_low & (~strict | same_high)
+    return finite, int((~finite & ~match).sum())
+
+
+def numeric_outputs(spec, outputs, domains=None):
+    values = valid_outputs(spec, outputs)
+    for name, value in values.items():
+        mask = (domains or {}).get(name)
+        if mask is None:
+            mask = value.isfinite()
+        if not mask.all() or not value.numel():
+            # A fully special tensor has only a structural verdict. Give ATK
+            # a neutral scalar and always check the original tensors below.
+            values[name] = value[mask] if mask.any() else value.new_zeros(1)
+    return values
+
+
+def _special_domains(spec, actual, folder, compute_reference, save_tensor, write_json):
+    """Freeze one common selection before ATK serializes the three outputs.
+
+    Ordinary cases and matching LSE sentinels retain independent CPU phases.
+    Near FP16 overflow, the references can disagree on which rows overflow.
+    Compute them once here and let the CPU phases reuse the saved pair.
+    """
+    import torch
+
+    path = folder / "finite_masks.pt"
+    path.unlink(missing_ok=True)
+    values = valid_outputs(spec, actual)
+    # Dropout amplification can overflow only the FP64 result on FP16 store.
+    # A finite device tensor alone cannot determine the common domain then.
+    amplified = spec.get("dtype") == "fp16" and spec.get("dropout_p", 0) > 0
+    if not amplified and all(x.isfinite().all() for name, x in values.items() if name != "lse"):
+        return None
+    context = torch.load(folder / "inputs.pt", map_location="cpu", weights_only=True)
+    if amplified and spec.get("arch", 910) == 910 and "FA_ATK_VECTOR_DEVICE" not in os.environ:
+        # Run only elementary vector operations on this worker's current card.
+        # Keep standalone CPU reference calls and the FP64 oracle device-free.
+        if hasattr(torch, "npu") and torch.npu.is_initialized():
+            context["spec"] = dict(
+                context["spec"], vector_device=f"npu:{torch.npu.current_device()}"
+            )
+    references, times = {}, {}
+    with torch.enable_grad():
+        for phase in ("high", "low"):
+            started = time.monotonic()
+            references[phase] = compute_reference(context, low_precision=phase == "low")
+            times[phase] = time.monotonic() - started
+    high, low = (valid_outputs(spec, references[n]) for n in ("high", "low"))
+    masks = {n: finite_domain(n, x, high[n], low[n])[0] for n, x in values.items()}
+    save_tensor(path, masks)
+    save_tensor(folder / "references.pt", references)
+    write_json(folder / "cpu.json", times)
+    return masks
 
 
 def read_case_error(folder):
@@ -118,7 +187,11 @@ def run_accuracy_api(api, run_npu, compute_reference, case_dir, save_tensor, wri
         if abort_file and Path(abort_file).is_file():
             raise SystemExit(86)
         try:
-            return tuple(numeric_outputs(spec, run_npu(spec)).values())
+            actual = run_npu(spec)
+            domains = _special_domains(
+                spec, actual, folder, compute_reference, save_tensor, write_json
+            )
+            return tuple(numeric_outputs(spec, actual, domains).values())
         except Exception as exc:
             if (folder / "inputs.pt").is_file() and not error_file.exists():
                 write_json(error_file, dict(stage="npu", traceback=traceback.format_exc()))
@@ -146,24 +219,30 @@ def run_accuracy_api(api, run_npu, compute_reference, case_dir, save_tensor, wri
         return torch.zeros(1)
     started = time.monotonic()
     try:
-        context = torch.load(folder / "inputs.pt", map_location="cpu", weights_only=True)
-        if error is not None:
-            context["spec"] = context["spec"] | {"backward": False}
         phase = "high" if task.is_benchmark_task else "low"
-        with torch.enable_grad():
-            reference = compute_reference(context, low_precision=phase == "low")
         path = folder / "references.pt"
+        mask_path = folder / "finite_masks.pt"
         references = (
             torch.load(path, map_location="cpu", weights_only=True) if path.exists() else {}
         )
-        references[phase] = reference
-        save_tensor(path, references)
         times_path = folder / "cpu.json"
         times = json.loads(times_path.read_text()) if times_path.exists() else {}
-        times[phase] = time.monotonic() - started
+        domains = None
+        if phase in references and mask_path.exists():
+            domains = torch.load(mask_path, map_location="cpu", weights_only=True)
+            reference = references[phase]
+        else:
+            context = torch.load(folder / "inputs.pt", map_location="cpu", weights_only=True)
+            if error is not None:
+                context["spec"] = context["spec"] | {"backward": False}
+            with torch.enable_grad():
+                reference = compute_reference(context, low_precision=phase == "low")
+            references[phase] = reference
+            save_tensor(path, references)
+            times[phase] = time.monotonic() - started
         times["duration_s"] = sum(times[n] for n in ("high", "low") if n in times)
         write_json(times_path, times)
-        return tuple(numeric_outputs(spec, reference).values())
+        return tuple(numeric_outputs(spec, reference, domains).values())
     except Exception:
         if error is None:
             error = dict(stage="cpu", reference_traceback=traceback.format_exc())
@@ -174,7 +253,7 @@ def run_accuracy_api(api, run_npu, compute_reference, case_dir, save_tensor, wri
         return torch.zeros(1)
 
 
-def collect_metrics(actual, references, results):
+def collect_metrics(actual, references, results, spec=None):
     import torch
 
     if set(references) != {"high", "low"}:
@@ -184,6 +263,7 @@ def collect_metrics(actual, references, results):
         raise ValueError("NPU and CPU named output sets differ")
     metrics = {}
     names = numeric_names(actual)
+    live = [valid_outputs(spec, x) if spec else x for x in (actual, high, low)]
     for result in results:
         item = result.model_dump()
         match = re.fullmatch(r"output_(\d+)\.pt", item.get("filename") or "")
@@ -205,16 +285,19 @@ def collect_metrics(actual, references, results):
                 metric[key] = native_ratios[native]
         if not same_shape:
             metric["reason"] = "Named output shapes differ"
-        elif name == "lse" and "k_cache" in actual:
-            mask = torch.isposinf(high[name])
-            if not all(torch.equal(torch.isposinf(x[name]), mask) for x in (actual, low)):
-                metric["passed"] = False
-                metric["reason"] = "KV-cache LSE +inf positions differ"
+        else:
+            finite, invalid = finite_domain(name, *(x[name] for x in live))
+            metric.update(finite_count=int(finite.sum()), special_failures=invalid)
+            if invalid:
+                metric.update(passed=False, reason="Inf/NaN positions or signs differ")
         metrics[name] = metric
     if set(metrics) != set(names):
         raise ValueError("ATK report is missing one or more numerical output verdicts")
     for name in actual.keys() - metrics.keys():
-        metrics[name] = {"passed": torch.equal(actual[name], high[name]), "exact": True}
+        metrics[name] = {
+            "passed": all(torch.equal(actual[name], ref[name]) for ref in (high, low)),
+            "exact": True,
+        }
     return metrics
 
 
@@ -233,7 +316,7 @@ def publish_case_result(spec, folder, write_json, results=None):
             refs = torch.load(folder / "references.pt", map_location="cpu", weights_only=True)
             if error is not None:
                 actual = forward_outputs(actual)
-            metrics = collect_metrics(actual, refs, results)
+            metrics = collect_metrics(actual, refs, results, spec)
     except Exception:
         if error is None:
             error = dict(stage="comparison", traceback=traceback.format_exc())
@@ -260,7 +343,7 @@ def publish_case_result(spec, folder, write_json, results=None):
     write_json(folder / "result.json", result)
     write_json(folder.parents[2] / "results" / f"{api}_{case_id:04d}.json", result)
     if status == "passed" and os.getenv("FLASH_ATTN_KEEP_PASS_DATA") != "1":
-        for name in ("inputs.pt", "actual.pt", "references.pt"):
+        for name in ("inputs.pt", "actual.pt", "references.pt", "finite_masks.pt"):
             (folder / name).unlink(missing_ok=True)
 
 

@@ -21,26 +21,10 @@ def _fa3_reference():
 _FA3 = _fa3_reference()
 
 
-def _combine_reference(context, low_precision):
-    spec = context["spec"]
-    dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}[spec["dtype"]]
-    work = torch.float32 if low_precision else torch.float64
-    partial = context["out_partial"].to(work)
-    lse = context["lse_partial"].to(work)
-    merged = torch.logsumexp(lse, dim=0)
-    weight = torch.exp(lse - merged.unsqueeze(0))
-    while weight.ndim < partial.ndim:
-        weight = weight.unsqueeze(-1)
-    out = (weight * partial).sum(dim=0)
-    return {"out": out.to(dtype) if low_precision else out, "lse": merged}
-
-
 def compute_reference(context, low_precision=False):
     spec = context["spec"]
-    if spec["api"] == "combine":
-        return _combine_reference(context, low_precision)
     mapped = "varlen" if spec["api"] == "scheduler" else spec["api"]
-    context = dict(context, spec=dict(spec, api=mapped), alibi=context.get("alibi"))
+    context = dict(context, spec=dict(spec, api=mapped, version=4), alibi=context.get("alibi"))
     result = _FA3.compute_reference(context, low_precision)
     if spec["api"] == "scheduler":
         result["metadata_ok"] = torch.tensor(1.0)

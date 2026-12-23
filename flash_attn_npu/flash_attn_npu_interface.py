@@ -152,7 +152,8 @@ def _flash_attn_forward(
     scheduler_metadata: Optional[torch.Tensor] = None,
     layout: int = _LAYOUT_BSND,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
+    # Packed QKV slices can have a unit last stride but gaps between rows.
+    q, k, v = (x.contiguous() for x in (q, k, v))
     out, softmax_lse, S_dmask, rng_state = flash_attn_npu.fwd(
         q,
         k,
@@ -256,7 +257,8 @@ def _flash_attn_varlen_forward_impl(
     zero_tensors: bool = False,
     scheduler_metadata: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
+    # Packed QKV slices can have a unit last stride but gaps between rows.
+    q, k, v = (x.contiguous() for x in (q, k, v))
     out, softmax_lse, S_dmask, rng_state = flash_attn_npu.varlen_fwd(
         q,
         k,
@@ -374,12 +376,11 @@ def _flash_attn_backward(
     deterministic: bool,
     rng_state: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    # dq, dk, dv are allocated by us so they should already be contiguous
-    # The backward kernels use packed dO strides, including across heads/tokens.
-    # A last-dimension-contiguous transposed view still needs materialization.
-    if not dout.is_contiguous():
-        dout = dout.contiguous()
-    q, k, v, out = [maybe_contiguous(x) for x in (q, k, v, out)]
+    # Packed autograd supplies slices into a single dQKV/dKV buffer.
+    # The native fallback paths read and write dense token strides.
+    dout, q, k, v, out = (x.contiguous() for x in (dout, q, k, v, out))
+    targets = (dq, dk, dv)
+    dq, dk, dv = (x if x is None or x.is_contiguous() else x.new_empty(x.shape) for x in targets)
     (
         dq,
         dk,
@@ -406,6 +407,9 @@ def _flash_attn_backward(
         None,
         rng_state,
     )
+    for target, grad in zip(targets, (dq, dk, dv)):
+        if target is not None and not target.is_contiguous():
+            target.copy_(grad)
     return softmax_d
 
 
@@ -490,12 +494,11 @@ def _flash_attn_varlen_backward(
     zero_tensors: bool = False,
     return_softmax_d: bool = True,
 ) -> torch.Tensor:
-    # dq, dk, dv are allocated by us so they should already be contiguous
-    # The backward kernels use packed dO strides, including across heads/tokens.
-    # A last-dimension-contiguous transposed view still needs materialization.
-    if not dout.is_contiguous():
-        dout = dout.contiguous()
-    q, k, v, out = [maybe_contiguous(x) for x in (q, k, v, out)]
+    # Packed autograd supplies slices into a single dQKV/dKV buffer.
+    # The native fallback paths read and write dense token strides.
+    dout, q, k, v, out = (x.contiguous() for x in (dout, q, k, v, out))
+    targets = (dq, dk, dv)
+    dq, dk, dv = (x if x is None or x.is_contiguous() else x.new_empty(x.shape) for x in targets)
     gradients = flash_attn_npu.varlen_bwd(
         dout,
         q,
@@ -523,6 +526,9 @@ def _flash_attn_varlen_backward(
         rng_state,
         return_softmax_d=return_softmax_d,
     )
+    for target, grad in zip(targets, (dq, dk, dv)):
+        if target is not None and not target.is_contiguous():
+            target.copy_(grad)
     return gradients[3] if return_softmax_d else q.new_empty((0,), dtype=torch.float32)
 
 
@@ -965,6 +971,9 @@ class FlashAttnFunc(torch.autograd.Function):
             layout=layout,
         )
         if is_grad:
+            # Backward consumes logical BSND views even when forward read BNSD.
+            if out_transposed:
+                q, k, v = (x.transpose(1, 2) for x in (q, k, v))
             ctx.save_for_backward(q, k, v, out_padded, softmax_lse, rng_state)
             ctx.dropout_p = dropout_p
             ctx.softmax_scale = softmax_scale
@@ -981,7 +990,7 @@ class FlashAttnFunc(torch.autograd.Function):
     def backward(ctx, dout, *args):
         q, k, v, out, softmax_lse, rng_state = ctx.saved_tensors
         dout, q, k, v, out, head_size_og = _pad_bwd_headdim(dout, q, k, v, out, ctx.head_size_og)
-        dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+        dq, dk, dv = (torch.empty_like(x, memory_format=torch.contiguous_format) for x in (q, k, v))
         _wrapped_flash_attn_backward(
             dout,
             q,

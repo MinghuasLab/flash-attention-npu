@@ -8,6 +8,7 @@ import importlib.util
 import itertools
 import json
 import os
+import sys
 import time
 import traceback
 from pathlib import Path
@@ -15,6 +16,9 @@ from pathlib import Path
 import torch
 
 from specs import ROOT, VARLEN, shapes
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import flash_atk as common_inputs  # noqa: E402
 
 
 def _dropout_tools():
@@ -45,15 +49,7 @@ def write_json(path, value):
 
 
 def prepare(spec):
-    rng = torch.Generator().manual_seed(spec["seed"])
-    dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}[spec["dtype"]]
-    q, k, v = [torch.randn(shape, generator=rng).to(dtype) for shape in shapes(spec)]
-    context = dict(spec=spec, q=q, k=k, v=v, alibi=None, block_table=None)
-    if spec["paged"]:
-        count = spec["batch"] * spec["pages_per_batch"]
-        indices = torch.randperm(count, generator=rng) if spec["shuffled"] else torch.arange(count)
-        context["block_table"] = indices.int().reshape(spec["batch"], spec["pages_per_batch"])
-    return context
+    return common_inputs.prepare_inputs(spec, shapes)
 
 
 def _cu(lengths, device):
@@ -65,14 +61,21 @@ def execute(context):
     import flash_attn_npu as ops
 
     spec = context["spec"]
-    q, k, v = [x.to("npu") for x in (context["q"], context["k"], context["v"])]
+    npu = common_inputs.npu
+    q, k, v = [common_inputs.operand(context[name], spec) for name in ("q", "k", "v")]
+    slopes = npu(context.get("alibi"))
+    # Request the signed mask for dropout backward, including the fast eager
+    # path that otherwise returns no Python-accessible RNG state.
+    aux = spec["return_aux"] or (spec["backward"] and spec["dropout_p"] > 0)
     common = dict(
         dropout_p=spec["dropout_p"],
         softmax_scale=spec["softmax_scale"],
         causal=spec["causal"],
         window_size=tuple(spec["window"]),
         softcap=spec["softcap"],
-        return_attn_probs=False,
+        return_attn_probs=aux,
+        alibi_slopes=slopes,
+        deterministic=spec["deterministic"],
     )
     api = spec["api"]
 
@@ -107,9 +110,10 @@ def execute(context):
                 _cu(spec["k_lengths"], "npu"),
                 spec["max_q"],
                 spec["max_k"],
+                block_table=npu(context.get("block_table")),
                 **common,
             )
-        lengths = torch.tensor(spec["k_lengths"], dtype=torch.int32, device="npu")
+        lengths = npu(spec["old_lengths"] if spec["append"] else spec["k_lengths"])
         metadata = None
         if api == "scheduler":
             metadata = ops.get_scheduler_metadata(
@@ -125,7 +129,11 @@ def execute(context):
                 causal=spec["causal"],
                 window_size=tuple(spec["window"]),
                 softcap=spec["softcap"],
-                num_splits=0,
+                num_splits=spec["num_splits"],
+                softmax_scale=spec["softmax_scale"],
+                alibi_slopes_batch_stride=spec["heads"]
+                if slopes is not None and slopes.ndim == 2
+                else 0,
             )
             if not torch.is_tensor(metadata) or metadata.numel() == 0:
                 raise RuntimeError("scheduler metadata is empty")
@@ -134,7 +142,14 @@ def execute(context):
             q,
             k,
             v,
-            cache_seqlens=lengths,
+            k=npu(context.get("k_new")),
+            v=npu(context.get("v_new")),
+            cache_seqlens={"tensor": lengths, "int": int(lengths[0]), "none": None}[
+                spec["cache_kind"]
+            ],
+            alibi_slopes=slopes,
+            num_splits=spec["num_splits"],
+            return_softmax_lse=aux,
             block_table=None if table is None else table.to("npu"),
             softmax_scale=spec["softmax_scale"],
             causal=spec["causal"],
@@ -147,15 +162,22 @@ def execute(context):
     if spec["dropout_p"]:
         tools = _dropout_tools()
         with tools.capture_forward_rng("varlen" if api in VARLEN else "fixed") as states:
-            out = invoke()
+            result = invoke()
         if not states:
             raise RuntimeError("Forward did not return dropout RNG metadata")
         seed, offset = [int(value) for value in states[0].tolist()]
         context["drop_mask"] = tools.regenerate_mask(spec, seed, offset)
+        if aux:
+            tools.validate_signed_mask(spec, context["drop_mask"], result[2])
     else:
-        out = invoke()
-    torch.npu.synchronize()
+        result = invoke()
+    out = result[0] if aux else result
     actual = {"out": out.detach().cpu()}
+    if spec["return_aux"]:
+        actual["lse"] = result[1].detach().cpu()
+    if spec["backward"]:
+        actual.update(common_inputs.gradients(context, out, q, k, v))
+    torch.npu.synchronize()
     if api in ("kvcache", "scheduler"):
         actual["k_cache"] = k.detach().cpu()
         actual["v_cache"] = v.detach().cpu()

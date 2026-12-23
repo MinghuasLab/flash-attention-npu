@@ -15,6 +15,7 @@
 #   --out        output directory (required in CI; default under harness runs/)
 #   --seed       master seed; default random. Recorded in $OUT/seed and $OUT/seed.log
 #   --count      total cases, evened out per API (omit to use sampling.json)
+#   --features   architecture for extended sampling (910 or 950)
 #   --ref        operator ref to test (default main)
 #   --repo-url   operator repo to clone (default upstream MinghuasLab/flash-attention-npu)
 #   --repo       use a local operator repo instead of cloning (skips the pull)
@@ -32,13 +33,14 @@ DEFAULT_REPO_URL=https://github.com/MinghuasLab/flash-attention-npu.git
 
 HARNESS_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 export HARNESS_ROOT
-SEED=""; COUNT=""; REF=main; REPO=""; REPO_URL="$DEFAULT_REPO_URL"
+SEED=""; COUNT=""; FEATURES=""; REF=main; REPO=""; REPO_URL="$DEFAULT_REPO_URL"
 DEVICE=""; OUT=""; NO_BUILD=0; SEED_LOG=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --seed) SEED="$2"; shift 2 ;;
     --count) COUNT="$2"; shift 2 ;;
+    --features) FEATURES="$2"; shift 2 ;;
     --ref) REF="$2"; shift 2 ;;
     --repo-url) REPO_URL="$2"; shift 2 ;;
     --repo) REPO="$2"; shift 2 ;;
@@ -178,6 +180,13 @@ trap restore_frozen EXIT
 
 # --- generate the random list (manifests + ATK case JSONs) ---
 gen_args=(--cores 20 --replace-manifests --seed "$SEED")
+if [ -n "$FEATURES" ]; then
+  if [ "$FEATURES" != "$NPU" ]; then
+    echo "--features must match the selected NPU ($NPU)" >&2
+    exit 2
+  fi
+  gen_args+=(--features "$FEATURES")
+fi
 if [ -n "$COUNT" ]; then
   gen_args+=(--count "$COUNT")
 fi

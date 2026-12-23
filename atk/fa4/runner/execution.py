@@ -7,6 +7,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import sys
 import time
 import traceback
 from pathlib import Path
@@ -14,6 +15,9 @@ from pathlib import Path
 import torch
 
 from specs import ROOT, shapes
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import flash_atk as common_inputs  # noqa: E402
 
 
 def case_dir(spec):
@@ -36,17 +40,7 @@ def write_json(path, value):
 
 
 def prepare(spec):
-    rng = torch.Generator().manual_seed(spec["seed"])
-    if spec["api"] == "combine":
-        partial_shape, lse_shape = shapes(spec)
-        return dict(
-            spec=spec,
-            out_partial=torch.randn(partial_shape, generator=rng),
-            lse_partial=torch.randn(lse_shape, generator=rng),
-        )
-    dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}[spec["dtype"]]
-    q, k, v = [torch.randn(shape, generator=rng).to(dtype) for shape in shapes(spec)]
-    return dict(spec=spec, q=q, k=k, v=v)
+    return common_inputs.prepare_inputs(spec, shapes)
 
 
 def _cu(lengths):
@@ -55,31 +49,58 @@ def _cu(lengths):
 
 def execute(context):
     spec = context["spec"]
-    if spec.get("backward"):
-        raise ValueError("The FA4 ATK runner is forward-only. Regenerate the manifest.")
+    if spec.get("backward") and any(
+        0 in (spec.get(key) or []) for key in ("q_lengths", "k_lengths", "seqused_q", "seqused_k")
+    ):
+        raise ValueError("Empty sequences are forward-only. Regenerate the manifest.")
 
     import torch_npu  # noqa: F401
     import flash_attn_npu_4 as ops
 
     if spec["api"] == "combine":
-        dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}[spec["dtype"]]
-        out, lse = ops.flash_attn_combine(
-            context["out_partial"].to("npu"), context["lse_partial"].to("npu"), out_dtype=dtype
-        )
-        torch.npu.synchronize()
-        return {"out": out.detach().cpu(), "lse": lse.detach().cpu()}
-    q, k, v = [x.to("npu") for x in (context["q"], context["k"], context["v"])]
+        return common_inputs.execute_combine(context, ops.flash_attn_combine, 4)
+    npu = common_inputs.npu
+    q, k, v = [common_inputs.operand(context[name], spec) for name in ("q", "k", "v")]
     common = dict(
         softmax_scale=spec["softmax_scale"],
         causal=spec["causal"],
         window_size=tuple(spec["window"]),
         softcap=spec["softcap"],
+        qv=common_inputs.operand(context["qv"], spec) if "qv" in context else None,
+        learnable_sink=npu(context.get("learnable_sink")),
+        deterministic=spec["deterministic"],
+        num_splits=spec["num_splits"],
+        return_lse=spec["return_aux"],
+        pack_gqa=spec.get("pack_gqa"),
     )
+    if "disable_scheduler_metadata" in spec:
+        common["disable_scheduler_metadata"] = spec["disable_scheduler_metadata"]
+    if spec["dtype"] == "fp8":
+        scales = ops.BlockScales if spec.get("block_scales") else ops.TensorwiseScales
+        common["scales"] = scales(
+            *(npu(context.get(name + "_descale")) for name in ("q", "k", "v"))
+        )
+    if spec.get("flex"):
+        from flex_features import options
+
+        if spec["api"] == "fixed":
+            common.update(options(context, q, k))
     metadata = None
     if spec["api"] == "fixed":
-        out, lse = ops.flash_attn_func(q, k, v, return_lse=True, **common)
+        result = ops.flash_attn_func(q, k, v, **common)
     else:
-        cu_q, cu_k = _cu(spec["q_lengths"]), _cu(spec["k_lengths"])
+        cu_q = _cu(spec["q_lengths"]) if q.ndim == 3 else None
+        cu_k = _cu(spec["k_lengths"]) if k.ndim == 3 else None
+        if spec.get("flex"):
+            common.update(options(context, q, k, cu_q, cu_k))
+        used_q = npu(spec.get("seqused_q"))
+        used_k = npu(
+            spec.get("seqused_k")
+            if spec.get("seqused_k") is not None
+            else spec["k_lengths"]
+            if spec["paged"]
+            else None
+        )
         if spec["api"] == "scheduler":
             metadata = ops.get_scheduler_metadata(
                 spec["max_q"],
@@ -87,16 +108,20 @@ def execute(context):
                 spec["heads"],
                 spec["kv_heads"],
                 spec["dim"],
-                0,
+                spec["num_splits"],
+                headdim_v=v.size(-1),
+                seqused_q=used_q,
+                seqused_k=used_k,
                 causal=spec["causal"],
                 window_size_left=spec["window"][0],
                 window_size_right=spec["window"][1],
                 cu_seqlens_q=cu_q,
                 cu_seqlens_k=cu_k,
+                **({"qkv_dtype": q.dtype} if ops.is_ascend950() else {}),
             )
             if not torch.is_tensor(metadata) or metadata.numel() == 0:
                 raise RuntimeError("scheduler metadata is empty")
-        out, lse = ops.flash_attn_varlen_func(
+        result = ops.flash_attn_varlen_func(
             q,
             k,
             v,
@@ -104,12 +129,23 @@ def execute(context):
             cu_seqlens_k=cu_k,
             max_seqlen_q=spec["max_q"],
             max_seqlen_k=spec["max_k"],
-            return_lse=True,
+            page_table=npu(context.get("block_table")),
+            seqused_q=used_q,
+            seqused_k=used_k,
             scheduler_metadata=metadata,
             **common,
         )
+    out = result[0] if spec["return_aux"] else result
+    actual = {"out": out.detach().cpu()}
+    if spec["return_aux"]:
+        actual["lse"] = result[1].detach().cpu()
+    if spec.get("backward"):
+        actual.update(
+            common_inputs.gradients(
+                context, out, q, k, v, result[1] if spec["return_aux"] else None
+            )
+        )
     torch.npu.synchronize()
-    actual = {"out": out.detach().cpu(), "lse": lse.detach().cpu()}
     if spec["api"] == "scheduler":
         actual["metadata_ok"] = torch.tensor(1.0)
     return actual

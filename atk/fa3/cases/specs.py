@@ -88,20 +88,16 @@ def shapes(s):
             [s["num_splits"], s["batch"], s["sq"], s["heads"]],
         ]
     b, h, hk, d = (s[k] for k in ("batch", "heads", "kv_heads", "dim"))
-    if s["api"] == "varlen":
-        q = [sum(s["q_lengths"]), h, d]
-        if s["paged"]:
-            k = [b * s["pages_per_batch"], s["page_size"], hk, d]
-        else:
-            k = [sum(s["k_lengths"]), hk, d]
+    packed = s["api"] == "varlen"
+    ragged_cache = s["api"] == "kvcache" and s["layout"] == "TND" and len(set(s["q_lengths"])) > 1
+    q = [sum(s["q_lengths"]), h, d] if packed or ragged_cache else [b, s["sq"], h, d]
+    if s["paged"]:
+        k = [b * s["pages_per_batch"], s["page_size"], hk, d]
+    elif packed:
+        k = [sum(s["k_lengths"]), hk, d]
     else:
-        q = [b, s["sq"], h, d]
-        k = (
-            [b * s["pages_per_batch"], s["page_size"], hk, d]
-            if s["paged"]
-            else [b, s["capacity"], hk, d]
-        )
-    return [q, k, k]
+        k = [b, s["capacity"], hk, d]
+    return [q, k, [*k[:-1], s.get("dim_v", d)]]
 
 
 def _sample_combine(case_id, attempt):
@@ -160,7 +156,7 @@ def has_empty_sequence(s):
 
 def validate(s, cores):
     if s["api"] == "combine":
-        assert 2 <= s["num_splits"] <= 4 and s["dropout_p"] == 0 and not s["backward"]
+        assert 1 <= s["num_splits"] <= 256 and s["dropout_p"] == 0 and not s["backward"]
         assert s["layout"] in ("BSND", "TND")
         assert max(math.prod(shape) for shape in shapes(s)) <= SPACE["tensor_elements_limit"]
         return s["batch"] * s["sq"] * s["heads"]
@@ -190,7 +186,7 @@ def validate(s, cores):
         assert s["paged"] and s["api"] == "kvcache" and s["layout"] == "TND"
         assert 2 <= s["num_splits"] <= cores
     if s["backward"]:
-        assert s["api"] in ("fixed", "varlen") and not s["paged"] and s["layout"] != "BNSD"
+        assert s["api"] in ("fixed", "varlen") and not s["paged"]
         assert not has_empty_sequence(s), "backward requires nonempty Q and KV sequences"
         assert not (
             s["deterministic"]
