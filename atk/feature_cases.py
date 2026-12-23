@@ -66,6 +66,10 @@ def validate_layout(version, s):
         raise ValueError(
             f"{label}: invalid layout={s['layout']}, page_layout={s.get('page_layout')}"
         )
+    # Scope this to the public Packed inputs, before the operator slices them.
+    packed = s["api"].endswith("kvpacked") or s.get("qkvpacked")
+    if packed and (s.get("strided") or s.get("page_layout") == "BNBD"):
+        raise ValueError(f"{label}: Packed cases require contiguous inputs")
     if s["layout"] == "BNSD":
         reason = _bnsd_limit(version, s)
         if reason:

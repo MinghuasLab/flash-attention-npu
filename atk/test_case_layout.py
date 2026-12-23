@@ -81,3 +81,34 @@ def test_bnsd_cache_left_window(version, api):
     specs.validate(dict(s, api="kvcache", metadata=version == 3), cores=24)
     if version == 3:
         specs.validate(dict(s, arch=950), cores=24)
+
+
+@pytest.mark.parametrize(
+    "version,api",
+    [
+        (2, "qkvpacked"),
+        (2, "kvpacked"),
+        (2, "varlen_qkvpacked"),
+        (2, "varlen_kvpacked"),
+        (3, "fixed"),
+    ],
+)
+def test_packed_requires_contiguous_inputs(version, api):
+    specs = SPECS[version]
+    s = FEATURES["_sample"](version, 910, api, 4, 42)
+    if version == 3:
+        s.update(
+            qkvpacked=True,
+            kv_heads=s["heads"],
+            k_lengths=s["q_lengths"],
+            capacity=s["sq"],
+            sk=s["sq"],
+            max_k=s["sq"],
+        )
+    specs.validate(s, cores=24)
+    for option in (dict(strided=True), dict(page_layout="BNBD")):
+        with pytest.raises(ValueError, match="Packed cases require contiguous inputs"):
+            specs.validate(dict(s, **option), cores=24)
+    # Keep the independent Q/K/V strided tests.
+    plain = "varlen" if api.startswith("varlen") else "fixed"
+    specs.validate(dict(s, api=plain, qkvpacked=False, strided=True), cores=24)

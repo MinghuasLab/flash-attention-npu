@@ -40,6 +40,8 @@ FLASH_ATTN_BUILD_NPU=910 bash atk/ci.sh fa3 --features 910 --repo "$PWD" \
 
 Flex 扩展样例在 `fa4/runner/flex_features.py` 定义设备回调。自定义算子逻辑需要提供等价的 PyTorch `score_mod_ref` 或 `mask_mod_ref` 交给参考函数。参考实现不会自动翻译任意 TLA 程序。FP8 Benchmark 用于模拟舍入和缩放，仍需在 950 上核验硬件细节。
 
+FA2 的四个 KV/QKV Packed 接口和 FA3 的 `qkvpacked` 用例只测试公开入口收到连续张量的场景。生成和复用清单时拒绝显式跨步输入。算子内部拆分连续 Packed 张量后产生的视图仍属于正常 Packed 测试范围。独立 Q/K/V 接口保留跨步用例。
+
 ## BNSD 用例范围
 
 ATK 的 `layout="BNSD"` 指 Q、K、V 按 `[B,N,S,D]` 存储，以 `[B,S,N,D]` 转置视图传入公开接口。只有实际能按 BNSD 读取的组合才计入覆盖。下表适用于 FA2 的 910 后端，以及 FA3、FA4 的 910 和 950 原生后端。
