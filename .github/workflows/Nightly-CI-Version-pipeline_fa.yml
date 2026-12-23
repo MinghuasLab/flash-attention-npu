@@ -242,7 +242,9 @@ jobs:
               -v "$ATK_WORKSPACE:/ws/atk-out" \
               -w /ws/operator/atk \
               "$CI_DOCKER_IMAGE" \
-              bash -lc 'set -euo pipefail;
+              env -u BASH_ENV -u ENV -u ASCEND_ENV_FILE \
+                -u ASCEND_HOME_PATH -u ASCEND_TOOLKIT_HOME -u ASCEND_OPP_PATH -u ASCEND_AICPU_PATH \
+              bash -c 'set -euo pipefail;
                 unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy || true;
                 unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 || true;
                 if [ -f /usr/local/Ascend/ascend-toolkit/set_env.sh ]; then
@@ -333,7 +335,7 @@ jobs:
         env:
           OBS_BUCKET: ${{ vars.NIGHTLY_OBS_PUBLISH_BUCKET || 'ascend-artifcat-packages' }}
           OBS_ENDPOINT: ${{ vars.NIGHTLY_OBS_PUBLISH_ENDPOINT || 'https://obs.cn-north-4.myhuaweicloud.com' }}
-          OBS_AK: ${{ secrets.NIGHTLY_OBS_AK }}
-          OBS_SK: ${{ secrets.NIGHTLY_OBS_SK }}
+          OBS_AK: ${{ secrets.CI_ARTIFACTS_PACKAGES_AK }}
+          OBS_SK: ${{ secrets.CI_ARTIFACTS_PACKAGES_SK }}
         run: |
           PYTHONPATH="$RUNNER_TEMP/nightly-obs-sdk" python3 ci/nightly_obs.py --publish wheels
