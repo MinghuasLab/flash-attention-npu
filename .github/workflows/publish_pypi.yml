@@ -1,0 +1,519 @@
+# Copyright (c) 2026, Minghua Shen.
+
+name: Publish to PyPI
+
+# Publish the flash-attn-npu source distribution (sdist only) to TestPyPI and
+# PyPI through Trusted Publishing (OIDC), then verify a real source build by
+# pip-installing from the index on the self-hosted Ascend 910/950 runners.
+# Dispatch with the release tag selected as the run ref; every run waits for
+# release-gate reviewer approval before any job starts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish, e.g. v0.1.0 (must equal _version.py and point at ref)"
+        required: true
+        type: string
+      publish_test_pypi:
+        description: "Build and upload the sdist to TestPyPI"
+        required: false
+        default: false
+        type: boolean
+      publish_pypi:
+        description: "After TestPyPI verification, upload the sdist to PyPI"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-to-pypi-${{ github.repository }}-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validate release inputs and select verification environments
+    runs-on: ubuntu-latest
+    # Waits for a release-gate reviewer approval before any job starts.
+    environment:
+      name: release-gate
+    outputs:
+      package_version: ${{ steps.release.outputs.package_version }}
+      tag: ${{ steps.release.outputs.tag }}
+      source_sha: ${{ steps.release.outputs.source_sha }}
+      verification_matrix: ${{ steps.matrix.outputs.matrix }}
+      build_matrix: ${{ steps.matrix.outputs.build_matrix }}
+    steps:
+      - name: Checkout requested source ref
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate source ref, package version, and release tag
+        id: release
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_PUBLISH_TEST: ${{ inputs.publish_test_pypi }}
+          INPUT_PUBLISH_PYPI: ${{ inputs.publish_pypi }}
+        run: |
+          set -euo pipefail
+
+          if [ "$INPUT_PUBLISH_TEST" != "true" ] && [ "$INPUT_PUBLISH_PYPI" != "true" ]; then
+            echo "Select at least one publish operation." >&2
+            exit 1
+          fi
+
+          if [ "$INPUT_PUBLISH_PYPI" = "true" ] && [ "$INPUT_PUBLISH_TEST" != "true" ]; then
+            echo "::error::publish_pypi requires publish_test_pypi in the same run (same bytes to both indexes)." >&2
+            exit 1
+          fi
+
+          if [ -z "$INPUT_TAG" ]; then
+            echo "::error::release_tag is required; type the exact tag (v<version>) to publish" >&2
+            exit 1
+          fi
+          package_version="$(python3 ci/validate_release_version.py)"
+          tag="$INPUT_TAG"
+          git check-ref-format "refs/tags/${tag}" >/dev/null
+          python3 ci/validate_release_version.py --tag "$tag"
+
+          source_sha="$(git rev-parse HEAD)"
+          # Every operation touches a package index, so the source must be
+          # pinned to the existing immutable tag: the dispatch ref must
+          # resolve to the same commit.
+          git fetch --force origin "refs/tags/${tag}:refs/tags/${tag}"
+          tag_sha="$(git rev-parse --verify "refs/tags/${tag}^{commit}")"
+          if [ "$source_sha" != "$tag_sha" ]; then
+            echo "Dispatch ref resolves to ${source_sha}," >&2
+            echo "but ${tag} resolves to ${tag_sha}. Refusing to publish/verify a different source revision." >&2
+            exit 1
+          fi
+
+          {
+            echo "package_version=${package_version}"
+            echo "tag=${tag}"
+            echo "source_sha=${source_sha}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## PyPI workflow configuration"
+            echo "- Source ref: ${GITHUB_REF}"
+            echo "- Source commit: ${source_sha}"
+            echo "- Package version: ${package_version}"
+            echo "- Release tag: ${tag}"
+            echo "- Publish TestPyPI: ${INPUT_PUBLISH_TEST}"
+            echo "- Publish PyPI: ${INPUT_PUBLISH_PYPI}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Select representative 910/aarch64 and 950/x86_64 environments
+        id: matrix
+        run: |
+          set -euo pipefail
+          python3 ci/release_matrix.py --filter 'cann9.1-torch2120-py3.11' > /tmp/release-matrix.json
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          payload = json.loads(Path('/tmp/release-matrix.json').read_text())
+          all_rows = payload['include']
+          selected = []
+          wanted = {('910', 'aarch64'), ('950', 'x86_64')}
+          for row in all_rows:
+              if (row['npu'], row['arch']) in wanted:
+                  selected.append(row)
+
+          found = {(row['npu'], row['arch']) for row in selected}
+          if found != wanted:
+              raise SystemExit(
+                  f'Expected verification combinations {sorted(wanted)}, found {sorted(found)}. '
+                  'Check ci/build_matrix.tsv and available CANN stacks.'
+              )
+          for row in selected:
+              if row['build_version'] != 'all':
+                  raise SystemExit(f"Expected build_version=all, got {row['name']}")
+
+          compact = json.dumps({'include': selected}, separators=(',', ':'))
+          # The sdist is built once, on the first of these runners.
+          build = json.dumps({'include': selected[:1]}, separators=(',', ':'))
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'matrix={compact}\n')
+              output.write(f'build_matrix={build}\n')
+          for row in selected:
+              print(
+                  f"Selected {row['npu']} / {row['arch']} / CANN {row['cann_version']} / "
+                  f"PyTorch {row['torch_version']} / image {row['image']} / runner {row['runs_on']}"
+              )
+          PY
+
+  build_sdist:
+    name: Build source distribution
+    needs: prepare
+    if: ${{ inputs.publish_test_pypi || inputs.publish_pypi }}
+    strategy:
+      matrix: ${{ fromJSON(needs.prepare.outputs.build_matrix) }}
+    runs-on: ${{ fromJSON(matrix.runs_on) }}
+    timeout-minutes: 60
+    env:
+      CI_CONTAINER_SCOPE: pypi-sdist-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.name }}
+      CI_DOCKER_IMAGE: ${{ matrix.image }}
+      MATRIX_CONDA_ENV: ${{ matrix.conda_env }}
+    outputs:
+      sdist_sha256: ${{ steps.build.outputs.sdist_sha256 }}
+    steps:
+      - name: Remove leftovers from the persistent workspace
+        run: |
+          set -euo pipefail
+          # The workspace persists across jobs; root-owned build output left by
+          # an earlier job would block checkout, so it is removed as root.
+          docker run --rm --user 0:0 --entrypoint bash -v "$PWD:/workspace" "$CI_DOCKER_IMAGE" \
+            -c 'rm -rf /workspace/build /workspace/dist || exit 1; chmod -R a+rwX /workspace 2>/dev/null || true'
+
+      - name: Checkout validated source commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Initialize CATLASS submodule
+        run: bash ci/init_submodules.sh "$PWD"
+
+      - name: Build sdist
+        id: build
+        env:
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.package_version }}
+        run: |
+          set -euo pipefail
+          docker image inspect "$CI_DOCKER_IMAGE" >/dev/null
+          rm -rf dist
+          mkdir -p dist
+          # The source is streamed into the container. Only the archive is
+          # written to dist/, owned by the runner user, so nothing of this
+          # build stays in the persistent workspace once the job removes dist/.
+          tar -C "$PWD" --exclude=.git --exclude=./build --exclude=./dist --exclude='*.egg-info' -cf - . |
+            docker run --rm -i --network none --user 0:0 \
+              --label "com.flash-attention-npu.ci.scope=$CI_CONTAINER_SCOPE" \
+              -v "$PWD/dist:/out" \
+              -e MATRIX_CONDA_ENV \
+              "$CI_DOCKER_IMAGE" bash -c '
+                set -euo pipefail
+                source /opt/conda/etc/profile.d/conda.sh
+                conda activate "$MATRIX_CONDA_ENV"
+                mkdir /src
+                tar -xf - -C /src
+                cd /src
+                FLASH_ATTN_SKIP_NPU_BUILD=TRUE python3 setup.py sdist --dist-dir /out
+                python3 -m twine check /out/*.tar.gz
+                chown --reference=/out /out/*.tar.gz'
+          # Exactly one archive named for the release version; its SHA256
+          # pins the verification jobs to these bytes.
+          mapfile -t archives < <(find dist -maxdepth 1 -type f -name '*.tar.gz')
+          test "${#archives[@]}" -eq 1 || {
+            echo "expected exactly one sdist in dist/, found ${#archives[@]}" >&2
+            exit 1
+          }
+          archive="${archives[0]}"
+          test "$(basename "$archive")" = "flash_attn_npu-${EXPECTED_VERSION}.tar.gz" || {
+            echo "unexpected sdist name: $(basename "$archive")" >&2
+            exit 1
+          }
+          digest="$(sha256sum "$archive" | awk '{print $1}')"
+          printf 'sdist_sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo "### sdist"
+            echo "- File: \`$(basename "$archive")\`"
+            echo "- SHA256: \`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload sdist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Remove build output from the workspace
+        if: always()
+        run: rm -rf dist
+
+      - name: Clean up release containers
+        if: always()
+        run: |
+          if [ -f ci/cleanup_ci_containers.sh ]; then
+            bash ci/cleanup_ci_containers.sh
+          else
+            echo "cleanup script not found; skipping cleanup"
+          fi
+
+  verify_local:
+    name: Verify local install (${{ matrix.npu }} / ${{ matrix.arch }})
+    needs: [prepare, build_sdist]
+    if: ${{ inputs.publish_test_pypi || inputs.publish_pypi }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.prepare.outputs.verification_matrix) }}
+    runs-on: ${{ fromJSON(matrix.runs_on) }}
+    timeout-minutes: 360
+    env:
+      CI_CONTAINER_SCOPE: pypi-local-verify-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.name }}
+      CI_DOCKER_CPUS: ${{ matrix.npu == '950' && '16' || '' }}
+      CI_DOCKER_IMAGE: ${{ matrix.image }}
+    steps:
+      - name: Remove leftovers from the persistent workspace
+        run: |
+          set -euo pipefail
+          # The workspace persists across jobs; root-owned build output left by
+          # an earlier job would block checkout, so it is removed as root.
+          docker run --rm --user 0:0 --entrypoint bash -v "$PWD:/workspace" "$CI_DOCKER_IMAGE" \
+            -c 'rm -rf /workspace/build /workspace/dist || exit 1; chmod -R a+rwX /workspace 2>/dev/null || true'
+
+      - name: Checkout verification script
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Download sdist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: python-sdist
+          path: dist/
+      - name: Check runner and image prerequisites
+        run: |
+          set -euo pipefail
+          docker image inspect "$CI_DOCKER_IMAGE" >/dev/null
+          test -d /usr/local/Ascend/driver/lib64
+          test -f /usr/local/Ascend/driver/version.info
+          test -f /etc/ascend_install.info
+          git config --global --add safe.directory "$PWD"
+      - name: Install the built sdist locally and verify native extensions
+        env:
+          PACKAGE_VERSION: ${{ needs.prepare.outputs.package_version }}
+          PACKAGE_INDEX: local
+          # The artifact must hash to the bytes recorded at build time.
+          EXPECTED_SDIST_SHA256: ${{ needs.build_sdist.outputs.sdist_sha256 }}
+          LOCAL_SDIST_DIR: ${{ github.workspace }}/dist
+          MATRIX_NAME: ${{ matrix.name }}
+          MATRIX_PY_TAG: ${{ matrix.py_tag }}
+          MATRIX_TORCH_VERSION: ${{ matrix.torch_version }}
+          MATRIX_TORCH_NPU_VERSION: ${{ matrix.torch_npu_version }}
+          MATRIX_CANN_VERSION: ${{ matrix.cann_version }}
+          MATRIX_CANN_INSTALL_VERSION: ${{ matrix.cann_install_version }}
+          MATRIX_CONDA_ENV: ${{ matrix.conda_env }}
+          MATRIX_NPU: ${{ matrix.npu }}
+          MATRIX_BUILD_VERSION: ${{ matrix.build_version }}
+          MATRIX_ABI: ${{ matrix.abi }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: bash ci/run_pypi_install_verification_container.sh
+
+      - name: Remove build output from the workspace
+        if: always()
+        run: rm -rf dist
+
+      - name: Clean up release containers
+        if: always()
+        run: |
+          if [ -f ci/cleanup_ci_containers.sh ]; then
+            bash ci/cleanup_ci_containers.sh
+          else
+            echo "cleanup script not found; skipping cleanup"
+          fi
+
+  publish_testpypi:
+    name: Publish sdist to TestPyPI
+    needs: [prepare, build_sdist, verify_local]
+    if: ${{ inputs.publish_test_pypi && needs.verify_local.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/flash-attn-npu/
+    permissions:
+      id-token: write
+    steps:
+      - name: Download sdist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: python-sdist
+          path: dist/
+      - name: Confirm the verified sdist will be uploaded
+        env:
+          EXPECTED_SDIST_SHA256: ${{ needs.build_sdist.outputs.sdist_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(find dist -maxdepth 1 -type f -name '*.tar.gz' | wc -l)" -eq 1
+          test "$(find dist -maxdepth 1 -type f -name '*.whl' | wc -l)" -eq 0
+          test "$(sha256sum dist/*.tar.gz | awk '{print $1}')" = "$EXPECTED_SDIST_SHA256"
+      - name: Publish to TestPyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/
+          print-hash: true
+
+  verify_testpypi:
+    name: Verify TestPyPI install (${{ matrix.npu }} / ${{ matrix.arch }})
+    needs: [prepare, build_sdist, publish_testpypi]
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.prepare.outputs.verification_matrix) }}
+    runs-on: ${{ fromJSON(matrix.runs_on) }}
+    timeout-minutes: 360
+    env:
+      CI_CONTAINER_SCOPE: pypi-test-verify-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.name }}
+      CI_DOCKER_CPUS: ${{ matrix.npu == '950' && '16' || '' }}
+      CI_DOCKER_IMAGE: ${{ matrix.image }}
+    steps:
+      - name: Remove leftovers from the persistent workspace
+        run: |
+          set -euo pipefail
+          # The workspace persists across jobs; root-owned build output left by
+          # an earlier job would block checkout, so it is removed as root.
+          docker run --rm --user 0:0 --entrypoint bash -v "$PWD:/workspace" "$CI_DOCKER_IMAGE" \
+            -c 'rm -rf /workspace/build /workspace/dist || exit 1; chmod -R a+rwX /workspace 2>/dev/null || true'
+
+      - name: Checkout verification script
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Check runner and image prerequisites
+        run: |
+          set -euo pipefail
+          docker image inspect "$CI_DOCKER_IMAGE" >/dev/null
+          test -d /usr/local/Ascend/driver/lib64
+          test -f /usr/local/Ascend/driver/version.info
+          test -f /etc/ascend_install.info
+          git config --global --add safe.directory "$PWD"
+      - name: Install from TestPyPI and verify native extensions
+        env:
+          PACKAGE_VERSION: ${{ needs.prepare.outputs.package_version }}
+          # The index must serve exactly the sdist this run built and verified locally.
+          EXPECTED_SDIST_SHA256: ${{ needs.build_sdist.outputs.sdist_sha256 }}
+          PACKAGE_INDEX: testpypi
+          MATRIX_NAME: ${{ matrix.name }}
+          MATRIX_PY_TAG: ${{ matrix.py_tag }}
+          MATRIX_TORCH_VERSION: ${{ matrix.torch_version }}
+          MATRIX_TORCH_NPU_VERSION: ${{ matrix.torch_npu_version }}
+          MATRIX_CANN_VERSION: ${{ matrix.cann_version }}
+          MATRIX_CANN_INSTALL_VERSION: ${{ matrix.cann_install_version }}
+          MATRIX_CONDA_ENV: ${{ matrix.conda_env }}
+          MATRIX_NPU: ${{ matrix.npu }}
+          MATRIX_BUILD_VERSION: ${{ matrix.build_version }}
+          MATRIX_ABI: ${{ matrix.abi }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: bash ci/run_pypi_install_verification_container.sh
+
+      - name: Clean up release containers
+        if: always()
+        run: |
+          if [ -f ci/cleanup_ci_containers.sh ]; then
+            bash ci/cleanup_ci_containers.sh
+          else
+            echo "cleanup script not found; skipping cleanup"
+          fi
+
+  publish_pypi:
+    name: Publish sdist to PyPI
+    needs: [prepare, build_sdist, verify_local, verify_testpypi]
+    if: >-
+      ${{ inputs.publish_pypi &&
+          needs.verify_local.result == 'success' &&
+          needs.verify_testpypi.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/flash-attn-npu/
+    permissions:
+      id-token: write
+    steps:
+      - name: Download verified sdist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: python-sdist
+          path: dist/
+      - name: Confirm the verified sdist will be uploaded
+        env:
+          EXPECTED_SDIST_SHA256: ${{ needs.build_sdist.outputs.sdist_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(find dist -maxdepth 1 -type f -name '*.tar.gz' | wc -l)" -eq 1
+          test "$(find dist -maxdepth 1 -type f -name '*.whl' | wc -l)" -eq 0
+          test "$(sha256sum dist/*.tar.gz | awk '{print $1}')" = "$EXPECTED_SDIST_SHA256"
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          print-hash: true
+
+  verify_pypi:
+    name: Verify PyPI install (${{ matrix.npu }} / ${{ matrix.arch }})
+    needs: [prepare, build_sdist, publish_pypi]
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.prepare.outputs.verification_matrix) }}
+    runs-on: ${{ fromJSON(matrix.runs_on) }}
+    timeout-minutes: 360
+    env:
+      CI_CONTAINER_SCOPE: pypi-prod-verify-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.name }}
+      CI_DOCKER_CPUS: ${{ matrix.npu == '950' && '16' || '' }}
+      CI_DOCKER_IMAGE: ${{ matrix.image }}
+    steps:
+      - name: Remove leftovers from the persistent workspace
+        run: |
+          set -euo pipefail
+          # The workspace persists across jobs; root-owned build output left by
+          # an earlier job would block checkout, so it is removed as root.
+          docker run --rm --user 0:0 --entrypoint bash -v "$PWD:/workspace" "$CI_DOCKER_IMAGE" \
+            -c 'rm -rf /workspace/build /workspace/dist || exit 1; chmod -R a+rwX /workspace 2>/dev/null || true'
+
+      - name: Checkout verification script
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Check runner and image prerequisites
+        run: |
+          set -euo pipefail
+          docker image inspect "$CI_DOCKER_IMAGE" >/dev/null
+          test -d /usr/local/Ascend/driver/lib64
+          test -f /usr/local/Ascend/driver/version.info
+          test -f /etc/ascend_install.info
+          git config --global --add safe.directory "$PWD"
+      - name: Install from PyPI and verify native extensions
+        env:
+          PACKAGE_VERSION: ${{ needs.prepare.outputs.package_version }}
+          # The index must serve exactly the sdist this run built and verified locally.
+          EXPECTED_SDIST_SHA256: ${{ needs.build_sdist.outputs.sdist_sha256 }}
+          PACKAGE_INDEX: pypi
+          MATRIX_NAME: ${{ matrix.name }}
+          MATRIX_PY_TAG: ${{ matrix.py_tag }}
+          MATRIX_TORCH_VERSION: ${{ matrix.torch_version }}
+          MATRIX_TORCH_NPU_VERSION: ${{ matrix.torch_npu_version }}
+          MATRIX_CANN_VERSION: ${{ matrix.cann_version }}
+          MATRIX_CANN_INSTALL_VERSION: ${{ matrix.cann_install_version }}
+          MATRIX_CONDA_ENV: ${{ matrix.conda_env }}
+          MATRIX_NPU: ${{ matrix.npu }}
+          MATRIX_BUILD_VERSION: ${{ matrix.build_version }}
+          MATRIX_ABI: ${{ matrix.abi }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: bash ci/run_pypi_install_verification_container.sh
+
+      - name: Clean up release containers
+        if: always()
+        run: |
+          if [ -f ci/cleanup_ci_containers.sh ]; then
+            bash ci/cleanup_ci_containers.sh
+          else
+            echo "cleanup script not found; skipping cleanup"
+          fi

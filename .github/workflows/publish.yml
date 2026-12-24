@@ -1,9 +1,6 @@
 name: Publish
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       ref:
@@ -32,7 +29,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: publish-${{ github.event_name == 'push' && github.ref || inputs.ref }}
+  group: publish-${{ inputs.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -46,22 +43,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'push' && github.ref || inputs.ref }}
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Validate release version
         id: version
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          PUSH_TAG: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
           package_version="$(python3 ci/validate_release_version.py)"
-          if [ "$EVENT_NAME" = "push" ]; then
-            tag="$PUSH_TAG"
-          elif [ -n "$INPUT_TAG" ]; then
+          if [ -n "$INPUT_TAG" ]; then
             tag="$INPUT_TAG"
           else
             tag="v$package_version"
@@ -72,10 +65,9 @@ jobs:
       - name: Resolve publication mode
         id: mode
         env:
-          EVENT_NAME: ${{ github.event_name }}
           INPUT_RELEASE: ${{ inputs.publish_release }}
         run: |
-          if [ "$EVENT_NAME" = "push" ] || [ "$INPUT_RELEASE" = "true" ]; then
+          if [ "$INPUT_RELEASE" = "true" ]; then
             echo "publish_release=true" >> "$GITHUB_OUTPUT"
           else
             echo "publish_release=false" >> "$GITHUB_OUTPUT"
@@ -167,7 +159,7 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'push' && github.ref || inputs.ref }}
+          ref: ${{ inputs.ref }}
           submodules: false
           fetch-depth: 0
           persist-credentials: false
@@ -313,7 +305,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'push' && github.ref || inputs.ref }}
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       # pattern tolerates a missing artifact where name would fail the job.
