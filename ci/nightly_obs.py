@@ -13,11 +13,14 @@ from obs import ObsClient, PutObjectHeader
 
 STAGING_PREFIX = "pypi/packages/ascend/repos/pypi/nightly/flash-attn-npu"
 PUBLISH_PREFIX = "pypi/packages/ascend/repos/pypi/flash-attn-npu"
-LATEST_PREFIX = f"{PUBLISH_PREFIX}/latest"
+SYSTEM_CA_FILES = ("/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem")
 WHEEL_NAME = re.compile(
-    r"flash_attn_npu-.*\+nightly(?P<timestamp>\d{14})n(?P<npu>910|950)"
-    r"r(?P<run_id>\d+)a(?P<attempt>\d+)"
-    r"[^-]*-.*-linux_(?P<arch>aarch64|x86_64)\.whl"
+    r"flash_attn_npu-[^-]+\.dev(?P<date>\d{8})"
+    r"(?:-(?P<build>\d+))?-cp312-cp312-linux_aarch64\.whl"
+)
+BUILD_NUMBER_NAME = re.compile(
+    r"flash_attn_npu-[^-]+\.dev(?P<date>\d{8})"
+    r"(?:-(?P<build>\d+))?-cp312-cp312-linux_aarch64\.whl"
 )
 
 
@@ -25,6 +28,27 @@ def check_response(response, key):
     status = getattr(response, "status", -1)
     if not 200 <= status < 300:
         raise RuntimeError(f"OBS request failed for {key}: {status}")
+
+
+def obs_ca_file():
+    candidates = (
+        os.environ.get("OBS_CA_FILE"),
+        os.environ.get("SSL_CERT_FILE"),
+        *SYSTEM_CA_FILES,
+    )
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return candidate
+    raise RuntimeError("Configure an OBS CA bundle in OBS_CA_FILE or SSL_CERT_FILE")
+
+
+def create_client(endpoint, ak, sk):
+    return ObsClient(
+        access_key_id=ak,
+        secret_access_key=sk,
+        server=endpoint,
+        ssl_verify=obs_ca_file(),
+    )
 
 
 def upload_release_wheel(client, bucket, key, wheel):
@@ -47,8 +71,7 @@ def upload_release_wheel(client, bucket, key, wheel):
     return {"key": key, "sha256": sha256.hexdigest()}
 
 
-def list_latest_keys(client, bucket):
-    prefix = f"{LATEST_PREFIX}/"
+def list_keys(client, bucket, prefix):
     marker = None
     keys = []
     while True:
@@ -73,61 +96,27 @@ def list_latest_keys(client, bucket):
         marker = next_marker
 
 
-def publish_latest(client, bucket, wheels):
-    npu = os.environ.get("OBS_NPU", "")
-    if npu not in {"910", "950"}:
-        raise ValueError("OBS_NPU must be 910 or 950")
-    parsed = [WHEEL_NAME.fullmatch(wheel.name) for wheel in wheels]
-    if len(parsed) != 1 or parsed[0] is None:
-        raise ValueError("Expected one valid Nightly wheel")
-    match = parsed[0]
-    if match.group("npu") != npu:
-        raise ValueError(f"Wheel NPU marker does not match OBS_NPU={npu}")
-    run_id = parsed[0].group("run_id")
-    attempt = parsed[0].group("attempt")
-    if run_id != os.environ["GITHUB_RUN_ID"]:
-        raise ValueError("Wheel must come from the same build attempt of this run; rerun the build")
+def next_build_number(client, bucket, date):
+    maximum = -1
+    for key in list_keys(client, bucket, f"{STAGING_PREFIX}/"):
+        match = BUILD_NUMBER_NAME.fullmatch(key.rsplit("/", 1)[-1])
+        if match is not None and match.group("date") == date:
+            build = int(match.group("build") or 0)
+            maximum = max(maximum, build)
+    return maximum + 1
 
-    current = (
-        match.group("timestamp"),
-        int(match.group("run_id")),
-        int(match.group("attempt")),
+
+def publish_release(client, bucket, wheel):
+    match = WHEEL_NAME.fullmatch(wheel.name)
+    if match is None:
+        raise ValueError(f"Invalid Nightly wheel name: {wheel.name}")
+    release_prefix = (
+        f"{PUBLISH_PREFIX}/releases/"
+        f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
     )
-    wheel = wheels[0]
-    current_key = f"{LATEST_PREFIX}/{wheel.name}"
-    for key in list_latest_keys(client, bucket):
-        match = WHEEL_NAME.fullmatch(key.rsplit("/", 1)[-1])
-        if match is None or match.group("npu") != npu:
-            continue
-        existing = (
-            match.group("timestamp"),
-            int(match.group("run_id")),
-            int(match.group("attempt")),
-        )
-        if existing > current:
-            print("A newer Nightly wheel is already published")
-            return
-
-    release_key = f"{PUBLISH_PREFIX}/releases/{run_id}-{attempt}/{wheel.name}"
+    release_key = f"{release_prefix}/{wheel.name}"
     upload_release_wheel(client, bucket, release_key, wheel)
-    upload_release_wheel(client, bucket, current_key, wheel)
-
-    for key in list_latest_keys(client, bucket):
-        match = WHEEL_NAME.fullmatch(key.rsplit("/", 1)[-1])
-        if match is None or match.group("npu") != npu:
-            continue
-        if key == current_key:
-            continue
-        existing = (
-            match.group("timestamp"),
-            int(match.group("run_id")),
-            int(match.group("attempt")),
-        )
-        if existing == current:
-            raise RuntimeError(f"Conflicting Nightly wheel already exists in latest: {key}")
-        if existing < current:
-            check_response(client.deleteObject(bucket, key), key)
-    print(f"Published obs://{bucket}/{LATEST_PREFIX}/<wheel>")
+    print(f"Published obs://{bucket}/{release_key}")
 
 
 def upload(directory, publish):
@@ -142,15 +131,12 @@ def upload(directory, publish):
     if not ak or not sk:
         raise ValueError("Configure the OBS access key and secret key")
 
-    client = ObsClient(access_key_id=ak, secret_access_key=sk, server=endpoint, ssl_verify=True)
+    client = create_client(endpoint, ak, sk)
     try:
         if publish:
-            publish_latest(client, bucket, wheels)
+            publish_release(client, bucket, wheels[0])
         else:
             wheel = wheels[0]
-            npu = os.environ.get("OBS_NPU", "")
-            if npu not in {"910", "950"}:
-                raise ValueError("OBS_NPU must be 910 or 950")
             key = f"{STAGING_PREFIX}/{wheel.name}"
             check_response(client.putFile(bucket, key, str(wheel)), key)
             print(f"Uploaded obs://{bucket}/{key}")
@@ -160,7 +146,28 @@ def upload(directory, publish):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path)
+    parser.add_argument("directory", nargs="?", type=Path)
     parser.add_argument("--publish", action="store_true")
+    parser.add_argument("--next-build-number", metavar="YYYYMMDD")
     args = parser.parse_args()
-    upload(args.directory, args.publish)
+    if args.next_build_number is not None:
+        if args.directory is not None or args.publish:
+            parser.error("--next-build-number cannot be combined with a directory or --publish")
+        if re.fullmatch(r"\d{8}", args.next_build_number) is None:
+            parser.error("--next-build-number must be YYYYMMDD")
+        bucket = os.environ["OBS_BUCKET"]
+        endpoint = os.environ["OBS_ENDPOINT"]
+        ak, sk = os.environ["OBS_AK"], os.environ["OBS_SK"]
+        if not bucket or urlsplit(endpoint).scheme != "https" or not urlsplit(endpoint).hostname:
+            parser.error("Configure the OBS bucket and HTTPS endpoint")
+        if not ak or not sk:
+            parser.error("Configure the OBS access key and secret key")
+        client = create_client(endpoint, ak, sk)
+        try:
+            print(next_build_number(client, bucket, args.next_build_number))
+        finally:
+            client.close()
+    else:
+        if args.directory is None:
+            parser.error("a wheel directory is required")
+        upload(args.directory, args.publish)

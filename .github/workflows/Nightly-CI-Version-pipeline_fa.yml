@@ -16,15 +16,6 @@ on:
           - fa2
           - fa3
           - fa4
-      arch:
-        description: 'NPU arch. both runs 910 and 950. Schedule always uses both.'
-        required: false
-        default: 'both'
-        type: choice
-        options:
-          - both
-          - '910'
-          - '950'
       seed:
         description: 'Master seed (blank = random)'
         required: false
@@ -49,8 +40,40 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare-nightly:
+    name: Allocate Nightly build number
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      nightly_date: ${{ steps.sequence.outputs.nightly_date }}
+      nightly_build: ${{ steps.sequence.outputs.nightly_build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Allocate the next daily build number
+        id: sequence
+        shell: bash
+        env:
+          OBS_BUCKET: ascend-ci-artifacts-staging
+          OBS_ENDPOINT: https://obs.cn-southwest-2.myhuaweicloud.com
+          OBS_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
+          OBS_SK: ${{ secrets.CI_ARTIFACTS_STAGING_SK }}
+        run: |
+          set -euo pipefail
+          nightly_date="$(TZ=Asia/Shanghai date +%Y%m%d)"
+          sdk="$RUNNER_TEMP/nightly-obs-sdk"
+          python3 -m pip install --target "$sdk" esdk-obs-python==3.26.6
+          nightly_build="$(PYTHONPATH="$sdk" python3 ci/nightly_obs.py --next-build-number "$nightly_date")"
+          echo "Nightly date: $nightly_date"
+          echo "Nightly build: $nightly_build"
+          echo "nightly_date=$nightly_date" >> "$GITHUB_OUTPUT"
+          echo "nightly_build=$nightly_build" >> "$GITHUB_OUTPUT"
+
   atk-random:
     name: ATK full sweep (${{ matrix.arch_label }})
+    needs: prepare-nightly
     strategy:
       fail-fast: false
       matrix:
@@ -59,19 +82,28 @@ jobs:
             arch_label: aarch64-910B
             runs_on: '["self-hosted", "linux", "arm64", "npu", "flash-attention-npu"]'
             docker_image: fa-npu-ci:910b-cann9.1-torch2.9
-            build_npu: "910"
+            build_npu: "all"
             flavors: fa2 fa3 fa4
           - arch: "950"
             arch_label: arm64-950
-            runs_on: '["linux", "arm64", "npu", "950", "flash-attention-npu-arm950", "Nightly-CI-Version-pipeline_fa"]'
+            runs_on: '["Nightly-CI-Version-pipeline_fa"]'
             docker_image: kcp-a5dt-cann93-synced:latest
-            build_npu: "950"
+            build_npu: "all"
             flavors: fa3 fa4
     runs-on: ${{ fromJSON(matrix.runs_on) }}
     timeout-minutes: 720
     env:
       CI_DOCKER_IMAGE: ${{ matrix.docker_image }}
       FLASH_ATTN_BUILD_NPU: ${{ matrix.build_npu }}
+      FLASH_ATTN_NIGHTLY_DATE: ${{ needs.prepare-nightly.outputs.nightly_date }}
+      FLASH_ATTN_BUILD_NUMBER: ${{ needs.prepare-nightly.outputs.nightly_build }}
+      BASH_ENV: /dev/null
+      ENV: /dev/null
+      ASCEND_ENV_FILE: ''
+      ASCEND_HOME_PATH: ''
+      ASCEND_TOOLKIT_HOME: ''
+      ASCEND_OPP_PATH: ''
+      ASCEND_AICPU_PATH: ''
       ATK_FLAVORS: ${{ matrix.flavors }}
       CI_CONTAINER_SCOPE: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.arch }}
       ATK_WORKSPACE: /tmp/atk-random-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
@@ -122,16 +154,17 @@ jobs:
               mount_args+=(-v "$path:$path:ro")
             fi
           done
-          nightly_timestamp="$(TZ=Asia/Shanghai date +%Y%m%d%H%M%S)"
-          nightly_version="nightly${nightly_timestamp}n${FLASH_ATTN_BUILD_NPU}r${GITHUB_RUN_ID}a${GITHUB_RUN_ATTEMPT}"
-          docker run --rm --privileged --network host --ipc host --entrypoint bash \
+          docker run --rm --privileged --network host --ipc host --entrypoint env \
             --label "com.flash-attention-npu.ci.scope=$CI_CONTAINER_SCOPE" \
             -e FLASH_ATTN_BUILD_NPU -e FLASH_ATTN_BUILD_VERSION=all -e FLASH_ATTN_FORCE_BUILD=TRUE \
-            -e "FLASH_ATTN_LOCAL_VERSION=$nightly_version" \
+            -e FLASH_ATTN_NIGHTLY_DATE -e FLASH_ATTN_BUILD_NUMBER \
             "${mount_args[@]}" \
             -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
             -v "$CI_HELPERS_DIR:/ws/operator:ro" -v "$NIGHTLY_WHEEL_DIR:/ws/wheels" \
-            "$CI_DOCKER_IMAGE" -ec '
+            "$CI_DOCKER_IMAGE" \
+            -u BASH_ENV -u ENV -u ASCEND_ENV_FILE \
+            -u ASCEND_HOME_PATH -u ASCEND_TOOLKIT_HOME -u ASCEND_OPP_PATH -u ASCEND_AICPU_PATH \
+            bash -ec '
               if [ -f /usr/local/Ascend/ascend-toolkit/set_env.sh ]; then
                 source /usr/local/Ascend/ascend-toolkit/set_env.sh
               else
@@ -141,13 +174,19 @@ jobs:
               cp -a /ws/operator/. "$src/"
               cd "$src"
               git config --global --add safe.directory "$src"
-              python3 setup.py bdist_wheel --dist-dir /ws/wheels
+              build_args=()
+              if [ "$FLASH_ATTN_BUILD_NUMBER" -gt 0 ]; then
+                build_args+=(--build-number "$FLASH_ATTN_BUILD_NUMBER")
+              fi
+              python3 setup.py bdist_wheel "${build_args[@]}" --dist-dir /ws/wheels
               wheels=(/ws/wheels/*.whl)
               test "${#wheels[@]}" -eq 1
               chmod a+r "${wheels[0]}"'
 
       - name: Upload Nightly wheel artifact
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        if: >-
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+          matrix.arch == '910'
         uses: actions/upload-artifact@v4
         with:
           name: nightly-wheel-${{ matrix.arch }}
@@ -159,12 +198,12 @@ jobs:
         if: >-
           (github.event_name == 'schedule' ||
           (github.event_name == 'workflow_dispatch' && inputs.ref == 'main')) &&
+          matrix.arch == '910' &&
           github.repository == 'MinghuasLab/flash-attention-npu' &&
           github.ref == 'refs/heads/main'
         continue-on-error: true
         shell: bash
         env:
-          OBS_NPU: ${{ matrix.arch }}
           OBS_BUCKET: ascend-ci-artifacts-staging
           OBS_ENDPOINT: https://obs.cn-southwest-2.myhuaweicloud.com
           OBS_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
@@ -180,17 +219,11 @@ jobs:
         shell: bash
         env:
           ATK_FLAVOR: ${{ inputs.flavor || 'all' }}
-          ATK_ARCH: ${{ github.event_name == 'workflow_dispatch' && inputs.arch || 'both' }}
           ATK_SEED: ${{ inputs.seed }}
           ATK_COUNT: ${{ inputs.count }}
           ATK_REF: ${{ inputs.ref || 'main' }}
         run: |
           set -euo pipefail
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] &&
-            [ "$ATK_ARCH" != both ] && [ "$ATK_ARCH" != "$FLASH_ATTN_BUILD_NPU" ]; then
-            echo "skip ${FLASH_ATTN_BUILD_NPU}; dispatch selected ${ATK_ARCH}"
-            exit 0
-          fi
           if [ "$FLASH_ATTN_BUILD_NPU" = 950 ] && [ "$ATK_FLAVOR" = fa2 ]; then
             echo "fa2 has no 950 backend" >&2
             exit 2
@@ -316,7 +349,7 @@ jobs:
           fi
 
   publish:
-    name: Publish Nightly wheels to latest
+    name: Publish Nightly wheel
     needs: atk-random
     if: >-
       (github.event_name == 'schedule' ||
@@ -331,14 +364,13 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: nightly-wheel-*
+          name: nightly-wheel-910
           path: wheels
-          merge-multiple: true
 
       - name: Install OBS SDK
         run: python3 -m pip install --target "$RUNNER_TEMP/nightly-obs-sdk" esdk-obs-python==3.26.6
 
-      - name: Upload wheels to latest
+      - name: Upload 910 wheel to formal OBS release path
         env:
           OBS_BUCKET: ${{ vars.NIGHTLY_OBS_PUBLISH_BUCKET || 'ascend-artifcat-packages' }}
           OBS_ENDPOINT: ${{ vars.NIGHTLY_OBS_PUBLISH_ENDPOINT || 'https://obs.cn-north-4.myhuaweicloud.com' }}
@@ -346,13 +378,7 @@ jobs:
           OBS_SK: ${{ secrets.CI_ARTIFACTS_PACKAGES_SK }}
         run: |
           wheels=(wheels/*.whl)
-          test "${#wheels[@]}" -eq 2
-          for wheel in "${wheels[@]}"; do
-            case "$(basename "$wheel")" in
-              *n910r*) npu=910 ;;
-              *n950r*) npu=950 ;;
-              *) echo "Cannot determine NPU from wheel name: $wheel" >&2; exit 1 ;;
-            esac
-            OBS_NPU="$npu" PYTHONPATH="$RUNNER_TEMP/nightly-obs-sdk" \
-              python3 ci/nightly_obs.py --publish "$wheel"
-          done
+          test "${#wheels[@]}" -eq 1
+          echo "Publishing the 910 build after both ATK jobs passed"
+          PYTHONPATH="$RUNNER_TEMP/nightly-obs-sdk" \
+            python3 ci/nightly_obs.py --publish "${wheels[0]}"
