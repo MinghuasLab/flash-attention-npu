@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import sys
 import importlib.util
 from dataclasses import dataclass
@@ -138,9 +139,15 @@ class BuildConfig:
 def get_build_config(*, version: Optional[str] = None) -> BuildConfig:
     torch_version, torch_npu_version, detected_abi = _torch_info()
     public_version = version or PUBLIC_VERSION
-    local_version = os.getenv("FLASH_ATTN_LOCAL_VERSION")
-    if local_version:
-        public_version = f"{public_version}+{normalize_token(local_version)}"
+    nightly_date = os.getenv("FLASH_ATTN_NIGHTLY_DATE")
+    if nightly_date:
+        if re.fullmatch(r"\d{8}", nightly_date) is None:
+            raise ValueError("FLASH_ATTN_NIGHTLY_DATE must be YYYYMMDD")
+        public_version = f"{public_version}.dev{nightly_date}"
+    else:
+        local_version = os.getenv("FLASH_ATTN_LOCAL_VERSION")
+        if local_version:
+            public_version = f"{public_version}+{normalize_token(local_version)}"
     return BuildConfig(
         version=public_version,
         npu=os.getenv("FLASH_ATTN_BUILD_NPU", _detect_npu()).lower(),
