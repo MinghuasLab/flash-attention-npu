@@ -205,10 +205,28 @@ def validate_result(result, snapshot, audit_required, diff):
     review = result.get("review")
     if not isinstance(review, dict) or not isinstance(review.get("summary"), str):
         raise ValueError("invalid review summary")
+    skills_used = result.get("skills_used")
+    if not isinstance(skills_used, list):
+        raise ValueError("invalid skills_used")
+    for skill in skills_used:
+        if not isinstance(skill, dict):
+            raise ValueError("invalid skills_used entry")
+        path = skill.get("path")
+        reason = skill.get("reason")
+        if (
+            not isinstance(path, str)
+            or not isinstance(reason, str)
+            or path.startswith("/")
+            or ".." in path.split("/")
+            or not path.endswith("SKILL.md")
+        ):
+            raise ValueError("invalid skills_used entry")
     for key in ("cross_cutting", "inline_comments"):
         if not isinstance(review.get(key), list):
             raise ValueError(f"invalid {key}")
     valid_lines = added_lines(diff)
+    anchored = []
+    dropped = []
     for item in review["inline_comments"]:
         if (
             not isinstance(item, dict)
@@ -222,7 +240,24 @@ def validate_result(result, snapshot, audit_required, diff):
         ):
             raise ValueError("invalid inline comment")
         if (item["path"], item["line"]) not in valid_lines:
-            raise ValueError("inline comment does not point to an added diff line")
+            dropped.append(item)
+            continue
+        anchored.append(item)
+    review["inline_comments"] = anchored
+    if dropped:
+        for item in dropped:
+            print(
+                f"[pr-review] dropping inline comment off added lines: {item['path']}:{item['line']}",
+                file=sys.stderr,
+            )
+        review["cross_cutting"].append(
+            {
+                "severity": "low",
+                "title": "Inline comment(s) could not be anchored on the diff",
+                "detail": "; ".join(f"{item['path']}:{item['line']}" for item in dropped),
+                "related_paths": sorted({item["path"] for item in dropped}),
+            }
+        )
     for item in review["cross_cutting"]:
         if (
             not isinstance(item, dict)
@@ -283,6 +318,7 @@ def review_main():
     parser.add_argument("--model", help="Cursor model name; omit to use Cursor's default")
     parser.add_argument("--expected-head-sha")
     parser.add_argument("--expected-base-sha")
+    parser.add_argument("--skills-dir", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     if args.pr is not None and args.pr < 1:
@@ -345,8 +381,15 @@ def review_main():
             env=safe_env,
         )
         if diff is None:
+            merge_base = run(
+                ["git", "merge-base", snapshot["base_sha"], snapshot["head_sha"]],
+                cwd=checkout,
+                env=safe_env,
+            ).strip()
+            if not SHA.fullmatch(merge_base):
+                raise ValueError(f"invalid merge-base: {merge_base!r}")
             diff = run(
-                ["git", "diff", "--no-ext-diff", snapshot["base_sha"], snapshot["head_sha"]],
+                ["git", "diff", "--no-ext-diff", merge_base, snapshot["head_sha"]],
                 cwd=checkout,
                 env=safe_env,
             )
@@ -360,13 +403,31 @@ def review_main():
         project_cursor_config = checkout / ".cursor"
         if project_cursor_config.is_symlink() or project_cursor_config.is_file():
             project_cursor_config.unlink()
-        project_cursor_config.mkdir(exist_ok=True)
-        for config_name in ("cli.json", "sandbox.json"):
-            untrusted_config = project_cursor_config / config_name
-            if untrusted_config.is_symlink() or untrusted_config.is_file():
-                untrusted_config.unlink()
-            elif untrusted_config.exists():
-                shutil.rmtree(untrusted_config)
+        elif project_cursor_config.exists():
+            shutil.rmtree(project_cursor_config)
+        project_cursor_config.mkdir()
+        installed_skills = []
+        if args.skills_dir:
+            if not args.skills_dir.is_dir():
+                raise ValueError(f"skills directory does not exist: {args.skills_dir}")
+            for root, directories, files in os.walk(args.skills_dir, followlinks=False):
+                for name in (*directories, *files):
+                    candidate = Path(root) / name
+                    if candidate.is_symlink():
+                        raise ValueError(f"symlink is not allowed in skills directory: {candidate}")
+            skills_root = project_cursor_config / "skills" / "cannbot"
+            for skill_file in sorted(args.skills_dir.rglob("SKILL.md")):
+                skill_parent = skill_file.parent
+                relative_parent = skill_parent.relative_to(args.skills_dir)
+                destination = skills_root / relative_parent
+                shutil.copytree(skill_parent, destination, dirs_exist_ok=True)
+                installed_skills.append(skill_file.relative_to(args.skills_dir).as_posix())
+            if not installed_skills:
+                raise ValueError(f"no SKILL.md files found in {args.skills_dir}")
+            progress(
+                f"Skills          installed CANNBot commit from {args.skills_dir} · {len(installed_skills)} skills",
+                started,
+            )
         cursor_permissions = {
             "permissions": {
                 "allow": ["Read(**)"],
@@ -386,6 +447,11 @@ def review_main():
         cursor_env["CURSOR_API_KEY"] = cursor_key
         cursor_home = Path(temporary) / "cursor-home"
         (cursor_home / ".cursor").mkdir(parents=True)
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        if installed_skills:
+            (args.output_dir / "skills-installed.txt").write_text(
+                "\n".join(installed_skills) + "\n"
+            )
         cursor_cli_config = {
             "version": 1,
             "editor": {"vimMode": False},
@@ -398,7 +464,6 @@ def review_main():
             json.dumps(cursor_cli_config, indent=2)
         )
         cursor_env["HOME"] = str(cursor_home)
-        args.output_dir.mkdir(parents=True, exist_ok=True)
         model_label = args.model or "default"
         progress(
             f"Agent           starting read-only review · shell/web/MCP/write denied · model {model_label}",
@@ -518,6 +583,9 @@ def review_main():
         progress("Validator       parsing and checking response", started)
         result = json.loads(cursor_output)
         validate_result(result, snapshot, audit_required, diff)
+        skills_used = result.get("skills_used", [])
+        used_text = ", ".join(f"{skill['path']} ({skill['reason']})" for skill in skills_used)
+        progress("Skills          used: " + (used_text if used_text else "none reported"), started)
         if args.pr is not None:
             progress("GitHub          rechecking PR snapshot for updates", started)
             current, _ = snapshot_from_github(args.pr, safe_env)
