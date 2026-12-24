@@ -62,9 +62,9 @@ jobs:
             build_npu: "910"
             flavors: fa2 fa3 fa4
           - arch: "950"
-            arch_label: x86_64-950
-            runs_on: '["self-hosted", "linux", "x64", "npu", "flash-attention-npu"]'
-            docker_image: fa-npu-ci:950-cann9.1-torch2.9
+            arch_label: arm64-950
+            runs_on: '["linux", "arm64", "npu", "950", "flash-attention-npu-arm950", "Nightly-CI-Version-pipeline_fa"]'
+            docker_image: kcp-a5dt-cann93-synced:latest
             build_npu: "950"
             flavors: fa3 fa4
     runs-on: ${{ fromJSON(matrix.runs_on) }}
@@ -92,7 +92,7 @@ jobs:
         run: bash "$CI_HELPERS_DIR/ci/init_submodules.sh" "$CI_HELPERS_DIR"
 
       - name: Prepare image with daily CANN from OBS
-        if: github.event_name == 'schedule'
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           set -euo pipefail
@@ -112,7 +112,7 @@ jobs:
           echo "NIGHTLY_WHEEL_DIR=$work/wheels" >> "$GITHUB_ENV"
 
       - name: Build Nightly wheel
-        if: github.event_name == 'schedule'
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           set -euo pipefail
@@ -122,10 +122,12 @@ jobs:
               mount_args+=(-v "$path:$path:ro")
             fi
           done
+          nightly_timestamp="$(TZ=Asia/Shanghai date +%Y%m%d%H%M%S)"
+          nightly_version="nightly${nightly_timestamp}n${FLASH_ATTN_BUILD_NPU}r${GITHUB_RUN_ID}a${GITHUB_RUN_ATTEMPT}"
           docker run --rm --privileged --network host --ipc host --entrypoint bash \
             --label "com.flash-attention-npu.ci.scope=$CI_CONTAINER_SCOPE" \
             -e FLASH_ATTN_BUILD_NPU -e FLASH_ATTN_BUILD_VERSION=all -e FLASH_ATTN_FORCE_BUILD=TRUE \
-            -e "FLASH_ATTN_LOCAL_VERSION=nightly${GITHUB_RUN_ID}a${GITHUB_RUN_ATTEMPT}" \
+            -e "FLASH_ATTN_LOCAL_VERSION=$nightly_version" \
             "${mount_args[@]}" \
             -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
             -v "$CI_HELPERS_DIR:/ws/operator:ro" -v "$NIGHTLY_WHEEL_DIR:/ws/wheels" \
@@ -145,7 +147,7 @@ jobs:
               chmod a+r "${wheels[0]}"'
 
       - name: Upload Nightly wheel artifact
-        if: github.event_name == 'schedule'
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: nightly-wheel-${{ matrix.arch }}
@@ -155,11 +157,14 @@ jobs:
 
       - name: Archive Nightly wheel to staging OBS
         if: >-
-          github.event_name == 'schedule' && github.repository == 'MinghuasLab/flash-attention-npu' &&
+          (github.event_name == 'schedule' ||
+          (github.event_name == 'workflow_dispatch' && inputs.ref == 'main')) &&
+          github.repository == 'MinghuasLab/flash-attention-npu' &&
           github.ref == 'refs/heads/main'
         continue-on-error: true
         shell: bash
         env:
+          OBS_NPU: ${{ matrix.arch }}
           OBS_BUCKET: ascend-ci-artifacts-staging
           OBS_ENDPOINT: https://obs.cn-southwest-2.myhuaweicloud.com
           OBS_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
@@ -201,7 +206,7 @@ jobs:
             flavors="$ATK_FLAVOR"
           fi
           wheel_args=()
-          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+          if [ "$GITHUB_EVENT_NAME" = schedule ] || [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             wheel_args=(-e NIGHTLY_TEST_WHEEL=1 -v "$NIGHTLY_WHEEL_DIR:/ws/nightly-wheels:ro")
           fi
           status=0
@@ -314,7 +319,9 @@ jobs:
     name: Publish Nightly wheels to latest
     needs: atk-random
     if: >-
-      github.event_name == 'schedule' && github.repository == 'MinghuasLab/flash-attention-npu' &&
+      (github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.ref == 'main')) &&
+      github.repository == 'MinghuasLab/flash-attention-npu' &&
       github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
@@ -338,4 +345,14 @@ jobs:
           OBS_AK: ${{ secrets.CI_ARTIFACTS_PACKAGES_AK }}
           OBS_SK: ${{ secrets.CI_ARTIFACTS_PACKAGES_SK }}
         run: |
-          PYTHONPATH="$RUNNER_TEMP/nightly-obs-sdk" python3 ci/nightly_obs.py --publish wheels
+          wheels=(wheels/*.whl)
+          test "${#wheels[@]}" -eq 2
+          for wheel in "${wheels[@]}"; do
+            case "$(basename "$wheel")" in
+              *n910r*) npu=910 ;;
+              *n950r*) npu=950 ;;
+              *) echo "Cannot determine NPU from wheel name: $wheel" >&2; exit 1 ;;
+            esac
+            OBS_NPU="$npu" PYTHONPATH="$RUNNER_TEMP/nightly-obs-sdk" \
+              python3 ci/nightly_obs.py --publish "$wheel"
+          done

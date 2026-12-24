@@ -2,17 +2,22 @@
 
 import re
 import sys
+import platform
 import xml.etree.ElementTree as ET
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
 
 OBS_URL = "https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com"
-TARGETS = {"910": ("aarch64", "910b"), "950": ("x86_64", "950")}
+TARGETS = {"910": "910b", "950": "950"}
+CPU_ARCHES = {"aarch64": "aarch64", "arm64": "aarch64", "x86_64": "x86_64", "amd64": "x86_64"}
 
 
 def resolve(npu):
-    cpu, chip = TARGETS[npu]
+    chip = TARGETS[npu]
+    cpu = CPU_ARCHES.get(platform.machine().lower())
+    if cpu is None:
+        raise ValueError(f"Unsupported runner CPU architecture: {platform.machine()}")
     prefix = f"version_combo_snapshot/latest/run/{cpu}-linux/"
     query = urlencode({"prefix": prefix, "delimiter": "/"})
     with urlopen(f"{OBS_URL}/?{query}", timeout=30) as response:

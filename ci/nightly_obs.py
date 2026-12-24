@@ -3,7 +3,6 @@
 import argparse
 import base64
 import hashlib
-import json
 import os
 import re
 from pathlib import Path
@@ -12,10 +11,14 @@ from urllib.parse import urlsplit
 from obs import ObsClient, PutObjectHeader
 
 
-STAGING_PREFIX = "pypi/packages/ascend/repos/pypi/nightly/flash-attention-npu"
+STAGING_PREFIX = "pypi/packages/ascend/repos/pypi/nightly/flash-attn-npu"
 PUBLISH_PREFIX = "pypi/packages/ascend/repos/pypi/flash-attn-npu"
-LATEST = f"{PUBLISH_PREFIX}/latest/buildinfo.json"
-WHEEL_NAME = re.compile(r"flash_attn_npu-.*\+nightly(\d+)a(\d+)-.*-linux_(aarch64|x86_64)\.whl")
+LATEST_PREFIX = f"{PUBLISH_PREFIX}/latest"
+WHEEL_NAME = re.compile(
+    r"flash_attn_npu-.*\+nightly(?P<timestamp>\d{14})n(?P<npu>910|950)"
+    r"r(?P<run_id>\d+)a(?P<attempt>\d+)"
+    r"[^-]*-.*-linux_(?P<arch>aarch64|x86_64)\.whl"
+)
 
 
 def check_response(response, key):
@@ -44,60 +47,92 @@ def upload_release_wheel(client, bucket, key, wheel):
     return {"key": key, "sha256": sha256.hexdigest()}
 
 
-def publish_latest(client, bucket, wheels):
-    parsed = [WHEEL_NAME.fullmatch(wheel.name) for wheel in wheels]
-    if any(match is None for match in parsed) or {match[3] for match in parsed} != {
-        "aarch64",
-        "x86_64",
-    }:
-        raise ValueError("Expected one aarch64 Nightly wheel and one x86_64 Nightly wheel")
-    run_id, attempt = parsed[0][1], parsed[0][2]
-    if run_id != os.environ["GITHUB_RUN_ID"] or any(
-        match.group(1, 2) != (run_id, attempt) for match in parsed
-    ):
-        raise ValueError(
-            "Wheels must come from the same build attempt of this run; rerun both builds"
+def list_latest_keys(client, bucket):
+    prefix = f"{LATEST_PREFIX}/"
+    marker = None
+    keys = []
+    while True:
+        kwargs = {"prefix": prefix, "max_keys": 1000}
+        if marker:
+            kwargs["marker"] = marker
+        response = client.listObjects(bucket, **kwargs)
+        check_response(response, prefix)
+        body = response.body
+        contents = list(getattr(body, "contents", None) or [])
+        keys.extend(item.key for item in contents if getattr(item, "key", ""))
+        truncated = getattr(body, "isTruncated", False)
+        if isinstance(truncated, str):
+            truncated = truncated.lower() == "true"
+        if not truncated:
+            return keys
+        next_marker = getattr(body, "nextMarker", None) or (
+            getattr(contents[-1], "key", None) if contents else None
         )
+        if not next_marker or next_marker == marker:
+            raise RuntimeError(f"OBS listing did not provide a valid marker for {prefix}")
+        marker = next_marker
 
-    run_number = int(os.environ["GITHUB_RUN_NUMBER"])
-    current = client.getObject(bucket, LATEST, loadStreamInMemory=True)
-    if getattr(current, "errorCode", None) != "NoSuchKey":
-        check_response(current, LATEST)
-        previous = json.loads(current.body.buffer)
-        if (previous["run_number"], previous["build_attempt"]) > (run_number, int(attempt)):
-            print("A newer Nightly batch is already published")
+
+def publish_latest(client, bucket, wheels):
+    npu = os.environ.get("OBS_NPU", "")
+    if npu not in {"910", "950"}:
+        raise ValueError("OBS_NPU must be 910 or 950")
+    parsed = [WHEEL_NAME.fullmatch(wheel.name) for wheel in wheels]
+    if len(parsed) != 1 or parsed[0] is None:
+        raise ValueError("Expected one valid Nightly wheel")
+    match = parsed[0]
+    if match.group("npu") != npu:
+        raise ValueError(f"Wheel NPU marker does not match OBS_NPU={npu}")
+    run_id = parsed[0].group("run_id")
+    attempt = parsed[0].group("attempt")
+    if run_id != os.environ["GITHUB_RUN_ID"]:
+        raise ValueError("Wheel must come from the same build attempt of this run; rerun the build")
+
+    current = (
+        match.group("timestamp"),
+        int(match.group("run_id")),
+        int(match.group("attempt")),
+    )
+    wheel = wheels[0]
+    current_key = f"{LATEST_PREFIX}/{wheel.name}"
+    for key in list_latest_keys(client, bucket):
+        match = WHEEL_NAME.fullmatch(key.rsplit("/", 1)[-1])
+        if match is None or match.group("npu") != npu:
+            continue
+        existing = (
+            match.group("timestamp"),
+            int(match.group("run_id")),
+            int(match.group("attempt")),
+        )
+        if existing > current:
+            print("A newer Nightly wheel is already published")
             return
 
-    entries = {}
-    for wheel, match in zip(wheels, parsed):
-        key = f"{PUBLISH_PREFIX}/releases/{run_id}-{attempt}/{wheel.name}"
-        entries[match[3]] = upload_release_wheel(client, bucket, key, wheel)
+    release_key = f"{PUBLISH_PREFIX}/releases/{run_id}-{attempt}/{wheel.name}"
+    upload_release_wheel(client, bucket, release_key, wheel)
+    upload_release_wheel(client, bucket, current_key, wheel)
 
-    # One object changes only after both wheels can be read back. Consumers use
-    # its exact keys and must not choose the two architectures independently.
-    manifest = {
-        "run_id": int(run_id),
-        "run_number": run_number,
-        "build_attempt": int(attempt),
-        "commit": os.environ["GITHUB_SHA"],
-        "wheels": entries,
-    }
-    check_response(
-        client.putContent(
-            bucket,
-            LATEST,
-            content=json.dumps(manifest, indent=2) + "\n",
-            headers=PutObjectHeader(contentType="application/json"),
-            extensionHeaders={"Cache-Control": "no-cache"},
-        ),
-        LATEST,
-    )
-    print(f"Published obs://{bucket}/{LATEST}")
+    for key in list_latest_keys(client, bucket):
+        match = WHEEL_NAME.fullmatch(key.rsplit("/", 1)[-1])
+        if match is None or match.group("npu") != npu:
+            continue
+        if key == current_key:
+            continue
+        existing = (
+            match.group("timestamp"),
+            int(match.group("run_id")),
+            int(match.group("attempt")),
+        )
+        if existing == current:
+            raise RuntimeError(f"Conflicting Nightly wheel already exists in latest: {key}")
+        if existing < current:
+            check_response(client.deleteObject(bucket, key), key)
+    print(f"Published obs://{bucket}/{LATEST_PREFIX}/<wheel>")
 
 
 def upload(directory, publish):
-    wheels = sorted(directory.glob("*.whl"))
-    expected = 2 if publish else 1
+    wheels = [directory] if directory.is_file() else sorted(directory.glob("*.whl"))
+    expected = 1
     if len(wheels) != expected or any(not wheel.is_file() for wheel in wheels):
         raise ValueError(f"Expected {expected} wheel(s) in {directory}, found {len(wheels)}")
     bucket, endpoint = os.environ["OBS_BUCKET"], os.environ["OBS_ENDPOINT"]
@@ -113,6 +148,9 @@ def upload(directory, publish):
             publish_latest(client, bucket, wheels)
         else:
             wheel = wheels[0]
+            npu = os.environ.get("OBS_NPU", "")
+            if npu not in {"910", "950"}:
+                raise ValueError("OBS_NPU must be 910 or 950")
             key = f"{STAGING_PREFIX}/{wheel.name}"
             check_response(client.putFile(bucket, key, str(wheel)), key)
             print(f"Uploaded obs://{bucket}/{key}")
