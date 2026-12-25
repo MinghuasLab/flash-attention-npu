@@ -1,0 +1,192 @@
+name: Nightly CI Publish (trusted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: "Completed Nightly build workflow run ID"
+        required: true
+        type: string
+      build_ref:
+        description: "PR branch that produced the Nightly artifacts"
+        required: true
+        default: "ci/nightly-wheel-sequence-v3"
+        type: string
+      build_sha:
+        description: "Exact PR commit SHA that produced the artifacts"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: trusted-nightly-publish-${{ inputs.build_run_id }}
+  cancel-in-progress: false
+
+jobs:
+  validate-build:
+    name: Validate Nightly build run
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      build_run_id: ${{ steps.validate.outputs.build_run_id }}
+      atk_passed: ${{ steps.validate.outputs.atk_passed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Validate source run and ATK results
+        id: validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          BUILD_REF: ${{ inputs.build_ref }}
+          BUILD_SHA: ${{ inputs.build_sha }}
+        run: |
+          set -euo pipefail
+          run_json="$(gh api "/repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID")"
+          python3 - "$run_json" "$BUILD_REF" "$BUILD_SHA" <<'PY'
+          import json
+          import sys
+
+          run = json.loads(sys.argv[1])
+          expected_ref, expected_sha = sys.argv[2:]
+          if run.get("repository", {}).get("full_name") != "MinghuasLab/flash-attention-npu":
+              raise SystemExit("The build run belongs to a different repository")
+          if run.get("name") != "Nightly-CI-Version-pipeline_fa":
+              raise SystemExit(f"Unexpected workflow: {run.get('name')}")
+          if run.get("head_branch") != expected_ref:
+              raise SystemExit(
+                  f"Unexpected build ref: {run.get('head_branch')} != {expected_ref}"
+              )
+          if run.get("head_sha") != expected_sha:
+              raise SystemExit(
+                  f"Unexpected build SHA: {run.get('head_sha')} != {expected_sha}"
+              )
+          if run.get("status") != "completed":
+              raise SystemExit(f"Build run is not complete: {run.get('status')}")
+          PY
+
+          jobs_json="$(gh api --paginate "/repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID/jobs?per_page=100")"
+          atk_passed="$(python3 - "$jobs_json" <<'PY'
+          import json
+          import sys
+
+          payload = json.loads(sys.argv[1])
+          jobs = payload.get("jobs", payload if isinstance(payload, list) else [])
+          expected = {
+              "ATK full sweep (aarch64-910B)",
+              "ATK full sweep (arm64-950)",
+          }
+          actual = {
+              job.get("name"): job.get("conclusion")
+              for job in jobs
+              if job.get("name") in expected
+          }
+          missing = expected - actual.keys()
+          if missing:
+              raise SystemExit(f"Missing ATK jobs: {sorted(missing)}")
+          print("true" if all(actual[name] == "success" for name in expected) else "false")
+          PY
+          )"
+          echo "ATK passed: $atk_passed"
+          echo "build_run_id=$BUILD_RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "atk_passed=$atk_passed" >> "$GITHUB_OUTPUT"
+
+  archive-staging:
+    name: Archive Nightly wheels to staging OBS
+    needs: validate-build
+    if: needs.validate-build.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ needs.validate-build.outputs.build_run_id }}
+          pattern: nightly-wheel-*
+          path: wheels
+          merge-multiple: true
+
+      - name: Install OBS SDK
+        run: python3 -m pip install --target "$RUNNER_TEMP/nightly-obs-sdk" esdk-obs-python==3.26.6
+
+      - name: Verify and archive both wheels
+        env:
+          OBS_BUCKET: ascend-ci-artifacts-staging
+          OBS_ENDPOINT: https://obs.cn-southwest-2.myhuaweicloud.com
+          OBS_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
+          OBS_SK: ${{ secrets.CI_ARTIFACTS_STAGING_SK }}
+        run: |
+          set -euo pipefail
+          wheels=(wheels/*.whl)
+          test "${#wheels[@]}" -eq 2
+          PYTHONPATH="$RUNNER_TEMP/nightly-obs-sdk" python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          pattern = re.compile(
+              r"flash_attn_npu-.*\.dev\d{8}-\d+\.(910|950)-"
+              r"cp312-cp312-linux_aarch64\.whl"
+          )
+          wheels = sorted(Path("wheels").glob("*.whl"))
+          matches = [pattern.fullmatch(wheel.name) for wheel in wheels]
+          if (
+              len(wheels) != 2
+              or any(match is None for match in matches)
+              or {match.group(1) for match in matches} != {"910", "950"}
+          ):
+              raise SystemExit("Expected one valid 910 wheel and one valid 950 wheel")
+          PY
+          for wheel in "${wheels[@]}"; do
+            PYTHONPATH="$RUNNER_TEMP/nightly-obs-sdk" \
+              python3 ci/nightly_obs_trusted.py "$wheel"
+          done
+
+  publish-formal:
+    name: Publish Nightly wheels to latest
+    needs: [validate-build, archive-staging]
+    if: >-
+      needs.validate-build.result == 'success' &&
+      needs.archive-staging.result == 'success' &&
+      needs.validate-build.outputs.atk_passed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ needs.validate-build.outputs.build_run_id }}
+          pattern: nightly-wheel-*
+          path: wheels
+          merge-multiple: true
+
+      - name: Install OBS SDK
+        run: python3 -m pip install --target "$RUNNER_TEMP/nightly-obs-sdk" esdk-obs-python==3.26.6
+
+      - name: Publish both wheels to latest
+        env:
+          OBS_BUCKET: ${{ vars.NIGHTLY_OBS_PUBLISH_BUCKET || 'ascend-artifcat-packages' }}
+          OBS_ENDPOINT: ${{ vars.NIGHTLY_OBS_PUBLISH_ENDPOINT || 'https://obs.cn-north-4.myhuaweicloud.com' }}
+          OBS_AK: ${{ secrets.CI_ARTIFACTS_PACKAGES_AK }}
+          OBS_SK: ${{ secrets.CI_ARTIFACTS_PACKAGES_SK }}
+        run: |
+          set -euo pipefail
+          wheels=(wheels/*.whl)
+          test "${#wheels[@]}" -eq 2
+          PYTHONPATH="$RUNNER_TEMP/nightly-obs-sdk" \
+            python3 ci/nightly_obs_trusted.py --publish wheels
