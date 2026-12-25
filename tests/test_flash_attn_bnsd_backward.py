@@ -219,6 +219,83 @@ def test_bnsd_backward_features(version, deterministic, causal, softcap, window)
         )
 
 
+@pytest.mark.skipif(not IS_950, reason="Ascend 950 SWA backward")
+@pytest.mark.parametrize("version", [3, 4])
+@pytest.mark.parametrize("window", [(256, 0), (127, 0), (192, 80)])
+def test_bnsd_swa_backward_950(version, window):
+    # Exercise interior slices, both band edges and a partial final KV tile.
+    torch.manual_seed(435)
+    q, k, v, dout = [
+        torch.randn(1, 2, 1153, 128, device="npu", dtype=torch.bfloat16) * 0.3 for _ in range(4)
+    ]
+    causal = window[1] == 0
+    out, lse, golden = _reference(q, k, v, dout, causal=causal, window=window)
+    got = _backward(
+        version,
+        *[x.transpose(1, 2) for x in (q, k, v, out.to(q), dout)],
+        lse.to(device=q.device, dtype=torch.float32),
+        causal=causal,
+        window=window,
+    )
+    for actual, ref in zip(got, golden):
+        torch.testing.assert_close(
+            actual.transpose(1, 2).cpu().double(), ref, atol=0.015, rtol=0.015
+        )
+
+
+@pytest.mark.skipif(not IS_950, reason="Ascend 950 SWA column scheduling")
+@pytest.mark.parametrize("version", [3, 4])
+def test_bnsd_swa_column_rotation_950(version):
+    # 32 columns on 32 AICs. Splitting the heads disables rotation without
+    # changing the attention problem. Independent inputs expose wrong owners.
+    torch.manual_seed(435)
+    q, k, v, out, dout = [
+        torch.randn(1, 32, 4096, 128, device="npu", dtype=torch.bfloat16) * 0.3 for _ in range(5)
+    ]
+    lse = torch.full((1, 32, 4096), 6.0, device="npu", dtype=torch.float32)
+
+    def run(heads):
+        return _backward(
+            version,
+            *[x[:, heads].transpose(1, 2) for x in (q, k, v, out, dout)],
+            lse[:, heads],
+            causal=True,
+            window=(1023, 0),
+        )
+
+    full = run(slice(None))
+    for heads in (slice(0, 16), slice(16, 32)):
+        for actual, ref in zip(full, run(heads)):
+            torch.testing.assert_close(actual[:, :, heads], ref, atol=0.001, rtol=0.01)
+
+
+@pytest.mark.skipif(not IS_950, reason="Ascend 950 split SWA columns")
+@pytest.mark.parametrize("version", [3, 4])
+@pytest.mark.parametrize(
+    "heads,sq,sk,left", [(1, 1025, 1025, 1023), (3, 1153, 1281, 511), (2, 1152, 1169, 256)]
+)
+def test_bnsd_swa_split_columns_950(version, heads, sq, sk, left):
+    # Different core ranges can start or end inside the same KV column.
+    # The last case also has an extra KV tile after shifting the Q grid.
+    torch.manual_seed(435)
+    q, k, v, dout = [
+        torch.randn(1, heads, length, 128, device="npu", dtype=torch.bfloat16) * 0.3
+        for length in (sq, sk, sk, sq)
+    ]
+    out, lse, golden = _reference(q, k, v, dout, causal=True, window=(left, 0))
+    got = _backward(
+        version,
+        *[x.transpose(1, 2) for x in (q, k, v, out.to(q), dout)],
+        lse.to(device=q.device, dtype=torch.float32),
+        causal=True,
+        window=(left, 0),
+    )
+    for actual, ref in zip(got, golden):
+        torch.testing.assert_close(
+            actual.transpose(1, 2).cpu().double(), ref, atol=0.015, rtol=0.015
+        )
+
+
 @pytest.mark.skipif(IS_950, reason="910 MLA scheduling regression")
 @pytest.mark.parametrize("version", [3, 4])
 @pytest.mark.parametrize("layout", ["tnd", "bsnd"])
