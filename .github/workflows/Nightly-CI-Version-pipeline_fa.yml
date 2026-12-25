@@ -79,12 +79,14 @@ jobs:
       matrix:
         include:
           - arch: "910"
+            cann_npu: "910"
             arch_label: aarch64-910B
             runs_on: '["self-hosted", "linux", "arm64", "npu", "flash-attention-npu"]'
             docker_image: fa-npu-ci:910b-cann9.1-torch2.9
             build_npu: "all"
             flavors: fa2 fa3 fa4
           - arch: "950"
+            cann_npu: "950"
             arch_label: arm64-950
             runs_on: '["Nightly-CI-Version-pipeline_fa"]'
             docker_image: kcp-a5dt-cann93-synced:latest
@@ -95,6 +97,7 @@ jobs:
     env:
       CI_DOCKER_IMAGE: ${{ matrix.docker_image }}
       FLASH_ATTN_BUILD_NPU: ${{ matrix.build_npu }}
+      CANN_NPU: ${{ matrix.cann_npu }}
       FLASH_ATTN_NIGHTLY_DATE: ${{ needs.prepare-nightly.outputs.nightly_date }}
       FLASH_ATTN_BUILD_NUMBER: ${{ needs.prepare-nightly.outputs.nightly_build }}
       BASH_ENV: /dev/null
@@ -129,7 +132,7 @@ jobs:
         run: |
           set -euo pipefail
           unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy || true
-          packages="$(python3 "$CI_HELPERS_DIR/ci/nightly_cann.py" "$FLASH_ATTN_BUILD_NPU")"
+          packages="$(python3 "$CI_HELPERS_DIR/ci/nightly_cann.py" "$CANN_NPU")"
           IFS=$'\t' read -r toolkit_url toolkit_etag ops_url ops_etag <<< "$packages"
           echo "CANN toolkit: $toolkit_url"
           echo "CANN ops: $ops_url"
