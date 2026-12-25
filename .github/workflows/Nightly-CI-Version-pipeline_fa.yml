@@ -222,6 +222,7 @@ jobs:
         shell: bash
         env:
           ATK_FLAVOR: ${{ inputs.flavor || 'all' }}
+          FLASH_ATTN_SKIP_PACKED: ${{ vars.FLASH_ATTN_SKIP_PACKED || '0' }}
           ATK_SEED: ${{ inputs.seed }}
           ATK_COUNT: ${{ inputs.count }}
           ATK_REF: ${{ inputs.ref || 'main' }}
@@ -231,6 +232,11 @@ jobs:
             echo "fa2 has no 950 backend" >&2
             exit 2
           fi
+          if [[ "$FLASH_ATTN_SKIP_PACKED" != 0 && "$FLASH_ATTN_SKIP_PACKED" != 1 ]]; then
+            echo "FLASH_ATTN_SKIP_PACKED must be 0 or 1" >&2
+            exit 2
+          fi
+          echo "FLASH_ATTN_SKIP_PACKED=$FLASH_ATTN_SKIP_PACKED"
           unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy || true
           unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 || true
           test -x /usr/local/bin/npu-smi
@@ -271,7 +277,7 @@ jobs:
             if ! docker run --rm \
               --label "com.flash-attention-npu.ci.scope=$CI_CONTAINER_SCOPE" \
               -e FLASH_ATTN_BUILD_NPU="$FLASH_ATTN_BUILD_NPU" \
-              -e FLASH_ATTN_SKIP_PACKED=1 \
+              -e FLASH_ATTN_SKIP_PACKED="$FLASH_ATTN_SKIP_PACKED" \
               -e FLASH_ATTN_CT_RECHECK=1 \
               -e FLASH_ATTN_SKIP_DEVICE_LOCK=1 \
               --privileged \
