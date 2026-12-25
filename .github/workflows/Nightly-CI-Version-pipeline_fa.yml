@@ -88,7 +88,7 @@ jobs:
           - arch: "950"
             cann_npu: "950"
             arch_label: arm64-950
-            runs_on: '["Nightly-CI-Version-pipeline_fa"]'
+            runs_on: '["950", "Nightly-CI-Version-pipeline_fa"]'
             docker_image: kcp-a5dt-cann93-synced:latest
             build_npu: "all"
             flavors: fa3 fa4
