@@ -259,7 +259,10 @@ def publish_case_result(spec, folder, write_json, results=None):
             result[f"{phase}_duration_s"] = json.loads(path.read_text())["duration_s"]
     write_json(folder / "result.json", result)
     write_json(folder.parents[2] / "results" / f"{api}_{case_id:04d}.json", result)
-    if status == "passed" and os.getenv("FLASH_ATTN_KEEP_PASS_DATA") != "1":
+    # Rechecks retain reports and the initial failure, not 30 extra tensor dumps.
+    if (status == "passed" or os.getenv("FLASH_ATTN_CT_ROUND") == "1") and os.getenv(
+        "FLASH_ATTN_KEEP_PASS_DATA"
+    ) != "1":
         for name in ("inputs.pt", "actual.pt", "references.pt"):
             (folder / name).unlink(missing_ok=True)
 

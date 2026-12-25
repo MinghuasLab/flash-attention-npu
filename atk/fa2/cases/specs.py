@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import random
 from collections import Counter
 from pathlib import Path
@@ -32,6 +33,12 @@ APIS = {
     "kvcache": "flash_attn_with_kvcache",
     "scheduler": "get_scheduler_metadata",
 }
+# Keep the original API positions so a Nightly seed also reproduces locally.
+API_SEED_INDEX = {api: index for index, api in enumerate(APIS)}
+if os.environ.get("FLASH_ATTN_SKIP_PACKED") == "1":
+    APIS = {api: name for api, name in APIS.items() if not api.endswith("packed")}
+    SPACE["case_counts"] = {api: SPACE["case_counts"][api] for api in APIS}
+
 QKV_PACKED = {"qkvpacked", "varlen_qkvpacked"}
 VARLEN = {"varlen", "varlen_qkvpacked", "varlen_kvpacked"}
 CACHE = {"kvcache", "scheduler"}
@@ -119,7 +126,7 @@ def validate(s, cores):
 
 def _sample(api, case_id, attempt, cores):
     n, dtype_index = divmod(case_id, 2)
-    seed = SPACE["seed"] + list(APIS).index(api) * 100000 + case_id
+    seed = SPACE["seed"] + API_SEED_INDEX[api] * 100000 + case_id
     rng = random.Random(seed + attempt * 1000000007)
     batch = min(pick(rng, "batch"), 8)
     heads = min(pick(rng, "heads"), 32)

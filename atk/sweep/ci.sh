@@ -25,6 +25,8 @@
 #   --seed-log   append one summary line per run to this file
 #                (default <harness>/runs/seed_history.log)
 #
+# Nightly sets FLASH_ATTN_CT_RECHECK=1 to rerun each numerical failure with
+# 30 seeds on its original worker and use the CT dual verdict for that case.
 # Exit code: 0 iff every case passed (and at least one ran).
 set -eo pipefail
 
@@ -156,6 +158,8 @@ shopt -s nullglob
 for src in "$AUDIT"/manifests/*.json "$AUDIT"/result/*/json/all_*.json; do
   cp "$src" "$FROZEN/"
 done
+# Called by the EXIT trap below.
+# shellcheck disable=SC2317
 restore_frozen() {
   for src in "$FROZEN"/*.json; do
     [ -f "$src" ] || continue
@@ -207,8 +211,9 @@ runner_status=0
 "${RUNNER[@]}" --run-dir "$OUT/run" 2>&1 | tee "$OUT/run.log" || runner_status=$?
 
 # --- summarize, classify failures, write seed logs ---
-"$ATK_PYTHON" - "$OUT" <<'PYEOF'
-import glob, json, os, sys, collections, datetime
+summary_status=0
+"$ATK_PYTHON" - "$OUT" "$runner_status" <<'PYEOF' || summary_status=$?
+import glob, json, os, sys, collections
 out = sys.argv[1]
 rows = []
 for f in glob.glob(f'{out}/run/results/*.json'):
@@ -227,14 +232,29 @@ for r in rows:
 cls = {'total': len(rows), 'passed': sum(1 for r in rows if r['status'] == 'passed'),
        'failed_groups': [{'api': k[0], 'fail_outputs': k[1], 'stage': k[2], 'count': v,
                           'case_ids': sorted(examples[k])[:20]} for k, v in groups.most_common()]}
+rechecks = [dict(api=r['api'], id=r['id'], **r['ct_recheck']) for r in rows if 'ct_recheck' in r]
+if rechecks:
+    cls['ct_rechecks'] = rechecks
 json.dump(cls, open(f'{out}/classify.json', 'w'), indent=2, ensure_ascii=False)
 bi = json.load(open(f'{out}/build_info.json'))
 seed = open(f'{out}/seed').read().strip()
-verdict = 'PASS' if cls['total'] == cls['passed'] and cls['total'] else 'FAIL'
+expected = json.load(open(f'{out}/manifests/coverage.json'))['total_cases']
+summary_path = f'{out}/run/summary.json'
+summary = json.load(open(summary_path)) if os.path.isfile(summary_path) else {}
+complete = (expected > 0 and cls['total'] == cls['passed'] == expected
+            and summary.get('expected') == summary.get('totals', {}).get('passed') == expected)
+verdict = 'PASS' if sys.argv[2] == '0' and complete else 'FAIL'
 with open(f'{out}/report.txt', 'w') as rpt:
     rpt.write(f'ATK random sweep  seed={seed}  {verdict}\n')
     rpt.write(f"repo={bi['git_ref']}@{bi['git'][:12]} so={bi['so_sha256'][:16]} device={bi['device']}\n")
     rpt.write(f"total={cls['total']} passed={cls['passed']} failed={cls['total']-cls['passed']}\n\n")
+    if not complete or sys.argv[2] != '0':
+        rpt.write(f"expected={expected} runner_exit={sys.argv[2]} summary={summary.get('totals')}\n")
+    for check in rechecks:
+        rpt.write(f"CT {check['api']} id={check['id']} rounds={check['rounds']} "
+                  f"status={check['status']} details={check['directory']}\n")
+        if check.get('message'):
+            rpt.write(f"  {check['message']}\n")
     for g in cls['failed_groups']:
         rpt.write(f"[{g['count']}] {g['api']} fail={g['fail_outputs']} stage={g['stage']}\n")
         for cid in g['case_ids']:
@@ -244,12 +264,12 @@ line = (f"{seed} {verdict} total={cls['total']} passed={cls['passed']}"
         f" ref={bi['git_ref']}@{bi['git'][:12]} so={bi['so_sha256'][:12]} count={bi['count']}")
 open(f'{out}/seed.log', 'w').write(line + '\n')
 print(open(f'{out}/report.txt').read())
+sys.exit(0 if verdict == 'PASS' else 1)
 PYEOF
 
 [ -f "$OUT/run/summary.json" ] && cp "$OUT/run/summary.json" "$OUT/"
 mkdir -p "$(dirname "$SEED_LOG")"
 cat "$OUT/seed.log" >> "$SEED_LOG"
 
-read -r total passed < <("$ATK_PYTHON" -c 'import json,sys; s=json.load(open(sys.argv[1])); print(s["expected"], s["totals"]["passed"])' "$OUT/run/summary.json" 2>/dev/null || echo "0 0")
-echo "ATK-CI done: total=$total passed=$passed  (seed log: $SEED_LOG)"
-[ "$runner_status" = "0" ] && [ "$total" = "$passed" ] && [ "$total" != "0" ]
+echo "ATK-CI done (seed log: $SEED_LOG)"
+exit "$summary_status"

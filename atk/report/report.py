@@ -54,9 +54,13 @@ def main():
             dtype=spec["dtype"],
             mode=spec["mode"],
             status=r["status"],
+            atk_status=r.get("atk_status", r["status"]),
+            ct_status=r.get("ct_recheck", {}).get("status", ""),
+            ct_rounds=r.get("ct_recheck", {}).get("rounds", ""),
+            ct_directory=r.get("ct_recheck", {}).get("directory", ""),
             failed_outputs=",".join(failed),
             error_stage=error.get("stage", ""),
-            error_message=cause,
+            error_message=cause or error.get("message", ""),
             npu_duration_s=r.get("npu_duration_s"),
             cpu_duration_s=r.get("cpu_duration_s"),
             reproduce=f"bash atk/sweep/run.sh --api {spec['api']} --case-id {spec['id']} {replay_options}",
@@ -148,6 +152,14 @@ def main():
         lines.append(
             f"| {api} | {counts['passed']} | {counts['failed']} | {counts['error']} | {counts['not_executed']} |"
         )
+    rechecks = Counter(r["ct_status"] for r in rows if r["ct_status"])
+    if rechecks:
+        lines += [
+            "",
+            f"CT 复检共 {sum(rechecks.values())} 例，通过 {rechecks['passed']} 例，"
+            f"失败 {rechecks['failed']} 例，执行错误 {rechecks['error']} 例。",
+            "汇总按最终判定统计。atk_status 和 failed_outputs 保留初判，ct_status 记录复检结论。",
+        ]
     lines += [
         "",
         "ATK 原生分批 Excel/JSON 报告在 `atk_output/*/report/`。汇总表为 `report.xlsx`，逐例参数和判据在 `results.csv` / `results.json`。",

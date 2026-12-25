@@ -371,6 +371,12 @@ def main():
                             indent=2,
                         )
                     )
+            if env.get("FLASH_ATTN_CT_RECHECK") == "1":
+                from ct_recheck import recheck_batch
+
+                if proc.returncode and not interrupted:
+                    raise RuntimeError(f"ATK exited with {proc.returncode}; inspect {log_path}")
+                recheck_batch(run_dir, batch, all_atk, command, env)
             batches += 1
             summary = summarize(run_dir, selected)
             print(

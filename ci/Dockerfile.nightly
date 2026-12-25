@@ -39,5 +39,32 @@ RUN set -eu; \
     test -f /usr/local/Ascend/ascend-toolkit/set_env.sh || \
         test -f /usr/local/Ascend/cann/set_env.sh
 
+# Check the final Python environment after replacing CANN. Keep working
+# installations from the runner image and fetch only missing tools.
+RUN <<'TOOLS'
+set -eu
+wheels=()
+if ! python3 -m pip show ATK >/dev/null 2>&1 || ! command -v atk >/dev/null; then
+    wheels+=("https://gitcode.com/AscendTest/ATK/releases/download/v26.9.24/atk-26.9.24-cp312-cp312-linux_aarch64.whl#sha256=76071df1f96ead2b147eef30b0b670bb67756372ef3d2a29cdd8172f9bc806e1")
+fi
+if ! python3 -m pip show ct-tool >/dev/null 2>&1 || ! command -v ct >/dev/null; then
+    wheels+=("https://gitcode.com/Wei_NaChuan/ct/releases/download/v0.11.1/ct_tool-0.11.1-py3-none-any.whl#sha256=e806f42a4e10972d0cfbd681b70ab4aff292fdb4ca5798d69819f4508ded8a52")
+fi
+if (( ${#wheels[@]} )); then
+    python3 -m pip install --no-cache-dir "${wheels[@]}"
+fi
+command -v atk
+ct --version
+# No NPU driver is mounted during docker build.
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 - <<'PYTHON'
+from importlib.metadata import version
+from atk.tasks.post_process.ct_tool_accuracy_compare import dual
+
+if not callable(dual):
+    raise RuntimeError("ATK cannot load CT dual comparison")
+print(f"ATK {version('ATK')}, ct-tool {version('ct-tool')}")
+PYTHON
+TOOLS
+
 ENTRYPOINT []
 CMD ["/bin/bash"]
