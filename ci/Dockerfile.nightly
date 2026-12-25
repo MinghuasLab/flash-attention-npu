@@ -38,3 +38,6 @@ RUN set -eu; \
     done; \
     test -f /usr/local/Ascend/ascend-toolkit/set_env.sh || \
         test -f /usr/local/Ascend/cann/set_env.sh
+
+ENTRYPOINT []
+CMD ["/bin/bash"]
