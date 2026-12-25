@@ -7,6 +7,15 @@ ARG TOOLKIT_ETAG
 ARG OPS_URL
 ARG OPS_ETAG
 
+# Do not inherit a version-specific CANN environment from the base image.
+ENV BASH_ENV="" \
+    ENV="" \
+    ASCEND_ENV_FILE="" \
+    ASCEND_HOME_PATH="" \
+    ASCEND_TOOLKIT_HOME="" \
+    ASCEND_OPP_PATH="" \
+    ASCEND_AICPU_PATH=""
+
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Install inside the image. The runner's driver is mounted only at runtime.
