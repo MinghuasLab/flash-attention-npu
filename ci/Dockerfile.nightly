@@ -16,6 +16,10 @@ ENV BASH_ENV="" \
     ASCEND_OPP_PATH="" \
     ASCEND_AICPU_PATH=""
 
+# The base image may source its pinned CANN release from an inherited entrypoint.
+# The derived image must start commands directly after installing daily CANN.
+ENTRYPOINT []
+
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Install inside the image. The runner's driver is mounted only at runtime.
