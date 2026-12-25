@@ -59,9 +59,13 @@ def bwd_kernel(dtype_key: str, layout: tuple, deterministic: bool) -> Kernel:
     layout_key, display, _ = layout
     det = "true" if deterministic else "false"
     suffix = "_det" if deterministic else ""
+    # Only non-deterministic BNSD can split a BAND column across cores.
+    band = (
+        "#define FAG_BAND_SCHEDULE_KERNEL\n" if layout_key == "bnsd" and not deterministic else ""
+    )
     content = (
         PRELUDE + f"// v3 (950) backward dispatch, {dtype_key} x {display} variant.\n\n"
-        '#include "fag_bwd_dispatch_impl.hpp"\n\n'
+        f'{band}#include "fag_bwd_dispatch_impl.hpp"\n\n'
         f"template void fag_bwd::LaunchGeneric<{ctype}, fag_bwd::Layout::{display}, {det}>(\n"
         "    const fag_bwd::LaunchArgs&, bool);\n"
     )
