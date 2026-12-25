@@ -191,6 +191,9 @@ def validate(s, cores):
         assert 2 <= s["num_splits"] <= cores
     if s["backward"]:
         assert s["api"] in ("fixed", "varlen") and not s["paged"] and s["layout"] != "BNSD"
+        assert not (s["deterministic"] and s["dim"] > 256), (
+            "deterministic backward requires headdim <= 256"
+        )
         assert not has_empty_sequence(s), "backward requires nonempty Q and KV sequences"
         assert not (
             s["deterministic"]
