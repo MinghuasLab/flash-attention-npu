@@ -937,6 +937,8 @@ bwd_headdim_cases = [
     (torch.float16, 1, 2, 2, 128, 128, 256, True, 0.0, "fp16-d256-control"),
     (torch.bfloat16, 1, 2, 2, 128, 128, 512, True, 0.0, "bf16-d512-causal"),
     (torch.float16, 1, 4, 2, 128, 128, 512, True, 0.0, "fp16-gqa-causal"),
+    (torch.bfloat16, 1, 2, 1, 1537, 261, 512, False, 0.0, "split-q-d512-gqa"),
+    (torch.float16, 1, 1, 1, 1025, 187, 128, False, 0.0, "split-q-d128-mha"),
 ]
 
 
@@ -1398,6 +1400,8 @@ varlen_bwd_headdim_cases = [
     (torch.float16, 2, 2, [33, 32, 63], [48, 31, 49], 512, True, 0.0, "fp16-d512-causal"),
     (torch.bfloat16, 4, 2, [17, 47, 65], [31, 33, 65], 512, False, 30.0, "bf16-d512-gqa-softcap"),
     (torch.float16, 2, 2, [33, 32, 63], [48, 31, 49], 464, True, 0.0, "fp16-d464-align16"),
+    (torch.float16, 2, 1, [1537, 65], [261, 97], 256, False, 0.0, "split-q-d256-ragged"),
+    (torch.bfloat16, 1, 1, [1025, 33], [187, 49], 512, False, 0.0, "split-q-d512-ragged"),
 ]
 
 

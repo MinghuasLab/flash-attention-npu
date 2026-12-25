@@ -297,8 +297,9 @@ class FlashAttentionScoreGrad950Partial {
 #ifdef __DAV_VEC__
         SetVecEvents();
 #endif
-        // Each (batch, n2, s2Block) group stays on one AIC for local dk/dv
-        // accumulate. Partial reloads K^T/V^T every task (no group residency).
+        // Partial reloads K/V and atomically adds wide dK/dV on every task.
+        const uint32_t columns = tiling_->splitQColumns;
+        const uint32_t owner = columns ? coreIdx % columns : coreIdx;
         uint64_t taskId = 0;
         uint64_t kvGroupId = 0;
         bool hasPrev = false;
@@ -313,13 +314,16 @@ class FlashAttentionScoreGrad950Partial {
 
             for (uint32_t n2Idx = 0; n2Idx < kvHeadNum_; ++n2Idx) {
                 for (uint32_t s2BlockIdx = 0; s2BlockIdx < s2BlockNum; ++s2BlockIdx, ++kvGroupId) {
-                    if ((kvGroupId % coreNum_) != coreIdx) {
+                    if ((kvGroupId % coreNum_) != owner) {
                         continue;
                     }
 
                     uint32_t firstValidS1 = 0;
                     uint32_t validS1Num = 0;
                     GetValidS1BlockRange(s1Length, s2Length, s2BlockIdx, firstValidS1, validS1Num);
+                    if (columns) {
+                        SplitQueryRows(coreIdx, coreNum_, columns, firstValidS1, validS1Num);
+                    }
                     const uint32_t tasksInGroup = groupNum_ * validS1Num;
                     if (tasksInGroup == 0) {
                         continue;

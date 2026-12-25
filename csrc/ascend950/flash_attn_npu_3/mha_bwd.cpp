@@ -23,6 +23,7 @@
 // (torch >= 2.14 headers need C++20, which the bisheng ASC frontend cannot
 // parse) and only marshals tensor data into the launch-args struct.
 #include "fag_bwd_d512_partial_host.hpp"
+#include "fag_cross_plan.hpp"
 #include "tiling/platform/platform_ascendc.h"
 #include "torch_npu/csrc/core/npu/CachingHostAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
@@ -229,7 +230,10 @@ int32_t FagProbePrefixStatus(const at::Tensor& q, const at::Tensor& k, int64_t m
 
 // Python owns the slot so it is released before NPU runtime shutdown.
 struct FagUpload {
-    // Opt-in only: the caller guarantees all writes bump the PyTorch version
+    // A private slot belongs to one autograd graph. Its saved tensors have
+    // already passed the autograd version checks before each backward.
+    bool graphOwned = false;
+    // Cross-graph reuse is opt-in: all writes must bump the PyTorch version
     // (no raw storage writes, .data aliases, graph replay or external DMA).
     struct Prefix {
         c10::Stream stream;
@@ -246,6 +250,7 @@ struct FagUpload {
         std::optional<c10::Stream> stream;
         at::Tensor host;
         at::Tensor device;
+        fag_cross::Plan plan;
     };
     static constexpr size_t capacity = 8;
     Entry entries[capacity];
@@ -366,6 +371,8 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
     const int32_t* used_kv = nullptr;
     // An explicit CPU prefix pair avoids a stream-wide wait on TND metadata.
     // Take a private snapshot so validation, tiling and the device see identical values.
+    const bool longQuery = !is_causal && q_seqlen >= 1024 && q_seqlen >= 2 * kv_seqlen && qk_head_dim == v_head_dim &&
+                           batch_size * num_heads_kv * ((kv_seqlen + 127) / 128) <= 16;
     bool host_prefix = false;
     bool track_prefix = false, eligible_device = false;
     int64_t qv = 0, kv = 0;
@@ -388,8 +395,9 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
                                (batch_size == 1 && num_heads_kv == 1 && q_seqlen >= 2048 && q_seqlen <= 2056));
         const bool smallMla = is_mla && is_causal && num_heads == 96 && num_heads_kv == 1 && batch_size == 1 &&
                               q_seqlen > 128 && q_seqlen <= 256 && q_seqlen <= kv_seqlen && kv_seqlen <= 384;
-        TORCH_CHECK(!host_prefix || ((dense128 || smallMla) && !deterministic && !seqused_q_ && !seqused_k_ &&
-                                     softcap == 0 && window_size_left == -1 && window_size_right == -1),
+        TORCH_CHECK(!host_prefix ||
+                        ((dense128 || smallMla || (longQuery && batch_size <= 2)) && !deterministic && !seqused_q_ &&
+                         !seqused_k_ && softcap == 0 && window_size_left == -1 && window_size_right == -1),
                     "Ascend950 v3 bwd: unsupported CPU prefix shape or options");
         TORCH_CHECK(host_prefix || (cu_q_tensor.device() == q.device() && cu_k_tensor.device() == q.device()),
                     "Ascend950 v3 bwd: cu_seqlens must be on the query NPU device");
@@ -414,17 +422,18 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
         }
         TORCH_CHECK(aicpu_mode != 2 || use_aicpu, "Required AICPU FAG tiling is unavailable for this TND input");
         // Always validate the snapshot against this call's shape, including on hits.
-        eligible_device = !host_prefix && !use_aicpu && last && (dense128 || smallMla) && !deterministic &&
-                          !seqused_q_ && !seqused_k_ && softcap == 0 && window_size_left == -1 &&
-                          window_size_right == -1;
+        eligible_device = !host_prefix && !use_aicpu && last &&
+                          (dense128 || smallMla || (longQuery && batch_size <= 2)) && !deterministic && !seqused_q_ &&
+                          !seqused_k_ && softcap == 0 && window_size_left == -1 && window_size_right == -1;
         static const bool versioned = [] {
             const char* flag = std::getenv("FAG_TND_VERSIONED_PREFIX");
             return flag && std::strcmp(flag, "1") == 0;
         }();
         aclmdlRICaptureStatus capture{};
         aclmdlRI model{};
-        track_prefix = eligible_device && versioned && !cu_q_tensor.is_inference() && !cu_k_tensor.is_inference() &&
-                       cu_q_tensor.is_contiguous() && cu_k_tensor.is_contiguous() &&
+        track_prefix = eligible_device && (versioned || (last->graphOwned && longQuery && batch_size <= 2)) &&
+                       !cu_q_tensor.is_inference() && !cu_k_tensor.is_inference() && cu_q_tensor.is_contiguous() &&
+                       cu_k_tensor.is_contiguous() &&
                        aclmdlRICaptureGetInfo(current_stream.stream(false), &capture, &model) == ACL_SUCCESS &&
                        capture == ACL_MODEL_RI_CAPTURE_STATUS_NONE;
         if (track_prefix) {
@@ -606,6 +615,7 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
         return FagInputStrides{tensor_strides(q),    tensor_strides(k),   tensor_strides(v),
                                tensor_strides(dout), tensor_strides(out), 1};
     };
+    std::optional<fag_cross::Key> cross_key;
     std::optional<FAGTiling950::FAGTilingData> host_tiling;
     FAGTiling950::MlaTilingData mla_tiling_data{};
     int32_t aicpu_state = 0;
@@ -775,6 +785,18 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
                 ++last->prefix_reads;
                 host_prefix = true;
             }
+            // A graph-local slot can replay its validated split-Q schedule.
+            // track_prefix already excluded capture and checked prefix versions.
+            if (track_prefix && last->graphOwned && !dq_ && !dk_ && !dv_ && !includeSoftmaxD) {
+                cross_key = fag_cross::MakeKey(fag_info, q_lengths, kv_lengths, q, k, v, out, dout, softmax_lse);
+                const auto& entry = last->entries[last->recent];
+                if (cross_key && entry.plan.key == cross_key && entry.stream == current_stream.unwrap()) {
+                    ++last->hits;
+                    entry.plan.Launch(current_stream.stream(false), entry.device, prefix_stride, dout, q, k, v, out,
+                                      softmax_lse, dq, dk, dv);
+                    return {dq, dk, dv};
+                }
+            }
             if (deterministic) {
                 // Deterministic schedules can write gradients directly per active
                 // tile, bypassing the full-buffer zeroed-workspace post pass.
@@ -929,10 +951,11 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
         const int64_t upload_bytes = host_prefix ? prefix_offset + 2 * prefix_stride : bytes;
         aclmdlRICaptureStatus capture{};
         aclmdlRI model{};
-        const bool eligible = (eligible_device || host_prefix || (!is_varlen && !is_bnsd)) && !deterministic &&
-                              !seqused_q_ && !seqused_k_ && !has_softcap &&
-                              ((qk_head_dim == 128 && v_head_dim == 128 && num_heads == 8 && q_seqlen <= 2056) ||
-                               (is_mla && num_heads == 96 && num_heads_kv == 1 && batch_size == 1 && kv_seqlen <= 384));
+        const bool eligible =
+            (eligible_device || host_prefix || (!is_varlen && !is_bnsd)) && !deterministic && !seqused_q_ &&
+            !seqused_k_ && !has_softcap &&
+            (longQuery || (qk_head_dim == 128 && v_head_dim == 128 && num_heads == 8 && q_seqlen <= 2056) ||
+             (is_mla && num_heads == 96 && num_heads_kv == 1 && batch_size == 1 && kv_seqlen <= 384));
         const bool reusable = last != nullptr && eligible &&
                               aclmdlRICaptureGetInfo(current_stream.stream(false), &capture, &model) == ACL_SUCCESS &&
                               capture == ACL_MODEL_RI_CAPTURE_STATUS_NONE;
@@ -1073,9 +1096,10 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
         c10_npu::NPUCachingAllocator::recordStream(mask_npu_tensor.storage().data_ptr(), current_stream);
     }
 
-    // Flush queued PyTorch NPU work (for example tiling, mask and cumulative
-    // lengths) before launching the raw mixed AIC/AIV kernel on the ACL stream.
-    const auto stream = current_stream.stream(true);
+    // Queue the packed TND kernel behind earlier PyTorch work. Direct ACL
+    // copies and the generic launch still require flushing that queue first.
+    const bool queued = host_prefix && longQuery && last && (!track_prefix || last->graphOwned) && !raw_tiling_copy;
+    const auto stream = current_stream.stream(!queued);
     if (raw_tiling_copy) {
         const size_t bytes = tiling_cpu.nbytes();
         const aclError status = aclrtMemcpyAsync(tiling_device.data_ptr(), bytes, tiling_cpu.const_data_ptr(), bytes,
@@ -1088,7 +1112,8 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
         // storage before publishing it. Hits are restricted to this same stream,
         // including when a ring overwrite or thread exit drops the last reference.
         c10_npu::NPUCachingAllocator::recordStream(tiling_device.storage().data_ptr(), current_stream);
-        last->entries[last->next] = {current_stream.unwrap(), tiling_cpu, tiling_device};
+        last->entries[last->next] = {current_stream.unwrap(), tiling_cpu, tiling_device,
+                                     fag_cross::Plan::ForUpload(cross_key, *host_tiling)};
         last->recent = last->next;
         last->next = (last->next + 1) % FagUpload::capacity;
         ++last->uploads;
@@ -1124,19 +1149,26 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
     // kernel keeps its own boundary. Host TUs never name the ASC dtype
     // types (unavailable to the host frontend for torch >= 2.14 builds).
     const bool is_bf16 = q.dtype() == at::kBFloat16;
-    fa_profile::LaunchAiCore(
-        stream, launch_cores,
-        {FA_DFX_IN(dout, q, k, v, out, mask_npu_tensor, softmax_lse, cu_q_device, cu_k_device, seqused_q_, seqused_k_),
-         FA_DFX_OUT(dq, dk, dv)},
-        [&] {
-            if (d512_partial) {
-                TORCH_CHECK(!deterministic, "Ascend950 v3 bwd: d512Partial requires non-deterministic path");
-                launch_fag_d512_partial(launch_args);
-            } else {
-                fag_bwd::launch_fag_backward_950(launch_args, column_plan_kind, is_mla, deterministic,
-                                                 launch_single_vec, is_bf16);
-            }
-        });
+    fa_profile::TensorInfo profile{
+        FA_DFX_IN(dout, q, k, v, out, mask_npu_tensor, softmax_lse, cu_q_device, cu_k_device, seqused_q_, seqused_k_),
+        FA_DFX_OUT(dq, dk, dv)};
+    // The submission may outlive this frame. Capture launch arguments by
+    // value, including ownership of the private metadata and scratch storage.
+    auto launch = [=] {
+        if (d512_partial) {
+            TORCH_CHECK(!deterministic, "Ascend950 v3 bwd: d512Partial requires non-deterministic path");
+            launch_fag_d512_partial(launch_args);
+        } else {
+            fag_bwd::launch_fag_backward_950(launch_args, column_plan_kind, is_mla, deterministic, launch_single_vec,
+                                             is_bf16);
+        }
+    };
+    if (queued) {
+        fa_profile::RunAiCore("ascendc_fag_tnd", stream, launch_cores, std::move(profile),
+                              [launch, workspace, tiling_device] { launch(); });
+    } else {
+        fa_profile::LaunchAiCore(stream, launch_cores, profile, launch);
+    }
 
     if (asyncGeneric) {
         constexpr auto offset = offsetof(fag_aicpu::Result, status);

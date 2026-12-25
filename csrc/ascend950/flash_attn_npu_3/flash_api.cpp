@@ -350,6 +350,12 @@ PYBIND11_MODULE(flash_attn_npu_3_950, m)
           py::arg("used_k") = py::none(), py::arg("exact_packed") = false);
     py::class_<FagUpload>(m, "_FagUpload")
         .def(py::init<>())
+        .def_static("for_graph",
+                    [] {
+                        auto slot = std::make_unique<FagUpload>();
+                        slot->graphOwned = true;
+                        return slot;
+                    })
         .def_readonly("hits", &FagUpload::hits)
         .def_readonly("prefix_hits", &FagUpload::prefix_hits)
         .def_readonly("prefix_reads", &FagUpload::prefix_reads)
@@ -362,6 +368,8 @@ PYBIND11_MODULE(flash_attn_npu_3_950, m)
     m.attr("_fag_optional_softmax_d") = true;
     m.def("_bwd_async_tnd", &fag_async_tnd);
     m.def("_bwd_allocating_tnd", &mha_bwd_allocating_tnd);
+    m.def("_bwd_cross", fag_cross::Bind<FagUpload>(&mha_bwd<false>, nullptr, false));
+    m.attr("_fag_host_cross_prefix") = true;
     m.def("bwd", &mha_bwd<false>, "Backward pass (Ascend 950)", py::arg("dout"), py::arg("q"), py::arg("k"),
           py::arg("v"), py::arg("out"), py::arg("softmax_lse"), py::arg("dq"), py::arg("dk"), py::arg("dv"),
           py::arg("cu_seqlens_q"), py::arg("cu_seqlens_k"), py::arg("seqused_q"), py::arg("seqused_k"),

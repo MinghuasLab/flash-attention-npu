@@ -812,6 +812,45 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
              std::all_of(info.actualSeqKv, info.actualSeqKv + info.batch,
                          [&](int64_t length) { return static_cast<uint64_t>(length) == info.kvSeqlen; }));
 
+        // Dense cross-attention with too few KV columns to occupy the AICs.
+        // The kernel walks actual KV blocks across packed batches. Counting
+        // max-length padding here would leave lanes assigned to absent columns.
+        uint64_t columns = info.batch * info.kvHeadNum * CeilDivU64(info.kvSeqlen, tiling.kvTile);
+        constexpr uint64_t compactKv = 112;
+        bool compact = false;
+        const bool supported = info.qkHeadDim == 128 || info.qkHeadDim == 256;
+        if (info.layout == Layout::TND && (info.batch == 2 || (supported && info.batch == 1)) && info.actualSeqKv &&
+            !info.hasUsedLengths && info.actualSeqKv[0] > 0 && (info.batch == 1 || info.actualSeqKv[1] > 0)) {
+            uint64_t tiles = 0;
+            uint64_t compactTiles = 0;
+            uint64_t longest = 0;
+            for (uint64_t b = 0; b < info.batch; ++b) {
+                const auto length = static_cast<uint64_t>(info.actualSeqKv[b]);
+                tiles += CeilDivU64(length, tiling.kvTile);
+                compactTiles += CeilDivU64(length, compactKv);
+                longest = std::max(longest, length);
+            }
+            columns = info.kvHeadNum * tiles;
+            // Redistribute a short tail of the longest KV sequence over its
+            // preceding tiles. A smaller width cannot reduce any segment's
+            // tile count, so equal totals preserve the assignment of every
+            // column. UB rows stay 128 wide and L1 receives seven NZ blocks.
+            const auto tail = longest % tiling.kvTile;
+            compact = supported && tiling.kvTile == 128 && tiles >= 4 && compactTiles == tiles && tail > 0 &&
+                      tail <= tiling.kvTile / 4;
+        }
+        if (!info.deterministic && info.maskType == MaskType::NO_MASK && info.qSeqlen >= 2 * info.kvSeqlen &&
+            info.qSeqlen >= 1024 && info.qkHeadDim == info.vHeadDim && columns * 2 <= tiling.usedCoreNum &&
+            !singleVec && !earlyDkv && !tiling.wideDvDirect && !tiling.dkCastInUb && !tiling.wideDvResident &&
+            !tiling.wideHeadOwn && !tiling.legacyVarlenSchedule && !tiling.columnPlanKind) {
+            tiling.splitQColumns = static_cast<uint32_t>(columns);
+            if (compact) {
+                tiling.kvTile = compactKv;
+            }
+            // Multiple writers must add to zeroed FP32 dK/dV, including the first stripe.
+            tiling.skipDkvClear = 0;
+        }
+
         uint64_t dqWsSize = tiling.totalQ * tiling.qHeadNum * tiling.qkHeadDim * FP32_BYTES;
         uint64_t dkWsSize = (earlyDkv || tiling.dkCastInUb != 0)
                                 ? 0ULL

@@ -9,6 +9,8 @@ from typing import Optional, Tuple, Union
 import torch
 from torch.utils import _python_dispatch
 
+from _flash_attn_npu_950 import can_run_cross_backward, prepare_prefix
+
 # isort: off
 import flash_attn_npu_3_950
 from ._custom_mask_validation import validate_cache, validate_forward
@@ -476,6 +478,7 @@ _UPLOAD_TYPE = getattr(flash_attn_npu_3_950, "_FagUpload", None)
 # Worker threads release their own buffers on exit. A process-wide LRU can
 # evict a live worker's slot and can reuse a stale slot after thread ID reuse.
 _BACKWARD_STATE = threading.local()
+_keep_graph = getattr(torch._C._autograd, "_get_current_graph_task_keep_graph", None)
 
 
 @atexit.register
@@ -755,7 +758,18 @@ def _flash_attn_backward_allocating(
         is None
         and _can_use_eager_impl(tensors, require_no_grad=torch.is_grad_enabled())
     )
-    if can_allocate_tnd and _NATIVE_TND_ALLOCATING is not None:
+    # The native upload slot holds two sequences and checks stream and identity.
+    reuse_prefix = (
+        can_allocate_tnd
+        and _UPLOAD_TYPE is not None
+        and not _AICPU_REUSE_ENABLED
+        and os.environ.get("FAG_TND_VERSIONED_PREFIX") == "1"
+        and cu_q.numel() <= 3
+        and max_seqlen_q is not None
+        and max_seqlen_k is not None
+        and max_seqlen_q >= max(1024, 2 * max_seqlen_k)
+    )
+    if can_allocate_tnd and _NATIVE_TND_ALLOCATING is not None and not reuse_prefix:
         grads = _NATIVE_TND_ALLOCATING(
             dout,
             q,
@@ -822,6 +836,7 @@ def _flash_attn_backward_allocating(
                 _LAYOUT_TND,
                 buffers[0] if buffers else None,
                 False,
+                *((_upload_slot(),) if reuse_prefix else ()),
             )
             return dq, dk, dv
         dq, dk, dv, _ = flash_attn_npu_3_950.bwd(
@@ -1259,6 +1274,54 @@ class FlashAttnFunc(torch.autograd.Function):
         if ctx.quant_mode == 1:
             raise NotImplementedError("Ascend950 V3 FP8 supports forward only")
         q, k, v, out, softmax_lse = ctx.saved_tensors
+        # Short cross-attention kernels can finish before mutable custom-op dispatch.
+        # Like the allocating TND path, let the native binding own fresh gradients.
+        if (
+            _OPTIONAL_SOFTMAX_D
+            and _UPLOAD_TYPE is not None
+            and not torch.is_grad_enabled()
+            and not ctx.causal
+            and not ctx.deterministic
+            and not ctx.softcap
+            and ctx.window_size == (-1, -1)
+            and _can_use_eager_impl((dout, q, k, v, out, softmax_lse), require_no_grad=False)
+            and q.ndim == 4
+            and q.shape[1] >= 1024
+            and q.shape[1] >= 2 * k.shape[1]
+            and q.shape[0] * k.shape[2] * ((k.shape[1] + 127) // 128) <= 16
+            and q.shape[-1] == k.shape[-1] == v.shape[-1] in (128, 256, 512)
+            and all(t.is_contiguous() for t in (q, k, v, out, softmax_lse))
+            and dout.stride(-1) == 1
+        ):
+            dq, dk, dv = flash_attn_npu_3_950.bwd(
+                dout,
+                q,
+                k,
+                v,
+                out,
+                softmax_lse,
+                None,
+                None,
+                None,  # allocate dq, dk, dv
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,  # dense sequences
+                ctx.softmax_scale,
+                False,
+                -1,
+                -1,
+                0.0,
+                False,
+                ctx.sm_margin,
+                _LAYOUT_BSND,
+                None,
+                False,
+                _upload_slot(),
+            )
+            return dq, dk, dv, *((None,) * 15)
         dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
         _flash_attn_backward(
             dout,
@@ -1335,6 +1398,8 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         cu_seqlens_q = _maybe_contiguous(cu_seqlens_q)
         cu_seqlens_k = _maybe_contiguous(cu_seqlens_k)
         _validate_varlen_query(q, cu_seqlens_q)
+        ctx.prefix_copy = None
+
         # The packed varlen query (cu_seqlens_q present) is always TND, never BNSD.
         layout = _LAYOUT_TND
         if scheduler_metadata is None:
@@ -1398,6 +1463,58 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         if ctx.quant_mode == 1:
             raise NotImplementedError("Ascend950 V3 FP8 supports forward only")
         q, k, v, out, softmax_lse, cu_q, cu_k, seqused_q, seqused_k = ctx.saved_tensors
+        # Read saved_tensors before consulting any retained metadata. Only
+        # allocate graph-local storage if autograd will keep this graph alive.
+        # Older runtimes without the lifetime query keep the ordinary path.
+        if (
+            ctx.prefix_copy is None
+            and not _AICPU_REUSE_ENABLED
+            and getattr(flash_attn_npu_3_950, "_fag_host_cross_prefix", False)
+            and hasattr(flash_attn_npu_3_950, "_bwd_cross")
+            and not torch.compiler.is_compiling()
+            and _keep_graph is not None
+            and _keep_graph()
+        ):
+            ctx.prefix_copy = prepare_prefix(
+                ctx,
+                q,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                seqused_q,
+                seqused_k,
+                ctx.max_seqlen_q,
+                ctx.max_seqlen_k,
+                ctx.causal,
+                ctx.window_size,
+                ctx.softcap,
+                ctx.deterministic,
+                upload_factory=_UPLOAD_TYPE.for_graph,
+            )
+        # The graph slot is created only for aligned, unmasked cross attention.
+        # Recheck dynamic backward arguments and mode before using the binding.
+        if (
+            ctx.prefix_copy is not None
+            and ctx.sm_margin == 0
+            and can_run_cross_backward(q, k, v, out, dout, softmax_lse, cu_q, cu_k)
+        ):
+            grads = flash_attn_npu_3_950._bwd_cross(
+                dout,
+                q,
+                k,
+                v,
+                out,
+                softmax_lse,
+                cu_q,
+                cu_k,
+                ctx.max_seqlen_q,
+                ctx.max_seqlen_k,
+                ctx.softmax_scale,
+                ctx.prefix_copy,
+            )
+            if grads is not None:
+                return grads + (None,) * 21
         dq, dk, dv = _flash_attn_backward_allocating(
             dout,
             q,

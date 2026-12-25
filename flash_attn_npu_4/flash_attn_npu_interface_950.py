@@ -1,11 +1,14 @@
 # Copyright (c) 2023, Tri Dao.
 # Modified by Minghua Shen, 2026.
 
+import threading
 from typing import Any, Callable, NamedTuple, Optional, Tuple
 
 import torch
 
 from .catlass_dsl import utils as _catlass_utils
+
+from _flash_attn_npu_950 import can_run_cross_backward, prepare_prefix
 
 # isort: off
 import flash_attn_npu_4_950
@@ -509,6 +512,9 @@ def _flash_attn_backward_op_fake(
     return softmax_d
 
 
+_tnd_uploads = threading.local()
+
+
 def _flash_attn_backward(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -855,6 +861,39 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         seqused_q = _maybe_contiguous(seqused_q)
         seqused_k = _maybe_contiguous(seqused_k)
 
+        ctx.prefix_copy = None
+        if (
+            getattr(flash_attn_npu_4_950, "_fag_host_cross_prefix", False)
+            and hasattr(flash_attn_npu_4_950, "_bwd_cross")
+            and page_table is None
+            and not pack_gqa
+            and qv is None
+            and gather_kv_indices is None
+            and learnable_sink is None
+            and mask_mod is None
+            and score_mod is None
+            and score_mod_bwd is None
+            and aux_tensors is None
+            and aux_scalars is None
+            and block_sparse_tensors is None
+        ):
+            ctx.prefix_copy = prepare_prefix(
+                ctx,
+                q,
+                k,
+                v,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                seqused_q,
+                seqused_k,
+                max_seqlen_q,
+                max_seqlen_k,
+                causal,
+                window_size,
+                softcap,
+                deterministic,
+            )
+
         build_scheduler_metadata = (
             scheduler_metadata is None
             and not disable_scheduler_metadata
@@ -943,6 +982,32 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k = (
             ctx.saved_tensors
         )
+        # Unpack saved_tensors first to retain autograd's in-place mutation checks.
+        if ctx.prefix_copy is not None and can_run_cross_backward(
+            q, k, v, out, dout, softmax_lse, cu_seqlens_q, cu_seqlens_k
+        ):
+            # Keep device prefixes for the ordinary fallback. Wait for the
+            # private forward copy only when entering the native TND path.
+            cq, ck = ctx.prefix_copy.lengths()
+            upload = getattr(_tnd_uploads, "slot", None)
+            if upload is None:
+                upload = _tnd_uploads.slot = flash_attn_npu_4_950._FagTndUpload()
+            grads = flash_attn_npu_4_950._bwd_cross(
+                dout,
+                q,
+                k,
+                v,
+                out,
+                softmax_lse,
+                cq,
+                ck,
+                ctx.max_seqlen_q,
+                ctx.max_seqlen_k,
+                ctx.softmax_scale,
+                upload,
+            )
+            if grads is not None:
+                return grads + (None,) * (len(ctx.needs_input_grad) - 3)
         win_l, win_r = ctx.window_size
         if win_l is not None and win_l < 0:
             win_l = None

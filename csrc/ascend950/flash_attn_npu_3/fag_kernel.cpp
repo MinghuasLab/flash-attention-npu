@@ -1693,7 +1693,9 @@ class FlashAttentionScoreGrad950 {
 #ifdef __DAV_VEC__
         SetVecEvents();
 #endif
-        // Assign each (batch, n2, s2Block) group to exactly one AIC so that
+        const uint32_t splitColumns = UseColumnPlan ? 0U : tiling_->splitQColumns;
+        const uint32_t columnOwner = splitColumns ? coreIdx % splitColumns : coreIdx;
+        // By default assign each (batch, n2, s2Block) group to one AIC so that
         // contiguous s1 ranges stay on the same core (KV L1 residency + local
         // dk/dv accumulate). Full mask round-robins kvGroupId. Causal pairs
         // column i with its complement so the heavy prefix is not piled onto
@@ -1798,7 +1800,7 @@ class FlashAttentionScoreGrad950 {
                         secondColumn = complement;
                     }
                 } else if (directRoundRobin) {
-                    firstColumn = (coreNum_ + coreIdx - static_cast<uint32_t>(kvGroupId % coreNum_)) % coreNum_;
+                    firstColumn = (coreNum_ + columnOwner - static_cast<uint32_t>(kvGroupId % coreNum_)) % coreNum_;
                 }
                 const uint32_t varlenColumns = varlenSchedule ? tiling_->legacyVarlenColumns[coreIdx][head] : 0;
                 for (uint32_t s2BlockIdx = firstColumn; s2BlockIdx < s2BlockNum;
@@ -1820,6 +1822,9 @@ class FlashAttentionScoreGrad950 {
                         validS1Num = ((s1Length + 127U) >> 7U) - firstValidS1;
                     } else {
                         GetValidS1BlockRange(s1Length, s2Length, s2BlockIdx, firstValidS1, validS1Num);
+                    }
+                    if (splitColumns) {
+                        SplitQueryRows(coreIdx, coreNum_, splitColumns, firstValidS1, validS1Num);
                     }
                     uint32_t groupStart = firstGroup;
                     uint32_t groupCount = groupsPerSegment;
@@ -2530,7 +2535,7 @@ class FlashAttentionScoreGrad950 {
             auto dv = MakeGmTensor(dvWorkspaceGm_, block.vOffset, block.s2Extend, vHeadDim_, kvHeadNum_ * vHeadDim_);
             mm345.ComputeDv(l1PTensor[pdsSlot], dv, Catlass::GemmCoord(block.s1Extend, vHeadDim_, block.s2Extend),
                             qdyPing, block.initDkv, block.flushDkv,
-                            /*enAtomicDv=*/tiling_->legacyVarlenSchedule == 2U ||
+                            /*enAtomicDv=*/tiling_->splitQColumns != 0 || tiling_->legacyVarlenSchedule == 2U ||
                                 (tiling_->legacyVarlenSchedule == 3U && block.s2Extend < 128U) ||
                                 (vHeadDim_ > BlockMmaddQKV::BASE && tiling_->wideDvResident == 0 &&
                                  !(tiling_->skipDkvClear != 0 && block.initDkv)),
@@ -2598,7 +2603,7 @@ class FlashAttentionScoreGrad950 {
             mm345.ComputeDqDk(
                 l1dSTensor[pdsSlot], k, dq, dk, Catlass::GemmCoord(block.s1Extend, qkHeadDim_, block.s2Extend), qdyPing,
                 /*waitResidentK=*/block.initDkv, /*enAtomicDq=*/block.atomicDq, block.initDkv, block.flushDkv,
-                /*enAtomicDk=*/tiling_->legacyVarlenSchedule == 2U ||
+                /*enAtomicDk=*/tiling_->splitQColumns != 0 || tiling_->legacyVarlenSchedule == 2U ||
                     (tiling_->legacyVarlenSchedule == 3U && block.s2Extend < 128U) ||
                     (qkHeadDim_ > BlockMmaddQKV::BASE && !(tiling_->skipDkvClear != 0 && block.initDkv)),
                 /*fixpipeScaleDk=*/1.0f, reuseKT, tiling_->wideDvResident != 0,
