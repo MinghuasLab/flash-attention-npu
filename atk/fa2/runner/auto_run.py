@@ -8,42 +8,12 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import time
 
+from npu_devices import idle_devices, wait_for_idle_devices
 from specs import REPORT, RUNNER
-
-
-def _table_row(line):
-    return [cell.strip() for cell in line.strip().strip("|").split("|")]
-
-
-def idle_devices(output):
-    """Require no processes and zero AICore use. Skip Alarm and Critical cards."""
-    no_process = {int(x) for x in re.findall(r"No running processes found in NPU\s+(\d+)", output)}
-    idle = set()
-    rows = [_table_row(line) for line in output.splitlines() if line.startswith("|")]
-    for head, detail in zip(rows, rows[1:]):
-        if len(head) < 3 or len(detail) < 3:
-            continue
-        device = head[0].split(maxsplit=1)
-        if not device or not device[0].isdigit():
-            continue
-        # Older drivers combine ID and name, then put the chip ID on the next row.
-        if len(device) == 2 and detail[0].isdigit():
-            health, stats = head[1], detail[2]
-        elif len(device) == 1 and head[1] and len(detail) >= 4 and detail[0] == detail[1] == "":
-            health, stats = head[2], detail[3]
-        else:
-            continue
-        if not health or health.casefold() in {"alarm", "critical"}:
-            continue
-        util = stats.split()[0] if stats else ""
-        if util.isdigit() and int(util) == 0:
-            idle.add(int(device[0]))
-    return sorted(no_process & idle)
 
 
 def main():
@@ -58,8 +28,13 @@ def main():
         default=None,
         help="Maximum idle NPUs to use (positive integer; default: all idle cards)",
     )
+    p.add_argument(
+        "--wait-seconds", type=int, default=0, help="Wait for an idle NPU before a new run"
+    )
     p.add_argument("--resume", action="store_true")
     args = p.parse_args()
+    if args.wait_seconds < 0:
+        p.error("--wait-seconds must be nonnegative")
     if args.max_devices is not None and args.max_devices < 1:
         p.error("--max-devices must be a positive integer")
     root = args.run_dir.resolve()
@@ -76,13 +51,7 @@ def main():
         if not set(devices) <= available:
             p.error("Original resume devices are busy; retry when they are idle")
     else:
-        # Two observations avoid choosing a card between short kernels.
-        first = set(idle_devices(subprocess.check_output(["npu-smi", "info"], text=True)))
-        time.sleep(1)
-        available = first & set(
-            idle_devices(subprocess.check_output(["npu-smi", "info"], text=True))
-        )
-        devices = sorted(available)
+        devices = wait_for_idle_devices(args.wait_seconds)
     use_locks = os.environ.get("FLASH_ATTN_SKIP_DEVICE_LOCK") != "1"
     locks, selected = {}, []
     for device in devices:

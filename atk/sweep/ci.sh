@@ -27,6 +27,7 @@
 #
 # Nightly sets FLASH_ATTN_CT_RECHECK=1 to rerun each numerical failure with
 # 30 seeds on its original worker. CT evaluates only initially failed outputs.
+# ATK_NPU_WAIT_SECONDS bounds the automatic idle-card wait (default 30 minutes).
 # Exit code: 0 iff every case passed (and at least one ran).
 set -eo pipefail
 
@@ -205,7 +206,8 @@ PYEOF
 if [ -n "$DEVICE" ]; then
   RUNNER=(bash "$HARNESS_ROOT/run.sh" --repo "$REPO" --device "$DEVICE" --api all)
 else
-  RUNNER=(bash "$HARNESS_ROOT/run_auto.sh" --repo "$REPO" --api all)
+  RUNNER=(bash "$HARNESS_ROOT/run_auto.sh" --repo "$REPO" --api all
+          --wait-seconds "${ATK_NPU_WAIT_SECONDS:-1800}")
 fi
 runner_status=0
 "${RUNNER[@]}" --run-dir "$OUT/run" 2>&1 | tee "$OUT/run.log" || runner_status=$?
