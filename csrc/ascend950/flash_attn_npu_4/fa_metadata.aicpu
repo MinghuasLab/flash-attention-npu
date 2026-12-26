@@ -262,7 +262,7 @@ bool FillTailSplitTiling(FAInferStaticTilingData* tilingData, const FAMetadataAr
                                                        tinyKv);
         for (uint32_t taskIndex = 0; taskIndex < taskShape.totalTasks; ++taskIndex) {
             const auto task = fa950_task::Decode(taskShape, taskIndex, groupSize, metadataArgs->numHeadsK,
-                                                 tilingData->taskOrderMode);
+                                                 tilingData->taskOrderMode, coreCount, batchIndex);
             const uint32_t qStart = task.qTileIndex * tilingData->qBaseTile;
             const uint32_t qRows =
                 qStart + tilingData->qBaseTile < qSeqlen ? tilingData->qBaseTile : qSeqlen - qStart;
@@ -383,7 +383,7 @@ __attribute__((noinline)) void FillFlashDecodeTiling(FAInferStaticTilingData* ti
         }
         for (uint32_t taskIndex = 0; taskIndex < taskShape.totalTasks; ++taskIndex) {
             const auto task = fa950_task::Decode(taskShape, taskIndex, groupSize, metadataArgs->numHeadsK,
-                                                 tilingData->taskOrderMode);
+                                                 tilingData->taskOrderMode, coreCount, batchIndex);
             const uint32_t qStart = task.qTileIndex * qBaseTile;
             const uint32_t qRows = qStart + qBaseTile < qSeqlen ? qBaseTile : qSeqlen - qStart;
             bases[baseTaskCount++] = {kvTileCount, qRows * task.heads, batchIndex, qStart, qRows, task.firstHead};
@@ -578,23 +578,8 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
     tilingData->localWindowSize = 0;
     tilingData->splitMode = metadataArgs->numSplits == 0 ? 0 : (metadataArgs->numSplits == 1 ? 1 : 2);
     tilingData->requestedNumSplits = metadataArgs->numSplits;
-    uint64_t fullQ128Tasks = 0U;
-    for (uint32_t bi = 0; bi < metadataArgs->batch; ++bi) {
-        const uint32_t qLen = metadataArgs->isVarlen
-            ? (metadataArgs->hasSequsedQ ? static_cast<uint32_t>(seqlensQ[bi])
-                 : static_cast<uint32_t>(cuSeqlensQ[bi + 1] - cuSeqlensQ[bi]))
-            : metadataArgs->maxQSeqlen;
-        const uint32_t kLen = metadataArgs->isVarlenKv
-            ? static_cast<uint32_t>(seqlensK[bi + 1] - seqlensK[bi])
-            : static_cast<uint32_t>(seqlensK[bi]);
-        const uint32_t active = fa950_plan::ActiveQueryRows(qLen, kLen, metadataArgs->maskType != 0,
-                                                           metadataArgs->windowSizeRight);
-        fullQ128Tasks += uint64_t(active / 128U) * metadataArgs->numHeads;
-    }
     tilingData->qBaseTile = metadataArgs->quantMode == 1 ? 128U :
-        fa950_plan::SelectQueryTile(metadataArgs->embeddingSize, metadataArgs->embeddingSizeV,
-            metadataArgs->maxQSeqlen, fullQ128Tasks, metadataArgs->blockDim, metadataArgs->maskType == 2,
-            metadataArgs->windowSizeLeft, metadataArgs->windowSizeRight);
+        fa950_plan::QueryTile(metadataArgs->embeddingSize, metadataArgs->embeddingSizeV, metadataArgs->maxQSeqlen);
 
     tilingData->quantMode = metadataArgs->quantMode;
     tilingData->kvBaseTile = metadataArgs->quantMode == 1 ? 256U : fa950_task::KV_TILE;
@@ -622,8 +607,9 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
     tilingData->workSpaceSize = fa_metadata::WorkSpaceSize(metadataArgs->blockDim);
 
     uint32_t maxQSeqlen = 0;
-    uint32_t maxKvSeqlen = 0;
     uint32_t minQSeqlen = 0xFFFFFFFFU;
+    uint32_t maxKvSeqlen = 0U;
+    uint32_t minKvSeqlen = 0xFFFFFFFFU;
     uint32_t totalTaskNum = 0;
     uint32_t firstBatchTaskNum = 0;
     const uint32_t groupSize = metadataArgs->numHeadsK == 0 ? 1 : metadataArgs->numHeads / metadataArgs->numHeadsK;
@@ -646,6 +632,8 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
     const uint32_t budget = fa950_task::MultiTileBudget(maxBudget, groupSize, multipleKvTiles);
     bool hasCrossHeadTasks = false;
     bool uniformTaskCount = true;
+    uint32_t firstQSeqlen = 0U;
+    fa950_task::Shape firstShape{};
     const uint32_t coreStartLimit =
         metadataArgs->blockDim < MAX_CORE_START_NUM ? metadataArgs->blockDim : MAX_CORE_START_NUM;
     const uint32_t offsetMask = metadataArgs->runtime.coreStartOffsetMask;
@@ -664,6 +652,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
         maxQSeqlen = maxQSeqlen > qSeqlen ? maxQSeqlen : qSeqlen;
         minQSeqlen = minQSeqlen < qSeqlen ? minQSeqlen : qSeqlen;
         maxKvSeqlen = maxKvSeqlen > kvSeqlen ? maxKvSeqlen : kvSeqlen;
+        minKvSeqlen = minKvSeqlen < kvSeqlen ? minKvSeqlen : kvSeqlen;
         const auto taskShape = fa950_task::MakeShape(qSeqlen, groupSize, metadataArgs->numHeadsK,
                                                     tilingData->qBaseTile, budget);
         hasCrossHeadTasks |= taskShape.headsPerTailTask > groupSize;
@@ -674,8 +663,10 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
             : taskShape.totalTasks;
         if (batchIndex == 0) {
             firstBatchTaskNum = batchTasks;
+            firstQSeqlen = qSeqlen;
+            firstShape = taskShape;
         } else {
-            uniformTaskCount &= batchTasks == firstBatchTaskNum;
+            uniformTaskCount &= batchTasks == firstBatchTaskNum && qSeqlen == firstQSeqlen;
         }
         const uint32_t nextTotalTaskNum = totalTaskNum + batchTasks;
         while (nextCore < coreStartLimit && nextCore < nextTotalTaskNum) {
@@ -687,21 +678,29 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
     tilingData->coreStartNum = nextCore;
     tilingData->maxQSeqlen = maxQSeqlen;
     tilingData->maxKvSeqlen = maxKvSeqlen;
-    // The real KV extent is only known here.
-    tilingData->taskOrderMode = fa950_task::TaskOrderMode(metadataArgs->maskType, metadataArgs->numHeadsK,
-                                                          maxKvSeqlen, metadataArgs->embeddingSize);
-    tilingData->uniformBatchTaskCount = uniformTaskCount ? firstBatchTaskNum : 0U;
-    tilingData->headGroupBudget = 2U + (hasCrossHeadTasks ? budget : (budget != 0U));
-    tilingData->firstBatchTaskNum = firstBatchTaskNum;
-    tilingData->totalTaskNum = totalTaskNum;
-
     const uint32_t groupSizeForFlashDecode =
         metadataArgs->numHeadsK == 0 ? 1 : metadataArgs->numHeads / metadataArgs->numHeadsK;
     const bool fdShapeSupported = metadataArgs->numSplits != 1 && metadataArgs->maskType != 2U &&
                                   minQSeqlen > 0U && maxQSeqlen <= 16 &&
                                   maxQSeqlen * groupSizeForFlashDecode <= 128 && maxKvSeqlen >= 1024;
+    tilingData->taskOrderMode = fa950_task::TaskOrderMode(
+        metadataArgs->maskType, maxQSeqlen, maxKvSeqlen, metadataArgs->embeddingSize);
+    const bool contiguous = metadataArgs->layout == static_cast<uint32_t>(FwdLayout::BSND) &&
+                            metadataArgs->pagedCacheFlag == 0U && metadataArgs->maskType == 0U &&
+                            metadataArgs->quantMode == 0U && metadataArgs->seqlensKAddr != 0U &&
+                            !fdShapeSupported && uniformTaskCount && minKvSeqlen == maxKvSeqlen &&
+                            firstShape.totalTasks == firstShape.fullTasks &&
+                            fa950_plan::UseContiguousPrefill(*tilingData, firstShape, metadataArgs->blockDim,
+                                                             metadataArgs->l2Bytes);
+    if (contiguous) {
+        tilingData->taskOrderMode = fa950_task::TASK_ORDER_CONTIGUOUS;
+    }
+    tilingData->uniformBatchTaskCount = uniformTaskCount ? firstBatchTaskNum : 0U;
+    tilingData->headGroupBudget = 2U + (hasCrossHeadTasks ? budget : (budget != 0U));
+    tilingData->firstBatchTaskNum = firstBatchTaskNum;
+    tilingData->totalTaskNum = totalTaskNum;
+
     if (fdShapeSupported) {
-        // FlashDecode only accepts Q lengths that fit in one tile.
         FillFlashDecodeTiling(tilingData, metadataArgs, cuSeqlensQ, seqlensQ, seqlensK);
     }
     AscendC::DataStoreBarrier();

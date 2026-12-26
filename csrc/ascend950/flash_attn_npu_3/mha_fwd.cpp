@@ -29,11 +29,13 @@
 #include "tilingdata.h"
 #include "fa_metadata_args.h"
 #include "device_triu_mask.h"
+#include "torch_npu/csrc/core/npu/CachingHostAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "torch_npu/csrc/core/npu/NPUGraphsUtils.h"
 #include "torch_npu/csrc/framework/OpCommand.h"
 #include "tiling/platform/platform_ascendc.h"
 #include "tiling_from_tensors.hpp"
+#include "host_h2d.hpp"
 
 #define CHECK_CONTIGUOUS(x) TORCH_CHECK(x.is_contiguous(), #x " must be contiguous")
 
@@ -59,8 +61,21 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     // 0. Device guard + stream + AIC core count
     // ============================================================
     const c10::OptionalDeviceGuard device_guard(device_of(q));
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(false);
-    const uint32_t blockDim = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
+    const auto current_stream = c10_npu::getCurrentNPUStream();
+    auto aclStream = current_stream.stream(false);
+    const bool async_h2d = fa950_host::AsyncH2DEnabled();
+    const auto record_pinned_host = [&](const at::Tensor& host) {
+        if (!async_h2d) {
+            return false;
+        }
+        const auto& storage = host.storage().data_ptr();
+        return at_npu::native::CachingHostAllocator_recordEvent(storage.get(), storage.get_context(), current_stream);
+    };
+    auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance();
+    const uint32_t blockDim = platform->GetCoreNumAic();
+    // L2 capacity drives the contiguous-prefill working-set gate; 0 if unknown.
+    uint64_t l2Bytes = 0U;
+    platform->GetCoreMemSize(platform_ascendc::CoreMemType::L2, l2Bytes);
 
     // ============================================================
     // 1. dtype + stride sanity
@@ -458,6 +473,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
                                return_softmax_lse, layout_enum);
         ctx.flashDecodeFlag = flash_decode;
         ctx.numSplits = static_cast<uint32_t>(num_splits);
+        ctx.l2Bytes = l2Bytes;
 
         {
             optiling::FAInferTiling tiler(ctx);
@@ -469,10 +485,11 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
             launchBlockDim = tilingData.fdActiveCoreNum;
         }
 
-        at::Tensor tiling_cpu =
-            at::empty({static_cast<int64_t>(sizeof(FAInferTilingData))}, at::device(c10::kCPU).dtype(at::kByte));
+        at::Tensor tiling_cpu = at::empty({static_cast<int64_t>(sizeof(FAInferTilingData))},
+                                          at::device(c10::kCPU).dtype(at::kByte).pinned_memory(async_h2d));
         std::memcpy(tiling_cpu.data_ptr<uint8_t>(), &tilingData, sizeof(FAInferTilingData));
-        tiling_dev = tiling_cpu.to(at::Device(at::kPrivateUse1));
+        const bool tiling_async = record_pinned_host(tiling_cpu);
+        tiling_dev = tiling_cpu.to(at::Device(at::kPrivateUse1), at::kByte, /*non_blocking=*/tiling_async);
         tilingDevice = static_cast<uint8_t*>(tiling_dev.data_ptr());
 
         if ((is_causal || is_local) && quantMode == 0 && !d512_heads) {

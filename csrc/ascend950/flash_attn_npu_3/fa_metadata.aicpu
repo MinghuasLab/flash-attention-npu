@@ -62,26 +62,8 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
     tilingData->windowSizeLeft = metaArgs->windowSizeLeft;
     tilingData->windowSizeRight = metaArgs->windowSizeRight;
 
-    // Match host tiling's actual maximum, including callers whose declared
-    // max_seqlen_q is a loose bound. The task grouping and UB policy must agree.
-    uint32_t actualMaxQ = metaArgs->maxQSeqlen;
-    uint32_t actualMaxKv = 0U;
-    uint64_t fullQ128Tasks = 0;
-    if (seqlensQ != nullptr)
-        actualMaxQ = 0;
-    for (uint32_t b = 0; b < metaArgs->batch; ++b) {
-        const uint32_t len =
-            seqlensQ ? readLength(seqlensQ, b, metaArgs->qCumulative) : metaArgs->maxQSeqlen;
-        actualMaxQ = len > actualMaxQ ? len : actualMaxQ;
-        const uint32_t kvLen = readLength(cacheSeqlens, b, metaArgs->kvCumulative);
-        actualMaxKv = std::max(actualMaxKv, kvLen);
-        const uint32_t activeQ =
-            fa950_plan::ActiveQueryRows(len, kvLen, metaArgs->maskType != 0U, metaArgs->windowSizeRight);
-        fullQ128Tasks += uint64_t(activeQ / Q_TILE_CEIL) * metaArgs->numHeads;
-    }
-    const uint32_t qBaseTile = fa950_plan::SelectQueryTile(metaArgs->embeddingSize, metaArgs->embeddingSizeV,
-        actualMaxQ, fullQ128Tasks, metaArgs->blockDim, metaArgs->maskType == 4U,
-        metaArgs->windowSizeLeft, metaArgs->windowSizeRight);
+    const uint32_t qBaseTile = fa950_plan::QueryTile(metaArgs->embeddingSize, metaArgs->embeddingSizeV,
+                                                     metaArgs->maxQSeqlen);
     const uint32_t embeddingSizeAligned16 =
         (metaArgs->embeddingSize + 15U) / 16U * 16U;
     const uint32_t embeddingSizeVAligned16 =
@@ -114,10 +96,15 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
         fa950_plan::ApplyD512ResourceFields(*tilingData);
     }
 
+    uint32_t minQSeqlen = 0xFFFFFFFFU;
+    uint32_t minKvSeqlen = 0xFFFFFFFFU;
     uint32_t maxQSeqlen = 0;
     uint32_t maxKvSeqlen = 0;
     uint32_t totalTaskNum = 0;
     uint32_t firstBatchTaskNum = 0;
+    bool uniformTaskCount = true;
+    uint32_t firstQSeqlen = 0;
+    fa950_task::Shape firstShape{};
     const uint32_t groupSize = metaArgs->numHeads / metaArgs->numHeadsK;
     int32_t *kvCum = reinterpret_cast<int32_t *>(
         metaArgs->metaOutAddr + fa_metadata::KvSeqlenOffset(hasMask));
@@ -142,6 +129,8 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
             qSeqlen = readLength(seqlensQ, batchIdx, metaArgs->qCumulative);
         }
         const uint32_t kvSeqlen = readLength(cacheSeqlens, batchIdx, metaArgs->kvCumulative);
+        minQSeqlen = qSeqlen < minQSeqlen ? qSeqlen : minQSeqlen;
+        minKvSeqlen = kvSeqlen < minKvSeqlen ? kvSeqlen : minKvSeqlen;
         if (qSeqlen > maxQSeqlen) {
             maxQSeqlen = qSeqlen;
         }
@@ -164,13 +153,33 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
         tilingData->fusedCrossGroup |= shape.tailRows && shape.tailHeadTile > groupSize;
         if (batchIdx == 0) {
             firstBatchTaskNum = curTaskNum;
+            firstQSeqlen = qSeqlen;
+            firstShape = shape;
+        } else {
+            uniformTaskCount &= curTaskNum == firstBatchTaskNum && qSeqlen == firstQSeqlen;
         }
         totalTaskNum += curTaskNum;
     }
     tilingData->maxQSeqlen = maxQSeqlen;
     tilingData->maxKvSeqlen = maxKvSeqlen;
     tilingData->taskOrderMode =
-        fa950_task::TaskOrderMode(metaArgs->maskType, metaArgs->numHeadsK, maxKvSeqlen, metaArgs->embeddingSize);
+        fa950_task::TaskOrderMode(metaArgs->maskType, maxQSeqlen, maxKvSeqlen, metaArgs->embeddingSize);
+    // V3 host FD shape check has no head-group bound; contiguous prefill
+    // (maxQ >= qBaseTile >= 64) can never satisfy maxQ <= 16 anyway.
+    const bool fdShapeSupported = metaArgs->numSplits != 1U && metaArgs->maskType != 4U && minQSeqlen > 0U &&
+                                  maxQSeqlen <= 16U && maxKvSeqlen >= 1024U;
+    // Mirror ContiguousPrefillEnabled: dense BSND non-paged unmasked FP16/BF16,
+    // fixed Q lengths and uniform batches.
+    const bool contiguous = metaArgs->layout == static_cast<uint32_t>(FwdLayout::BSND) &&
+                            metaArgs->pagedKV == 0U && metaArgs->maskType == 0U && metaArgs->quantMode == 0U &&
+                            metaArgs->seqlensQAddr == 0U && metaArgs->kvCumulative == 0U &&
+                            metaArgs->cacheSeqlensAddr != 0U && !fdShapeSupported && uniformTaskCount &&
+                            minKvSeqlen == maxKvSeqlen && firstShape.totalTasks == firstShape.fullTasks &&
+                            fa950_plan::UseContiguousPrefill(*tilingData, firstShape, metaArgs->blockDim,
+                                                             metaArgs->l2Bytes);
+    if (contiguous) {
+        tilingData->taskOrderMode = fa950_task::TASK_ORDER_CONTIGUOUS;
+    }
     tilingData->firstBatchTaskNum = firstBatchTaskNum;
     tilingData->totalTaskNum = totalTaskNum;
 

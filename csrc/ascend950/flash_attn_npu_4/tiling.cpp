@@ -69,6 +69,7 @@ struct FAInferContext {
     bool kvcacheNzFlag = false;
     FwdLayout layout = FwdLayout::BSND;
     bool pagedShapeFlag = true;
+    uint64_t l2Bytes = 0U;
 };
 
 struct BatchParams {
@@ -199,7 +200,8 @@ void FAInferTiling::FillBasicTilingData(FAInferTilingData& faTilingData)
     faTilingData.set_innerPrec(0);
     faTilingData.set_actSeqAval(0);
     // Same helper the metadata kernel uses, so both cannot disagree.
-    faTilingData.set_taskOrderMode(fa950_task::TaskOrderMode(static_cast<uint32_t>(faInfo_.maskType), faInfo_.kvHeads,
+    faTilingData.set_taskOrderMode(fa950_task::TaskOrderMode(static_cast<uint32_t>(faInfo_.maskType),
+                                                             static_cast<uint32_t>(faInfo_.maxQSeqlen),
                                                              faInfo_.maxKvSeqlen, faInfo_.embeddingSize));
     faTilingData.set_qBaseTile(qBaseTile_);
     faTilingData.set_kvBaseTile(kvBaseTile_);
@@ -515,7 +517,8 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
                                                                    faInfo_.maxKvSeqlen <= tiling.kvBaseTile);
         for (uint32_t taskIdx = 0; taskIdx < taskShape.totalTasks; ++taskIdx) {
             const auto task =
-                fa950_task::Decode(taskShape, taskIdx, groupSize, faInfo_.kvHeads, tiling.get_taskOrderMode());
+                fa950_task::Decode(taskShape, taskIdx, groupSize, faInfo_.kvHeads, tiling.get_taskOrderMode(),
+                                   blockNum_, static_cast<uint32_t>(batchIdx));
             const uint32_t qStart = task.qTileIndex * tiling.qBaseTile;
             const uint32_t qRows = std::min(tiling.qBaseTile, qLen - qStart);
             bases.push_back(
@@ -657,6 +660,21 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
     FinalizeFdWorkspace(tiling, bases, faInfo_.embeddingSizeV);
 }
 
+// TASK_ORDER_CONTIGUOUS gates; the decision is shared with the AICPU metadata path via fa950_plan::UseContiguousPrefill.
+static bool ContiguousPrefillEnabled(const FAInferContext& info, const FAInferTilingData& tiling,
+                                     const fa950_task::Shape& shape, uint32_t coreNum, bool uniformKv)
+{
+    if (info.layout != FwdLayout::BSND || info.pagedCacheFlag || info.maskType != MaskType::NO_MASK ||
+        info.dataType == DataType::FP8 || info.flashDecodeFlag || info.kvSeqlenList == nullptr || !uniformKv) {
+        return false;
+    }
+    // A split tail task would land on an arbitrary core and break equal work.
+    if (shape.totalTasks != shape.fullTasks) {
+        return false;
+    }
+    return fa950_plan::UseContiguousPrefill(tiling, shape, coreNum, info.l2Bytes);
+}
+
 void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
 {
     uint32_t totalTaskNum = 0;
@@ -669,6 +687,9 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
         fa950_task::MultiTileBudget(maxBudget, groupSize, faInfo_.maxKvSeqlen > faTilingData.kvBaseTile);
     bool hasCrossHeadTasks = false;
     bool uniformTaskCount = true;
+    bool uniformKv = true;
+    uint32_t firstQSeqlen = 0U;
+    fa950_task::Shape firstShape{};
     const uint32_t coreStartLimit =
         faInfo_.kvSeqlenList != nullptr
             ? (blockNum_ < MAX_CORE_START_NUM ? static_cast<uint32_t>(blockNum_) : MAX_CORE_START_NUM)
@@ -692,6 +713,7 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
             } else {
                 kvSeqlen = static_cast<int32_t>(faInfo_.kvSeqlenList[batchIdx]);
             }
+            uniformKv &= kvSeqlen == faInfo_.maxKvSeqlen;
         }
         const auto taskShape =
             fa950_task::MakeShape(qSeqlen, groupSize, faInfo_.kvHeads, faTilingData.qBaseTile, budget);
@@ -704,8 +726,10 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
                 : taskShape.totalTasks;
         if (batchIdx == 0) {
             faTilingData.set_firstBatchTaskNum(batchTasks);
+            firstQSeqlen = qSeqlen;
+            firstShape = taskShape;
         } else {
-            uniformTaskCount &= batchTasks == faTilingData.firstBatchTaskNum;
+            uniformTaskCount &= batchTasks == faTilingData.firstBatchTaskNum && qSeqlen == firstQSeqlen;
         }
         const uint32_t nextTotalTaskNum = totalTaskNum + batchTasks;
         while (nextCore < coreStartLimit && nextCore < nextTotalTaskNum) {
@@ -717,6 +741,9 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
     }
     faTilingData.coreStartNum = nextCore;
     faTilingData.uniformBatchTaskCount = uniformTaskCount ? faTilingData.firstBatchTaskNum : 0U;
+    if (uniformTaskCount && ContiguousPrefillEnabled(faInfo_, faTilingData, firstShape, blockNum_, uniformKv)) {
+        faTilingData.set_taskOrderMode(fa950_task::TASK_ORDER_CONTIGUOUS);
+    }
     faTilingData.headGroupBudget = 2U + (hasCrossHeadTasks ? budget : (budget != 0U));
     faTilingData.set_totalTaskNum(totalTaskNum);
 }
@@ -741,27 +768,9 @@ BatchParams FAInferTiling::getBatchParams(uint32_t bIdx, uint32_t groupSize)
 
 void FAInferTiling::DoTiling(FAInferTilingData& tilingdata)
 {
-    uint64_t fullQ128Tasks = 0;
-    for (uint32_t b = 0; b < static_cast<uint32_t>(faInfo_.batch); ++b) {
-        const uint32_t qLen =
-            faInfo_.qSeqlenList == nullptr
-                ? faInfo_.maxQSeqlen
-                : (faInfo_.layout == FwdLayout::TND ? faInfo_.qSeqlenList[b + 1] - faInfo_.qSeqlenList[b]
-                                                    : faInfo_.qSeqlenList[b]);
-        const uint32_t kvLen = faInfo_.kvSeqlenList == nullptr
-                                   ? faInfo_.maxKvSeqlen
-                                   : (faInfo_.layout == FwdLayout::TND && !faInfo_.pagedCacheFlag
-                                          ? faInfo_.kvSeqlenList[b + 1] - faInfo_.kvSeqlenList[b]
-                                          : faInfo_.kvSeqlenList[b]);
-        const uint32_t activeQ =
-            fa950_plan::ActiveQueryRows(qLen, kvLen, faInfo_.maskType != MaskType::NO_MASK, faInfo_.windowSizeRight);
-        fullQ128Tasks += uint64_t(activeQ / Q_TILE_CEIL) * faInfo_.numHeads;
-    }
     qBaseTile_ = faInfo_.dataType == DataType::FP8
                      ? Q_TILE_CEIL
-                     : fa950_plan::SelectQueryTile(faInfo_.embeddingSize, faInfo_.embeddingSizeV, faInfo_.maxQSeqlen,
-                                                   fullQ128Tasks, blockNum_, faInfo_.maskType == MaskType::MASK_BAND,
-                                                   faInfo_.windowSizeLeft, faInfo_.windowSizeRight);
+                     : fa950_plan::QueryTile(faInfo_.embeddingSize, faInfo_.embeddingSizeV, faInfo_.maxQSeqlen);
     FillBasicTilingData(tilingdata);
     if (!faInfo_.isTilingSink) {
         FillSplitCoreTilingData(tilingdata);

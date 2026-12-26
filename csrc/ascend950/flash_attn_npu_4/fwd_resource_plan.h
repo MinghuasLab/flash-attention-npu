@@ -149,23 +149,11 @@ FA950_PLAN_INLINE constexpr uint32_t QueryTile(uint32_t d, uint32_t dv, uint32_t
     if (IsD512(d, dv)) {
         return 128U;
     }
-    // Preserve small-query task parallelism and existing decode grouping.
+    // Q64 only when Q128 does not fit: query shorter than one tile, L1 overflow or UB overflow.
     return dv > 128U &&
                    (maxQ <= 64U || L1Bytes(d, dv) > L1_CAPACITY || MakeUbPlan(dv, OTmpStages(dv)).total > UB_CAPACITY)
                ? 64U
                : 128U;
-}
-
-FA950_PLAN_INLINE constexpr uint32_t QueryTileForTasks(uint32_t d, uint32_t dv, uint32_t maxQ, uint64_t fullQ128Tasks,
-                                                       uint32_t cores)
-{
-    if (IsD512(d, dv)) {
-        return 128U;
-    }
-    // Larger tiles reduce independent Q work. Keep several complete waves so
-    // tail tasks and the single-PV-buffer latency do not dominate small inputs.
-    // Count only full Q tiles; ragged/empty sequences must not inflate occupancy.
-    return dv > 128U && fullQ128Tasks < uint64_t(cores) * 4U ? 64U : QueryTile(d, dv, maxQ);
 }
 
 // L1 以 256 KB 为粒度分成两个 bank：同一 bank 上并发读(MTE1 -> L0) + 写(MTE2 -> L1) 会产生 bank 冲突，

@@ -28,11 +28,13 @@
 #include "tiling.cpp"
 #include "tilingdata.h"
 #include "../attention_window.h"
+#include "torch_npu/csrc/core/npu/CachingHostAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "torch_npu/csrc/framework/OpCommand.h"
 #include "tiling/platform/platform_ascendc.h"
 #include "tiling_from_tensors.hpp"
+#include "host_h2d.hpp"
 #include "fa_metadata_args.h"
 
 // The write-runtime AICPU kernel is launched from aicpu_launch.cpp (ASC TU);
@@ -68,8 +70,21 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
     // 0. Device guard + stream + AIC core count
     // ============================================================
     const c10::OptionalDeviceGuard device_guard(device_of(q));
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(false);
-    const uint32_t blockDim = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
+    const auto current_stream = c10_npu::getCurrentNPUStream();
+    auto aclStream = current_stream.stream(false);
+    const bool async_h2d = fa950_host::AsyncH2DEnabled();
+    const auto record_pinned_host = [&](const at::Tensor& host) {
+        if (!async_h2d) {
+            return false;
+        }
+        const auto& storage = host.storage().data_ptr();
+        return at_npu::native::CachingHostAllocator_recordEvent(storage.get(), storage.get_context(), current_stream);
+    };
+    auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance();
+    const uint32_t blockDim = platform->GetCoreNumAic();
+    // L2 capacity drives the contiguous-prefill working-set gate; 0 if unknown.
+    uint64_t l2Bytes = 0U;
+    platform->GetCoreMemSize(platform_ascendc::CoreMemType::L2, l2Bytes);
     const bool use_scheduler_metadata = build_scheduler_metadata || scheduler_metadata_.has_value();
     TORCH_CHECK(!build_scheduler_metadata || !scheduler_metadata_.has_value(),
                 "cannot request both automatic and supplied scheduler metadata");
@@ -378,6 +393,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
         ctx.kTokenOffsets = is_varlen_q && kv_is_cumulative ? kv_len_ptr : nullptr;
         ctx.flashDecodeFlag = num_splits != 1 && fd_shape_supported;
         ctx.numSplits = static_cast<uint32_t>(num_splits);
+        ctx.l2Bytes = l2Bytes;
         optiling::FAInferTiling tiler(ctx);
         tiler.SetCoreNum(launchBlockDim);
         tiler.DoTiling(tilingData);
@@ -465,6 +481,9 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
         args.numSplits = num_splits;
         args.hasSequsedQ = seqused_q_.has_value();
         args.quantMode = quantMode;
+        args.layout = static_cast<uint32_t>(layout_enum);
+        args.pagedCacheFlag = paged_KV ? 1U : 0U;
+        args.l2Bytes = l2Bytes;
         args.windowSizeLeft = window_size_left;
         args.windowSizeRight = window_size_right;
         if (runtime_dev.defined()) {
@@ -501,15 +520,17 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
         tilingData.allowFlashDecode = flashDecodeEnabled;
         const auto& schedule = static_cast<const FAInferStaticTilingData&>(tilingData);
         const auto& runtime = static_cast<const FAInferRuntimeData&>(tilingData);
-        at::Tensor tiling_cpu =
-            at::empty({static_cast<int64_t>(sizeof(schedule))}, at::device(c10::kCPU).dtype(at::kByte));
+        at::Tensor tiling_cpu = at::empty({static_cast<int64_t>(sizeof(schedule))},
+                                          at::device(c10::kCPU).dtype(at::kByte).pinned_memory(async_h2d));
         std::memcpy(tiling_cpu.data_ptr<uint8_t>(), &schedule, sizeof(schedule));
-        tiling_dev = tiling_cpu.to(q.device());
+        const bool tiling_async = record_pinned_host(tiling_cpu);
+        tiling_dev = tiling_cpu.to(q.device(), at::kByte, /*non_blocking=*/tiling_async);
         if (quantMode == 0) {
-            auto runtime_cpu =
-                at::empty({static_cast<int64_t>(sizeof(runtime))}, at::device(c10::kCPU).dtype(at::kByte));
+            at::Tensor runtime_cpu = at::empty({static_cast<int64_t>(sizeof(runtime))},
+                                               at::device(c10::kCPU).dtype(at::kByte).pinned_memory(async_h2d));
             std::memcpy(runtime_cpu.data_ptr<uint8_t>(), &runtime, sizeof(runtime));
-            runtime_dev = runtime_cpu.to(q.device());
+            const bool runtime_async = record_pinned_host(runtime_cpu);
+            runtime_dev = runtime_cpu.to(q.device(), at::kByte, /*non_blocking=*/runtime_async);
         }
     }
 

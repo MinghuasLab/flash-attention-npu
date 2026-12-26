@@ -442,6 +442,12 @@ class FAIKernel950 {
                 taskBegin = static_cast<uint32_t>(fdBaseTaskStart);
                 taskEnd = static_cast<uint32_t>(fdBaseTaskEnd);
             }
+        } else if (IsDN && qFormat == Format::BSND && kvcacheType == CacheMode::normalCache &&
+                   taskOrderMode_ == fa950_task::TASK_ORDER_CONTIGUOUS && uniformTasks != 0U && tailSplitFlag_ == 0U) {
+            // Equal per-core ranges over the uniform task list; batch lookup resolves each range's first (batch, task).
+            taskBegin = static_cast<uint64_t>(totalTaskNum_) * coreIdx / coreNum;
+            taskEnd = static_cast<uint64_t>(totalTaskNum_) * (coreIdx + 1U) / coreNum;
+            taskStep = 1U;
         } else if (coreIdx < faiTilingData->coreStartNum) {
             const __gm__ CoreStartInfo& cs = faiTilingData->coreStarts[coreIdx];
             curBatch = cs.startBatch;
@@ -489,6 +495,26 @@ class FAIKernel950 {
             qSeqlen = GetQSeqLen(curBatch, maxQSeqlen, gActualQseqlen, gSeqUsedQ);
             taskShape = buildTaskShape(static_cast<uint32_t>(qSeqlen));
         }
+        // Causal S-major over uniform, unsplit batches: decode the whole batch list as
+        // one sequence (Decode batchCount), so batches shorter than a core wave no
+        // longer pin the heavy Q tiles to the same lanes on every batch. FD and the
+        // tail split enumerate the per-batch base tasks and keep their own order.
+        const bool globalSnake = (taskOrderMode_ & (fa950_task::TASK_ORDER_S_MAJOR | fa950_task::TASK_ORDER_SNAKE)) ==
+                                     (fa950_task::TASK_ORDER_S_MAJOR | fa950_task::TASK_ORDER_SNAKE) &&
+                                 uniformTasks != 0U && tailSplitFlag_ == 0U && flashDecodeFlag_ == 0U && coreNum > 1U &&
+                                 faiTilingData->batch > 1U && taskShape.fullBlocks > 1U &&
+                                 static_cast<uint64_t>(faiTilingData->batch) * taskShape.totalTasks == totalTaskNum_ &&
+                                 (qFormat != Format::TND || !hasSeqUsedQ);
+        if (globalSnake) {
+            // The mirrored odd last wave lands on the highest lanes: give them one more
+            // slot (past totalTaskNum_) and stop the lowest lanes before it.
+            const uint32_t waves = (totalTaskNum_ + coreNum - 1U) / coreNum;
+            const uint32_t lastStart = (waves - 1U) * coreNum;
+            const uint32_t lastCount = totalTaskNum_ - lastStart;
+            if (lastCount < coreNum && ((waves - 1U) & 1U) != 0U) {
+                taskEnd = coreIdx < coreNum - lastCount ? lastStart : waves * coreNum;
+            }
+        }
         // Cross-task pipelining state
         uint32_t tileIssued = 0U;
         uint32_t pvIssued = 0U;
@@ -505,20 +531,26 @@ class FAIKernel950 {
         bool tailLaunched = false;
         for (uint32_t taskIdx = taskBegin; taskIdx < taskEnd;) {
             if (headOffset == 0U) {
-                while (taskIdx >= curTotalTaskNum) {
-                    if (uniformTasks != 0U) {
-                        curBatch = taskIdx / uniformTasks;
-                        preTotalTaskNum = curBatch * uniformTasks;
-                    } else {
-                        ++curBatch;
-                        preTotalTaskNum = curTotalTaskNum;
+                if (globalSnake) {
+                    task = fa950_task::Decode(taskShape, taskIdx, groupSize, kvHeads_, taskOrderMode_, coreNum, 0U,
+                                              static_cast<uint32_t>(faiTilingData->batch));
+                    curBatch = task.batch;
+                } else {
+                    while (taskIdx >= curTotalTaskNum) {
+                        if (uniformTasks != 0U) {
+                            curBatch = taskIdx / uniformTasks;
+                            preTotalTaskNum = curBatch * uniformTasks;
+                        } else {
+                            ++curBatch;
+                            preTotalTaskNum = curTotalTaskNum;
+                        }
+                        const int64_t nextQ = GetQSeqLen(curBatch, maxQSeqlen, gActualQseqlen, gSeqUsedQ);
+                        if (nextQ != qSeqlen) {
+                            qSeqlen = nextQ;
+                            taskShape = buildTaskShape(static_cast<uint32_t>(qSeqlen));
+                        }
+                        curTotalTaskNum = preTotalTaskNum + taskShape.totalTasks;
                     }
-                    const int64_t nextQ = GetQSeqLen(curBatch, maxQSeqlen, gActualQseqlen, gSeqUsedQ);
-                    if (nextQ != qSeqlen) {
-                        qSeqlen = nextQ;
-                        taskShape = buildTaskShape(static_cast<uint32_t>(qSeqlen));
-                    }
-                    curTotalTaskNum = preTotalTaskNum + taskShape.totalTasks;
                 }
                 if (curBatch != cachedBatch) {
                     // Storage offsets follow the packed prefix or the allocated batch stride.
@@ -554,11 +586,11 @@ class FAIKernel950 {
                     kvSeqlen = GetKvSeqLen(curBatch, gActualKvseqlen, gSeqUsedKv);
                     cachedBatch = curBatch;
                 }
-                // NO_MASK always walks S-major, so fold it to a constant there: a
-                // runtime mode kept the tile index map from being specialised.
-                constexpr bool kNoMask = maskCategory == MaskCategory::NO_MASK;
-                const uint32_t orderMode = kNoMask ? fa950_task::TASK_ORDER_S_MAJOR : taskOrderMode_;
-                task = fa950_task::Decode(taskShape, taskIdx - preTotalTaskNum, groupSize, kvHeads_, orderMode);
+                if (!globalSnake) {
+                    const uint32_t orderMode = taskOrderMode_;
+                    task = fa950_task::Decode(taskShape, taskIdx - preTotalTaskNum, groupSize, kvHeads_, orderMode,
+                                              coreNum, curBatch);
+                }
             }
             const uint32_t qSTileIdx = task.qTileIndex;
             const uint32_t qNStartIdx = task.firstHead + headOffset;

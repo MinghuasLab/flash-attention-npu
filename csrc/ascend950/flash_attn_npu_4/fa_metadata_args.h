@@ -57,6 +57,9 @@ struct FAMetadataArgs {
     uint32_t maskType, blockDim, isVarlen, isVarlenKv, numSplits;
     uint32_t hasSequsedQ;
     uint32_t quantMode;
+    uint32_t layout;
+    uint32_t pagedCacheFlag;
+    uint64_t l2Bytes;
     int64_t windowSizeLeft, windowSizeRight;
     // Auto-scheduled FP16/BF16 forward also writes its private runtime data.
     uint64_t runtimeAddr;

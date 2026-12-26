@@ -81,7 +81,10 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
                     "query lengths must be contiguous int32 on the same NPU as the KV lengths");
     }
 
-    const uint32_t blockDim = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
+    auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance();
+    const uint32_t blockDim = platform->GetCoreNumAic();
+    uint64_t l2Bytes = 0U;
+    platform->GetCoreMemSize(platform_ascendc::CoreMemType::L2, l2Bytes);
     const uint32_t ps = page_size.has_value() ? static_cast<uint32_t>(page_size.value()) : 128;
 
     FAMetadataArgs args{};
@@ -109,6 +112,8 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     args.pagedKV = page_size.has_value() ? 1u : 0u;
     args.quantMode = quant_mode;
     args.numSplits = static_cast<uint32_t>(num_splits);
+    args.layout = static_cast<uint32_t>(cu_seqlens_q.has_value() ? FwdLayout::TND : FwdLayout::BSND);
+    args.l2Bytes = l2Bytes;
     // Schedule is scale/softcap independent; hasSoftcap is API parity only.
     (void)hasSoftcap;
     return GetSchedulerMetadataImpl(
