@@ -276,7 +276,7 @@ jobs:
             done
             if ! docker run --rm \
               --label "com.flash-attention-npu.ci.scope=$CI_CONTAINER_SCOPE" \
-              -e FLASH_ATTN_BUILD_NPU="$FLASH_ATTN_BUILD_NPU" \
+              -e FLASH_ATTN_BUILD_NPU="$CANN_NPU" \
               -e FLASH_ATTN_SKIP_PACKED="$FLASH_ATTN_SKIP_PACKED" \
               -e FLASH_ATTN_CT_RECHECK=1 \
               -e FLASH_ATTN_SKIP_DEVICE_LOCK=1 \

@@ -5,6 +5,7 @@
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -116,7 +117,7 @@ def main():
         if p.exists() and not args.replace_manifests:
             cases = json.loads(p.read_text())
         else:
-            cases = generate(api, args.cores)
+            cases = generate(api, args.cores, npu=os.getenv("FLASH_ATTN_BUILD_NPU", "910"))
             p.write_text(json.dumps(cases, indent=2))
         assert len(cases) == count
         assert len({x["configuration_sha256"] for x in cases}) == count
