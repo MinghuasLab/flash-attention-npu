@@ -100,6 +100,8 @@ struct FAGTilingData {
     // Column ownership by [core, packed batch/KV head]. Each set bit is a KV column.
     uint32_t legacyVarlenSchedule = 0;
     uint32_t legacyVarlenColumns[LEGACY_VARLEN_CORES][LEGACY_VARLEN_HEADS] = {};
+    // Upper bound on KV columns when splitting Q rows. Uses the alignment gap before inputStrides.
+    uint32_t splitQColumns = 0;
     FagInputStrides inputStrides{};
     uint32_t layout = 0;
     uint32_t maskType = 0;
