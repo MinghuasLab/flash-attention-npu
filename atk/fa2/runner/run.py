@@ -20,6 +20,7 @@ import time
 
 import yaml
 
+from npu_devices import logical_device_id
 from standard_accuracy import monitor_batch, require_standard
 
 from specs import ATK_ROOT, REFERENCE, REPORT, ROOT, RUNNER, APIS
@@ -117,9 +118,11 @@ def main():
         parser.error("Invalid shard index/count")
     if args.case_id is not None and args.api == "all":
         parser.error("--case-id requires --api")
+    logical_device = logical_device_id(args.device)
+    print(f"ATK device: physical={args.device} logical={logical_device}", flush=True)
     env = os.environ.copy()
     env.update(
-        ASCEND_RT_VISIBLE_DEVICES=str(args.device),
+        ASCEND_RT_VISIBLE_DEVICES=str(logical_device),
         OMP_NUM_THREADS="8",
         MKL_NUM_THREADS="8",
         ATK_BIND_CPU_TYPE="0",
@@ -218,6 +221,7 @@ def main():
             for p in project_files
         }
         inventory = previous
+    inventory["logical_device"] = logical_device
     inventory_file.write_text(json.dumps(inventory, indent=2))
     if not args.resume:
         with (run_dir / "operator-working-tree.patch").open("w") as patch:
