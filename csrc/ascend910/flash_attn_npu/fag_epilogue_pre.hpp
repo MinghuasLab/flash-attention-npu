@@ -108,23 +108,65 @@ class BlockEpilogue<EpilogueAtlasA2FAGPre, ElementVecDtype, TilingData> {
     ~BlockEpilogue() {}
 
     CATLASS_DEVICE
+    void StoreZeros(AscendC::GlobalTensor<float> dst, uint32_t size,
+                    const AscendC::LocalTensor<float>& zeros, uint32_t chunkSize)
+    {
+        for (uint32_t offset = 0; offset < size;) {
+            const uint32_t remaining = size - offset;
+            const uint32_t count = remaining < chunkSize ? remaining : chunkSize;
+            AscendC::DataCopyPad(dst[offset], zeros,
+                                 AscendC::DataCopyExtParams{1, count * static_cast<uint32_t>(sizeof(float)), 0, 0, 0});
+            offset += count;
+        }
+    }
+
+    CATLASS_DEVICE
     void operator()()
     {
-        if (g_coreType == AscendC::AIV && cBlockIdx < qPreBlockTotal) {
-            AscendC::InitOutput<float>(dqWorkSpaceGm[dqOffset], initdqSize, 0);
+        if (g_coreType != AscendC::AIV) {
+            return;
         }
 
-        if (g_coreType == AscendC::AIV && cBlockIdx < kvPreBlockTotal) {
-            AscendC::InitOutput<float>(dkWorkSpaceGm[dkvOffset], initdkSize, 0);
-            if constexpr (std::is_same_v<TilingData, FAGv2TilingData>) {
-                AscendC::InitOutput<float>(dvWorkSpaceGm[dkvOffset], initdkSize, 0);
-            }
-        }
+        const bool clearQ = cBlockIdx < qPreBlockTotal;
+        const bool clearK = cBlockIdx < kvPreBlockTotal;
+        bool clearV = clearK;
         if constexpr (!std::is_same_v<TilingData, FAGv2TilingData>) {
-            if (g_coreType == AscendC::AIV && cBlockIdx < vPreBlockTotal) {
-                AscendC::InitOutput<float>(dvWorkSpaceGm[dvOffset], initdvSize, 0);
+            clearV = cBlockIdx < vPreBlockTotal;
+        }
+        if (!clearQ && !clearK && !clearV) {
+            return;
+        }
+
+        // Use the same UB stack buffer as InitOutput, but keep it read-only
+        // across all three workspace stores.
+        AscendC::LocalTensor<float> zeros;
+        AscendC::PopStackBuffer<float, AscendC::TPosition::LCM>(zeros);
+        constexpr uint32_t maxChunkSize = 255 * 32 / sizeof(float);
+        const uint32_t bufferSize = zeros.GetSize();
+        const uint32_t chunkSize = bufferSize < maxChunkSize ? bufferSize : maxChunkSize;
+        AscendC::Duplicate(zeros, 0.0f, chunkSize);
+
+        const auto zerosReady = pipe->FetchEventID(AscendC::HardEvent::V_MTE3);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(zerosReady);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(zerosReady);
+
+        if (clearQ) {
+            StoreZeros(dqWorkSpaceGm[dqOffset], initdqSize, zeros, chunkSize);
+        }
+        if (clearK) {
+            StoreZeros(dkWorkSpaceGm[dkvOffset], initdkSize, zeros, chunkSize);
+        }
+        if (clearV) {
+            if constexpr (std::is_same_v<TilingData, FAGv2TilingData>) {
+                StoreZeros(dvWorkSpaceGm[dkvOffset], initdkSize, zeros, chunkSize);
+            } else {
+                StoreZeros(dvWorkSpaceGm[dvOffset], initdvSize, zeros, chunkSize);
             }
         }
+
+        const auto storeDone = pipe->FetchEventID(AscendC::HardEvent::MTE3_V);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(storeDone);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(storeDone);
     }
 };
 
