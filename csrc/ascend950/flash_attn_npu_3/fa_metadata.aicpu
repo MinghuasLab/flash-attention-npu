@@ -96,10 +96,15 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
         fa950_plan::ApplyD512ResourceFields(*tilingData);
     }
 
+    uint32_t minQSeqlen = 0xFFFFFFFFU;
+    uint32_t minKvSeqlen = 0xFFFFFFFFU;
     uint32_t maxQSeqlen = 0;
     uint32_t maxKvSeqlen = 0;
     uint32_t totalTaskNum = 0;
     uint32_t firstBatchTaskNum = 0;
+    bool uniformTaskCount = true;
+    uint32_t firstQSeqlen = 0;
+    fa950_task::Shape firstShape{};
     const uint32_t groupSize = metaArgs->numHeads / metaArgs->numHeadsK;
     int32_t *kvCum = reinterpret_cast<int32_t *>(
         metaArgs->metaOutAddr + fa_metadata::KvSeqlenOffset(hasMask));
@@ -124,6 +129,8 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
             qSeqlen = readLength(seqlensQ, batchIdx, metaArgs->qCumulative);
         }
         const uint32_t kvSeqlen = readLength(cacheSeqlens, batchIdx, metaArgs->kvCumulative);
+        minQSeqlen = qSeqlen < minQSeqlen ? qSeqlen : minQSeqlen;
+        minKvSeqlen = kvSeqlen < minKvSeqlen ? kvSeqlen : minKvSeqlen;
         if (qSeqlen > maxQSeqlen) {
             maxQSeqlen = qSeqlen;
         }
@@ -146,6 +153,10 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
         tilingData->fusedCrossGroup |= shape.tailRows && shape.tailHeadTile > groupSize;
         if (batchIdx == 0) {
             firstBatchTaskNum = curTaskNum;
+            firstQSeqlen = qSeqlen;
+            firstShape = shape;
+        } else {
+            uniformTaskCount &= curTaskNum == firstBatchTaskNum && qSeqlen == firstQSeqlen;
         }
         totalTaskNum += curTaskNum;
     }
@@ -153,6 +164,22 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
     tilingData->maxKvSeqlen = maxKvSeqlen;
     tilingData->taskOrderMode =
         fa950_task::TaskOrderMode(metaArgs->maskType, maxQSeqlen, maxKvSeqlen, metaArgs->embeddingSize);
+    // V3 host FD shape check has no head-group bound; contiguous prefill
+    // (maxQ >= qBaseTile >= 64) can never satisfy maxQ <= 16 anyway.
+    const bool fdShapeSupported = metaArgs->numSplits != 1U && metaArgs->maskType != 4U && minQSeqlen > 0U &&
+                                  maxQSeqlen <= 16U && maxKvSeqlen >= 1024U;
+    // Mirror ContiguousPrefillEnabled: dense BSND non-paged unmasked FP16/BF16,
+    // fixed Q lengths and uniform batches.
+    const bool contiguous = metaArgs->layout == static_cast<uint32_t>(FwdLayout::BSND) &&
+                            metaArgs->pagedKV == 0U && metaArgs->maskType == 0U && metaArgs->quantMode == 0U &&
+                            metaArgs->seqlensQAddr == 0U && metaArgs->kvCumulative == 0U &&
+                            metaArgs->cacheSeqlensAddr != 0U && !fdShapeSupported && uniformTaskCount &&
+                            minKvSeqlen == maxKvSeqlen && firstShape.totalTasks == firstShape.fullTasks &&
+                            fa950_plan::UseContiguousPrefill(*tilingData, firstShape, metaArgs->blockDim,
+                                                             metaArgs->l2Bytes);
+    if (contiguous) {
+        tilingData->taskOrderMode = fa950_task::TASK_ORDER_CONTIGUOUS;
+    }
     tilingData->firstBatchTaskNum = firstBatchTaskNum;
     tilingData->totalTaskNum = totalTaskNum;
 

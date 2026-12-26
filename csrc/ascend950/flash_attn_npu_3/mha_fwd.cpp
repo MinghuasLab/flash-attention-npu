@@ -71,7 +71,11 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         const auto& storage = host.storage().data_ptr();
         return at_npu::native::CachingHostAllocator_recordEvent(storage.get(), storage.get_context(), current_stream);
     };
-    const uint32_t blockDim = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
+    auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance();
+    const uint32_t blockDim = platform->GetCoreNumAic();
+    // L2 capacity drives the contiguous-prefill working-set gate; 0 if unknown.
+    uint64_t l2Bytes = 0U;
+    platform->GetCoreMemSize(platform_ascendc::CoreMemType::L2, l2Bytes);
 
     // ============================================================
     // 1. dtype + stride sanity
@@ -469,6 +473,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
                                return_softmax_lse, layout_enum);
         ctx.flashDecodeFlag = flash_decode;
         ctx.numSplits = static_cast<uint32_t>(num_splits);
+        ctx.l2Bytes = l2Bytes;
 
         {
             optiling::FAInferTiling tiler(ctx);

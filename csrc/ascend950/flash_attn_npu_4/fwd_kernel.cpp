@@ -442,6 +442,12 @@ class FAIKernel950 {
                 taskBegin = static_cast<uint32_t>(fdBaseTaskStart);
                 taskEnd = static_cast<uint32_t>(fdBaseTaskEnd);
             }
+        } else if (IsDN && qFormat == Format::BSND && kvcacheType == CacheMode::normalCache &&
+                   taskOrderMode_ == fa950_task::TASK_ORDER_CONTIGUOUS && uniformTasks != 0U && tailSplitFlag_ == 0U) {
+            // Equal per-core ranges over the uniform task list; batch lookup resolves each range's first (batch, task).
+            taskBegin = static_cast<uint64_t>(totalTaskNum_) * coreIdx / coreNum;
+            taskEnd = static_cast<uint64_t>(totalTaskNum_) * (coreIdx + 1U) / coreNum;
+            taskStep = 1U;
         } else if (coreIdx < faiTilingData->coreStartNum) {
             const __gm__ CoreStartInfo& cs = faiTilingData->coreStarts[coreIdx];
             curBatch = cs.startBatch;

@@ -609,6 +609,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
     uint32_t maxQSeqlen = 0;
     uint32_t minQSeqlen = 0xFFFFFFFFU;
     uint32_t maxKvSeqlen = 0U;
+    uint32_t minKvSeqlen = 0xFFFFFFFFU;
     uint32_t totalTaskNum = 0;
     uint32_t firstBatchTaskNum = 0;
     const uint32_t groupSize = metadataArgs->numHeadsK == 0 ? 1 : metadataArgs->numHeads / metadataArgs->numHeadsK;
@@ -632,6 +633,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
     bool hasCrossHeadTasks = false;
     bool uniformTaskCount = true;
     uint32_t firstQSeqlen = 0U;
+    fa950_task::Shape firstShape{};
     const uint32_t coreStartLimit =
         metadataArgs->blockDim < MAX_CORE_START_NUM ? metadataArgs->blockDim : MAX_CORE_START_NUM;
     const uint32_t offsetMask = metadataArgs->runtime.coreStartOffsetMask;
@@ -650,6 +652,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
         maxQSeqlen = maxQSeqlen > qSeqlen ? maxQSeqlen : qSeqlen;
         minQSeqlen = minQSeqlen < qSeqlen ? minQSeqlen : qSeqlen;
         maxKvSeqlen = maxKvSeqlen > kvSeqlen ? maxKvSeqlen : kvSeqlen;
+        minKvSeqlen = minKvSeqlen < kvSeqlen ? minKvSeqlen : kvSeqlen;
         const auto taskShape = fa950_task::MakeShape(qSeqlen, groupSize, metadataArgs->numHeadsK,
                                                     tilingData->qBaseTile, budget);
         hasCrossHeadTasks |= taskShape.headsPerTailTask > groupSize;
@@ -661,6 +664,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
         if (batchIndex == 0) {
             firstBatchTaskNum = batchTasks;
             firstQSeqlen = qSeqlen;
+            firstShape = taskShape;
         } else {
             uniformTaskCount &= batchTasks == firstBatchTaskNum && qSeqlen == firstQSeqlen;
         }
@@ -674,21 +678,29 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
     tilingData->coreStartNum = nextCore;
     tilingData->maxQSeqlen = maxQSeqlen;
     tilingData->maxKvSeqlen = maxKvSeqlen;
-    // The real KV extent is only known here.
-    tilingData->taskOrderMode = fa950_task::TaskOrderMode(
-        metadataArgs->maskType, maxQSeqlen, maxKvSeqlen, metadataArgs->embeddingSize);
-    tilingData->uniformBatchTaskCount = uniformTaskCount ? firstBatchTaskNum : 0U;
-    tilingData->headGroupBudget = 2U + (hasCrossHeadTasks ? budget : (budget != 0U));
-    tilingData->firstBatchTaskNum = firstBatchTaskNum;
-    tilingData->totalTaskNum = totalTaskNum;
-
     const uint32_t groupSizeForFlashDecode =
         metadataArgs->numHeadsK == 0 ? 1 : metadataArgs->numHeads / metadataArgs->numHeadsK;
     const bool fdShapeSupported = metadataArgs->numSplits != 1 && metadataArgs->maskType != 2U &&
                                   minQSeqlen > 0U && maxQSeqlen <= 16 &&
                                   maxQSeqlen * groupSizeForFlashDecode <= 128 && maxKvSeqlen >= 1024;
+    tilingData->taskOrderMode = fa950_task::TaskOrderMode(
+        metadataArgs->maskType, maxQSeqlen, maxKvSeqlen, metadataArgs->embeddingSize);
+    const bool contiguous = metadataArgs->layout == static_cast<uint32_t>(FwdLayout::BSND) &&
+                            metadataArgs->pagedCacheFlag == 0U && metadataArgs->maskType == 0U &&
+                            metadataArgs->quantMode == 0U && metadataArgs->seqlensKAddr != 0U &&
+                            !fdShapeSupported && uniformTaskCount && minKvSeqlen == maxKvSeqlen &&
+                            firstShape.totalTasks == firstShape.fullTasks &&
+                            fa950_plan::UseContiguousPrefill(*tilingData, firstShape, metadataArgs->blockDim,
+                                                             metadataArgs->l2Bytes);
+    if (contiguous) {
+        tilingData->taskOrderMode = fa950_task::TASK_ORDER_CONTIGUOUS;
+    }
+    tilingData->uniformBatchTaskCount = uniformTaskCount ? firstBatchTaskNum : 0U;
+    tilingData->headGroupBudget = 2U + (hasCrossHeadTasks ? budget : (budget != 0U));
+    tilingData->firstBatchTaskNum = firstBatchTaskNum;
+    tilingData->totalTaskNum = totalTaskNum;
+
     if (fdShapeSupported) {
-        // FlashDecode only accepts Q lengths that fit in one tile.
         FillFlashDecodeTiling(tilingData, metadataArgs, cuSeqlensQ, seqlensQ, seqlensK);
     }
     AscendC::DataStoreBarrier();

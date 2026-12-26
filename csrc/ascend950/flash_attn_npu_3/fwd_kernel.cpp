@@ -415,6 +415,14 @@ class FAIKernel950 {
                 taskEnd = static_cast<uint32_t>(fdBaseTaskEnd);
             }
             taskStep = 1U;
+        } else if (IsDN && qFormat == Format::BSND && kvcacheType == CacheMode::normalCache &&
+                   taskOrderMode_ == fa950_task::TASK_ORDER_CONTIGUOUS && taskShape.totalTasks == taskShape.fullTasks &&
+                   static_cast<uint64_t>(taskShape.totalTasks) * batchCount == totalTaskNum_) {
+            // Equal per-core contiguous ranges over the uniform task list; the
+            // batch-advance loop below resolves each range's first (batch, task).
+            taskBegin = static_cast<uint32_t>(static_cast<uint64_t>(totalTaskNum_) * coreIdx / coreNum);
+            taskEnd = static_cast<uint32_t>(static_cast<uint64_t>(totalTaskNum_) * (coreIdx + 1U) / coreNum);
+            taskStep = 1U;
         }
         // Cross-task pipelining state
         uint32_t tileIssued = 0U;

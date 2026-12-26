@@ -69,6 +69,7 @@ struct FAInferContext {
     bool kvcacheNzFlag = false;
     FwdLayout layout = FwdLayout::BSND;
     bool pagedShapeFlag = true;
+    uint64_t l2Bytes = 0U;
 };
 
 struct BatchParams {
@@ -659,6 +660,21 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
     FinalizeFdWorkspace(tiling, bases, faInfo_.embeddingSizeV);
 }
 
+// TASK_ORDER_CONTIGUOUS gates; the decision is shared with the AICPU metadata path via fa950_plan::UseContiguousPrefill.
+static bool ContiguousPrefillEnabled(const FAInferContext& info, const FAInferTilingData& tiling,
+                                     const fa950_task::Shape& shape, uint32_t coreNum, bool uniformKv)
+{
+    if (info.layout != FwdLayout::BSND || info.pagedCacheFlag || info.maskType != MaskType::NO_MASK ||
+        info.dataType == DataType::FP8 || info.flashDecodeFlag || info.kvSeqlenList == nullptr || !uniformKv) {
+        return false;
+    }
+    // A split tail task would land on an arbitrary core and break equal work.
+    if (shape.totalTasks != shape.fullTasks) {
+        return false;
+    }
+    return fa950_plan::UseContiguousPrefill(tiling, shape, coreNum, info.l2Bytes);
+}
+
 void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
 {
     uint32_t totalTaskNum = 0;
@@ -671,7 +687,9 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
         fa950_task::MultiTileBudget(maxBudget, groupSize, faInfo_.maxKvSeqlen > faTilingData.kvBaseTile);
     bool hasCrossHeadTasks = false;
     bool uniformTaskCount = true;
+    bool uniformKv = true;
     uint32_t firstQSeqlen = 0U;
+    fa950_task::Shape firstShape{};
     const uint32_t coreStartLimit =
         faInfo_.kvSeqlenList != nullptr
             ? (blockNum_ < MAX_CORE_START_NUM ? static_cast<uint32_t>(blockNum_) : MAX_CORE_START_NUM)
@@ -695,6 +713,7 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
             } else {
                 kvSeqlen = static_cast<int32_t>(faInfo_.kvSeqlenList[batchIdx]);
             }
+            uniformKv &= kvSeqlen == faInfo_.maxKvSeqlen;
         }
         const auto taskShape =
             fa950_task::MakeShape(qSeqlen, groupSize, faInfo_.kvHeads, faTilingData.qBaseTile, budget);
@@ -708,6 +727,7 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
         if (batchIdx == 0) {
             faTilingData.set_firstBatchTaskNum(batchTasks);
             firstQSeqlen = qSeqlen;
+            firstShape = taskShape;
         } else {
             uniformTaskCount &= batchTasks == faTilingData.firstBatchTaskNum && qSeqlen == firstQSeqlen;
         }
@@ -721,6 +741,9 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
     }
     faTilingData.coreStartNum = nextCore;
     faTilingData.uniformBatchTaskCount = uniformTaskCount ? faTilingData.firstBatchTaskNum : 0U;
+    if (uniformTaskCount && ContiguousPrefillEnabled(faInfo_, faTilingData, firstShape, blockNum_, uniformKv)) {
+        faTilingData.set_taskOrderMode(fa950_task::TASK_ORDER_CONTIGUOUS);
+    }
     faTilingData.headGroupBudget = 2U + (hasCrossHeadTasks ? budget : (budget != 0U));
     faTilingData.set_totalTaskNum(totalTaskNum);
 }

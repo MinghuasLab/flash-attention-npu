@@ -71,6 +71,7 @@ struct FAInferContext {
     bool kvcacheNzFlag = false;
     FwdLayout layout = FwdLayout::BSND;
     bool pagedShapeFlag = true;
+    uint64_t l2Bytes = 0U;
 };
 
 struct BatchParams {
@@ -267,11 +268,30 @@ void FAInferTiling::FillFlashDecodeTilingData(FAInferTilingData& tiling)
     fa950_fd::Build(tiling, blockNum_, faInfo_.numSplits, queryLength, kvLength);
 }
 
+// TASK_ORDER_CONTIGUOUS gate; the decision is shared with the AICPU metadata path via fa950_plan::UseContiguousPrefill.
+static bool ContiguousPrefillEnabled(const FAInferContext& info, const FAInferTilingData& tiling,
+                                     const fa950_task::Shape& shape, uint32_t coreNum, bool uniformKv)
+{
+    if (info.layout != FwdLayout::BSND || info.pagedCacheFlag || info.maskType != MaskType::NO_MASK ||
+        info.dataType == DataType::FP8 || info.flashDecodeFlag || info.kvSeqlenList == nullptr || !uniformKv) {
+        return false;
+    }
+    // A split tail task would land on an arbitrary core and break equal work.
+    if (shape.totalTasks != shape.fullTasks) {
+        return false;
+    }
+    return fa950_plan::UseContiguousPrefill(tiling, shape, coreNum, info.l2Bytes);
+}
+
 void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
 {
     uint32_t totalTaskNum = 0;
     faTilingData.fusedCrossGroup = 0U;
     uint32_t groupSize = faInfo_.numHeads / faInfo_.kvHeads;
+    bool uniformTaskCount = true;
+    bool uniformKv = true;
+    uint32_t firstQSeqlen = 0U;
+    fa950_task::Shape firstShape{};
     for (int32_t batchIdx = 0; batchIdx < faInfo_.batch; batchIdx++) {
         uint32_t qSeqlen = *(faInfo_.qSeqlenList + batchIdx);
         uint32_t kvSeqlen = *(faInfo_.kvSeqlenList + batchIdx);
@@ -283,6 +303,9 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
                 kvSeqlen = *(faInfo_.kvSeqlenList + batchIdx + 1) - prevKvSeqlenSum;
             }
         }
+        if (faInfo_.kvSeqlenList != nullptr) {
+            uniformKv &= static_cast<int64_t>(kvSeqlen) == faInfo_.maxKvSeqlen;
+        }
         const auto shape =
             fa950_task::MakeShape(qSeqlen, faInfo_.numHeads, faInfo_.kvHeads, qBaseTile_, faInfo_.batch, blockNum_,
                                   faInfo_.layout != FwdLayout::TND, faInfo_.dataType == DataType::FP8,
@@ -291,8 +314,15 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
         faTilingData.fusedCrossGroup |= shape.tailRows && shape.tailHeadTile > groupSize;
         if (batchIdx == 0) {
             faTilingData.set_firstBatchTaskNum(curTaskNum);
+            firstQSeqlen = qSeqlen;
+            firstShape = shape;
+        } else {
+            uniformTaskCount &= curTaskNum == faTilingData.firstBatchTaskNum && qSeqlen == firstQSeqlen;
         }
         totalTaskNum += curTaskNum;
+    }
+    if (uniformTaskCount && ContiguousPrefillEnabled(faInfo_, faTilingData, firstShape, blockNum_, uniformKv)) {
+        faTilingData.taskOrderMode = fa950_task::TASK_ORDER_CONTIGUOUS;
     }
     faTilingData.set_totalTaskNum(totalTaskNum);
 }
