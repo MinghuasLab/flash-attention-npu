@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -125,11 +126,16 @@ def test_new_source_or_abi_namespace_does_not_reuse(disk_cache, monkeypatch):
 
 
 def test_competing_processes_compile_once(tmp_path):
+    # Run the file-lock race without site packages, torch or NPU initialization.
     worker = r"""
 import json, sys, time
 from pathlib import Path
-from flash_attn_npu_4.catlass_dsl import persistent
-from flash_attn_npu_4.catlass_dsl.cache_utils import JITPersistentCache
+from types import SimpleNamespace
+
+# The fixed fingerprint and JSON artifacts below need no CATLASS version lookup.
+sys.modules["catlass_dsl.utils"] = SimpleNamespace(catlass_version=None)
+from catlass_dsl import persistent
+from catlass_dsl.cache_utils import JITPersistentCache
 persistent.source_fingerprint = lambda: "concurrent"
 persistent.export_function = lambda fn, p: (p/"value.json").write_text(json.dumps(fn))
 persistent.load_function = lambda p: json.loads((p/"value.json").read_text())
@@ -148,7 +154,8 @@ assert JITPersistentCache("race").get_or_compile(("mask",), compile_fn) == 17
     log = tmp_path / "compile.log"
     processes = [
         subprocess.Popen(
-            [sys.executable, "-c", worker, str(log)],
+            [sys.executable, "-S", "-c", worker, str(log)],
+            cwd=Path(persistent.__file__).resolve().parents[1],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
