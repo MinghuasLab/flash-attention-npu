@@ -11,7 +11,7 @@ from urllib.request import urlopen
 OBS_URL = "https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com"
 TARGETS = {"910": "910b", "950": "950"}
 CANN_PREFIXES = {
-    "910": "version_combo_snapshot/latest/run",
+    "910": "version_combo_snapshot/9.3.0/latest/run",
     "950": "version_combo_snapshot/9.3.0/latest/run",
 }
 CPU_ARCHES = {"aarch64": "aarch64", "arm64": "aarch64", "x86_64": "x86_64", "amd64": "x86_64"}
