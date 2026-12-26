@@ -57,6 +57,7 @@ def main():
             atk_status=r.get("atk_status", r["status"]),
             ct_status=r.get("ct_recheck", {}).get("status", ""),
             ct_rounds=r.get("ct_recheck", {}).get("rounds", ""),
+            ct_checked_outputs=",".join(r.get("ct_recheck", {}).get("checked_outputs", [])),
             ct_directory=r.get("ct_recheck", {}).get("directory", ""),
             failed_outputs=",".join(failed),
             error_stage=error.get("stage", ""),
@@ -158,7 +159,7 @@ def main():
             "",
             f"CT 复检共 {sum(rechecks.values())} 例，通过 {rechecks['passed']} 例，"
             f"失败 {rechecks['failed']} 例，执行错误 {rechecks['error']} 例。",
-            "汇总按最终判定统计。atk_status 和 failed_outputs 保留初判，ct_status 记录复检结论。",
+            "ATK 初判结果保留在 atk_status 和 failed_outputs。CT 只复检初判失败的输出，ct_status 记录复检结论。",
         ]
     lines += [
         "",
