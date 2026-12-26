@@ -26,7 +26,7 @@
 #                (default <harness>/runs/seed_history.log)
 #
 # Nightly sets FLASH_ATTN_CT_RECHECK=1 to rerun each numerical failure with
-# 30 seeds on its original worker and use the CT dual verdict for that case.
+# 30 seeds on its original worker. CT evaluates only initially failed outputs.
 # Exit code: 0 iff every case passed (and at least one ran).
 set -eo pipefail
 
@@ -252,7 +252,8 @@ with open(f'{out}/report.txt', 'w') as rpt:
         rpt.write(f"expected={expected} runner_exit={sys.argv[2]} summary={summary.get('totals')}\n")
     for check in rechecks:
         rpt.write(f"CT {check['api']} id={check['id']} rounds={check['rounds']} "
-                  f"status={check['status']} details={check['directory']}\n")
+                  f"status={check['status']} outputs={','.join(check.get('checked_outputs', []))} "
+                  f"details={check['directory']}\n")
         if check.get('message'):
             rpt.write(f"  {check['message']}\n")
     for g in cls['failed_groups']:
