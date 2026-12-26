@@ -578,7 +578,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
         is_grad = is_grad_enabled and qkv.requires_grad
         if softmax_scale is None:
             softmax_scale = qkv.shape[-1] ** (-0.5)
-        q, k, v = qkv[:, :, 0].detach(), qkv[:, :, 1].detach(), qkv[:, :, 2].detach()
+        q, k, v = (qkv[:, :, index].detach().contiguous() for index in range(3))
         head_size_og = q.size(3)
         if head_size_og % 8 != 0:
             q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
@@ -660,7 +660,7 @@ class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
         is_grad = is_grad_enabled and qkv.requires_grad
         if softmax_scale is None:
             softmax_scale = qkv.shape[-1] ** (-0.5)
-        q, k, v = qkv[:, 0].detach(), qkv[:, 1].detach(), qkv[:, 2].detach()
+        q, k, v = (qkv[:, index].detach().contiguous() for index in range(3))
         head_size_og = q.size(2)
         if head_size_og % 8 != 0:
             q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
@@ -752,7 +752,7 @@ class FlashAttnKVPackedFunc(torch.autograd.Function):
         is_grad = is_grad_enabled and any(x.requires_grad for x in [q, kv])
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
-        k, v = kv[:, :, 0].detach(), kv[:, :, 1].detach()
+        k, v = (kv[:, :, index].detach().contiguous() for index in range(2))
         head_size_og = q.size(3)
         if head_size_og % 8 != 0:
             q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
@@ -839,7 +839,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
         is_grad = is_grad_enabled and any(x.requires_grad for x in [q, kv])
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
-        k, v = kv[:, 0].detach(), kv[:, 1].detach()
+        k, v = (kv[:, index].detach().contiguous() for index in range(2))
         head_size_og = q.size(2)
         if head_size_og % 8 != 0:
             q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
