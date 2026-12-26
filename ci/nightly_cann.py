@@ -10,6 +10,10 @@ from urllib.request import urlopen
 
 OBS_URL = "https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com"
 TARGETS = {"910": "910b", "950": "950"}
+CANN_PREFIXES = {
+    "910": "version_combo_snapshot/latest/run",
+    "950": "version_combo_snapshot/9.3.0/latest/run",
+}
 CPU_ARCHES = {"aarch64": "aarch64", "arm64": "aarch64", "x86_64": "x86_64", "amd64": "x86_64"}
 
 
@@ -18,7 +22,7 @@ def resolve(npu):
     cpu = CPU_ARCHES.get(platform.machine().lower())
     if cpu is None:
         raise ValueError(f"Unsupported runner CPU architecture: {platform.machine()}")
-    prefix = f"version_combo_snapshot/latest/run/{cpu}-linux/"
+    prefix = f"{CANN_PREFIXES[npu]}/{cpu}-linux/"
     query = urlencode({"prefix": prefix, "delimiter": "/"})
     with urlopen(f"{OBS_URL}/?{query}", timeout=30) as response:
         listing = ET.fromstring(response.read())
