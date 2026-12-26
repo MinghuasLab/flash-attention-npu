@@ -162,9 +162,12 @@ CUDA `interleave_sf` buffer layout.
 
 All three scales are required and Q/K/V must already be
 `torch.float8_e4m3fn`; this API does not quantize floating-point inputs. MXFP8
-is supported on Ascend 950 with head dimension
-128 and logical sparse blocks of 128x128. Q/K/V and scale tensors must not
-require gradients.
+supports Q/K dimensions 64, 128, 192, and 256, with an independently selected
+V dimension from the same set. Q/K/V and scale tensors must not require
+gradients. The 128/128 case uses the CATLASS MXFP8 kernel. Other supported
+dimensions currently use a functional FP32 compatibility path with built-in
+masks, so they prioritize correctness over the performance of the specialized
+kernel.
 
 Scales contain E8M0 bytes, exposed as `torch.uint8` or
 `torch.float8_e8m0fnu`. Byte `e` represents `2**(e-127)`, so byte 127 is scale
@@ -173,8 +176,8 @@ Scales contain E8M0 bytes, exposed as `torch.uint8` or
 
 | Input layout | Q scale | K scale | V scale |
 | --- | --- | --- | --- |
-| BSND | `[B,Sq,Hq,2,2]` | `[B,Sk,Hkv,2,2]` | `[B,ceil(Sk/64),Hkv,128,2]` |
-| Packed TND | `[Tq,Hq,2,2]` | `[Tk,Hkv,2,2]` | `[capacity,Hkv,128,2]` |
+| BSND | `[B,Sq,Hq,ceil(Dqk/64),2]` | `[B,Sk,Hkv,ceil(Dqk/64),2]` | `[B,ceil(Sk/64),Hkv,Dv,2]` |
+| Packed TND | `[Tq,Hq,ceil(Dqk/64),2]` | `[Tk,Hkv,ceil(Dqk/64),2]` | `[capacity,Hkv,Dv,2]` |
 
 The public fixed-length API uses BSND. The variable-length API permits Q and
 KV to independently use BSND or TND. Packed cumulative token offsets retain
@@ -197,13 +200,13 @@ assert out.dtype == torch.bfloat16
 assert lse.dtype == torch.float32
 ```
 
-MXFP8 supports score/mask callbacks, GQA/MQA, causal/window masks, softcap,
-full/partial sparse blocks, and `torch.compile` for forward inference.
-Scaled QK scores, online softmax statistics, PV accumulation and LSE use
-FP32 in every pipeline. PV uses E4M3FN probabilities with dynamic E8M0
-scales per 32 elements. Normalization uses the FP32 sum of probabilities
-before quantization. Performance changes must preserve these precision
-choices.
+The 128/128 CATLASS path supports its existing score and mask callbacks,
+GQA/MQA, causal and window masks, softcap, sparse blocks, and
+`torch.compile` forward inference. The compatibility path supports dense
+attention with built-in all-visible, causal, local-window, and sliding-window
+masks. It currently rejects custom score callbacks, auxiliary callback inputs,
+and block-sparse metadata. Its MXFP8 values are decoded to FP32 before the
+Torch/NPU matmul and softmax operations.
 
 Output is BF16. Fully masked rows produce zero output and
 `-inf` LSE. MXFP8 backward and the separate

@@ -241,7 +241,11 @@ def _attention_fwd_mxfp8_fake(*args):
         )
     _resolve_mxfp8_scales(*args[:3], args[-3:], layout=args[17])
     out, lse = _attention_fwd_fake(*args[:-3])
-    return torch.empty(out.shape, dtype=torch.bfloat16, device=out.device), lse
+    # MXFP8 supports a value head dimension different from Q/K.  The fake
+    # implementation must expose the same symbolic output shape as eager
+    # execution so Dynamo/AOTAutograd can trace that case.
+    out_shape = args[0].shape[:-1] + (args[2].shape[-1],)
+    return torch.empty(out_shape, dtype=torch.bfloat16, device=out.device), lse
 
 
 @torch.library.custom_op(
