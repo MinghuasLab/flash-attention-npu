@@ -4,13 +4,14 @@
 #define FA_SPLIT_H
 
 #include <cstdint>
+#include "fa_kv_stack_config.h"
 #include "tilingdata.h"
 
 namespace fa_split {
 
-constexpr uint32_t Q_TILE_CEIL = 128;
+constexpr uint32_t Q_TILE_CEIL = fa4_config::Q_TILE_CEIL;
 constexpr uint32_t N_SPLIT_HELPER = 2;
-constexpr uint32_t MAX_KV_STACK_LEN = 512;
+constexpr uint32_t MAX_KV_STACK_LEN = fa4_config::MAX_KV_STACK_LEN;
 
 inline uint32_t FaMin(uint32_t a, uint32_t b)
 {
