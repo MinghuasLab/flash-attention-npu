@@ -16,48 +16,33 @@ import time
 from specs import REPORT, RUNNER
 
 
-# The id and name share a cell on older drivers. Exclude bus IDs (containing
-# a colon) so a utilization row cannot be mistaken for a device header.
-_DEVICE_ROW = re.compile(r"\|\s*(\d+)(?:\s*\|\s*|\s+)[^\s:|][^:|]*\|([^|]*)\|")
-_BUS_ID = re.compile(r"^[0-9a-fA-F:.]+$")
-
-
 def _table_row(line):
-    if not line.startswith("|"):
-        return None
     return [cell.strip() for cell in line.strip().strip("|").split("|")]
 
 
 def idle_devices(output):
-    """Require no processes and zero AICore use. Skip Alarm and Critical cards.
-
-    npu-smi 25.7 prints "| id | name | OK |" and a following row with a blank
-    id column: "| | | bus-id | util ... |". Older tables put the id on both rows.
-    """
+    """Require no processes and zero AICore use. Skip Alarm and Critical cards."""
     no_process = {int(x) for x in re.findall(r"No running processes found in NPU\s+(\d+)", output)}
     idle = set()
-    current = None
-    for line in output.splitlines():
-        cells = _table_row(line)
-        if cells is None:
+    rows = [_table_row(line) for line in output.splitlines() if line.startswith("|")]
+    for head, detail in zip(rows, rows[1:]):
+        if len(head) < 3 or len(detail) < 3:
             continue
-        head = _DEVICE_ROW.match(line)
-        if head:
-            health = head.group(2).strip().casefold()
-            current = int(head.group(1)) if health and health not in {"alarm", "critical"} else None
+        device = head[0].split(maxsplit=1)
+        if not device or not device[0].isdigit():
             continue
-        if current is None:
+        # Older drivers combine ID and name, then put the chip ID on the next row.
+        if len(device) == 2 and detail[0].isdigit():
+            health, stats = head[1], detail[2]
+        elif len(device) == 1 and head[1] and len(detail) >= 4 and detail[0] == detail[1] == "":
+            health, stats = head[2], detail[3]
+        else:
             continue
-        util = None
-        if len(cells) >= 4 and cells[0] == "" and _BUS_ID.fullmatch(cells[2] or ""):
-            util = cells[3].split()[0] if cells[3] else ""
-        elif len(cells) >= 3 and cells[0].isdigit() and _BUS_ID.fullmatch(cells[1] or ""):
-            util = cells[2].split()[0] if cells[2] else ""
-        if util is None:
+        if not health or health.casefold() in {"alarm", "critical"}:
             continue
+        util = stats.split()[0] if stats else ""
         if util.isdigit() and int(util) == 0:
-            idle.add(current)
-        current = None
+            idle.add(int(device[0]))
     return sorted(no_process & idle)
 
 
