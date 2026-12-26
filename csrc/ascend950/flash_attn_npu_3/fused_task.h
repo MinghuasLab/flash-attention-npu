@@ -70,8 +70,13 @@ struct Shape {
     uint32_t tailRows, tailHeadTile, tailHeadTasks, totalTasks;
 };
 
+// Task walk order flags shared by host tiling, AICPU metadata and the AICore loop.
+//   bit0 S_MAJOR: S-major order (head inner), head-major otherwise
+//   bit1 SNAKE:   causal walk from the heaviest Q tile down, with odd waves reversed
+//   bit2 CONTIGUOUS: dense unmasked prefill, per-core contiguous task ranges with heads fastest inside a range
 constexpr uint32_t TASK_ORDER_S_MAJOR = 1U;
 constexpr uint32_t TASK_ORDER_SNAKE = 2U;
+constexpr uint32_t TASK_ORDER_CONTIGUOUS = 4U;
 constexpr uint64_t TASK_ORDER_HEAD_MAJOR_MAX_KV_BYTES = 4ULL << 20;
 constexpr uint32_t TASK_ORDER_HEAD_MAJOR_MIN_Q_OVER_KV = 4U;
 

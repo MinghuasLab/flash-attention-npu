@@ -2,13 +2,12 @@
 #ifndef FA950_FWD_TILING_POLICY_H
 #define FA950_FWD_TILING_POLICY_H
 #include <algorithm>
+#include "fused_task.h"
 #include "fwd_resource_plan.h"
 #include "tilingdata.h"
 
 namespace fa950_plan {
-// D512 L1 tiling fields, shared by Host tiling and AICPU metadata so the
-// device-side address plan always matches. Q/K/V use one slot each, P keeps
-// three; QK N is 128 (one KV tile) and K covers the full D.
+// D512 L1 tiling shared by Host and AICPU metadata: Q/K/V 1 slot, P 3 slots, QK N 128, K full D.
 template <class TilingData>
 inline void ApplyD512ResourceFields(TilingData& t)
 {
@@ -42,6 +41,46 @@ constexpr uint32_t FD_MIN_TILES_PER_SEGMENT_FEW_ROWS = 2U;
 constexpr uint32_t FD_HEAVY_ROW_GRID_MIN_ROWS = 4U;
 constexpr uint32_t FD_HEAVY_ROW_GATE_MIN_BASES = 3U;
 constexpr uint32_t FD_SPLIT_CAP_UNLIMITED = 0xFFFFFFFFU;
+
+// Contiguous per-core prefill ranges (TASK_ORDER_CONTIGUOUS): share each K/V stream across ceil(coreNum/(batch*kvHeads)) cores.
+constexpr uint32_t CONTIGUOUS_MAX_HEAD_DIM = 256U; // DN template covers D <= 256
+constexpr uint64_t CONTIGUOUS_ROW_ALIGN_BYTES = 128ULL;
+constexpr uint64_t CONTIGUOUS_DTYPE_BYTES = 2ULL; // fp16/bf16; FP8 rejected by caller
+// Residual sharing must be 4x smaller than default and <= 5 cores per stream (7 measured 20% slower).
+constexpr uint32_t CONTIGUOUS_COLLISION_GAIN = 4U;
+constexpr uint32_t CONTIGUOUS_MAX_CORES_PER_STREAM = 5U;
+
+inline bool UseContiguousPrefill(const FAInferStaticTilingData& t, const fa950_task::Shape& shape, uint32_t coreNum,
+                                 uint64_t l2Bytes)
+{
+    if (coreNum < 2U || t.batch == 0U || t.kvHeads < 2U || t.qBaseTile == 0U || shape.fullBlocks == 0U ||
+        shape.fullHeadTasks < t.kvHeads || t.embeddingSize == 0U || t.embeddingSize != t.embeddingSizeV ||
+        t.embeddingSize > CONTIGUOUS_MAX_HEAD_DIM || t.maxQSeqlen == 0U || t.maxKvSeqlen == 0U || l2Bytes == 0U) {
+        return false;
+    }
+    // Cache-line-aligned K/V rows (D64/D128) are already regular.
+    if (CONTIGUOUS_DTYPE_BYTES * t.embeddingSize % CONTIGUOUS_ROW_ALIGN_BYTES == 0U) {
+        return false;
+    }
+    // Default (auto) order: cores landing on one K/V stream in a wave of coreNum ids.
+    const uint64_t blocksPerKv = static_cast<uint64_t>(shape.fullBlocks) * (shape.fullHeadTasks / t.kvHeads);
+    const uint32_t autoMode = fa950_task::TaskOrderMode(0U, t.maxQSeqlen, t.maxKvSeqlen, t.embeddingSize);
+    const uint64_t autoCoresPerStream =
+        (autoMode & fa950_task::TASK_ORDER_S_MAJOR) != 0U
+            ? std::min<uint64_t>(coreNum, blocksPerKv)
+            : std::min<uint64_t>(blocksPerKv, fa950_task::CeilDiv(coreNum, shape.fullHeadTasks));
+    // Contiguous ranges: ceil(coreNum / (batch * kvHeads)) cores per stream.
+    const uint64_t streams = static_cast<uint64_t>(t.batch) * t.kvHeads;
+    const uint64_t residualCoresPerStream = (coreNum + streams - 1ULL) / streams;
+    if (residualCoresPerStream > CONTIGUOUS_MAX_CORES_PER_STREAM ||
+        residualCoresPerStream * CONTIGUOUS_COLLISION_GAIN > autoCoresPerStream) {
+        return false;
+    }
+    // All-stream K+V + one Q/O tile per core must fit half of L2 (128 MiB on Ascend950PR_9579).
+    const uint64_t kvPerStream = 2ULL * CONTIGUOUS_DTYPE_BYTES * t.embeddingSize * t.maxKvSeqlen;
+    const uint64_t qoTileBytes = 2ULL * CONTIGUOUS_DTYPE_BYTES * t.embeddingSize * t.qBaseTile * coreNum;
+    return (streams * kvPerStream + qoTileBytes) * 2ULL <= l2Bytes;
+}
 
 inline uint64_t FdPlanCost(uint32_t segments, uint32_t coreNum, uint32_t tiles, uint32_t roundPenalty)
 {

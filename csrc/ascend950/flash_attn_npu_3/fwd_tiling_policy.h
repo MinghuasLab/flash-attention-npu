@@ -37,6 +37,46 @@ inline void ApplyD512ResourceFields(FAInferTilingData& t)
     t.kvBaseTile = 128U;
 }
 
+// Contiguous per-core prefill ranges (TASK_ORDER_CONTIGUOUS): share each K/V stream across ceil(coreNum/(batch*kvHeads)) cores.
+constexpr uint32_t CONTIGUOUS_MAX_HEAD_DIM = 256U; // DN template covers D <= 256
+constexpr uint64_t CONTIGUOUS_ROW_ALIGN_BYTES = 128ULL;
+constexpr uint64_t CONTIGUOUS_DTYPE_BYTES = 2ULL; // fp16/bf16; FP8 rejected by caller
+// Residual sharing must be 4x smaller than default and <= 5 cores per stream (7 measured 20% slower).
+constexpr uint32_t CONTIGUOUS_COLLISION_GAIN = 4U;
+constexpr uint32_t CONTIGUOUS_MAX_CORES_PER_STREAM = 5U;
+
+inline bool UseContiguousPrefill(const FAInferTilingData& t, const fa950_task::Shape& shape, uint32_t coreNum,
+                                 uint64_t l2Bytes)
+{
+    if (coreNum < 2U || t.batch == 0U || t.kvHeads < 2U || t.qBaseTile == 0U || shape.fullBlocks == 0U ||
+        shape.fullHeadTasks < t.kvHeads || t.embeddingSize == 0U || t.embeddingSize != t.embeddingSizeV ||
+        t.embeddingSize > CONTIGUOUS_MAX_HEAD_DIM || t.maxQSeqlen == 0U || t.maxKvSeqlen == 0U || l2Bytes == 0U) {
+        return false;
+    }
+    // Cache-line-aligned K/V rows (D64/D128) are already regular.
+    if (CONTIGUOUS_DTYPE_BYTES * t.embeddingSize % CONTIGUOUS_ROW_ALIGN_BYTES == 0U) {
+        return false;
+    }
+    // Default (auto) order: cores landing on one K/V stream in a wave of coreNum ids.
+    const uint64_t blocksPerKv = static_cast<uint64_t>(shape.fullBlocks) * (shape.fullHeadTasks / t.kvHeads);
+    const uint32_t autoMode = fa950_task::TaskOrderMode(0U, t.maxQSeqlen, t.maxKvSeqlen, t.embeddingSize);
+    const uint64_t autoCoresPerStream =
+        (autoMode & fa950_task::TASK_ORDER_S_MAJOR) != 0U
+            ? std::min<uint64_t>(coreNum, blocksPerKv)
+            : std::min<uint64_t>(blocksPerKv, fa950_task::CeilDiv(coreNum, shape.fullHeadTasks));
+    // Contiguous ranges: ceil(coreNum / (batch * kvHeads)) cores per stream.
+    const uint64_t streams = static_cast<uint64_t>(t.batch) * t.kvHeads;
+    const uint64_t residualCoresPerStream = (coreNum + streams - 1ULL) / streams;
+    if (residualCoresPerStream > CONTIGUOUS_MAX_CORES_PER_STREAM ||
+        residualCoresPerStream * CONTIGUOUS_COLLISION_GAIN > autoCoresPerStream) {
+        return false;
+    }
+    // All-stream K+V + one Q/O tile per core must fit half of L2 (128 MiB on Ascend950PR_9579).
+    const uint64_t kvPerStream = 2ULL * CONTIGUOUS_DTYPE_BYTES * t.embeddingSize * t.maxKvSeqlen;
+    const uint64_t qoTileBytes = 2ULL * CONTIGUOUS_DTYPE_BYTES * t.embeddingSize * t.qBaseTile * coreNum;
+    return (streams * kvPerStream + qoTileBytes) * 2ULL <= l2Bytes;
+}
+
 constexpr uint32_t FD_COMBINE_TAX_PERCENT = 15U;
 constexpr uint32_t FD_MIN_GAIN_PERCENT = 10U;
 constexpr uint32_t FD_MAX_AUTO_KV_TILES = 128U;

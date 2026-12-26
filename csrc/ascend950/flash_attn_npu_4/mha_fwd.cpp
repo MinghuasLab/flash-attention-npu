@@ -80,7 +80,11 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
         const auto& storage = host.storage().data_ptr();
         return at_npu::native::CachingHostAllocator_recordEvent(storage.get(), storage.get_context(), current_stream);
     };
-    const uint32_t blockDim = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
+    auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance();
+    const uint32_t blockDim = platform->GetCoreNumAic();
+    // L2 capacity drives the contiguous-prefill working-set gate; 0 if unknown.
+    uint64_t l2Bytes = 0U;
+    platform->GetCoreMemSize(platform_ascendc::CoreMemType::L2, l2Bytes);
     const bool use_scheduler_metadata = build_scheduler_metadata || scheduler_metadata_.has_value();
     TORCH_CHECK(!build_scheduler_metadata || !scheduler_metadata_.has_value(),
                 "cannot request both automatic and supplied scheduler metadata");
@@ -389,6 +393,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
         ctx.kTokenOffsets = is_varlen_q && kv_is_cumulative ? kv_len_ptr : nullptr;
         ctx.flashDecodeFlag = num_splits != 1 && fd_shape_supported;
         ctx.numSplits = static_cast<uint32_t>(num_splits);
+        ctx.l2Bytes = l2Bytes;
         optiling::FAInferTiling tiler(ctx);
         tiler.SetCoreNum(launchBlockDim);
         tiler.DoTiling(tilingData);
@@ -476,6 +481,9 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
         args.numSplits = num_splits;
         args.hasSequsedQ = seqused_q_.has_value();
         args.quantMode = quantMode;
+        args.layout = static_cast<uint32_t>(layout_enum);
+        args.pagedCacheFlag = paged_KV ? 1U : 0U;
+        args.l2Bytes = l2Bytes;
         args.windowSizeLeft = window_size_left;
         args.windowSizeRight = window_size_right;
         if (runtime_dev.defined()) {
