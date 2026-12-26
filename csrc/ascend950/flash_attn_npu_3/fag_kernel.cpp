@@ -1667,8 +1667,14 @@ class FlashAttentionScoreGrad950 {
             !UseColumnPlan && !IS_DTM && INPUT_LAYOUT == FAGTiling950::Layout::TND &&
             ((batchNum_ >= 16 && qkHeadDim_ == 256 && vHeadDim_ == 256) || residentD192 || streamKAtColumnBoundary) &&
             !depth2;
+        // Long BNSD windows use the same depth-two buffering as TND. Pass the
+        // L0A/B cursor between MM blocks to issue older gradients between S and dP.
+        const bool bandPipeline = INPUT_LAYOUT == FAGTiling950::Layout::BNSD && IS_ATTEN_MASK && !IS_DTM &&
+                                  !IS_SOFTCAP && qkHeadDim_ == 128 && vHeadDim_ == 128 && qSeqlen_ <= kvSeqlen_ &&
+                                  qSeqlen_ >= 1024 && groupNum_ == 1 &&
+                                  tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::BAND);
         const bool shareL0AB =
-            (INPUT_LAYOUT == FAGTiling950::Layout::TND ||
+            (bandPipeline || INPUT_LAYOUT == FAGTiling950::Layout::TND ||
              (INPUT_LAYOUT == FAGTiling950::Layout::BSND && !IS_ATTEN_MASK && !IS_SOFTCAP && qkHeadDim_ == 128 &&
               vHeadDim_ == 128 && groupNum_ > 1 && qSeqlen_ == kvSeqlen_ &&
               ((qSeqlen_ >= 4096 && qSeqlen_ % 128 == 0) ||
@@ -1683,9 +1689,9 @@ class FlashAttentionScoreGrad950 {
             !UseColumnPlan && !IS_SOFTCAP && !IS_DTM &&
             (!IS_ATTEN_MASK || tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::CAUSAL)) &&
             INPUT_LAYOUT == FAGTiling950::Layout::TND && qkHeadDim_ == 256 && vHeadDim_ == 256;
-        const bool moveDqkvBeforeDp =
-            shareL0AB && !IS_SOFTCAP &&
-            (!IS_ATTEN_MASK || tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::CAUSAL));
+        const bool moveDqkvBeforeDp = shareL0AB && !IS_SOFTCAP &&
+                                      (bandPipeline || !IS_ATTEN_MASK ||
+                                       tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::CAUSAL));
         BlockMmadSdP mm12(resource, Mm12L1Offset(), 0, depth2);
         BlockMmaddQKV mm345(resource, Mm12L1Offset(), 0, depth2);
         SetCubeEvents();
@@ -1779,8 +1785,61 @@ class FlashAttentionScoreGrad950 {
             const uint32_t pairCount = (s2BlockNum + 1U) / 2U;
             const bool directPairs = causalPair && pairCount <= coreNum_ && !varlenSchedule;
             const bool directRoundRobin = !UseColumnPlan && !wideHeadOwn && !causalPair && !varlenSchedule;
-            const uint32_t columnStep = UseColumnPlan ? s2BlockNum : (directRoundRobin ? coreNum_ : 1U);
-            for (uint32_t logicalHead = firstHead; logicalHead < logicalHeads;
+            // With whole waves of KV columns, round-robin assigns the short BAND tail to
+            // the same cores on every head. Rotate owners without splitting a KV column.
+            const bool rotateBand = directRoundRobin && !IS_DTM && IS_ATTEN_MASK &&
+                                    INPUT_LAYOUT == FAGTiling950::Layout::BNSD &&
+                                    tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::BAND) &&
+                                    s2BlockNum % coreNum_ == 0 && logicalHeads >= coreNum_;
+            // Flatten the visible tiles in (head, KV column, Q row) order. Only
+            // columns crossing a core boundary require atomic dK/dV accumulation.
+            const bool splitBand =
+                directRoundRobin && !IS_DTM && IS_ATTEN_MASK && INPUT_LAYOUT == FAGTiling950::Layout::BNSD &&
+                tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::BAND) && tiling_->s2Token == 0 &&
+                tiling_->s1Token >= 128 && tiling_->s1Token < INT32_MAX && s1Length <= s2Length &&
+                tiling_->s1Token >= s2Length - s1Length &&
+                !(rotateBand && s1Length == s2Length && logicalHeads % coreNum_ == 0) && qkHeadDim_ == 128 &&
+                vHeadDim_ == 128 && groupNum_ == 1 && !IS_SOFTCAP && s1Length > 1024 && s2BlockNum <= 512 &&
+                logicalHeads <= 1024 && qBlockSize_ == 128 && kvBlockSize_ == 128 && !earlyDkvCast_ &&
+                !tiling_->wideDvDirect && !tiling_->skipDkvClear;
+            uint32_t startHead = firstHead;
+            uint32_t startColumn = 0;
+            uint32_t skipRows = 0;
+            uint32_t remaining = 0;
+            if (splitBand) {
+                // Right-aligned column j covers Q blocks [max(0, j - shift),
+                // min(qTiles, j + width)). Subtract the clipped triangles at both ends.
+                const uint32_t delta = s2Length - s1Length;
+                const uint32_t shift = (delta + 127U) / 128U;
+                const uint32_t end = (s1Length + 127U) / 128U + shift;
+                const uint32_t width = 1U + (static_cast<uint32_t>(tiling_->s1Token) - delta + 127U) / 128U;
+                const uint32_t span = Min(end, width + shift);
+                // Rounding Q and the shift separately can add one fictitious
+                // final column of height one. Exclude it from the task count.
+                const uint32_t tiles =
+                    span * end - span * (span - 1) / 2 - shift * (shift + 1) / 2 - (end - s2BlockNum);
+                const uint64_t total = static_cast<uint64_t>(tiles) * logicalHeads;
+                const uint32_t begin = total * coreIdx / coreNum_;
+                remaining = total * (coreIdx + 1) / coreNum_ - begin;
+                startHead = begin / tiles;
+                skipRows = begin % tiles;
+                // Skip a rectangular prefix in one step for self-attention.
+                if (shift == 0) {
+                    startColumn = Min(skipRows / span, end - span);
+                    skipRows -= startColumn * span;
+                }
+                while (startColumn < s2BlockNum) {
+                    const uint32_t rows =
+                        Min(span, end - startColumn) - (startColumn < shift ? shift - startColumn : 0U);
+                    if (skipRows < rows) {
+                        break;
+                    }
+                    skipRows -= rows;
+                    ++startColumn;
+                }
+            }
+            const uint32_t columnStep = UseColumnPlan ? s2BlockNum : (directRoundRobin && !splitBand ? coreNum_ : 1U);
+            for (uint32_t logicalHead = startHead; logicalHead < logicalHeads && (!splitBand || remaining);
                  logicalHead += headStep, kvGroupId += s2BlockNum) {
                 const uint32_t n2Idx = splitGroups ? logicalHead / 2 : logicalHead;
                 const uint32_t firstGroup = splitGroups ? (logicalHead & 1U) * groupsPerSegment : 0;
@@ -1797,11 +1856,15 @@ class FlashAttentionScoreGrad950 {
                     if (complement != firstColumn) {
                         secondColumn = complement;
                     }
+                } else if (splitBand) {
+                    firstColumn = startColumn;
+                    startColumn = 0;
                 } else if (directRoundRobin) {
-                    firstColumn = (coreNum_ + coreIdx - static_cast<uint32_t>(kvGroupId % coreNum_)) % coreNum_;
+                    const uint32_t owner = rotateBand ? head % coreNum_ : static_cast<uint32_t>(kvGroupId % coreNum_);
+                    firstColumn = (coreNum_ + coreIdx - owner) % coreNum_;
                 }
                 const uint32_t varlenColumns = varlenSchedule ? tiling_->legacyVarlenColumns[coreIdx][head] : 0;
-                for (uint32_t s2BlockIdx = firstColumn; s2BlockIdx < s2BlockNum;
+                for (uint32_t s2BlockIdx = firstColumn; s2BlockIdx < s2BlockNum && (!splitBand || remaining);
                      s2BlockIdx = directPairs ? (s2BlockIdx == firstColumn ? secondColumn : s2BlockNum)
                                               : s2BlockIdx + columnStep) {
                     if (varlenSchedule && ((varlenColumns >> s2BlockIdx) & 1U) == 0) {
@@ -1820,6 +1883,15 @@ class FlashAttentionScoreGrad950 {
                         validS1Num = ((s1Length + 127U) >> 7U) - firstValidS1;
                     } else {
                         GetValidS1BlockRange(s1Length, s2Length, s2BlockIdx, firstValidS1, validS1Num);
+                    }
+                    bool splitColumn = false;
+                    if (splitBand) {
+                        const uint32_t count = Min(remaining, validS1Num - skipRows);
+                        splitColumn = count != validS1Num;
+                        firstValidS1 += skipRows;
+                        validS1Num = count;
+                        skipRows = 0;
+                        remaining -= count;
                     }
                     uint32_t groupStart = firstGroup;
                     uint32_t groupCount = groupsPerSegment;
@@ -1872,6 +1944,7 @@ class FlashAttentionScoreGrad950 {
                             if (wideHeadOwn || encoderPlan) {
                                 block.atomicDq = s2BlockIdx != 0;
                             }
+                            block.splitBandColumn = splitColumn;
                             block.loadKv = (taskInGroup == 0);
                             block.initDkv = (taskInGroup == 0);
                             block.flushDkv = (taskInGroup + 1 == tasksInGroup);
@@ -2530,7 +2603,7 @@ class FlashAttentionScoreGrad950 {
             auto dv = MakeGmTensor(dvWorkspaceGm_, block.vOffset, block.s2Extend, vHeadDim_, kvHeadNum_ * vHeadDim_);
             mm345.ComputeDv(l1PTensor[pdsSlot], dv, Catlass::GemmCoord(block.s1Extend, vHeadDim_, block.s2Extend),
                             qdyPing, block.initDkv, block.flushDkv,
-                            /*enAtomicDv=*/tiling_->legacyVarlenSchedule == 2U ||
+                            /*enAtomicDv=*/block.splitBandColumn || tiling_->legacyVarlenSchedule == 2U ||
                                 (tiling_->legacyVarlenSchedule == 3U && block.s2Extend < 128U) ||
                                 (vHeadDim_ > BlockMmaddQKV::BASE && tiling_->wideDvResident == 0 &&
                                  !(tiling_->skipDkvClear != 0 && block.initDkv)),
@@ -2598,7 +2671,7 @@ class FlashAttentionScoreGrad950 {
             mm345.ComputeDqDk(
                 l1dSTensor[pdsSlot], k, dq, dk, Catlass::GemmCoord(block.s1Extend, qkHeadDim_, block.s2Extend), qdyPing,
                 /*waitResidentK=*/block.initDkv, /*enAtomicDq=*/block.atomicDq, block.initDkv, block.flushDkv,
-                /*enAtomicDk=*/tiling_->legacyVarlenSchedule == 2U ||
+                /*enAtomicDk=*/block.splitBandColumn || tiling_->legacyVarlenSchedule == 2U ||
                     (tiling_->legacyVarlenSchedule == 3U && block.s2Extend < 128U) ||
                     (qkHeadDim_ > BlockMmaddQKV::BASE && !(tiling_->skipDkvClear != 0 && block.initDkv)),
                 /*fixpipeScaleDk=*/1.0f, reuseKT, tiling_->wideDvResident != 0,
