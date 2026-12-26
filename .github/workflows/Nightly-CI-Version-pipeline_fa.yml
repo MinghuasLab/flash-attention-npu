@@ -124,6 +124,8 @@ jobs:
           submodules: false
 
       - name: Initialize required CATLASS submodule
+        env:
+          no_proxy: gitcode.com
         run: bash "$CI_HELPERS_DIR/ci/init_submodules.sh" "$CI_HELPERS_DIR"
 
       - name: Prepare image with daily CANN from OBS
