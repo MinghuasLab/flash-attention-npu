@@ -287,9 +287,9 @@ jobs:
               "${wheel_args[@]}" \
               -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
               -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-              -v "$CI_HELPERS_DIR:/ws/operator" \
+              -v "$CI_HELPERS_DIR:/ws/source:ro" \
               -v "$ATK_WORKSPACE:/ws/atk-out" \
-              -w /ws/operator/atk \
+              -w /ws/operator \
               "$CI_DOCKER_IMAGE" \
               env -u BASH_ENV -u ENV -u ASCEND_ENV_FILE \
                 -u ASCEND_HOME_PATH -u ASCEND_TOOLKIT_HOME -u ASCEND_OPP_PATH -u ASCEND_AICPU_PATH \
@@ -304,6 +304,9 @@ jobs:
                   echo "CANN set_env.sh not found" >&2;
                   exit 1;
                 fi;
+                # Keep root-owned ATK outputs inside this disposable container.
+                cp -a /ws/source/. /ws/operator/
+                cd /ws/operator/atk
                 git config --global --add safe.directory /ws/operator;
                 if [ "${NIGHTLY_TEST_WHEEL:-0}" = 1 ]; then
                   wheels=(/ws/nightly-wheels/*.whl)
