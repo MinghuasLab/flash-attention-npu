@@ -267,6 +267,19 @@ def test_scale_metadata_layouts():
         assert interface._resolve_mxfp8_scales(q, k, v, None) is None
 
 
+@pytest.mark.parametrize("qk_dim,v_dim", [(64, 64), (192, 128), (256, 192), (128, 256)])
+def test_extended_mxfp8_dimensions_and_unequal_value_dim(qk_dim, v_dim):
+    batch, sq, sk, q_heads, kv_heads = 1, 5, 7, 4, 2
+    q = torch.empty((batch, sq, q_heads, qk_dim), dtype=torch.float8_e4m3fn)
+    k = torch.empty((batch, sk, kv_heads, qk_dim), dtype=torch.float8_e4m3fn)
+    v = torch.empty((batch, sk, kv_heads, v_dim), dtype=torch.float8_e4m3fn)
+    qs = torch.empty((*q.shape[:-1], qk_dim // 64, 2), dtype=torch.uint8)
+    ks = torch.empty((*k.shape[:-1], qk_dim // 64, 2), dtype=torch.uint8)
+    vs = torch.empty((batch, (sk + 63) // 64, kv_heads, v_dim, 2), dtype=torch.uint8)
+    resolved = interface._resolve_mxfp8_scales(q, k, v, (qs, ks, vs))
+    assert tuple(t.shape for t in resolved) == (qs.shape, ks.shape, vs.shape)
+
+
 def test_all_three_scales_are_required():
     for missing in [0, 1, 2]:
         q, k, v, *scales = inputs()
