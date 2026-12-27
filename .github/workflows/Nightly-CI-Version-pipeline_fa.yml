@@ -110,8 +110,17 @@ jobs:
       ATK_FLAVORS: ${{ matrix.flavors }}
       CI_CONTAINER_SCOPE: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.arch }}
       ATK_WORKSPACE: /tmp/atk-random-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
-      CI_HELPERS_DIR: ${{ github.workspace }}/operator
     steps:
+      - name: Allocate an isolated operator checkout
+        id: checkout_dir
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Never reuse a previous job's .git or root-owned build files.
+          dir="$(mktemp -d "${GITHUB_WORKSPACE:?}/operator-${CI_CONTAINER_SCOPE:?}-XXXXXXXX")"
+          echo "path=${dir##*/}" >> "$GITHUB_OUTPUT"
+          echo "CI_HELPERS_DIR=$dir" >> "$GITHUB_ENV"
+
       - name: Check out operator
         uses: actions/checkout@v4
         with:
@@ -119,14 +128,21 @@ jobs:
           # checkout accepts all three; the in-container clone only understood
           # origin/<ref> and exited 128 when GitHub was unreachable.
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
-          path: operator
+          path: ${{ steps.checkout_dir.outputs.path }}
           persist-credentials: false
           submodules: false
 
       - name: Initialize required CATLASS submodule
         env:
           no_proxy: gitcode.com
-        run: bash "$CI_HELPERS_DIR/ci/init_submodules.sh" "$CI_HELPERS_DIR"
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep init_submodules.sh's safe.directory entry local to this step.
+          cfg="$(mktemp "${RUNNER_TEMP:?}/operator-git-XXXXXXXX")"
+          trap 'rm -f -- "$cfg"' EXIT
+          git config --file "$cfg" include.path "${GIT_CONFIG_GLOBAL:-$HOME/.gitconfig}"
+          GIT_CONFIG_GLOBAL="$cfg" bash "$CI_HELPERS_DIR/ci/init_submodules.sh" "$CI_HELPERS_DIR"
 
       - name: Prepare image with daily CANN from OBS
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -351,7 +367,7 @@ jobs:
           if-no-files-found: ${{ steps.sweep.outcome == 'success' && 'error' || 'warn' }}
 
       - name: Clean up this job's CI containers
-        if: always()
+        if: always() && steps.checkout_dir.outcome == 'success'
         shell: bash
         run: |
           set -euo pipefail
@@ -362,6 +378,19 @@ jobs:
             docker run --rm -v "$ATK_WORKSPACE:/ws" "$CI_DOCKER_IMAGE" \
               bash -c 'find /ws -mindepth 1 -delete'
             rmdir "$ATK_WORKSPACE"
+          fi
+
+      - name: Remove this job's operator checkout
+        if: always() && steps.checkout_dir.outcome == 'success'
+        shell: bash
+        env:
+          CHECKOUT_NAME: ${{ steps.checkout_dir.outputs.path }}
+        run: |
+          set -euo pipefail
+          # Only remove the single directory allocated by this job.
+          [[ "$CHECKOUT_NAME" == "operator-${CI_CONTAINER_SCOPE:?}-"???????? && "$CHECKOUT_NAME" != */* ]]
+          if ! rm -rf --one-file-system -- "${GITHUB_WORKSPACE:?}/$CHECKOUT_NAME"; then
+            echo "::warning::Could not remove $CHECKOUT_NAME. Check ownership on the runner."
           fi
 
   publish:
