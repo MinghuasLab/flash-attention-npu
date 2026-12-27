@@ -1,0 +1,116 @@
+# Case DSL v1
+# description: Decode/Prefill 泛化、非 mask、训练泛化、TP 切分、非均匀 TND、FAG；只存输入定义
+
+group decode_prefill_causal_equal layout=tnd max_cases=200
+defaults dtype=bf16
+axis B 1 2 4 8 16 32 48 64 80 96 128 256 512 1024
+axis nheads_kv_heads(nheads,kv_heads) 32/16 20/1 16/8 8/8 5/5 4/4
+axis S 128 256 512 1024 2048 4096 16384 32768 65536 131072 262144
+axis dim 128 256
+axis causal true
+axis mode fwd fwd_bwd
+
+group decode_prefill_causal_unequal layout=tnd max_cases=200
+defaults dtype=bf16
+axis B 1 2 4 8 16 32 48 64 80 96 128 256 512
+axis nheads_kv_heads(nheads,kv_heads) 32/16 20/1 16/8 8/8 5/5 4/4
+axis S_q 1 2 3 4 8
+axis S_kv 128 256 512 1024 2048 4096 16384 32768 65536 131072 262144
+axis dim 128 256
+axis causal true
+axis mode fwd fwd_bwd
+
+group nonmask_bsnd layout=bsnd max_cases=100
+defaults dtype=bf16
+axis B 1 2 4 8 16 32 48 64 80 96
+axis nheads_kv_heads(nheads,kv_heads) 40/1 24/1 6/1 5/1 4/1 8/8
+axis S_pair(S_q,S_kv) 16384/16384 32768/32768 65536/65536 131072/131072 262144/262144 1048576/1048576
+axis dim 64 128
+axis causal false
+axis mode fwd fwd_bwd
+
+group nonmask_tnd layout=tnd max_cases=100
+defaults dtype=bf16
+axis B 1 2 4 8 16 32 48 64 80 96
+axis nheads_kv_heads(nheads,kv_heads) 40/1 24/1 6/1 5/1 4/1 8/8
+axis S_pair(S_q,S_kv) 2048/16384 4096/32768 8192/65536 16384/131072 32768/262144 65536/1048576 8192/16384 16384/32768 32768/65536 65536/131072 131072/262144 524288/1048576 16384/16384 32768/32768 65536/65536 131072/131072 262144/262144 1048576/1048576
+axis dim 64 128
+axis causal false
+axis mode fwd fwd_bwd
+
+group train_bsnd layout=bsnd max_cases=300
+defaults dtype=bf16
+axis B 1 2 4 8
+axis nheads_kv_heads(nheads,kv_heads) 1/1 2/2 4/4 8/8 16/16 32/32 128/128 8/1 16/2 32/4 128/16 16/1 32/2 128/8
+axis dim 72 128 192 256
+axis S 1024 2048 4096 8192 16384 32768 131072 262144 524288 1048576
+axis causal false true
+axis mode fwd fwd_bwd
+
+group train_tnd layout=tnd max_cases=300
+defaults dtype=bf16
+axis B 2 4 8 16 32
+axis nheads_kv_heads(nheads,kv_heads) 1/1 2/2 4/4 8/8 16/16 32/32 128/128 8/1 16/2 32/4 128/16 16/1 32/2 128/8
+axis dim 72 128 192 256
+axis T 1024 2048 4096 8192 16384 32768 131072 262144 524288
+axis causal false true
+axis mode fwd fwd_bwd
+
+group train_tnd_extra layout=tnd
+defaults B=1 T=1444 causal=[false,true] dim=128 dtype=bf16 kv_heads=12 mode=[fwd,fwd_bwd] nheads=12 notes='文档补充 QKV: 1444,12,128'
+case tnd_qkv_1444_12_128
+
+group tp_n_split layout=bsnd
+defaults B=1 S=1024 causal=[false,true] dtype=bf16 mode=[fwd,fwd_bwd]
+case tp_n_32_128_s2 nheads=16 kv_heads=16 dim=128
+case tp_n_32_128_s4 nheads=8 kv_heads=8 dim=128
+case tp_n_32_128_s8 nheads=4 kv_heads=4 dim=128
+case tp_n_40_128_s2 nheads=20 kv_heads=20 dim=128
+case tp_n_40_128_s4 nheads=10 kv_heads=10 dim=128
+case tp_n_40_128_s8 nheads=5 kv_heads=5 dim=128
+case tp_n_64_192_s2 nheads=32 kv_heads=32 dim=192
+case tp_n_64_192_s4 nheads=16 kv_heads=16 dim=192
+case tp_n_64_192_s8 nheads=8 kv_heads=8 dim=192
+
+group tp_d_split layout=bsnd
+defaults B=1 S=1024 causal=[false,true] dtype=bf16 mode=[fwd,fwd_bwd]
+case tp_d_32_256_s2 nheads=32 kv_heads=32 dim=128
+case tp_d_32_256_s4 nheads=32 kv_heads=32 dim=64
+case tp_d_32_512_s2 nheads=32 kv_heads=32 dim=256
+case tp_d_32_512_s4 nheads=32 kv_heads=32 dim=128
+case tp_d_32_512_s8 nheads=32 kv_heads=32 dim=64
+case tp_d_16_576_s2 nheads=16 kv_heads=16 dim=288
+case tp_d_16_576_s4 nheads=16 kv_heads=16 dim=144
+case tp_d_16_576_s8 nheads=16 kv_heads=16 dim=72
+
+group tnd_nonuniform layout=tnd
+defaults causal=[false,true] dim=128 dtype=bf16 mode=[fwd,fwd_bwd]
+case tnd_nu_1 T=16384 B=8 nheads=32 kv_heads=32 pattern=1_long_7_short long=8196 other=1024
+case tnd_nu_2 T=16384 B=8 nheads=32 kv_heads=32 pattern=2_long_6_mid long=4096 other=1365
+case tnd_nu_3 T=16384 B=8 nheads=32 kv_heads=32 pattern=uniform other=2048
+case tnd_nu_4 T=65536 B=16 nheads=32 kv_heads=32 pattern=2_long_14_short long=16384 other=2340
+case tnd_nu_5 T=65536 B=32 nheads=40 kv_heads=40 pattern=4_long_28_short long=8192 other=1170
+
+group bsnd_batch_one_grid layout=bsnd max_cases=300
+defaults dtype=bf16
+axis B 1
+axis nheads_kv_heads(nheads,kv_heads) 1/1 2/2 4/4 8/8 16/16 32/32 40/40 64/64 96/96 128/128 8/1 16/2 32/4 128/16 16/1 32/2 128/8
+axis dim 72 128 192 256
+axis S 1024 2048 4096 8192 16384 32768 65536 131072 262144 524288 1048576
+axis causal false true
+axis mode fwd fwd_bwd
+
+group tnd_multi_batch_grid layout=tnd max_cases=300
+defaults dtype=bf16
+axis B 4 8 16 32 60 64
+axis nheads_kv_heads(nheads,kv_heads) 1/1 2/2 4/4 8/8 16/16 32/32 64/64 96/96 128/128 8/1 16/2 32/4 128/16 16/1 32/2 128/8
+axis dim 72 128 192 256
+axis avg_len 512 1024 2048 4096
+axis causal false true
+axis mode fwd fwd_bwd
+
+group tnd_long_tail_grid layout=tnd
+defaults B=32 T=65536 causal=[false,true] dim=128 dtype=bf16 kv_heads=32 mode=[fwd,fwd_bwd] nheads=32
+case ragged_light pattern=light max_over_avg=1.5
+case ragged_medium pattern=medium max_over_avg=4.0
+case ragged_longtail pattern=long_tail max_over_avg=null

@@ -183,25 +183,80 @@ run_benchmark_part() {
   [ -f "$json" ] && JSON_PARTS+=("$json")
 }
 
-# BSND 维持一次完整运行
-if [[ "$LAYOUT" == "all" || "$LAYOUT" == "bsnd" ]]; then
-  log "running BSND benchmark"
-  run_benchmark_part "bsnd" "bsnd"
+SCENARIO_LIST="${CI_BENCHMARK_SCENARIOS:-}"
+
+# Scenario requests are standalone runs. Preserve the legacy default suites only
+# when no scenario pack was selected.
+if [ -z "$SCENARIO_LIST" ]; then
+  # BSND 维持一次完整运行
+  if [[ "$LAYOUT" == "all" || "$LAYOUT" == "bsnd" ]]; then
+    log "running BSND benchmark"
+    run_benchmark_part "bsnd" "bsnd"
+  fi
+
+  # TND 每 10 个 Case 一个独立 Python 进程
+  if [[ "$LAYOUT" == "all" || "$LAYOUT" == "tnd" ]]; then
+    for start in 0 10 20; do
+      stop=$((start + 10))
+
+      log "running TND batch: $start to $stop"
+
+      TND_CASE_START="$start" \
+      TND_CASE_STOP="$stop" \
+      run_benchmark_part "tnd_${start}_${stop}" "tnd" \
+        --num-cases 30
+    done
+  fi
+else
+  log "scenario packs selected; skipping default BSND/TND benchmarks"
 fi
 
-# TND 每 10 个 Case 一个独立 Python 进程
-if [[ "$LAYOUT" == "all" || "$LAYOUT" == "tnd" ]]; then
-  for start in 0 10 20; do
-    stop=$((start + 10))
-
-    log "running TND batch: $start to $stop"
-
-    TND_CASE_START="$start" \
-    TND_CASE_STOP="$stop" \
-    run_benchmark_part "tnd_${start}_${stop}" "tnd" \
-      --num-cases 30
+# CI_BENCHMARK_SCENARIO_MAX_CASES caps the selected scenario cases.
+if [ -n "$SCENARIO_LIST" ]; then
+  IFS=',' read -r -a scenario_paths <<< "$SCENARIO_LIST"
+  scenario_args=()
+  for item in "${scenario_paths[@]}"; do
+    item="$(printf '%s' "$item" | xargs)"
+    [ -n "$item" ] || continue
+    [[ "$item" =~ ^benchmarks/scenarios/case_[1-5]\.cases$ ]] ||
+      die "invalid scenario path: $item"
+    [ -f "$item" ] || die "scenario file not found: $item"
+    scenario_args+=(--scenario "$item")
   done
+  [ "${#scenario_args[@]}" -gt 0 ] || die "CI_BENCHMARK_SCENARIOS has no valid paths"
+  if [ -n "${CI_BENCHMARK_SCENARIO_GROUPS:-}" ]; then
+    IFS=',' read -r -a scenario_groups <<< "${CI_BENCHMARK_SCENARIO_GROUPS}"
+    for group in "${scenario_groups[@]}"; do
+      scenario_args+=(--group "$group")
+    done
+  fi
+  if [ -n "${CI_BENCHMARK_SCENARIO_MAX_CASES:-}" ]; then
+    scenario_args+=(--max-cases "$CI_BENCHMARK_SCENARIO_MAX_CASES")
+  fi
+  log "scenario benchmark start: ${scenario_args[*]}"
+  scenario_csv="$BATCH_DIR/scenarios.csv"
+  scenario_json="$BATCH_DIR/scenarios.json"
+  if python3 benchmarks/benchmark_scenarios.py "${scenario_args[@]}" \
+      --fa-version "$FA_VERSION" --layout "$LAYOUT" --mode "$MODE" --causal "$CAUSAL" \
+      --device "$DEVICE" --out "$scenario_csv" --json "$scenario_json" \
+      --l2-flush "${CI_BENCHMARK_L2_FLUSH:-true}"; then
+    :
+  else
+    rc=$?
+    if [ "$rc" -eq 3 ]; then
+      BENCHMARK_RC=1
+      log "scenario benchmark failed: no successful cases (exit=3)"
+      echo "::error::Scenario benchmark produced no successful cases; see the runner summary in the job log."
+    else
+      BENCHMARK_RC=1
+      log "scenario benchmark failed: exit=$rc"
+      echo "::error::Scenario benchmark failed with exit=$rc; see the runner output."
+    fi
+  fi
+  [ -f "$scenario_csv" ] && CSV_PARTS+=("$scenario_csv")
+  [ -f "$scenario_json" ] && JSON_PARTS+=("$scenario_json")
 fi
+
 log "merging benchmark results"
 
 python3 - "$CSV_FILE" "$JSON_FILE" \
