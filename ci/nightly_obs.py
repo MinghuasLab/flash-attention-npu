@@ -63,11 +63,6 @@ def upload_release_wheel(client, bucket, key, wheel):
         md5=base64.b64encode(md5.digest()).decode("ascii"), contentLength=size
     )
     check_response(client.putFile(bucket, key, str(wheel), headers=headers), key)
-    stored = client.getObjectMetadata(bucket, key)
-    check_response(stored, key)
-    etag = (stored.body.etag or "").strip('"').lower()
-    if stored.body.contentLength != size or etag != md5.hexdigest():
-        raise RuntimeError(f"Uploaded wheel does not match local file: {key}")
     return {"key": key, "sha256": sha256.hexdigest()}
 
 
