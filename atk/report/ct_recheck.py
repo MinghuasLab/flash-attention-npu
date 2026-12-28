@@ -16,6 +16,16 @@ def _read(path):
     return json.loads(path.read_text())
 
 
+def _read_records(report):
+    """Read legacy arrays and wrapped ATK reports without modifying the original."""
+    data = _read(report)
+    if isinstance(data, dict):
+        data = data.get("statistic")
+    if not isinstance(data, list):
+        raise ValueError("Expected ATK records or an ATK report with a statistic array")
+    return data
+
+
 def _precision_failure(result):
     if result["status"] != "failed" or result.get("error"):
         return False
@@ -124,7 +134,7 @@ def _run(folder, spec, case, command, env, targets):
             cmd, env=env, cwd=folder, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=7500
         )
     (report,) = (folder / "atk_output").glob("*/report/*reports*.json")
-    records = _read(report)
+    records = _read_records(report)
     counts = _validate_rounds(folder, spec, records, targets)
     # Freeze the initial failure set across all seeds, including passing rounds.
     # The complete native ATK report remains available for diagnostics.
