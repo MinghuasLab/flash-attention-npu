@@ -127,8 +127,7 @@ def _backward(q, k, v, dout, p, raw, s, drop_mask, low, out=None, *, post_scale=
     if s["softcap"]:
         ds = ds * (1 - torch.tanh(raw.to(accum) / s["softcap"]).square())
     scale = d**-0.5 if s["softmax_scale"] is None else s["softmax_scale"]
-    # Keep the independent low benchmark's P and dS rounding. On 950
-    # softcap the scale belongs after the FP32 matmuls and GQA reduction.
+    # On 950, round dS before the FP32 matmuls and scale after GQA reduction.
     if not post_scale:
         ds = ds * scale
     if low:
@@ -225,16 +224,12 @@ def compute_reference(context, low_precision=False):
         outputs.append(out)
         lses.append(lse)
         if s["backward"]:
-            # Use the independent CPU model for the saved forward state.
-            softcap_950 = (
-                low_precision
-                and context.get("fa3_950", False)
-                and s["softcap"] > 0
-                and mask is None
-            )
+            # 950 rounds unnormalized weights before PV even without softcap.
+            # Reconstruct the saved output for delta from CPU probabilities.
+            model_950 = low_precision and context.get("fa3_950", False) and mask is None
             if low_precision:
                 out_delta, _, p, raw = _attention_parts(qb, kb, vb, s, slopes, mask, False)
-                if softcap_950:
+                if model_950 and nk:
                     out_delta = _saved_output_950(p, vb, out_dtype)
             else:
                 out_delta = out
@@ -250,7 +245,7 @@ def compute_reference(context, low_precision=False):
                 mask,
                 low_precision,
                 out_delta[:nq],
-                post_scale=softcap_950,
+                post_scale=model_950,
             )
             if s["api"] == "varlen":
                 gradients[0][qi : qi + nq] = dq
