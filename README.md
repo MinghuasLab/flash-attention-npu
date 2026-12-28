@@ -400,8 +400,9 @@ def flash_attn_varlen_func(
         alibi_slopes: (nheads,) or (batch_size, nheads), fp32.
             Add bias to the attention scores of query i and key j of
             (-alibi_slope * |i + seqlen_k - seqlen_q - j|).
-        deterministic: bool. Whether to use the deterministic implementation of the backward pass,
-            which is slightly slower and uses more memory. The forward pass is always deterministic.
+        deterministic: bool. True requires a deterministic backward pass. When False, eligible
+            inputs in eager mode may still use the deterministic backward implementation.
+            The forward pass is always deterministic.
         return_attn_probs: bool. Whether to return the attention probabilities. This option is for testing only.
         block_table [optional]: Block table for paged KV cache.
 
