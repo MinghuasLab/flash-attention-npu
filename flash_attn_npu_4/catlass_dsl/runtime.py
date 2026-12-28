@@ -637,6 +637,19 @@ def _make_attention_plan(
         )
         static += (stabilize,)
         if stabilize and dk is not None:
+            # For two or three waves of equal-cost tiles, use the fewest
+            # cores that preserve the wave count. This reduces contention
+            # on dK/dV without increasing the longest per-core traversal.
+            if (
+                dense
+                and aligned_pipeline
+                and not any(varlen)
+                and Sq == Sk
+                and H == KH
+                and core_count < tasks <= 3 * core_count
+            ):
+                waves = (tasks + core_count - 1) // core_count
+                core_count = (tasks + waves - 1) // waves
             # Spare cores can initialize and convert two 4096-element AIV chunks.
             tasks = max(tasks, (dk.numel() + 8191) // 8192)
     else:

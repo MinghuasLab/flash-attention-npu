@@ -16,6 +16,27 @@ ENTRIES = (flash_attn_func, flash_attn_varlen_func)
 
 
 @pytest.mark.skipif(not hasattr(tla.arch, "atomic_add"), reason="requires SIMT FP32 atomics")
+@pytest.mark.parametrize("heads,loss,expected", [(2, "out", 4), (4, "out", 6), (2, "both", 7)])
+def test_bf16_dense_backward_waves(device, monkeypatch, heads, loss, expected):
+    # Eight and sixteen uniform tiles on seven cores need two and three waves.
+    # With dLSE, the original backward schedule still uses all seven cores.
+    cpu, inputs, *_ = make_inputs(device, torch.bfloat16, sq=256, sk=256, heads=heads, kh=heads)
+    monkeypatch.setattr(runtime, "_cores", lambda device: 7)
+    plans = []
+    original = runtime._make_attention_plan
+
+    def record(*args, **kwargs):
+        plan = original(*args, **kwargs)
+        plans.append((plan.backward, plan.block_num))
+        return plan
+
+    monkeypatch.setattr(runtime, "_make_attention_plan", record)
+    out, lse = flash_attn_func(*inputs, return_lse=True)
+    check_attention(cpu, inputs, out, lse, loss=loss)
+    assert plans == [(False, 7), (True, expected)]
+
+
+@pytest.mark.skipif(not hasattr(tla.arch, "atomic_add"), reason="requires SIMT FP32 atomics")
 @pytest.mark.parametrize("mode", ["dense", "sparse", "masked", "mixed"])
 def test_bf16_concentrated_attention_gradients(device, mode):
     """A BF16 output rounded to one still has a nonzero softmax derivative (#638)."""
