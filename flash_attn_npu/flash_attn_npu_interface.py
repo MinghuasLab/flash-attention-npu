@@ -1537,6 +1537,37 @@ def flash_attn_varlen_kvpacked_func(
     )
 
 
+def _prefer_packed_backward(q, k, cu_seqlens_q, max_q, max_k, causal, dropout_p):
+    """Choose ordered A2 backward when determinism is optional, without reading device prefixes."""
+    if not isinstance(max_q, int) or not isinstance(max_k, int):
+        return False
+    longest = max(max_q, max_k)
+    if not dropout_p and (longest > 2048 or (causal and longest > 4 and max_q != max_k)):
+        return False
+
+    batch = cu_seqlens_q.numel() - 1
+    if batch <= 0 or min(max_q, max_k) <= 0:
+        return False
+    q_shape, k_shape = q.shape, k.shape
+    if len(q_shape) != 3 or len(k_shape) != 3 or q_shape[-1] not in (128, 192, 256):
+        return False
+
+    # 910B3 has 20 cube cores. With too few independent heads, long or
+    # causal sequences benefit from parallelism across sequence tiles.
+    enough_heads = batch * q_shape[1] >= 20
+    if longest > 2048 and not enough_heads:
+        return False
+    if not dropout_p and longest > 4:
+        if causal and (not enough_heads or q_shape[0] != k_shape[0]):
+            return False
+        if not enough_heads and q_shape[1] != k_shape[1] and max_q > 512:
+            return False
+
+    # Bound the longest segment to 1.5x the mean on both sides so a
+    # single long tail cannot dominate the work of a few head owners.
+    return 2 * batch * max_q <= 3 * q_shape[0] and 2 * batch * max_k <= 3 * k_shape[0]
+
+
 def flash_attn_varlen_func(
     q,
     k,
@@ -1596,8 +1627,8 @@ def flash_attn_varlen_func(
         alibi_slopes: (nheads,) or (batch_size, nheads), fp32. A bias of
             (-alibi_slope * |i + seqlen_k - seqlen_q - j|)
             is added to the attention score of query i and key j.
-        deterministic: bool. Whether to use the deterministic implementation of the backward pass,
-            which is slightly slower and uses more memory. The forward pass is always deterministic.
+        deterministic: bool. Require deterministic backward. When False, eligible eager
+            inputs may still use the deterministic implementation. The forward pass is always deterministic.
         return_attn_probs: bool. Whether to return the attention probabilities. This option is for
            testing only. The returned probabilities are not guaranteed to be correct
            (they might not have the right scaling).
@@ -1633,8 +1664,7 @@ def flash_attn_varlen_func(
 
     tensors = (q, k, v, cu_seqlens_q, cu_seqlens_k)
     if (
-        deterministic
-        and window_size == (-1, -1)
+        window_size == (-1, -1)
         and softcap == 0.0
         and alibi_slopes is None
         and block_table is None
@@ -1645,6 +1675,17 @@ def flash_attn_varlen_func(
         and not torch._C._are_functorch_transforms_active()
         and not _python_dispatch.is_in_torch_dispatch_mode()
         and all(type(x) is torch.Tensor for x in tensors)
+        and (
+            deterministic
+            or (
+                _prefer_packed_backward(
+                    q, k, cu_seqlens_q, max_seqlen_q, max_seqlen_k, causal, dropout_p
+                )
+                and cu_seqlens_q.dtype == cu_seqlens_k.dtype == torch.int32
+                and cu_seqlens_q.is_contiguous()
+                and cu_seqlens_k.is_contiguous()
+            )
+        )
         and not torch.overrides.has_torch_function(tensors)
         and (q.requires_grad or k.requires_grad or v.requires_grad)
         and q.dim() == k.dim() == v.dim() == 3
