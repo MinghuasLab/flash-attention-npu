@@ -2,14 +2,60 @@
 
 """Fixed attention, LSE losses, empty inputs and strided views."""
 
+import catlass.tla as tla
 import pytest
 import torch
+from . import examples
 from .test_utils import DTYPES, check, check_attention, make_inputs, oracle
 
 from flash_attn_npu_4.catlass_dsl import flash_attn_func, flash_attn_varlen_func, runtime
+from flash_attn_npu_4.catlass_dsl.block_sparsity import BlockSparseTensorsTorch
 
 pytestmark = pytest.mark.npu
 ENTRIES = (flash_attn_func, flash_attn_varlen_func)
+
+
+@pytest.mark.skipif(not hasattr(tla.arch, "atomic_add"), reason="requires SIMT FP32 atomics")
+@pytest.mark.parametrize("mode", ["dense", "sparse", "masked", "mixed"])
+def test_bf16_concentrated_attention_gradients(device, mode):
+    """A BF16 output rounded to one still has a nonzero softmax derivative (#638)."""
+    q, k, v, dout = [torch.zeros((1, 256, 1, 128), dtype=torch.bfloat16) for _ in range(4)]
+    q[..., 0] = 32
+    peak = 197 if mode == "masked" else 0
+    k[:, peak, :, 0] = 4.25
+    v[:, peak, :, 0] = 1
+    dout[..., 0] = 1
+    options, reference = {}, {}
+    if mode == "mixed":
+        # Alternate two peaks in different KV tiles and leave some rows uniform.
+        q[:, ::2, :, 0] = -32
+        q[:, 1::4, :, 0] = 0
+        k[:, -1, :, 0] = -4.25
+        v[:, -1, :, 0] = -1
+    elif mode == "masked":
+        # Only the second query block sees the peak. The first must stay zero.
+        options["mask_mod"] = reference["mask_mod"] = examples.mask("block_diagonal")
+    elif mode == "sparse":
+        # Block-causal, with the dominant key visited last in the second block.
+        counts = torch.tensor([[[1, 2]]], dtype=torch.int32, device=device)
+        indices = torch.tensor([[[[0, 0], [1, 0]]]], dtype=torch.int32, device=device)
+        options["block_sparse_tensors"] = BlockSparseTensorsTorch(
+            torch.zeros_like(counts), torch.zeros_like(indices), counts, indices
+        )
+        reference["mask_mod"] = lambda b, h, i, j, info, aux, scalars: i // 128 >= j // 128
+    cpu = [t.requires_grad_() for t in (q, k, v)]
+    inputs = [t.detach().to(device).requires_grad_() for t in cpu]
+    out, lse = flash_attn_func(*inputs, **options)
+    expected, el = oracle(cpu, **reference)
+    grads = torch.autograd.grad(out, inputs, dout.to(device))
+    wanted = torch.autograd.grad(expected, cpu, dout)
+    assert out[0, -1, 0, 0].item() == 1.0
+    if mode == "dense":
+        assert grads[1][0, 0, 0, 0].item() == 1.109375
+    # The mixed check's absolute floor is larger than this individual dQ.
+    torch.testing.assert_close(grads[0][..., 0].cpu(), wanted[0][..., 0], atol=0, rtol=2**-6)
+    for actual, gold in zip((out, lse, *grads), (expected, el, *wanted)):
+        check(actual, gold)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)

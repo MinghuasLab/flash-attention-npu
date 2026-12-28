@@ -122,20 +122,27 @@ def _pds_pass_impl(
     prepared: tla.Constexpr = False,
     visibility=(),
     compact_mask: tla.Constexpr = False,
+    correction=(),
 ):
     dtype = p_ub.ptr.dtype
     packed_mask = tla.update_mask(64, dtype=dtype)[0]
+    r0, r1, r2, r3 = zero, zero, zero, zero
+    peak_index = tla.full(-1, dtype=tla.Int32)
+    if tla.const_expr(len(correction) > 0):
+        partial, peak = correction
+        r0 = partial.load()
+        peak_index = peak.load()
     for group in tla.range(32):
         for row_slot in tla.range_constexpr(4):
             krow = group * 4 + row_slot
             coord = tla.make_coord(krow, 0)
+            kidx = tla.full(kb * 128 + krow, dtype=tla.Int32)
             if tla.const_expr(prepared):
                 pp = tla.tile_view(s_ub, tla.make_shape(1, 64), coord).load()
                 ds2 = tla.tile_view(dp_ub, tla.make_shape(1, 64), coord).load()
             else:
                 raw = tla.mul(tla.tile_view(s_ub, tla.make_shape(1, 64), coord).load(), scale)
                 x = raw
-                kidx = tla.add(tla.full(0, dtype=tla.Int32), kb * 128 + krow)
                 callback_q = qidx
                 callback_k = kidx
                 if tla.const_expr(len(info) > 0 and bounded):
@@ -160,15 +167,35 @@ def _pds_pass_impl(
                     x = tla.where(tla.cmp(qidx, info[0], mode="lt"), x, neg_inf)
                     x = tla.where(tla.cmp(kidx, info[1], mode="lt"), x, neg_inf)
                 pp = tla.exp(tla.sub(x, safe_lse))
-                pp = tla.where(empty, zero, pp)
+                if tla.const_expr(len(correction) == 0):
+                    pp = tla.where(empty, zero, pp)
                 dp2 = tla.tile_view(dp_ub, tla.make_shape(1, 64), coord).load()
-                ds2 = tla.mul(pp, tla.add(tla.sub(dp2, d2), t2))
+                if tla.const_expr(len(correction) > 0):
+                    ds2 = tla.mul(pp, tla.sub(dp2, d2))
+                else:
+                    ds2 = tla.mul(pp, tla.add(tla.sub(dp2, d2), t2))
                 ds2 = tla.where(tla.cmp(pp, zero, mode="gt"), ds2, zero)
                 if tla.const_expr(generic):
                     ds2 = score_grad(
                         ds2, raw, bv, hv, callback_q, callback_k, info, aux_tensors, aux_scalars
                     )
                     ds2 = tla.where(tla.cmp(x, neg_inf, mode="ne"), ds2, zero)
+            if tla.const_expr(len(correction) > 0):
+                # sum(dS) = 0. Recover the unique peak as -sum(other dS) before
+                # narrowing. The error from a rounded O in delta then scales
+                # with 1-p instead of p, at least a 3x reduction for p > 0.75.
+                # Four independent sums avoid a dependency chain across keys.
+                dominant = tla.cmp(pp, 0.75, mode="gt")
+                ds2 = tla.where(dominant, zero, ds2)
+                peak_index = tla.where(dominant, kidx, peak_index)
+                if tla.const_expr(row_slot == 0):
+                    r0 = tla.add(r0, ds2)
+                elif tla.const_expr(row_slot == 1):
+                    r1 = tla.add(r1, ds2)
+                elif tla.const_expr(row_slot == 2):
+                    r2 = tla.add(r2, ds2)
+                else:
+                    r3 = tla.add(r3, ds2)
             p16 = pp.to(
                 dtype,
                 tla.params.CastParams(
@@ -200,6 +227,10 @@ def _pds_pass_impl(
                 mask=packed_mask,
             )
 
+    if tla.const_expr(len(correction) > 0):
+        partial.store(tla.add(tla.add(r0, r1), tla.add(r2, r3)))
+        peak.store(peak_index)
+
 
 @tla.jit
 def _pds_pass(
@@ -230,6 +261,7 @@ def _pds_pass(
     prepared: tla.Constexpr = False,
     visibility=(),
     compact_mask: tla.Constexpr = False,
+    correction=(),
 ):
     if tla.const_expr(len(info) == 0):
         _pds_pass_impl(
@@ -260,6 +292,7 @@ def _pds_pass(
             prepared,
             visibility,
             compact_mask,
+            correction,
         )
     else:
         if needs_bounds:
@@ -291,6 +324,7 @@ def _pds_pass(
                 prepared,
                 visibility,
                 compact_mask,
+                correction,
             )
         else:
             _pds_pass_impl(
@@ -321,7 +355,135 @@ def _pds_pass(
                 prepared,
                 visibility,
                 compact_mask,
+                correction,
             )
+
+
+@tla.jit
+def _apply_peak_gradient(
+    output_ready,
+    pds,
+    row_residual,
+    peak_key,
+    scratch,
+    row_layout,
+    qslot,
+    dq_stage,
+    q,
+    k,
+    dk_acc,
+    qbase,
+    kbase,
+    q_stride,
+    k_stride,
+    rows,
+):
+    # The peak may have been visited in any KV tile. Add its missing outer
+    # products once per query, before dQ and dK are scaled and narrowed.
+    residual = tla.make_tensor(row_residual + qslot * 64, row_layout)
+    peak = tla.make_tensor(peak_key + qslot * 64, row_layout)
+    dq_tile = tla.make_tensor(dq_stage, tla.make_layout(tla.make_shape(8192), tla.make_stride(1)))
+    vi_out = tla.arch.sub_block_idx()
+    nrows = min(64, rows - vi_out * 64)
+    # SIMT uses flat GM pointer views. Strides above encode BSND/BNSD/TND.
+    linear = tla.make_layout(tla.make_shape(1), tla.make_stride(1))
+    keys = tla.make_tensor(k.ptr + kbase, linear)
+    queries = tla.make_tensor(q.ptr + qbase, linear)
+    dkeys = tla.make_tensor(dk_acc.ptr + kbase, linear)
+    # Inspect the peak indices while Cube finishes dQ. Reuse the cast
+    # buffer for the summary and the per-column reduction below.
+    summary = tla.make_tensor(
+        tla.recast_ptr(scratch, dtype=tla.Int32),
+        tla.make_layout(tla.make_shape(2), tla.make_stride(1)),
+    )
+    with tla.vec.func(mode="simd"):
+        lanes = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.Int32)
+        indices = peak.load()
+        for i in tla.range_constexpr(2):
+            op = tla.ReductionOp.MIN if tla.const_expr(i == 0) else tla.ReductionOp.MAX
+            tla.tile_view(summary, tla.make_shape(1), tla.make_coord(i)).store(
+                indices.reduce(op, mask=lanes),
+                tla.params.NormalStoreParams(
+                    store_dist=tla.params.StoreDist.DIST_FIRST_ELEMENT_B32
+                ),
+            )
+        tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.SCALAR_LOAD)
+    tla.pipe_barrier(tla.pipes.ALL)
+    lo = summary[0]
+    hi = summary[1]
+    addend = tla.make_tensor(
+        tla.recast_ptr(pds, dtype=tla.Float32),
+        tla.make_layout(tla.make_shape(8192), tla.make_stride(1)),
+    )
+    if hi >= 0:
+        if lo == hi and nrows == 64:
+            # All rows target the same dK vector. Reduce eight partial
+            # vectors locally to avoid serializing 64 atomics per column.
+            partial = tla.make_tensor(
+                tla.recast_ptr(scratch, dtype=tla.Float32),
+                tla.make_layout(tla.make_shape(1024), tla.make_stride(1)),
+            )
+            with tla.vec.func(mode="simt", thread_block_dim=1024):
+                tid, _, _ = tla.arch.thread_idx()
+                col = tid % 128
+                kg = hi * k_stride
+                kval = keys[kg + col].to(tla.Float32)
+                result = tla.Float32(0.0)
+                for j in tla.range_constexpr(8):
+                    qr = tid // 128 + j * 8
+                    grad = -residual[qr]
+                    qg = (vi_out * 64 + qr) * q_stride
+                    addend[qr * 128 + col] = grad * kval
+                    result = result + grad * queries[qg + col].to(tla.Float32)
+                partial[tid] = result
+            tla.pipe_barrier(tla.pipes.ALL)
+            with tla.vec.func(mode="simd"):
+                for half in tla.range_constexpr(2):
+                    vec = tla.tile_view(partial, tla.make_shape(64), tla.make_coord(half)).load()
+                    for j in tla.range_constexpr(7):
+                        value = tla.tile_view(
+                            partial, tla.make_shape(64), tla.make_coord((j + 1) * 2 + half)
+                        ).load()
+                        vec = tla.add(vec, value)
+                    tla.tile_view(partial, tla.make_shape(64), tla.make_coord(half)).store(vec)
+            tla.pipe_barrier(tla.pipes.ALL)
+            dk_row = tla.make_tensor(
+                dkeys.ptr + hi * k_stride, tla.make_layout(tla.make_shape(128), tla.make_stride(1))
+            )
+            tla.copy(
+                dk_row,
+                tla.tile_view(partial, tla.make_shape(128), tla.make_coord(0)),
+                tla.params.CopyUbToGmParams(atomic_mode=tla.params.AtomicMode.ADD),
+            )
+            tla.pipe_barrier(tla.pipes.ALL)
+        else:
+            with tla.vec.func(mode="simt", thread_block_dim=1024):
+                tid, _, _ = tla.arch.thread_idx()
+                qr = tid // 16
+                col = tid % 16
+                key = peak[qr]
+                if qr < nrows and key >= 0:
+                    grad = -residual[qr]
+                    kg = key * k_stride
+                    qg = (vi_out * 64 + qr) * q_stride
+                    for j in tla.range_constexpr(8):
+                        c = col + j * 16
+                        addend[qr * 128 + c] = grad * keys[kg + c].to(tla.Float32)
+                        tla.arch.atomic_add(
+                            dkeys.ptr + kg + c, grad * queries[qg + c].to(tla.Float32)
+                        )
+                else:
+                    for j in tla.range_constexpr(8):
+                        addend[qr * 128 + col + j * 16] = tla.Float32(0.0)
+            tla.pipe_barrier(tla.pipes.ALL)
+    _v_wait(output_ready, tla.pipes.VECTOR)
+    if hi >= 0:
+        with tla.vec.func(mode="simd"):
+            for i in tla.range(128):
+                out = tla.tile_view(dq_tile, tla.make_shape(64), tla.make_coord(i))
+                extra = tla.tile_view(addend, tla.make_shape(64), tla.make_coord(i))
+                out.store(tla.add(out.load(), extra.load()))
+            tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
 
 
 @tla.kernel
@@ -365,6 +527,7 @@ def flash_bwd_kernel(
     implicit_window: tla.Constexpr = (),
     generic: tla.Constexpr = False,
     dense_mask: tla.Constexpr = False,
+    stabilize: tla.Constexpr = False,
     workspace: tuple = (),
     lse_gradient: tuple = (),
 ):
@@ -377,11 +540,17 @@ def flash_bwd_kernel(
     l_head_stride = total_q if tla.const_expr(varlen[0]) else max_q
     l_batch_stride = max_q if tla.const_expr(varlen[0]) else q_heads * max_q
     dtype = q.ptr.dtype
+    row_layout = tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+    # The producer can start the next query before dQ consumes this one.
+    if tla.const_expr(stabilize):
+        row_residual = tla.allocate(128, tla.Float32, tla.AddressSpace.ub, 256)
+        peak_key = tla.allocate(128, tla.Int32, tla.AddressSpace.ub, 256)
     lq0 = tla.allocate(16384, dtype, tla.AddressSpace.l1, 512)
     lq1 = tla.allocate(16384, dtype, tla.AddressSpace.l1, 512)
     ld0 = tla.allocate(16384, dtype, tla.AddressSpace.l1, 512)
     ld1 = tla.allocate(16384, dtype, tla.AddressSpace.l1, 512)
-    lk = tla.allocate(16384, dtype, tla.AddressSpace.l1, 512)
+    # Keep K until dQ consumes it one step later, saving a second GM load.
+    lk = tla.allocate(32768, dtype, tla.AddressSpace.l1, 512)
     lv = tla.allocate(16384, dtype, tla.AddressSpace.l1, 512)
     lp = tla.allocate(32768, dtype, tla.AddressSpace.l1, 512)
     lds = tla.allocate(32768, dtype, tla.AddressSpace.l1, 512)
@@ -396,8 +565,10 @@ def flash_bwd_kernel(
     # Each AIV receives 64 query columns from SPLIT_N: UB[K,Q/2].
     scores = tla.allocate(16384, tla.Float32, tla.AddressSpace.ub, 256)
     dps = tla.allocate(16384, tla.Float32, tla.AddressSpace.ub, 256)
-    probs = tla.allocate(8256, dtype, tla.AddressSpace.ub, 256)
-    derivs = tla.allocate(8256, dtype, tla.AddressSpace.ub, 256)
+    # After publication, P/dS can hold the deferred dQ contribution while
+    # Cube finishes the tile. Keep the 256-byte alignment between halves.
+    probs = tla.allocate(16640, dtype, tla.AddressSpace.ub, 256)
+    derivs = probs + 8320
     delta = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 256)
     tangent = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 256)
     logsum = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 256)
@@ -475,7 +646,8 @@ def flash_bwd_kernel(
     qdo_free1 = tla.flag("qdo_free1", tla.pipes.MTE1, tla.pipes.MTE2)
     k_ready = tla.flag("k_ready", tla.pipes.MTE2, tla.pipes.MTE1)
     v_ready = tla.flag("v_ready", tla.pipes.MTE2, tla.pipes.MTE1)
-    k_free = tla.flag("k_free", tla.pipes.MTE1, tla.pipes.MTE2)
+    k_free0 = tla.flag("k_free0", tla.pipes.MTE1, tla.pipes.MTE2)
+    k_free1 = tla.flag("k_free1", tla.pipes.MTE1, tla.pipes.MTE2)
     v_free = tla.flag("v_free", tla.pipes.MTE1, tla.pipes.MTE2)
     cq_ready0 = tla.flag("cq_ready0", tla.pipes.CUBE, tla.pipes.FIX)
     cq_ready1 = tla.flag("cq_ready1", tla.pipes.CUBE, tla.pipes.FIX)
@@ -500,7 +672,8 @@ def flash_bwd_kernel(
         tla.set_flag(ab1_free)
         tla.set_flag(c0_free)
         tla.set_flag(c1_free)
-        tla.set_flag(k_free)
+        tla.set_flag(k_free0)
+        tla.set_flag(k_free1)
         tla.set_flag(v_free)
         tla.set_flag(qdo_free0)
         tla.set_flag(qdo_free1)
@@ -539,6 +712,11 @@ def flash_bwd_kernel(
         qb = task % q_blocks
         head = task // q_blocks % q_heads
         batch_idx = task // (q_blocks * q_heads)
+        # Pair long and short causal rows across consecutive heads. The
+        # consumer reconstructs this same query index when draining the tile.
+        if tla.const_expr(stabilize and (not dense or len(implicit_window) > 0)):
+            if head % 2 == 1:
+                qb = q_blocks - 1 - qb
         kh = head // (q_heads // kv_heads)
         qstart = qb * 128
         qbase = batch_idx * q_heads * max_q * 128 + head * q_head_stride + qstart * q_stride
@@ -792,6 +970,10 @@ def flash_bwd_kernel(
                         )
                 tla.set_flag(vec_loaded)
                 tla.wait_flag(vec_loaded)
+                if tla.const_expr(stabilize):
+                    init_residual = tla.make_tensor(row_residual + qslot * 64, row_layout)
+                    init_peak = tla.make_tensor(peak_key + qslot * 64, row_layout)
+
                 if tla.const_expr(generic and indexed):
                     if delta_slot == 0:
                         _v_wait(cv_ready0, tla.pipes.VECTOR)
@@ -804,6 +986,9 @@ def flash_bwd_kernel(
                     with tla.vec.func(mode="simt", thread_block_dim=64):
                         row, _, _ = tla.arch.thread_idx()
                         dd[row] = dot_tile[vi * 64 + row, row]
+                        if tla.const_expr(stabilize):
+                            init_residual[row] = tla.Float32(0.0)
+                            init_peak[row] = tla.Int32(-1)
                     tla.pipe_barrier(tla.pipes.ALL)
                     if delta_slot == 0:
                         _v_set(cv_free0, tla.pipes.VECTOR)
@@ -811,6 +996,9 @@ def flash_bwd_kernel(
                         _v_set(cv_free1, tla.pipes.VECTOR)
                 else:
                     with tla.vec.func(mode="simd"):
+                        if tla.const_expr(stabilize):
+                            init_residual.store(tla.full(0.0, dtype=tla.Float32))
+                            init_peak.store(tla.full(-1, dtype=tla.Int32))
                         f32mask = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.Float32)
                         b16mask = tla.create_mask(pattern=tla.mask.ALL, dtype=dtype)
                         for row in tla.range(64):
@@ -851,7 +1039,10 @@ def flash_bwd_kernel(
                                 tla.full(r1, dtype=tla.Float32),
                             )
                             tla.tile_view(dd, tla.make_shape(1), tla.make_coord(row)).store(
-                                value, tla.params.UnalignStoreParams()
+                                value,
+                                tla.params.NormalStoreParams(
+                                    store_dist=tla.params.StoreDist.DIST_FIRST_ELEMENT_B32
+                                ),
                             )
                         tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
 
@@ -899,11 +1090,11 @@ def flash_bwd_kernel(
                     tile_base,
                     k_stride,
                     valid_k,
-                    lk,
+                    lk + slot * 16384,
                     False,
-                    0,
-                    k_free,
-                    k_free,
+                    slot,
+                    k_free0,
+                    k_free1,
                     k_ready,
                     k_ready,
                     ragged,
@@ -913,6 +1104,7 @@ def flash_bwd_kernel(
                     tail_stored,
                     tail_free,
                     tail_ready,
+                    False,
                 )
                 pipeline_load_rows(
                     v,
@@ -936,8 +1128,9 @@ def flash_bwd_kernel(
                     False,
                 )
                 with tla.cube():
+                    tla.wait_flag(k_ready)
                     ss = _mm(
-                        l1_matrix(lk, False),
+                        l1_matrix(lk + slot * 16384, False),
                         l1_matrix(lq, True),
                         a0,
                         b0,
@@ -947,7 +1140,6 @@ def flash_bwd_kernel(
                         c0_free,
                         c0_ready,
                     )
-                    tla.set_flag(k_free)
                     if slot == 0:
                         _cv_wait(cv_free0, tla.pipes.FIX)
                     else:
@@ -1073,6 +1265,12 @@ def flash_bwd_kernel(
                     t_ub = tla.make_tensor(
                         tangent, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
                     )
+                    correction = ()
+                    if tla.const_expr(stabilize):
+                        correction = (
+                            tla.make_tensor(row_residual + qslot * 64, row_layout),
+                            tla.make_tensor(peak_key + qslot * 64, row_layout),
+                        )
                     if tla.const_expr(generic and indexed):
                         prepare_pds_simt(
                             s_ub,
@@ -1104,7 +1302,13 @@ def flash_bwd_kernel(
                         d2 = d_ub.load()
                         t2 = t_ub.load() if tla.const_expr(len(lse_gradient) > 0) else zero
                         empty = tla.cmp(ls2, neg_inf, mode="eq")
-                        safe_lse = tla.where(empty, zero, ls2)
+                        if tla.const_expr(stabilize):
+                            # exp(x - inf) gives zero for every key of an empty row.
+                            safe_lse = tla.where(
+                                empty, tla.full(float("inf"), dtype=tla.Float32), ls2
+                            )
+                        else:
+                            safe_lse = tla.where(empty, zero, ls2)
                         if full:
                             _pds_pass(
                                 s_ub,
@@ -1132,6 +1336,9 @@ def flash_bwd_kernel(
                                 score_grad,
                                 generic,
                                 generic and indexed,
+                                (),
+                                False,
+                                correction,
                             )
                         else:
                             _pds_pass(
@@ -1162,6 +1369,7 @@ def flash_bwd_kernel(
                                 generic and indexed,
                                 visibility,
                                 indexed and not generic,
+                                correction,
                             )
                     if slot == 0:
                         _v_set(cv_free0, tla.pipes.VECTOR)
@@ -1188,6 +1396,9 @@ def flash_bwd_kernel(
                     consumer_head = consumer_task // q_blocks % q_heads
                     consumer_batch = consumer_task // (q_blocks * q_heads)
                     consumer_kh = consumer_head // (q_heads // kv_heads)
+                    if tla.const_expr(stabilize and (not dense or len(implicit_window) > 0)):
+                        if consumer_head % 2 == 1:
+                            consumer_qb = q_blocks - 1 - consumer_qb
                     consumer_qbase = (
                         consumer_batch * q_heads * max_q * 128
                         + consumer_head * q_head_stride
@@ -1234,31 +1445,13 @@ def flash_bwd_kernel(
                         else:
                             _cv_wait(pds_ready1, tla.pipes.MTE1)
                     consumer_valid_k = min(128, consumer_klen - stage1_kb * 128)
-                    pipeline_load_rows(
-                        k,
-                        previous_base,
-                        k_stride,
-                        consumer_valid_k,
-                        lk,
-                        False,
-                        0,
-                        k_free,
-                        k_free,
-                        k_ready,
-                        k_ready,
-                        ragged,
-                        tail_scratch,
-                        tail_zero,
-                        tail_loaded,
-                        tail_stored,
-                        tail_free,
-                        tail_ready,
-                    )
                     with tla.cube():
                         dsa = tla.make_tensor_like(
                             a0, l1_matrix(lds + consume_slot * 16384, True), tla.arch.zN
                         )
-                        kb0 = tla.make_tensor_like(b0, l1_matrix(lk, False), tla.arch.nZ)
+                        kb0 = tla.make_tensor_like(
+                            b0, l1_matrix(lk + consume_slot * 16384, False), tla.arch.nZ
+                        )
                         dqref = tla.make_tensor(
                             consumer_cq,
                             tla.make_layout(tla.make_shape(128, 128), tla.make_stride(128, 1)),
@@ -1266,12 +1459,43 @@ def flash_bwd_kernel(
                         dqsum = tla.make_tensor_like(consumer_cq, dqref, tla.arch.L0Clayout)
                         tla.wait_flag(ab0_free)
                         tla.copy(dsa, l1_matrix(lds + consume_slot * 16384, True))
-                        tla.copy(kb0, l1_matrix(lk, False))
-                        tla.set_flag(k_free)
+                        tla.copy(kb0, l1_matrix(lk + consume_slot * 16384, False))
+                        if consume_slot == 0:
+                            tla.set_flag(k_free0)
+                        else:
+                            tla.set_flag(k_free1)
                         tla.set_flag(ab0_ready)
                         tla.wait_flag(ab0_ready)
                         tla.mmad(dqsum, dsa, kb0, init_c=previous == 0)
                         tla.set_flag(ab0_free)
+                        if stage1_last != 0:
+                            # Publish dQ as soon as its reduction is complete. The AIVs
+                            # can finish the row while Cube computes the last dK and dV.
+                            if consumer_qslot == 0:
+                                tla.set_flag(cq_ready0)
+                            else:
+                                tla.set_flag(cq_ready1)
+                            _cv_wait(output_free, tla.pipes.FIX)
+                            if consumer_qslot == 0:
+                                tla.wait_flag(cq_ready0)
+                            else:
+                                tla.wait_flag(cq_ready1)
+                            qub = tla.make_tensor(
+                                dq_stage,
+                                tla.make_layout(tla.make_shape(128, 128), tla.make_stride(128, 1)),
+                            )
+                            tla.copy(
+                                qub,
+                                dqsum,
+                                tla.params.CopyL0C2DstParams(
+                                    l0c2ub_mode=tla.params.L0C2UBMode.SPLIT_M
+                                ),
+                            )
+                            if consumer_qslot == 0:
+                                tla.set_flag(cq_free0)
+                            else:
+                                tla.set_flag(cq_free1)
+                            _cv_set(output_ready, tla.pipes.FIX)
                         dkt = _mm(
                             l1_matrix(lds + consume_slot * 16384, False),
                             l1_matrix(consumer_lq, False),
@@ -1327,49 +1551,17 @@ def flash_bwd_kernel(
                             # Final dV has copied dO; dK copied Q before it.
                             if consumer_qslot == 0:
                                 tla.set_flag(qdo_free0)
-                                tla.set_flag(cq_ready0)
                             else:
                                 tla.set_flag(qdo_free1)
-                                tla.set_flag(cq_ready1)
                 if stage1_last != 0:
                     if consumer_qb * 128 < consumer_qlen:
-                        with tla.cube():
-                            # Both AIVs must finish prior output DMA before FIX
-                            # can overwrite the dedicated dQ staging buffer.
-                            _cv_wait(output_free, tla.pipes.FIX)
-                            if stage1_kind == 1:
-                                if consumer_qslot == 0:
-                                    tla.wait_flag(cq_ready0)
-                                else:
-                                    tla.wait_flag(cq_ready1)
-                                qref = tla.make_tensor(
-                                    consumer_cq,
-                                    tla.make_layout(
-                                        tla.make_shape(128, 128), tla.make_stride(128, 1)
-                                    ),
-                                )
-                                qsum = tla.make_tensor_like(consumer_cq, qref, tla.arch.L0Clayout)
-                                qub = tla.make_tensor(
-                                    dq_stage,
-                                    tla.make_layout(
-                                        tla.make_shape(128, 128), tla.make_stride(128, 1)
-                                    ),
-                                )
-                                tla.copy(
-                                    qub,
-                                    qsum,
-                                    tla.params.CopyL0C2DstParams(
-                                        l0c2ub_mode=tla.params.L0C2UBMode.SPLIT_M
-                                    ),
-                                )
-                                if consumer_qslot == 0:
-                                    tla.set_flag(cq_free0)
-                                else:
-                                    tla.set_flag(cq_free1)
-                            _cv_set(output_ready, tla.pipes.FIX)
+                        if stage1_kind == 2:
+                            with tla.cube():
+                                _cv_wait(output_free, tla.pipes.FIX)
+                                _cv_set(output_ready, tla.pipes.FIX)
                         with tla.vector():
-                            _v_wait(output_ready, tla.pipes.VECTOR)
                             if stage1_kind == 2:
+                                _v_wait(output_ready, tla.pipes.VECTOR)
                                 zub = tla.make_tensor(
                                     dq_stage,
                                     tla.make_layout(tla.make_shape(8192), tla.make_stride(1)),
@@ -1380,6 +1572,28 @@ def flash_bwd_kernel(
                                             zub, tla.make_shape(64), tla.make_coord(zv)
                                         ).store(tla.full(0.0, dtype=tla.Float32))
                                 tla.pipe_barrier(tla.pipes.ALL)
+                            else:
+                                if tla.const_expr(stabilize):
+                                    _apply_peak_gradient(
+                                        output_ready,
+                                        probs,
+                                        row_residual,
+                                        peak_key,
+                                        dq_cast,
+                                        row_layout,
+                                        consumer_qslot,
+                                        dq_stage,
+                                        q,
+                                        k,
+                                        dk_acc,
+                                        consumer_qbase,
+                                        consumer_kbase,
+                                        q_stride,
+                                        k_stride,
+                                        consumer_qlen - consumer_qb * 128,
+                                    )
+                                else:
+                                    _v_wait(output_ready, tla.pipes.VECTOR)
                             # Keep the shared helper and its output DMA barrier.
                             output_base = consumer_qbase
                             store_output(
@@ -1406,7 +1620,8 @@ def flash_bwd_kernel(
         tla.wait_flag(ab1_free)
         tla.wait_flag(c0_free)
         tla.wait_flag(c1_free)
-        tla.wait_flag(k_free)
+        tla.wait_flag(k_free0)
+        tla.wait_flag(k_free1)
         tla.wait_flag(v_free)
         tla.wait_flag(qdo_free0)
         tla.wait_flag(qdo_free1)
@@ -1442,6 +1657,12 @@ def flash_bwd_kernel(
             ws_finish_ko = tla.make_tensor(probs, ws_finish_layout_ub)
             ws_finish_vo = tla.make_tensor(derivs, ws_finish_layout_ub)
             ws_finish_worker = tla.arch.block_idx() * 2 + tla.arch.sub_block_idx()
+            # The FP32 sources and the narrowed outputs occupy disjoint UB
+            # buffers. Allow the next GM load to overlap the previous store.
+            inputs_free = tla.flag("inputs_free", tla.pipes.VECTOR, tla.pipes.MTE2)
+            outputs_free = tla.flag("outputs_free", tla.pipes.MTE3, tla.pipes.VECTOR)
+            tla.set_flag(inputs_free)
+            tla.set_flag(outputs_free)
             for ws_finish_base in tla.range(
                 ws_finish_worker * 4096, ws_finish_size, tla.arch.block_num() * 2 * 4096
             ):
@@ -1465,6 +1686,7 @@ def flash_bwd_kernel(
                 ws_finish_vot = tla.tile_view(
                     ws_finish_vo, tla.make_shape(ws_finish_count), tla.make_coord(0)
                 )
+                tla.wait_flag(inputs_free)
                 tla.copy(
                     ws_finish_kut,
                     tla.make_tensor(dk_acc.ptr + ws_finish_base, ws_finish_layout),
@@ -1473,7 +1695,9 @@ def flash_bwd_kernel(
                     ws_finish_vut,
                     tla.make_tensor(dv_acc.ptr + ws_finish_base, ws_finish_layout),
                 )
-                tla.pipe_barrier(tla.pipes.ALL)
+                tla.set_flag(vec_loaded)
+                tla.wait_flag(vec_loaded)
+                tla.wait_flag(outputs_free)
                 with tla.vec.func(mode="simd"):
                     ws_finish_mask = tla.create_mask(
                         pattern=tla.mask.ALL, dtype=ws_finish_dk.ptr.dtype
@@ -1517,7 +1741,9 @@ def flash_bwd_kernel(
                             ),
                             mask=ws_finish_mask,
                         )
-                tla.pipe_barrier(tla.pipes.ALL)
+                tla.set_flag(inputs_free)
+                tla.set_flag(vec_stored)
+                tla.wait_flag(vec_stored)
                 tla.copy(
                     tla.make_tensor(ws_finish_dk.ptr + ws_finish_base, ws_finish_layout),
                     ws_finish_kot,
@@ -1526,4 +1752,7 @@ def flash_bwd_kernel(
                     tla.make_tensor(ws_finish_dv.ptr + ws_finish_base, ws_finish_layout),
                     ws_finish_vot,
                 )
-                tla.pipe_barrier(tla.pipes.ALL)
+                tla.set_flag(outputs_free)
+            tla.wait_flag(inputs_free)
+            tla.wait_flag(outputs_free)
+            tla.pipe_barrier(tla.pipes.ALL)

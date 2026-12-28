@@ -625,7 +625,21 @@ def _make_attention_plan(
         generic,
         dense_mask,
     )
-    if not backward:
+    tasks = B * H * ((Sq + 127) // 128)
+    if backward:
+        # Only the unmodified softmax output gradient has a zero row sum.
+        # Older CATLASS releases lack SIMT atomics for the deferred dK update.
+        stabilize = (
+            q.dtype == torch.bfloat16
+            and identity_score
+            and dlse is None
+            and hasattr(tla.arch, "atomic_add")
+        )
+        static += (stabilize,)
+        if stabilize and dk is not None:
+            # Spare cores can initialize and convert two 4096-element AIV chunks.
+            tasks = max(tasks, (dk.numel() + 8191) // 8192)
+    else:
         # A scalar mask does not force a vector-capable score callback into SIMT.
         # Pass both adapters explicitly; the forward kernel owns their scheduling.
         vector_score = None
@@ -646,7 +660,7 @@ def _make_attention_plan(
         scalar_types=tuple(constructors[type(value)] for value in config["aux_scalars"]),
         dummy=_sentinel(q.device),
         backward=backward,
-        block_num=max(1, min(B * H * ((Sq + 127) // 128), core_count)),
+        block_num=max(1, min(tasks, core_count)),
     )
     args = plan.arguments(q, k, v, out, lse, config, sparse, dout, dq, dk_acc, dv_acc, dk, dv, dlse)
     # The backward workspace and optional dLSE follow the Constexpr slots in

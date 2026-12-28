@@ -50,6 +50,25 @@ out, lse = flash_attn_func(q, k, v, mask_mod=local_mask, return_lse=True)
 (out.float().square().mean() + lse.mean()).backward()
 ```
 
+## Concentrated BF16 attention
+
+When a single key accounts for almost all the probability in a row, the
+saved BF16 output can round to that key's value. Using it in the backward
+row dot product can then erase the gradient at that key.
+
+For an output-only loss with the identity score function, the softmax
+score gradients sum to zero within each row. On CATLASS builds with SIMT
+FP32 atomic addition (including 2.3.0), the DSL uses this identity for rows
+with a probability above 0.75. It accumulates the other score gradients
+in FP32 during the usual traversal and applies their negative sum at the
+dominant key. This works with masks and sparse blocks. Custom score
+derivatives and losses that also differentiate LSE keep their usual
+backward calculation.
+
+For an independent gradient check, compute the attention output and its
+row dot product in FP32 before rounding the reference gradients. Using
+the saved BF16 output in that reference can hide the rounding error.
+
 ## Custom score and backward
 
 ```python
