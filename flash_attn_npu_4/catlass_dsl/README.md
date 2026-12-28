@@ -137,6 +137,43 @@ out, lse = compiled_attention(q, k, v)
 (out.float().square().mean() + lse.mean()).backward()
 ```
 
+## Separate compiler launches
+
+A compiler that already owns the differentiated graph can call the two
+fixed-length launchers independently. Both accept FP16 or BF16 Q/K/V with
+head dimension 128. Set `layout="BNSD"` for [batch, heads, sequence, 128]
+or use the default `"BSND"` for [batch, sequence, heads, 128]. FA4 handles
+strides, alignment, sparse-list normalization and kernel selection.
+
+```python
+from flash_attn_npu_4.catlass_dsl import flash_attn_forward, flash_attn_backward
+
+options = dict(layout="BSND", softmax_scale=128**-0.5, mask_mod=local_mask)
+out, lse = flash_attn_forward(q, k, v, **options)
+
+# The compiler supplies the saved values and the upstream gradients.
+dout = torch.randn_like(out)
+dq, dk, dv = flash_attn_backward(q, k, v, out, lse, dout, **options)
+```
+
+- O has Q's shape and dtype. LSE is contiguous FP32 in [batch, query heads,
+  query sequence] order for both layouts, using the natural logarithm.
+  Fully masked rows have zero output and negative-infinity LSE. Pass
+  `return_lse=False` for an inference result of `(out, None)`.
+- Backward accepts optional `dout` and `dlse` matching O and LSE. Omitted
+  gradients contribute zero. For an LSE-only loss, pass `dlse=...` and omit
+  `dout`. Gradients match the shapes, dtypes and layout of Q, K and V.
+- Pass the same `score_mod`, `mask_mod`, `aux_tensors`, `aux_scalars` and
+  `block_sparse_tensors` to both calls. A custom score also needs the explicit
+  `score_mod_bwd` VJP on backward. Backward can additionally receive
+  `block_sparse_tensors_bwd` from `transpose_block_sparsity`.
+- Neither call creates an autograd context. The caller must preserve the
+  forward inputs, captures, sparse lists, O and LSE unchanged through the
+  matching backward call. Subsequent forward/backward pairs can rebind
+  or update runtime captures. The launchers use the current stream on the
+  input device and record storage use with the allocator. The caller orders
+  data dependencies across streams with events or stream waits.
+
 ## Prequantized MXFP8 inference
 
 `flash_attn_func` (fixed BSND) and `flash_attn_varlen_func` (variable-length /

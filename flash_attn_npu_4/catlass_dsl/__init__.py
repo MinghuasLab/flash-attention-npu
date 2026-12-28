@@ -5,6 +5,8 @@
 Use ``flash_attn_func`` for fixed BSND inputs and
 ``flash_attn_varlen_func`` for independently fixed or packed Q/KV inputs.
 Both return an ``(out, lse)`` pair and support native TLA callbacks.
+Compilers can launch fixed-length ``flash_attn_forward`` and
+``flash_attn_backward`` separately without an autograd context.
 ``compute_block_sparsity`` constructs explicit query-major sparse block lists.
 """
 
@@ -14,6 +16,8 @@ from importlib import import_module
 # Resolve native APIs lazily so that path never checks or imports CATLASS.
 _EXPORTS = {
     "flash_attn_func": "interface",
+    "flash_attn_forward": "compiler",
+    "flash_attn_backward": "compiler",
     "flash_attn_varlen_func": "interface",
     "compute_block_sparsity": "block_sparsity",
     "simd": "decorators",
@@ -24,6 +28,8 @@ __all__ = [
     "TensorwiseScales",
     "BlockScales",
     "flash_attn_func",
+    "flash_attn_forward",
+    "flash_attn_backward",
     "flash_attn_varlen_func",
     "compute_block_sparsity",
     "simd",
