@@ -101,7 +101,7 @@ def validate_wheel(wheel_path: Path, repo_root: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("wheel", type=Path)
+    parser.add_argument("wheel", type=Path, help="Path to the wheel to validate.")
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--rename", action="store_true")
     args = parser.parse_args()

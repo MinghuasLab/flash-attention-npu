@@ -124,7 +124,7 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
                                         normalized_causal, local);
     args.maskType = normalized_causal ? 1 : (local ? 2 : 0);
     args.windowSizeLeft = window_left;
-    args.windowSizeRight = window_right;
+    args.windowSizeRight = window_left;
     return GetSchedulerMetadataImpl(
         args, kv_lengths, cu_seqlens_q, seqused_q, {}, {}, use_cache_seqlens ? "seqused_k" : "cu_seqlens_k",
         FA_DFX_ATTRS({"max_seqlen_q", max_seqlen_q}, {"max_seqlen_k", max_seqlen_k}, {"nheads", num_heads_q},

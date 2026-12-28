@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026, Minghua Shen.
 
 """Parse and validate the release build matrix."""
 
