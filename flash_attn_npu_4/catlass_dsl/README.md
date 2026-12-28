@@ -124,6 +124,26 @@ out, lse = sparse_attention(q, k, v)
 out.float().square().mean().backward()
 ```
 
+## Backward workspace
+
+For fixed-length BSND and BNSD attention with both sequence lengths at
+least 16,384, a KV length divisible by 32 and more than eight KV heads in
+multiples of eight, backward processes eight KV heads per launch. All
+query heads sharing a KV head stay together. Launches on the current
+stream reuse the same two FP32 buffers and write the final dK/dV into
+the requested layout.
+
+The two accumulators together use `2 * B * Sk * 8 * 128 * 4` bytes on
+this path. All other cases, including packed sequences, use
+`2 * K.numel() * 4` bytes. The formulas exclude gradient outputs,
+saved tensors and any copies required to make inputs contiguous.
+
+| Padded KV length (B=1, 32 KV heads) | Full FP32 pair | Grouped FP32 pair |
+| ---: | ---: | ---: |
+| 16,768 | 524 MiB | 131 MiB |
+| 20,736 | 648 MiB | 162 MiB |
+| 37,120 | 1,160 MiB | 290 MiB |
+
 ## torch.compile
 
 ```python

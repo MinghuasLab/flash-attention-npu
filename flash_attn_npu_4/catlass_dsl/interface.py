@@ -237,6 +237,23 @@ def _attention_forward(ctx, q, k, v, config, *aux):
     return output, lse
 
 
+def _backward_kv_group(config):
+    """Use complete KV heads so a group owns all GQA reductions for its outputs."""
+    heads = config["KH"]
+    # Smaller dense workloads lose throughput to the extra launch waves.
+    if (
+        config["cu_q"] is None
+        and config["cu_k"] is None
+        and config["Sq"] >= 16384
+        and config["Sk"] >= 16384
+        and config["Sk"] % 32 == 0
+        and heads > 8
+        and heads % 8 == 0
+    ):
+        return 8
+    return heads
+
+
 def _backward(q, k, v, out, lse, config, dout, dlse):
     from .runtime import launch_attention
 
@@ -253,10 +270,11 @@ def _backward(q, k, v, out, lse, config, dout, dlse):
     # dO changes layout only, not the attention computation.
     dout = dout.contiguous()
     dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-    dk_acc, dv_acc = (
-        torch.empty_like(k, dtype=torch.float32),
-        torch.empty_like(v, dtype=torch.float32),
-    )
+    group = _backward_kv_group(config)
+    # Grouped launches reuse one head-major pair on the current stream.
+    acc_shape = k.shape if group == config["KH"] else (config["B"], group, config["Sk"], 128)
+    dk_acc = torch.empty(acc_shape, device=k.device, dtype=torch.float32)
+    dv_acc = torch.empty_like(dk_acc)
     launch_attention(
         q,
         k,

@@ -377,13 +377,16 @@ class _AttentionPlan:
     integers: tuple
     total_tokens: object
     workspace_size: object
+    kv_group: int
     scale_type: object
     scalar_types: tuple
     dummy: torch.Tensor
     backward: bool
     block_num: int
 
-    def arguments(self, q, k, v, out, lse, config, sparse, dout, dq, dk_acc, dv_acc, dk, dv, dlse):
+    def arguments(
+        self, q, k, v, out, lse, config, sparse, dout, dq, dk_acc, dv_acc, dk, dv, dlse, kv_start=0
+    ):
         dummy = self.dummy
         pc, pi, fc, fi = (
             (dummy, dummy, dummy, dummy)
@@ -427,20 +430,25 @@ class _AttentionPlan:
                 if self.workspace_size is not None
                 else ()
             )
+            if self.kv_group:
+                tla = _tla()
+                workspace += (tla.Int32(kv_start), tla.Int32(self.kv_group))
             args += (workspace, () if dlse is None else (_buffer(dlse),))
         return args
 
     def __call__(self, q, k, v, out, lse, config, sparse, dout, dq, dk_acc, dv_acc, dk, dv, dlse):
-        args = self.arguments(
-            q, k, v, out, lse, config, sparse, dout, dq, dk_acc, dv_acc, dk, dv, dlse
-        )
-        _launch(
-            self.executor,
-            args,
-            block_num=self.block_num,
-            device=q.device,
-            tensor_shapes=_index_shapes(sparse),
-        )
+        # One compiled executor, ordered launches and one shared allocation.
+        for start in range(0, config["KH"], self.kv_group or config["KH"]):
+            args = self.arguments(
+                q, k, v, out, lse, config, sparse, dout, dq, dk_acc, dv_acc, dk, dv, dlse, start
+            )
+            _launch(
+                self.executor,
+                args,
+                block_num=self.block_num,
+                device=q.device,
+                tensor_shapes=_index_shapes(sparse),
+            )
 
 
 @_on_tensor_device
@@ -635,13 +643,15 @@ def _make_attention_plan(
         temporal_aux = bool(specs) and all(spec[2] for spec in specs)
         static += (vector_score, temporal_aux)
     constructors = {bool: tla.Bool, int: tla.Int32, float: tla.Float32}
+    grouped = backward and dk is not None and dk_acc is not None and dk_acc.numel() < dk.numel()
     plan = _AttentionPlan(
         executor=None,
         integers=tuple(tla.Int32(x) for x in (B, H, KH, Sq, Sk, (Sq + 127) // 128, mb, mh)),
         total_tokens=tla.Int32(q.shape[0] if varlen[0] else B * Sq),
         workspace_size=(
-            tla.Int32(dk.numel()) if backward and dk is not None and dv is not None else None
+            tla.Int32(dk_acc.numel()) if backward and dk is not None and dv is not None else None
         ),
+        kv_group=dk_acc.shape[1] if grouped else 0,
         scale_type=tla.Float32,
         scalar_types=tuple(constructors[type(value)] for value in config["aux_scalars"]),
         dummy=_sentinel(q.device),
@@ -663,6 +673,7 @@ def _make_attention_plan(
         _aux_key(config["aux_tensors"]),
         tuple(type(x).__name__ for x in config["aux_scalars"]),
         plan.workspace_size is not None,
+        grouped,
         dlse is not None,
     )
     executor = _compile(key, kernel, compile_args, _index_shapes(sparse))
