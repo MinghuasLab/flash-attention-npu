@@ -881,7 +881,7 @@ class FAIKernel950 {
 };
 
 template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMode kvcacheType, PageShape kvcacheShape,
-          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap>
+          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap, uint32_t ColBlocks>
 // SyncAll<false> in the kernel body requires batch-mode scheduling; without it,
 // concurrent streams running other sync kernels can deadlock on core allocation.
 __schedmode__(1) CATLASS_GLOBAL
@@ -930,7 +930,7 @@ __schedmode__(1) CATLASS_GLOBAL
     using BlockMmadPV = Gemm::Block::BlockMmadTla<DispatchPolicyPV, L1TileShapePV, L0TileShapePV, ElementP, ElementV,
                                                   ElementOTmp, void, TileCopyPV>;
     // rescale O
-    using DispatchPolicyRescaleO = Epilogue::EpilogueFARescaleO;
+    using DispatchPolicyRescaleO = Epilogue::EpilogueFARescaleOBlk<ColBlocks>;
     using TileCopyRescaleO = Epilogue::Tile::TileCopyRescaleO<ArchTag, ElementO, LayoutO, LayoutOTmp>;
     using EpilogueRescaleO = Epilogue::Block::BlockEpilogue<DispatchPolicyRescaleO, ElementO, ElementOTmp, ElementS,
                                                             ElementV, TileCopyRescaleO, Arch::PositionL0C>;

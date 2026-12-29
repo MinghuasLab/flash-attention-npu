@@ -491,9 +491,9 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
             const uint32_t mFirstTile = mRound / 4;
             if (isFirstKvSTile) {
                 ComputeScaleAndMaxDn<ElementInput, ElementOutput, false, MAligendTileNum::Four, true>(
-                    sAddr, lastMaxAddr, lastMaxStartAddr, pAddr, lastSumAddr, mRound, m, tailN, mFirstTile,
-                    scaleValue, softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold,
-                    expSkipUbAddr, trackRescale, qTileCenterStart, kvSStartIdx, rowStart, qSBlockSize);
+                    sAddr, lastMaxAddr, lastMaxStartAddr, pAddr, lastSumAddr, mRound, m, tailN, mFirstTile, scaleValue,
+                    softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr,
+                    trackRescale, qTileCenterStart, kvSStartIdx, rowStart, qSBlockSize);
             } else {
                 ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::Four, true>(
                     sAddr, nowMaxAddr, lastMaxAddr, pAddr, nowSumAddr, mRound, m, tailN, mFirstTile, scaleValue,
@@ -594,18 +594,18 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
                                           Arch::CrossCoreFlag softmaxReadyFlag, uint32_t qSBlockSize,
                                           uint32_t qNBlockSize)
     {
-        RunDn<false>(l1PTensorTla, actualBlockShape, isFirstKvSTile, ubSBufId, l1PBufId, qkReadyFlag,
-                     softmaxReadyFlag, qSBlockSize, qNBlockSize, 0, 0);
+        RunDn<false>(l1PTensorTla, actualBlockShape, isFirstKvSTile, ubSBufId, l1PBufId, qkReadyFlag, softmaxReadyFlag,
+                     qSBlockSize, qNBlockSize, 0, 0);
     }
 
     template <class TensorP>
     __aicore__ inline void RunCausalDn(TensorP& l1PTensorTla, GemmCoord actualBlockShape, uint32_t isFirstKvSTile,
                                        uint32_t ubSBufId, uint32_t l1PBufId, Arch::CrossCoreFlag qkReadyFlag,
-                                       Arch::CrossCoreFlag softmaxReadyFlag, uint32_t qSBlockSize,
-                                       uint32_t qNBlockSize, int32_t qTileCenterStart, uint32_t kvSStartIdx)
+                                       Arch::CrossCoreFlag softmaxReadyFlag, uint32_t qSBlockSize, uint32_t qNBlockSize,
+                                       int32_t qTileCenterStart, uint32_t kvSStartIdx)
     {
-        RunDn<true>(l1PTensorTla, actualBlockShape, isFirstKvSTile, ubSBufId, l1PBufId, qkReadyFlag,
-                    softmaxReadyFlag, qSBlockSize, qNBlockSize, qTileCenterStart, kvSStartIdx);
+        RunDn<true>(l1PTensorTla, actualBlockShape, isFirstKvSTile, ubSBufId, l1PBufId, qkReadyFlag, softmaxReadyFlag,
+                    qSBlockSize, qNBlockSize, qTileCenterStart, kvSStartIdx);
     }
 
     // Standard-width causal/SWA path: generate visibility from Q/K positions
@@ -1540,13 +1540,11 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
     }
 
     template <bool HAS_SOFTCAP>
-    __simd_callee__ static inline void ApplyCausalScaleMaskDn(AscendC::Reg::RegTensor<float>& srcVreg,
-                                                               AscendC::Reg::RegTensor<int32_t>& qPosVreg,
-                                                               AscendC::Reg::RegTensor<float>& minMaskVreg,
-                                                               AscendC::Reg::MaskReg& pregFull,
-                                                               AscendC::Reg::MaskReg& pregTailN, float dScale,
-                                                               float dSoftcap,
-                                                               AscendC::Reg::RegTensor<float>& softcapVreg, int32_t kvIdx)
+    __simd_callee__ static inline void
+    ApplyCausalScaleMaskDn(AscendC::Reg::RegTensor<float>& srcVreg, AscendC::Reg::RegTensor<int32_t>& qPosVreg,
+                           AscendC::Reg::RegTensor<float>& minMaskVreg, AscendC::Reg::MaskReg& pregFull,
+                           AscendC::Reg::MaskReg& pregTailN, float dScale, float dSoftcap,
+                           AscendC::Reg::RegTensor<float>& softcapVreg, int32_t kvIdx)
     {
         using namespace AscendC::MicroAPI;
         MaskReg pregCompare;
@@ -1675,8 +1673,7 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
             for (uint16_t r = 0; r < m; r++) {
                 LoadAlign(src0Vreg, srcUb + r * S2BaseSize);
                 ApplyCausalScaleMaskDn<HAS_SOFTCAP_>(src0Vreg, qPosVreg, minMaskVreg, pregFull, pregTailN, dScale,
-                                                    dSoftcap, softcapVreg,
-                                                    static_cast<int32_t>(kvSStartIdx + r));
+                                                     dSoftcap, softcapVreg, static_cast<int32_t>(kvSStartIdx + r));
                 Max(max0Vreg, max0Vreg, src0Vreg, pregTailN);
             }
         } else {
@@ -1735,18 +1732,17 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
 
             if constexpr (IsCausal) {
                 uint16_t tileQuarter = mRound / 4;
-                ApplyCausalScaleMaskDn<HAS_SOFTCAP_>(src0Fp32Vreg, qPosVreg, minMaskVreg, pregFull, pregTailN,
-                                                    dScale, dSoftcap, softcapVreg,
-                                                    static_cast<int32_t>(kvSStartIdx + i));
-                ApplyCausalScaleMaskDn<HAS_SOFTCAP_>(src1Fp32Vreg, qPosVreg, minMaskVreg, pregFull, pregTailN,
-                                                    dScale, dSoftcap, softcapVreg,
-                                                    static_cast<int32_t>(kvSStartIdx + tileQuarter + i));
-                ApplyCausalScaleMaskDn<HAS_SOFTCAP_>(src2Fp32Vreg, qPosVreg, minMaskVreg, pregFull, pregTailN,
-                                                    dScale, dSoftcap, softcapVreg,
-                                                    static_cast<int32_t>(kvSStartIdx + mRound / 2 + i));
-                ApplyCausalScaleMaskDn<HAS_SOFTCAP_>(
-                    src3Fp32Vreg, qPosVreg, minMaskVreg, pregFull, pregTailN, dScale, dSoftcap, softcapVreg,
-                    static_cast<int32_t>(kvSStartIdx + mRound / 2 + tileQuarter + i));
+                ApplyCausalScaleMaskDn<HAS_SOFTCAP_>(src0Fp32Vreg, qPosVreg, minMaskVreg, pregFull, pregTailN, dScale,
+                                                     dSoftcap, softcapVreg, static_cast<int32_t>(kvSStartIdx + i));
+                ApplyCausalScaleMaskDn<HAS_SOFTCAP_>(src1Fp32Vreg, qPosVreg, minMaskVreg, pregFull, pregTailN, dScale,
+                                                     dSoftcap, softcapVreg,
+                                                     static_cast<int32_t>(kvSStartIdx + tileQuarter + i));
+                ApplyCausalScaleMaskDn<HAS_SOFTCAP_>(src2Fp32Vreg, qPosVreg, minMaskVreg, pregFull, pregTailN, dScale,
+                                                     dSoftcap, softcapVreg,
+                                                     static_cast<int32_t>(kvSStartIdx + mRound / 2 + i));
+                ApplyCausalScaleMaskDn<HAS_SOFTCAP_>(src3Fp32Vreg, qPosVreg, minMaskVreg, pregFull, pregTailN, dScale,
+                                                     dSoftcap, softcapVreg,
+                                                     static_cast<int32_t>(kvSStartIdx + mRound / 2 + tileQuarter + i));
             } else {
                 Muls(src0Fp32Vreg, src0Fp32Vreg, dScale, pregTailN);
                 Muls(src1Fp32Vreg, src1Fp32Vreg, dScale, pregTailN);

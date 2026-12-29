@@ -577,14 +577,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
     auto blockTableDev = paged_KV ? static_cast<uint8_t*>(page_table.data_ptr()) : nullptr;
     uint8_t* maskDev = nullptr;
 
-    // Causal TND DN only pays off at D=64 (measured: D64 MHA +13%, GQA +8%).
-    // At D=72 it regresses ~25%, at D=128 ~26%, and D=256 is neutral; keep
-    // those on the generic FAInfer causal path. Non-causal TND keeps DN
-    // (e.g. D72 non-causal DN is ~16% faster than the generic path).
-    const bool tnd_causal_bypass =
-        is_causal && (fmt == Format::TND) && !(head_size_q == 64 && head_size_v == 64);
-    const bool enableDN = (!is_local) && (head_size_q <= 256) && (head_size_v <= 256) &&
-                          !tnd_causal_bypass;
+    const bool enableDN = (!is_local) && (head_size_q <= 256) && (head_size_v <= 256);
 
     FwdLaunchArgs fwdArgs{
         is_bf16,   fmt,      mask_category, paged_KV,     enableDN,     return_lse,    is_softcap, launchBlockDim,
@@ -599,6 +592,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
                          static_cast<uint64_t>(paged_KV ? k.stride(2) : 0),
                          static_cast<uint64_t>(paged_KV ? v.stride(2) : 0),
                          static_cast<uint64_t>(layout_enum == FwdLayout::TND ? q.size(0) : batch_size * seqlen_q)};
+    fwdArgs.col_blocks = head_size_v <= 64 ? 64U : (head_size_v <= 128 ? 128U : (head_size_v <= 192 ? 192U : 256U));
     fwdArgs.kv_bnbd = paged_KV && quantMode == 0 && k.stride(1) == head_size_q &&
                       k.stride(2) == static_cast<int64_t>(page_block_size) * head_size_q;
     fa_profile::RunAiCore(

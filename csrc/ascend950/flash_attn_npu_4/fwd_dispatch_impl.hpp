@@ -45,12 +45,31 @@
         }                                                                                                              \
     } while (0)
 
-#define FWD_KERNEL_LAUNCH(KERNEL, MASK_CAT, CACHE_MODE_V, PAGE_SHAPE_V, LSE_MODE, HAS_SOFTCAP)                         \
-    KERNEL<DType, float, kLayout, kLayout, CACHE_MODE_V, PAGE_SHAPE_V, MASK_CAT, kCacheLayout, LSE_MODE, HAS_SOFTCAP>  \
-        <<<a.block_dim, nullptr, a.stream>>>(                                                                          \
-            a.q_device, a.k_device, a.v_device, a.mask_device, a.block_table_device, a.o_device, a.lse_device,         \
-            a.q_seq_device, a.kv_seq_device, a.seq_used_q_device, a.seq_used_kv_device, a.workspace_device,            \
-            a.tiling_device, a.runtime_tiling_device, a.kv_seqlen_allocated, a.storage)
+// Convert the runtime O column-block count (head_size_v) into a compile-time
+// constant, matching the ladder used to pick the rescaleO vector pass count.
+#define FWD_COLBLOCKS_SWITCH(COL_BLOCKS, COL_BLOCKS_V, ...)                                                            \
+    do {                                                                                                               \
+        if ((COL_BLOCKS) <= 64U) {                                                                                     \
+            constexpr uint32_t COL_BLOCKS_V = 64U;                                                                     \
+            __VA_ARGS__                                                                                                \
+        } else if ((COL_BLOCKS) <= 128U) {                                                                             \
+            constexpr uint32_t COL_BLOCKS_V = 128U;                                                                    \
+            __VA_ARGS__                                                                                                \
+        } else if ((COL_BLOCKS) <= 192U) {                                                                             \
+            constexpr uint32_t COL_BLOCKS_V = 192U;                                                                    \
+            __VA_ARGS__                                                                                                \
+        } else {                                                                                                       \
+            constexpr uint32_t COL_BLOCKS_V = 256U;                                                                    \
+            __VA_ARGS__                                                                                                \
+        }                                                                                                              \
+    } while (0)
+
+#define FWD_KERNEL_LAUNCH(KERNEL, MASK_CAT, CACHE_MODE_V, PAGE_SHAPE_V, LSE_MODE, HAS_SOFTCAP, COL_BLOCKS_V)           \
+    KERNEL<DType, float, kLayout, kLayout, CACHE_MODE_V, PAGE_SHAPE_V, MASK_CAT, kCacheLayout, LSE_MODE, HAS_SOFTCAP,  \
+           COL_BLOCKS_V><<<a.block_dim, nullptr, a.stream>>>(                                                          \
+        a.q_device, a.k_device, a.v_device, a.mask_device, a.block_table_device, a.o_device, a.lse_device,             \
+        a.q_seq_device, a.kv_seq_device, a.seq_used_q_device, a.seq_used_kv_device, a.workspace_device,                \
+        a.tiling_device, a.runtime_tiling_device, a.kv_seqlen_allocated, a.storage)
 
 template <typename DType, Format kLayout>
 void launch_fwd_impl(const FwdLaunchArgs& a)
@@ -70,12 +89,15 @@ void launch_fwd_impl(const FwdLaunchArgs& a)
                     constexpr auto CacheModeV = IsPaged ? CacheMode::pagedCache : CacheMode::normalCache;
                     constexpr auto PageShapeV = IsPaged ? PageShape::BnBsND : PageShape::normalShape;
                     FWD_BOOL_SWITCH(a.has_softcap, HasSoftcap, {
-                        QuantFA::FAInferDnQuant<DType, float, kLayout, kLayout, CacheModeV, PageShapeV, MaskCat,
-                                                kCacheLayout, LseMode, HasSoftcap><<<a.block_dim, nullptr, a.stream>>>(
-                            a.q_device, a.k_device, a.v_device, a.mask_device, a.block_table_device, a.o_device,
-                            a.lse_device, a.q_seq_device, a.kv_seq_device, a.seq_used_q_device, a.seq_used_kv_device,
-                            a.workspace_device, a.tiling_device, a.fp8_runtime, a.q_descale_device, a.k_descale_device,
-                            a.v_descale_device, a.kv_seqlen_allocated);
+                        FWD_COLBLOCKS_SWITCH(a.col_blocks, ColBlocksV, {
+                            QuantFA::FAInferDnQuant<DType, float, kLayout, kLayout, CacheModeV, PageShapeV, MaskCat,
+                                                    kCacheLayout, LseMode, HasSoftcap, ColBlocksV>
+                                <<<a.block_dim, nullptr, a.stream>>>(
+                                    a.q_device, a.k_device, a.v_device, a.mask_device, a.block_table_device, a.o_device,
+                                    a.lse_device, a.q_seq_device, a.kv_seq_device, a.seq_used_q_device,
+                                    a.seq_used_kv_device, a.workspace_device, a.tiling_device, a.fp8_runtime,
+                                    a.q_descale_device, a.k_descale_device, a.v_descale_device, a.kv_seqlen_allocated);
+                        });
                     });
                 });
             });
@@ -92,11 +114,15 @@ void launch_fwd_impl(const FwdLaunchArgs& a)
                         // online-softmax epilogue; SWA still falls back to FAInfer.
                         constexpr bool kUseDnFastPath = IsDN;
                         FWD_BOOL_SWITCH(a.has_softcap, HasSoftcap, {
-                            if constexpr (kUseDnFastPath) {
-                                FWD_KERNEL_LAUNCH(FAInferDn, MaskCat, CacheModeV, PageShapeV, LseMode, HasSoftcap);
-                            } else {
-                                FWD_KERNEL_LAUNCH(FAInfer, MaskCat, CacheModeV, PageShapeV, LseMode, HasSoftcap);
-                            }
+                            FWD_COLBLOCKS_SWITCH(a.col_blocks, ColBlocksV, {
+                                if constexpr (kUseDnFastPath) {
+                                    FWD_KERNEL_LAUNCH(FAInferDn, MaskCat, CacheModeV, PageShapeV, LseMode, HasSoftcap,
+                                                      ColBlocksV);
+                                } else {
+                                    FWD_KERNEL_LAUNCH(FAInfer, MaskCat, CacheModeV, PageShapeV, LseMode, HasSoftcap,
+                                                      ColBlocksV);
+                                }
+                            });
                         });
                     });
                 });
@@ -105,6 +131,7 @@ void launch_fwd_impl(const FwdLaunchArgs& a)
     }
 }
 
+#undef FWD_COLBLOCKS_SWITCH
 #undef FWD_KERNEL_LAUNCH
 #undef FWD_MASK_SWITCH
 #undef FWD_BOOL_SWITCH
