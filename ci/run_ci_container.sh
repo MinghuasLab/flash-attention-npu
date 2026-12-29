@@ -95,6 +95,8 @@ CI_BENCHMARK_MODE="${CI_BENCHMARK_MODE:-all}"
 CI_BENCHMARK_CAUSAL="${CI_BENCHMARK_CAUSAL:-both}"
 CI_BENCHMARK_SCENARIOS="${CI_BENCHMARK_SCENARIOS:-}"
 CI_BENCHMARK_SCENARIO_MAX_CASES="${CI_BENCHMARK_SCENARIO_MAX_CASES:-}"
+CI_BENCHMARK_REF_COMMIT="${CI_BENCHMARK_REF_COMMIT:-}"
+CI_BENCHMARK_ARCH_LABEL="${CI_BENCHMARK_ARCH_LABEL:-unknown}"
 # 用于检测 Benchmark 参数与任务类型是否匹配。
 # 正常 correctness Test 不传 CI_BENCHMARK_FA_VERSION。
 if [ "${CI_BENCHMARK_FA_VERSION_EXPLICIT:-false}" = "true" ] &&
@@ -240,6 +242,36 @@ fi
 CURRENT_DOCKER_PID=""
 
 
+cleanup_ref_worktree() {
+  local cleanup_failed=0
+
+  if [ "${ref_worktree_added:-false}" = true ] &&
+     git -C "$REPO_ROOT" worktree list --porcelain |
+       grep -Fqx -- "worktree ${ref_root:-}"; then
+    if [ -d "${ref_root:-}" ]; then
+      if ! docker run --rm --user 0:0 \
+        -v "$ref_root:/ref" \
+        "$CI_DOCKER_IMAGE" \
+        bash -lc 'find /ref -type d -exec chmod a+rwx {} +'; then
+        log "[WARN] could not adjust reference worktree permissions before removal: $ref_root"
+      fi
+    fi
+
+    if ! git -C "$REPO_ROOT" worktree remove --force "$ref_root"; then
+      log "[ERROR] failed to remove reference worktree: $ref_root"
+      cleanup_failed=1
+    fi
+  fi
+
+  if [ -n "${ref_parent:-}" ] && [ -d "$ref_parent" ] && ! rmdir "$ref_parent"; then
+    log "[ERROR] failed to remove reference worktree directory: $ref_parent"
+    cleanup_failed=1
+  fi
+
+  return "$cleanup_failed"
+}
+
+
 cleanup_on_signal() {
 
   log \
@@ -256,6 +288,11 @@ cleanup_on_signal() {
 
   CI_CONTAINER_SCOPE="$CI_CONTAINER_SCOPE" \
     bash "$SCRIPT_DIR/cleanup_ci_containers.sh" || true
+
+  CI_CONTAINER_SCOPE="${CI_CONTAINER_SCOPE}-ref" \
+    bash "$SCRIPT_DIR/cleanup_ci_containers.sh" || true
+
+  cleanup_ref_worktree || true
 
   exit 130
 }
@@ -812,4 +849,77 @@ total=$((total_end - total_start))s"
 }
 
 
+run_reference_comparison() {
+  [ "$CI_TASK" = "benchmark" ] || return 0
+  [ -n "$CI_BENCHMARK_REF_COMMIT" ] || return 0
+
+  if ! [[ "$CI_BENCHMARK_REF_COMMIT" =~ ^[A-Fa-f0-9]{40}$ ]]; then
+    die "comparison ref must be a resolved full commit SHA"
+  fi
+  if [ "$CI_BENCHMARK_REF_COMMIT" = "$CI_BENCHMARK_COMMIT_SHA" ]; then
+    die "comparison ref is identical to the PR commit"
+  fi
+
+  local ref_parent ref_root ref_log comparison_csv run_rc
+  local ref_worktree_added=false
+  local ref_commit="$CI_BENCHMARK_REF_COMMIT"
+  ref_parent="$(mktemp -d /tmp/ci-benchmark-ref.XXXXXX)"
+  ref_root="$ref_parent/worktree"
+  ref_log="$CI_TEST_LOG_DIR_HOST/ref"
+  comparison_csv="$CI_TEST_LOG_DIR_HOST/benchmark_comparison_${CI_BENCHMARK_ARCH_LABEL}.csv"
+
+  log "fetching comparison commit $CI_BENCHMARK_REF_COMMIT (depth=1)"
+  if ! git -C "$REPO_ROOT" fetch --no-tags --depth=1 origin "$ref_commit"; then
+    cleanup_ref_worktree || true
+    die "failed to fetch comparison commit"
+  fi
+  if ! git -C "$REPO_ROOT" cat-file -e "$ref_commit^{commit}"; then
+    cleanup_ref_worktree || true
+    die "fetched comparison ref is not a commit object"
+  fi
+  ref_worktree_added=true
+  if ! git -C "$REPO_ROOT" worktree add --detach "$ref_root" "$CI_BENCHMARK_REF_COMMIT"; then
+    cleanup_ref_worktree || true
+    die "failed to create comparison worktree"
+  fi
+
+  # Use the admitted PR's CI drivers and benchmark definitions for both runs;
+  # the reference worktree supplies only the source and build inputs.
+  if ! {
+    rm -rf -- "$ref_root/benchmarks" "$ref_root/ci" &&
+    mkdir -p "$ref_root/benchmarks" "$ref_root/ci" &&
+      cp -a "$REPO_ROOT/benchmarks/." "$ref_root/benchmarks/" &&
+      cp -a "$REPO_ROOT/ci/." "$ref_root/ci/" &&
+      mkdir -p "$ref_log"
+  }; then
+    cleanup_ref_worktree || true
+    die "failed to prepare reference benchmark worktree"
+  fi
+
+  env \
+    CI_TEST_LOG_DIR_HOST="$ref_log" \
+    CI_CONTAINER_SCOPE="${CI_CONTAINER_SCOPE}-ref" \
+    CI_BENCHMARK_COMMIT_SHA="$ref_commit" \
+    CI_BENCHMARK_REF_COMMIT= \
+    bash "$ref_root/ci/run_ci_container.sh" &
+  CURRENT_DOCKER_PID=$!
+  if wait "$CURRENT_DOCKER_PID"; then
+    run_rc=0
+  else
+    run_rc=$?
+  fi
+  CURRENT_DOCKER_PID=""
+
+  cleanup_ref_worktree || die "failed to clean up reference benchmark worktree"
+  [ "$run_rc" -eq 0 ] || die "reference benchmark failed (exit=$run_rc)"
+
+  python3 "$REPO_ROOT/ci/compare_benchmark_results.py" \
+    --current "$CI_TEST_LOG_DIR_HOST/benchmark_results.csv" \
+    --reference "$ref_log/benchmark_results.csv" \
+    --arch "$CI_BENCHMARK_ARCH_LABEL" \
+    --out "$comparison_csv"
+}
+
+
 main "$@"
+run_reference_comparison

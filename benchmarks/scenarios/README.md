@@ -16,6 +16,25 @@ Use one or more selectors, or `all`:
 run-npu-benchmark scenarios=case_4,case_5 scenario_max_cases=10
 ```
 
+Optionally compare the PR head against its base commit or a trusted commit SHA:
+
+```text
+run-npu-benchmark scenarios=case_4 ref_commit=default
+run-npu-benchmark scenarios=case_4 ref_commit=7cb6cfb7
+```
+
+Without `ref_commit`, only the normal benchmark run is performed. `default`
+resolves to the PR base SHA when the run is admitted. Both `default` and
+explicit SHAs must be reachable from the repository's default branch; a PR
+targeting a branch outside the default branch's history cannot use the
+comparison option.
+
+Comparison runs use a fixed order: the PR benchmark completes first, then the
+reference benchmark runs on the same runner. Cache flushing is applied as
+configured, but cannot eliminate thermal or clock-frequency drift; treat small
+speedup differences as indicative and repeat measurements before drawing
+conclusions.
+
 When one or more scenario packs are selected, the runner executes only those
 scenario cases and skips the default BSND/TND benchmark suites.
 `scenario_max_cases` caps scenario cases only. The runner reserves cases across

@@ -5,6 +5,7 @@ name: NPU Benchmark
 #                   benchmark 结束后会在 PR 评论区写入状态和 Actions 结果链接
 #                   未指定时默认全部 arch / FA version / layout / mode / causal
 #   - Actions 手动触发: Actions -> NPU Benchmark -> Run workflow
+#   - 可选跨提交对比: ref_commit=default|<commit SHA>；default 使用 PR base SHA
 #   - 场景测例: scenarios=case_1,case_2,case_3,case_4,case_5 或 scenarios=all
 #                   scenario_max_cases=<1..200> 限制场景总测例数 (default: 30)
 #                   指定场景后只运行场景测例，不再执行默认 BSND/TND 测例。
@@ -18,6 +19,7 @@ name: NPU Benchmark
 #   scenarios=case_1,case_2,case_3,case_4,case_5|all
 #   scenario_max_cases=<1..200> (default: 30 when scenarios are enabled)
 #   workflow_dispatch requires pr_number; commit_id, when provided, must match that PR head.
+#   ref_commit=default|<commit SHA> runs a reference comparison; default uses the PR base SHA.
 #   l2_flush=true|false (default: true)
 
 on:
@@ -89,6 +91,11 @@ on:
         required: false
         default: "30"
         type: string
+      ref_commit:
+        description: "Optional comparison ref: default (PR base) or a commit SHA"
+        required: false
+        default: ""
+        type: string
       pr_number:
         description: "PR number to benchmark; the current PR head must pass Trusted PR Security Audit"
         required: true
@@ -117,6 +124,7 @@ jobs:
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
       pr_number: ${{ steps.resolve.outputs.pr_number }}
+      ref_sha: ${{ steps.resolve.outputs.ref_sha }}
     steps:
       - name: Resolve PR head and require trusted audit
         id: resolve
@@ -127,6 +135,7 @@ jobs:
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
           COMMENT_BODY: ${{ github.event.comment.body || '' }}
           INPUT_COMMIT_ID: ${{ inputs.commit_id }}
+          INPUT_REF_COMMIT: ${{ inputs.ref_commit }}
         run: |
           set -euo pipefail
 
@@ -134,9 +143,21 @@ jobs:
             pr_number="$COMMENT_PR_NUMBER"
             requested_commit="$(printf '%s\n' "$COMMENT_BODY" |
               grep -oE 'commit_id=[A-Fa-f0-9]{7,40}' | head -n1 | cut -d= -f2- || true)"
+            ref_commit_set=false
+            if printf '%s\n' "$COMMENT_BODY" | grep -qE '(^|[[:space:]])ref_commit='; then
+              ref_commit_set=true
+            fi
+            requested_ref="$(printf '%s\n' "$COMMENT_BODY" |
+              grep -oE '(^|[[:space:]])ref_commit=[^[:space:]]+' |
+              head -n1 | cut -d= -f2- || true)"
           else
             pr_number="$INPUT_PR_NUMBER"
             requested_commit="$INPUT_COMMIT_ID"
+            requested_ref="$INPUT_REF_COMMIT"
+            ref_commit_set=false
+            if [ -n "$requested_ref" ]; then
+              ref_commit_set=true
+            fi
           fi
 
           if ! [[ "$pr_number" =~ ^[1-9][0-9]*$ ]]; then
@@ -147,8 +168,13 @@ jobs:
           repo="$GITHUB_REPOSITORY"
           pr_json="$(gh api "repos/$repo/pulls/$pr_number")"
           sha="$(printf '%s' "$pr_json" | jq -r '.head.sha')"
+          base_sha="$(printf '%s' "$pr_json" | jq -r '.base.sha')"
           if ! [[ "$sha" =~ ^[A-Fa-f0-9]{40}$ ]]; then
             echo "[benchmark][ERROR] GitHub returned an invalid PR head SHA" >&2
+            exit 1
+          fi
+          if ! [[ "$base_sha" =~ ^[A-Fa-f0-9]{40}$ ]]; then
+            echo "[benchmark][ERROR] GitHub returned an invalid PR base SHA" >&2
             exit 1
           fi
 
@@ -168,6 +194,44 @@ jobs:
             esac
           fi
 
+          ref_sha=""
+          if [ "$ref_commit_set" = true ]; then
+            if [ -z "$requested_ref" ]; then
+              echo "[benchmark][ERROR] ref_commit requires 'default' or a commit SHA" >&2
+              exit 1
+            fi
+
+            requested_ref_lower="$(printf '%s' "$requested_ref" | tr '[:upper:]' '[:lower:]')"
+            if [ "$requested_ref_lower" = "default" ]; then
+              ref_sha="$base_sha"
+            elif [[ "$requested_ref" =~ ^[A-Fa-f0-9]{7,40}$ ]]; then
+              ref_sha="$(gh api "repos/$repo/commits/$requested_ref" --jq '.sha')"
+              if ! [[ "$ref_sha" =~ ^[A-Fa-f0-9]{40}$ ]]; then
+                echo "[benchmark][ERROR] GitHub could not resolve ref_commit to a full SHA" >&2
+                exit 1
+              fi
+            else
+              echo "[benchmark][ERROR] ref_commit must be 'default' or a 7-40 character hexadecimal SHA" >&2
+              exit 1
+            fi
+            if [ "$ref_sha" = "$sha" ]; then
+              echo "[benchmark][ERROR] ref_commit must differ from the PR head" >&2
+              exit 1
+            fi
+
+            default_branch="$(gh api "repos/$repo" --jq '.default_branch')"
+            ref_branch_state="$(gh api "repos/$repo/compare/$ref_sha...$default_branch" --jq '.status')"
+            case "$ref_branch_state" in
+              ahead|identical) ;;
+              *)
+                echo "[benchmark][ERROR] ref_commit must be reachable from the default branch" \
+                  "(state=$ref_branch_state)" >&2
+                exit 1
+                ;;
+            esac
+            echo "[benchmark] comparison ref=$ref_sha (requested=$requested_ref)"
+          fi
+
           audit_state="$(gh api "repos/$repo/commits/$sha/status" \
             --jq '[.statuses[] | select(.context == "Trusted PR Security Audit")] |
               sort_by(.updated_at // .created_at // "") |
@@ -180,6 +244,7 @@ jobs:
 
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+          echo "ref_sha=$ref_sha" >> "$GITHUB_OUTPUT"
           echo "[benchmark] admitted PR #$pr_number head=$sha after trusted audit"
 
   benchmark:
@@ -768,6 +833,8 @@ jobs:
           CI_BENCHMARK_L2_FLUSH: ${{ steps.benchmark_inputs.outputs.l2_flush }}
           CI_BENCHMARK_SCENARIOS: ${{ steps.benchmark_inputs.outputs.scenarios }}
           CI_BENCHMARK_SCENARIO_MAX_CASES: ${{ steps.benchmark_inputs.outputs.scenario_max_cases }}
+          CI_BENCHMARK_REF_COMMIT: ${{ needs.admission.outputs.ref_sha }}
+          CI_BENCHMARK_ARCH_LABEL: ${{ matrix.arch_label }}
         run: |
           set -euo pipefail
 
@@ -782,6 +849,7 @@ jobs:
           echo "[CI]   mode=${CI_BENCHMARK_MODE}"
           echo "[CI]   causal=${CI_BENCHMARK_CAUSAL}"
           echo "[CI]   commit=${CI_BENCHMARK_COMMIT_SHA:-unknown}"
+          echo "[CI]   ref_commit=${CI_BENCHMARK_REF_COMMIT:-<none>}"
 
           # 在启动 Docker 之前验证任务配置
           if [ "$CI_TASK" != "benchmark" ]; then
@@ -837,7 +905,13 @@ jobs:
 
           if [ -f ci/cleanup_ci_containers.sh ]; then
 
-            bash ci/cleanup_ci_containers.sh
+            cleanup_failed=0
+            for scope in "$CI_CONTAINER_SCOPE" "${CI_CONTAINER_SCOPE}-ref"; do
+              if ! CI_CONTAINER_SCOPE="$scope" bash ci/cleanup_ci_containers.sh; then
+                cleanup_failed=1
+              fi
+            done
+            exit "$cleanup_failed"
 
           else
 
@@ -858,7 +932,16 @@ jobs:
     permissions:
       issues: write
     steps:
+      - name: Download benchmark artifacts
+        id: comparison_artifacts
+        if: always() && needs.admission.outputs.ref_sha != ''
+        uses: actions/download-artifact@v4
+        with:
+          pattern: benchmark-*
+          path: ${{ runner.temp }}/benchmark-artifacts
+
       - name: Publish result comment
+        if: always()
         env:
           GH_TOKEN: ${{ secrets.NPU_CI_BOT_TOKEN || github.token }}
           PR_NUMBER: ${{ github.event.issue.number }}
@@ -866,6 +949,10 @@ jobs:
           ADMISSION_RESULT: ${{ needs.admission.result }}
           BENCHMARK_RESULT: ${{ needs.benchmark.result }}
           BENCHMARK_SHA: ${{ needs.admission.outputs.sha }}
+          REF_SHA: ${{ needs.admission.outputs.ref_sha }}
+          COMPARISON_ARTIFACT_OUTCOME: ${{ steps.comparison_artifacts.outcome }}
+          BENCHMARK_ARTIFACTS: ${{ runner.temp }}/benchmark-artifacts
+          RUNNER_TEMP: ${{ runner.temp }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -892,6 +979,105 @@ jobs:
             commit="未取得"
           fi
 
+          comparison_file="$RUNNER_TEMP/benchmark-comparison-comment.md"
+          if [ -n "$REF_SHA" ]; then
+            if [ "$COMPARISON_ARTIFACT_OUTCOME" != "success" ]; then
+              printf '%s\n' \
+                "- 对比 ref: \`${REF_SHA}\`" \
+                "- **对比结果文件下载失败（${COMPARISON_ARTIFACT_OUTCOME:-未运行}），无法生成比较表；请查看 Actions 运行记录。**" \
+                > "$comparison_file"
+            else
+              python3 - "$BENCHMARK_ARTIFACTS" "$comparison_file" "$REF_SHA" <<'PY'
+          import csv
+          import glob
+          import math
+          import sys
+          from pathlib import Path
+
+          artifact_root = Path(sys.argv[1])
+          output_path = Path(sys.argv[2])
+          ref_sha = sys.argv[3]
+          rows = []
+          for name in glob.glob(str(artifact_root / "benchmark-*" / "benchmark_comparison_*.csv")):
+              with open(name, newline="", encoding="utf-8-sig") as stream:
+                  for row in csv.DictReader(stream):
+                      try:
+                          ratio = float(row["kernel_speedup"])
+                          ref_ms = float(row["ref_fa_kernel_ms"])
+                          pr_ms = float(row["pr_fa_kernel_ms"])
+                      except (KeyError, TypeError, ValueError):
+                          continue
+                      if math.isfinite(ratio) and math.isfinite(ref_ms) and math.isfinite(pr_ms):
+                          rows.append((ratio, row, ref_ms, pr_ms))
+
+          def cell(value):
+              return str(value or "-").replace("|", "\\|").replace("\n", " ")
+
+          lines = [
+              f"- 对比 ref: `{ref_sha}`",
+              "- Kernel speedup = ref kernel time / PR kernel time；小于 1 表示 PR 变慢。",
+          ]
+          if not rows:
+              lines.append("- 没有可比较的成功测例；请查看 Actions 日志和结果文件。")
+          else:
+              lines.extend([
+                  "",
+                  "| 架构 | Case | Layout | FA | Mode | Causal | Ref kernel ms | PR kernel ms | Speedup |",
+                  "|---|---|---|---|---|---|---:|---:|---:|",
+              ])
+              for ratio, row, ref_ms, pr_ms in sorted(
+                  rows,
+                  key=lambda item: (
+                      item[0],
+                      item[1].get("arch", ""),
+                      item[1].get("scenario", ""),
+                      item[1].get("group", ""),
+                      item[1].get("case_id", ""),
+                  ),
+              )[:10]:
+                  case_parts = [
+                      part
+                      for part in (row.get("scenario"), row.get("group"), row.get("case_id"))
+                      if part
+                  ]
+                  if case_parts:
+                      case_name = "/".join(case_parts)
+                  else:
+                      shape = ""
+                      if row.get("batch") or row.get("seqlen"):
+                          shape = f"B={row.get('batch') or '?'} S={row.get('seqlen') or '?'}"
+                      elif row.get("q_len") or row.get("kv_len"):
+                          shape = f"Q={row.get('q_len') or '?'} KV={row.get('kv_len') or '?'}"
+                      case_name = " ".join(
+                          part for part in (row.get("suite"), shape) if part
+                      ) or "-"
+                  lines.append(
+                      "| "
+                      + " | ".join(
+                          cell(value)
+                          for value in (
+                              row.get("arch"),
+                              case_name,
+                              row.get("layout"),
+                              row.get("fa_version"),
+                              row.get("mode"),
+                              row.get("causal"),
+                              f"{ref_ms:.4f}",
+                              f"{pr_ms:.4f}",
+                              f"{ratio:.3f}x",
+                          )
+                      )
+                      + " |"
+                  )
+
+          output_path.write_text("\n".join(lines), encoding="utf-8")
+          PY
+            fi
+            comparison_section="$(cat "$comparison_file")"
+          else
+            comparison_section=""
+          fi
+
           repo="$GITHUB_REPOSITORY"
           marker="<!-- npu-benchmark-run:${RUN_ID}-${RUN_ATTEMPT} -->"
           body="## NPU Benchmark 结果
@@ -899,6 +1085,7 @@ jobs:
           - 触发人: @${COMMENT_USER}
           - 状态: **${status}**
           - commit: \`${commit}\`
+          ${comparison_section}
           - 运行记录及 benchmark 结果文件: [查看 Actions](${RUN_URL})"
 
           comment_id="$(gh api "repos/$repo/issues/$PR_NUMBER/comments" \
