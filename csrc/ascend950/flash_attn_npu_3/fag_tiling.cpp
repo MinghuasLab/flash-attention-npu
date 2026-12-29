@@ -1090,7 +1090,13 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
 
         const bool causal = info.maskType == MaskType::CAUSAL;
         const bool squareGqa = info.qSeqlen == info.kvSeqlen && tiling.qTile == tiling.kvTile;
-        fag_det_host::Selection sel = fag_det_host::SelectSchedule(causal && (g == 1 || squareGqa), bh, m, n, g, k);
+        // LEFT_UP / GQA causal folds walk a top-left triangle on the tile grid.
+        // Bottom-right causal matches that triangle only when Q and KV lengths
+        // are equal. Equal tile counts with unequal sequence lengths must keep
+        // the dense schedule and apply the right-down mask.
+        const bool equalSeq = info.qSeqlen == info.kvSeqlen;
+        fag_det_host::Selection sel =
+            fag_det_host::SelectSchedule(causal && equalSeq && (g == 1 || squareGqa), bh, m, n, g, k);
         // With enough independent heads, one lane can own all three gradients.
         // With many independent heads, extending ownership helps medium-length D256
         // and long causal D128. Long D256 benefits from distributing its KV columns.
