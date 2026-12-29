@@ -577,7 +577,14 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
     auto blockTableDev = paged_KV ? static_cast<uint8_t*>(page_table.data_ptr()) : nullptr;
     uint8_t* maskDev = nullptr;
 
-    const bool enableDN = (!is_causal) && (!is_local) && (head_size_q <= 256) && (head_size_v <= 256);
+    // Causal TND DN only pays off at D=64 (measured: D64 MHA +13%, GQA +8%).
+    // At D=72 it regresses ~25%, at D=128 ~26%, and D=256 is neutral; keep
+    // those on the generic FAInfer causal path. Non-causal TND keeps DN
+    // (e.g. D72 non-causal DN is ~16% faster than the generic path).
+    const bool tnd_causal_bypass =
+        is_causal && (fmt == Format::TND) && !(head_size_q == 64 && head_size_v == 64);
+    const bool enableDN = (!is_local) && (head_size_q <= 256) && (head_size_v <= 256) &&
+                          !tnd_causal_bypass;
 
     FwdLaunchArgs fwdArgs{
         is_bf16,   fmt,      mask_category, paged_KV,     enableDN,     return_lse,    is_softcap, launchBlockDim,

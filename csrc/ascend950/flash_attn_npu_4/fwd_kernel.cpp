@@ -952,7 +952,12 @@ class FAIKernel950 {
                         const uint32_t kvSStartIdx = kvSTileIdx * kvBaseTile_;
                         const uint32_t kvSEndIdx = kvSStartIdx + kvSTileSizeAct;
                         if (qTileCenterStart < static_cast<int32_t>(kvSEndIdx - 1)) {
-                            if (d512) {
+                            if constexpr (IsDN) {
+                                epilogueOnlineSoftmax.RunCausalDn(
+                                    l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId, l1PBufId,
+                                    qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize, qTileCenterStart,
+                                    kvSStartIdx);
+                            } else if (d512) {
                                 epilogueOnlineSoftmax.template RunPositionalD512<false>(
                                     l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId, l1PBufId,
                                     qkReadyFlag, softmaxReadyFlag, qTileCenterStart, kvSStartIdx, qSBlockSize,
@@ -965,8 +970,15 @@ class FAIKernel950 {
                             }
 
                         } else {
-                            epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
-                                                  l1PBufId, qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize);
+                            if constexpr (IsDN) {
+                                epilogueOnlineSoftmax.RunNonCausalDn(
+                                    l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId, l1PBufId,
+                                    qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize);
+                            } else {
+                                epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
+                                                      l1PBufId, qkReadyFlag, softmaxReadyFlag, qSBlockSize,
+                                                      qNBlockSize);
+                            }
                         }
                     } else if constexpr (maskCategory == MaskCategory::MASK_SWA) {
                         int64_t kvSStartIdxI = static_cast<int64_t>(kvSTileIdx) * kvBaseTile_;
@@ -1014,8 +1026,9 @@ class FAIKernel950 {
                         }
                     } else {
                         if constexpr (IsDN) {
-                            epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
-                                                  l1PBufId, qkReadyFlag, softmaxReadyFlag, 1, qSBlockSize, qNBlockSize);
+                            epilogueOnlineSoftmax.RunNonCausalDn(
+                                l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId, l1PBufId,
+                                qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize);
                         } else {
                             epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
                                                   l1PBufId, qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize);
