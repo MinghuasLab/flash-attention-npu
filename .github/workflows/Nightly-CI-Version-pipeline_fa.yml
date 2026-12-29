@@ -109,7 +109,6 @@ jobs:
       ASCEND_AICPU_PATH: ''
       ATK_FLAVORS: ${{ matrix.flavors }}
       CI_CONTAINER_SCOPE: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.arch }}
-      ATK_WORKSPACE: /tmp/atk-random-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
     steps:
       - name: Allocate an isolated operator checkout
         id: checkout_dir
@@ -235,10 +234,57 @@ jobs:
           python3 -m pip install --target "$sdk" esdk-obs-python==3.26.6
           PYTHONPATH="$sdk" python3 "$CI_HELPERS_DIR/ci/nightly_obs.py" "$NIGHTLY_WHEEL_DIR"
 
+      - name: Allocate ATK output directory
+        id: atk_dir
+        shell: bash
+        env:
+          ATK_WORKSPACE_ROOT_950: ${{ vars.ATK_WORKSPACE_ROOT_950 }}
+        run: |
+          set -euo pipefail
+          roots=(/tmp)
+          if [[ "$CANN_NPU" == 950 ]]; then
+            # /tmp can exhaust its inode quota before running out of bytes.
+            # Prefer a dedicated runner volume when configured.
+            roots=(/dev/shm /tmp)
+            if [[ -n "$ATK_WORKSPACE_ROOT_950" ]]; then
+              roots=("$ATK_WORKSPACE_ROOT_950")
+            fi
+          fi
+          for root in "${roots[@]}"; do
+            # The path is used in a Docker bind mount and artifact globs.
+            if [[ ! "$root" =~ ^/[a-zA-Z0-9_./-]+$ || ! -d "$root" || ! -w "$root" ]]; then
+              echo "::warning::ATK output root is invalid or unavailable: $root"
+              continue
+            fi
+            if [[ "$CANN_NPU" == 950 ]]; then
+              read -r blocks size free total fs < <(stat -f -c '%a %S %d %c %T' "$root") || continue
+              mib=$((blocks * size / 1024 / 1024))
+              if [[ "$fs" == tmpfs ]]; then
+                # tmpfs capacity also depends on the host's available memory.
+                available=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
+                mib=$((mib < available ? mib : available))
+              fi
+              echo "ATK $root ($fs): $mib MiB available, $free/$total inodes free"
+              # Allow headroom for concurrent workers and CT round files.
+              if (( mib < 4096 || (total > 0 && free < 65536) )); then
+                echo "::warning::Skipping $root due to low space or inodes"
+                continue
+              fi
+            fi
+            if dir=$(mktemp -d "$root/atk-${CI_CONTAINER_SCOPE:?}-XXXXXXXX"); then
+              echo "ATK output directory: $dir"
+              echo "path=$dir" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::error::No suitable ATK output directory under ${roots[*]}"
+          exit 1
+
       - name: Run ATK sweep
         id: sweep
         shell: bash
         env:
+          ATK_WORKSPACE: ${{ steps.atk_dir.outputs.path }}
           ATK_FLAVOR: ${{ inputs.flavor || 'all' }}
           FLASH_ATTN_SKIP_PACKED: ${{ vars.FLASH_ATTN_SKIP_PACKED || '0' }}
           ATK_SEED: ${{ inputs.seed }}
@@ -260,7 +306,7 @@ jobs:
           test -x /usr/local/bin/npu-smi
           docker image inspect "$CI_DOCKER_IMAGE" >/dev/null
           test -f "$CI_HELPERS_DIR/atk/ci.sh"
-          mkdir -p "$ATK_WORKSPACE"
+          test -d "${ATK_WORKSPACE:?}"
           flavors="$ATK_FLAVORS"
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$ATK_FLAVOR" != all ]; then
             flavors="$ATK_FLAVOR"
@@ -343,30 +389,34 @@ jobs:
           exit "$status"
 
       - name: Make ATK results readable
-        if: always() && steps.sweep.outcome != 'skipped'
+        if: always() && steps.atk_dir.outputs.path != '' && steps.sweep.outcome != 'skipped'
+        env:
+          ATK_WORKSPACE: ${{ steps.atk_dir.outputs.path }}
         shell: bash
         run: |
           set -euo pipefail
           if [ -d "$ATK_WORKSPACE" ] && docker image inspect "$CI_DOCKER_IMAGE" >/dev/null 2>&1; then
             docker run --rm -v "$ATK_WORKSPACE:/ws/atk-out" "$CI_DOCKER_IMAGE" \
-              bash -c 'find /ws/atk-out -type d -exec chmod a+rx {} +
+              bash -c 'find /ws/atk-out -mindepth 1 -type d -exec chmod a+rx {} +
                        find /ws/atk-out -type f -exec chmod a+r {} +'
           fi
 
       - name: Upload ATK results
-        if: always()
+        if: always() && steps.atk_dir.outputs.path != ''
         uses: actions/upload-artifact@v4
         with:
           name: atk-full-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ env.ATK_WORKSPACE }}/
-            !${{ env.ATK_WORKSPACE }}/**/inputs.pt
-            !${{ env.ATK_WORKSPACE }}/**/references.pt
-            !${{ env.ATK_WORKSPACE }}/**/actual.pt
+            ${{ steps.atk_dir.outputs.path }}/
+            !${{ steps.atk_dir.outputs.path }}/**/inputs.pt
+            !${{ steps.atk_dir.outputs.path }}/**/references.pt
+            !${{ steps.atk_dir.outputs.path }}/**/actual.pt
           retention-days: 90
           if-no-files-found: ${{ steps.sweep.outcome == 'success' && 'error' || 'warn' }}
 
       - name: Clean up this job's CI containers
+        env:
+          ATK_WORKSPACE: ${{ steps.atk_dir.outputs.path }}
         if: always() && steps.checkout_dir.outcome == 'success'
         shell: bash
         run: |
@@ -374,7 +424,8 @@ jobs:
           if [ -f "$CI_HELPERS_DIR/ci/cleanup_ci_containers.sh" ]; then
             bash "$CI_HELPERS_DIR/ci/cleanup_ci_containers.sh"
           fi
-          if [ -d "$ATK_WORKSPACE" ]; then
+          if [[ -d "$ATK_WORKSPACE" && ! -L "$ATK_WORKSPACE" ]]; then
+            [[ "${ATK_WORKSPACE##*/}" == "atk-${CI_CONTAINER_SCOPE:?}-"???????? ]]
             docker run --rm -v "$ATK_WORKSPACE:/ws" "$CI_DOCKER_IMAGE" \
               bash -c 'find /ws -mindepth 1 -delete'
             rmdir "$ATK_WORKSPACE"
