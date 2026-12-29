@@ -933,6 +933,19 @@ class FAInferKernel {
                 (enS2IdxNow == static_cast<int32_t>(curKSBlockNum)) ? winKvEnd : static_cast<uint32_t>(enS2IdxNow);
             kvStart = AscendC::Std::max(fdStart, winKvStart);
             kvEnd = AscendC::Std::min(fdEnd, winKvEnd);
+            if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_CAUSAL) {
+                // A split sees no keys until the causal window reaches its first logical key.
+                // Appended KV starts at the actual cache length, even for a partial last page.
+                if (qSeqlen > 1U && isSplitKV && kvStart != 0U && kvStart < kvEnd) {
+                    const uint32_t firstKey = appendKVFlag && kvStart >= kvStartOld
+                                                  ? kvSeqlenOld + (kvStart - kvStartOld) * kvStackLen
+                                                  : kvStart * kvStackLen;
+                    const uint32_t remaining = kvSeqlen - firstKey;
+                    if (__builtin_expect(remaining < qSeqlen, false)) {
+                        invalidPrefixEndRow = static_cast<int32_t>(qSeqlen - remaining);
+                    }
+                }
+            }
         }
 
         int32_t stackSeqCount = 0;
@@ -957,7 +970,7 @@ class FAInferKernel {
                 EpilogueInitOut epilogueInitOut(resource);
                 epilogueInitOut(gO[gmOffsetO], gLse[gmOffsetLse], layoutOInit, layoutLseInit, qSBlockSize, qNBlockSize,
                                 embedV, static_cast<uint32_t>(oHeadStride));
-                if (taskOwnsSink) {
+                if (taskOwnsSink && LSE_MODE == Epilogue::LseModeT::OUT_ONLY) {
                     // gLse is the full BNS/NT buffer. lseBOffset is the batch base;
                     // head and token offsets are applied inside the overwrite.
                     epilogueRescaleO.OverwriteEmptyTaskLse(gLse[lseBOffset], lseHeadStride, qSBlockIdx * curQSBlockTile,
@@ -1260,12 +1273,13 @@ class FAInferKernel {
                     splitParams.layoutgmLse = &layoutgmLse;
                     splitParams.layoutgmLo = &layoutgmLo;
 
-                    epilogueRescaleO(gO[pvDesc.gmOffsetO], gOTmp[gmOffsetOTmp], gOUpdate[gmOffsetUpdate],
-                                     gLse[pvDesc.gmOffsetLse], layoutO, layoutOTmp, layoutUpdate, layoutLse,
-                                     actualBlockShapePV, pvReady, pvDesc.qSBlockSize, pvDesc.qNBlockSize,
-                                     pvDesc.firstStack, pvDesc.lastStack, pvDesc.slot, pvDesc.taskStateSlot,
-                                     static_cast<uint32_t>(oHeadStride), splitParams, 0, 0, 0, 0, 1, hasSink,
-                                     pvDesc.applySink && pvDesc.lastStack, pvDesc.qNStartIdx, gSink);
+                    epilogueRescaleO(
+                        gO[pvDesc.gmOffsetO], gOTmp[gmOffsetOTmp], gOUpdate[gmOffsetUpdate], gLse[pvDesc.gmOffsetLse],
+                        layoutO, layoutOTmp, layoutUpdate, layoutLse, actualBlockShapePV, pvReady, pvDesc.qSBlockSize,
+                        pvDesc.qNBlockSize, pvDesc.firstStack, pvDesc.lastStack, pvDesc.slot, pvDesc.taskStateSlot,
+                        static_cast<uint32_t>(oHeadStride), splitParams, pvDesc.invalidSuffixStartRow,
+                        pvDesc.invalidPrefixEndRow, pvDesc.qSeqlen, pvDesc.qSBlockIdx, pvDesc.curQNBlockTile, hasSink,
+                        pvDesc.applySink && pvDesc.lastStack, pvDesc.qNStartIdx, gSink);
                 } else {
                     epilogueRescaleO(
                         gO[pvDesc.gmOffsetO], gOTmp[gmOffsetOTmp], gOUpdate[gmOffsetUpdate], gLse[pvDesc.gmOffsetLse],
@@ -1417,7 +1431,8 @@ __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_A
         Epilogue::Block::BlockEpilogue<DispatchPolicyRescaleO, OType, OTmpType, OUpdateType, LseType>;
 
     using SplitInfoType = splitNode[25];
-    using CombineScale = Epilogue::Block::CombineScale<OType, LseType, SplitInfoType>;
+    using CombineScale =
+        Epilogue::Block::CombineScale<OType, LseType, SplitInfoType, maskCategory == FaiKenel::MaskType::MASK_CAUSAL>;
     using FAInferKernelType = FAInferKernel<BlockMmadQK, BlockMmadPV, EpilogueOnlineSoftmax, EpilogueRescaleO,
                                             PagedCacheFlag, maskCategory, inLayout, CombineScale>;
 

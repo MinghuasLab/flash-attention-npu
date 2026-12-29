@@ -133,7 +133,7 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float, HAS_DROPOUT_>, Ou
                                                  uint32_t qSBlockIdx, uint32_t inRowOffsetThisSubBlock,
                                                  uint32_t totalRowNum, int32_t invalidPrefixEndRow, uint32_t qSeqlen,
                                                  uint32_t qSThisSubBlock,
-                                                 const AscendC::LocalTensor<float>& lseUbTensor)
+                                                 const AscendC::LocalTensor<float>& lseUbTensor, bool isSplitKV)
     {
         if (totalRowNum == 0U || (invalidSuffixStartRow == 0 && invalidPrefixEndRow == qSeqlen)) {
             return;
@@ -162,7 +162,8 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float, HAS_DROPOUT_>, Ou
         }
         // Each vector owns at most 64 rows; mask from the aligned base even for unaligned heads.
         uint64_t mask[2] = {invalidMask, 0};
-        AscendC::Duplicate<float>(lseUbTensor, LSE_OUT_INI, mask, 1, 1, 8);
+        // Empty splits have zero softmax weight. Only final rows use +inf.
+        AscendC::Duplicate<float>(lseUbTensor, isSplitKV ? -LSE_OUT_INI : LSE_OUT_INI, mask, 1, 1, 8);
         AscendC::PipeBarrier<PIPE_V>();
     }
 
@@ -183,9 +184,8 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float, HAS_DROPOUT_>, Ou
                 localStart = validPrefix < tokenNum ? validPrefix : tokenNum;
             }
             if (localStart < tokenNum) {
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Duplicate<ElementOutput>(goUbTensor16[(ubRowOffset + localStart) * embedRound],
-                                                  static_cast<ElementOutput>(0), (tokenNum - localStart) * embedRound);
+                AscendC::Duplicate<float>(goUbTensor32[(ubRowOffset + localStart) * embedRound], 0.0f,
+                                          (tokenNum - localStart) * embedRound);
             }
         }
 
@@ -198,9 +198,7 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float, HAS_DROPOUT_>, Ou
                 localEnd = invalidPrefix < tokenNum ? invalidPrefix : tokenNum;
             }
             if (localEnd > 0U) {
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Duplicate<ElementOutput>(goUbTensor16[ubRowOffset * embedRound], static_cast<ElementOutput>(0),
-                                                  localEnd * embedRound);
+                AscendC::Duplicate<float>(goUbTensor32[ubRowOffset * embedRound], 0.0f, localEnd * embedRound);
             }
         }
     }
@@ -386,6 +384,26 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float, HAS_DROPOUT_>, Ou
                 AscendC::PipeBarrier<PIPE_V>();
             }
 
+            // Clear in FP32 so both the final cast and split writeback see zero rows.
+            const bool hasInvalidRows =
+                invalidSuffixStartRow > 0 || invalidPrefixEndRow != static_cast<int32_t>(qSeqlen);
+            if (__builtin_expect(hasInvalidRows, false)) {
+                const uint32_t qBlockStart = qSBlockIdx * VECTOR_SIZE;
+                uint32_t tokenStart = qBlockStart + (qNThisSubBlock == 0U ? rowOffsetCurLoop : proTokenIdx);
+                uint32_t sourceRow = 0U;
+                // A row loop may begin and end in the middle of a head.
+                while (sourceRow < curRowNum) {
+                    const uint32_t headRows =
+                        qNThisSubBlock == 0U ? curRowNum : qSThisSubBlock - (tokenStart - qBlockStart);
+                    const uint32_t clearRows = AscendC::Std::min(curRowNum - sourceRow, headRows);
+                    ClearInvalidOutputRows(sourceRow, tokenStart, clearRows, invalidSuffixStartRow, invalidPrefixEndRow,
+                                           qSeqlen, embedRound);
+                    sourceRow += clearRows;
+                    tokenStart = qBlockStart;
+                }
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+
             // *** go = castfp32to16(go)
             // FD: skip the fp32->fp16 cast when writing to splitParams.gCombineo
             // (partial O must stay fp32 for numerically-safe combine).
@@ -400,32 +418,6 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float, HAS_DROPOUT_>, Ou
                         goUbTensor16, goUbTensor32, AscendC::RoundMode::CAST_NONE, (uint64_t)0,
                         (curRowNum * embedRound + FLOAT_VECTOR_SIZE - 1) / FLOAT_VECTOR_SIZE,
                         AscendC::UnaryRepeatParams(1, 1, 4, 8));
-                }
-            }
-            uint32_t rowStart = qSBlockIdx * VECTOR_SIZE + rowOffsetCurLoop;
-            uint32_t subBlockStart =
-                (qNThisSubBlock == 0U) ? rowStart : qSBlockIdx * VECTOR_SIZE + rowOffsetCurLoop % qSThisSubBlock;
-            if (!splitParams.isSplitkv) {
-                if (qNThisSubBlock == 0U) {
-                    ClearInvalidOutputRows(0U, rowStart, curRowNum, invalidSuffixStartRow, invalidPrefixEndRow, qSeqlen,
-                                           embedRound);
-                } else {
-                    uint32_t innerGOUbRowOffset = 0U;
-                    uint32_t qBlockStart = qSBlockIdx * VECTOR_SIZE;
-                    if (proTokenNum != 0U) {
-                        ClearInvalidOutputRows(innerGOUbRowOffset, subBlockStart, proTokenNum, invalidSuffixStartRow,
-                                               invalidPrefixEndRow, qSeqlen, embedRound);
-                        innerGOUbRowOffset += proTokenNum;
-                    }
-                    for (uint32_t qNIdx = 0U; qNIdx < integralHeadNum; qNIdx++) {
-                        ClearInvalidOutputRows(innerGOUbRowOffset, qBlockStart, qSThisSubBlock, invalidSuffixStartRow,
-                                               invalidPrefixEndRow, qSeqlen, embedRound);
-                        innerGOUbRowOffset += qSThisSubBlock;
-                    }
-                    if (epiTokenNum != 0U) {
-                        ClearInvalidOutputRows(innerGOUbRowOffset, qBlockStart, epiTokenNum, invalidSuffixStartRow,
-                                               invalidPrefixEndRow, qSeqlen, embedRound);
-                    }
                 }
             }
 
@@ -456,7 +448,8 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float, HAS_DROPOUT_>, Ou
                     AscendC::PipeBarrier<PIPE_V>();
 
                     InvalidLineLSEProcess(qNThisSubBlock, invalidSuffixStartRow, qSBlockIdx, inRowOffsetThisSubBlock,
-                                          totalRowNum, invalidPrefixEndRow, qSeqlen, qSThisSubBlock, lseUbTensor);
+                                          totalRowNum, invalidPrefixEndRow, qSeqlen, qSThisSubBlock, lseUbTensor,
+                                          splitParams.isSplitkv);
                     AscendC::Brcb(lseBroadcastUbTensor.ReinterpretCast<uint32_t>(),
                                   lseUbTensor.ReinterpretCast<uint32_t>(), CeilDiv(totalRowNum, FLOAT_BLOCK_SIZE),
                                   AscendC::BrcbRepeatParams(1, 8));
@@ -530,6 +523,9 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float, HAS_DROPOUT_>, Ou
                                                    AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8));
                         AscendC::PipeBarrier<PIPE_V>();
 
+                        InvalidLineLSEProcess(qNThisSubBlock, invalidSuffixStartRow, qSBlockIdx,
+                                              inRowOffsetThisSubBlock, totalRowNum, invalidPrefixEndRow, qSeqlen,
+                                              qSThisSubBlock, lseUbTensor, true);
                         AscendC::Brcb(lseBroadcastUbTensor.ReinterpretCast<uint32_t>(),
                                       lseUbTensor.ReinterpretCast<uint32_t>(), CeilDiv(totalRowNum, FLOAT_BLOCK_SIZE),
                                       AscendC::BrcbRepeatParams(1, 8));
