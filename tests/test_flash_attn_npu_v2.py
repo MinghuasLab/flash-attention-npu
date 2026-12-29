@@ -1,9 +1,12 @@
 # Copyright (c) 2026, Minghua Shen.
 
 from contextlib import nullcontext
+from types import SimpleNamespace
+
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 import os
+import numpy as np
 import torch
 import torch_npu
 import pytest
@@ -2401,6 +2404,7 @@ def test_varlen_packed_backward_routing(
 ):
     from flash_attn_npu import flash_attn_npu_interface as api
 
+    monkeypatch.setattr(api, "_cube_core_count", lambda device: 20)
     monkeypatch.setattr(api.flash_attn_npu, "_eager_packed_attention", lambda *args: "packed")
     monkeypatch.setattr(api.FlashAttnVarlenFunc, "apply", lambda *args: "fallback")
     q = torch.empty(sum(q_lens), hq, 128, requires_grad=True)
@@ -2411,6 +2415,93 @@ def test_varlen_packed_backward_routing(
             *args, causal=causal, dropout_p=dropout, deterministic=required
         )
         assert path == ("packed" if required or use_packed else "fallback")
+
+
+@pytest.mark.parametrize("cores", [16, 20, 24, 32])
+@pytest.mark.parametrize(
+    ("length", "causal", "dropout", "gqa"),
+    [(2049, False, 0.1, False), (512, True, 0.0, False), (513, False, 0.0, True)],
+)
+def test_varlen_packed_backward_routing_core_boundary(
+    monkeypatch, cores, length, causal, dropout, gqa
+):
+    from flash_attn_npu import flash_attn_npu_interface as api
+
+    monkeypatch.setattr(api, "_cube_core_count", lambda device: cores)
+    cu = make_cu_seqlens((length,))
+    for heads in (cores - 1, cores, cores + 1):
+        q = torch.empty(length, heads, 128, device="meta")
+        k = torch.empty(length, 1, 128, device="meta") if gqa else q
+        assert api._prefer_packed_backward(q, k, cu, length, length, causal, dropout) == (
+            heads >= cores
+        )
+
+
+@pytest.mark.parametrize("count_type", [int, np.int32, np.int64, np.uint32])
+def test_varlen_packed_backward_routing_device_cache(monkeypatch, count_type):
+    from flash_attn_npu import flash_attn_npu_interface as api
+
+    devices = [torch.device("npu:0"), torch.device("npu:1")]
+    calls = []
+
+    def properties(device):
+        calls.append(device)
+        return SimpleNamespace(cube_core_num=count_type(20 if device == devices[0] else 21))
+
+    monkeypatch.setattr(torch.npu, "get_device_properties", properties)
+    api._cube_core_count.cache_clear()
+    try:
+        cu = make_cu_seqlens((512, 512))
+        for device, expected in zip(devices * 2, [True, False] * 2):
+            q = SimpleNamespace(shape=(1024, 10, 128), device=device)
+            assert api._prefer_packed_backward(q, q, cu, 512, 512, True, 0.0) is expected
+            assert type(api._cube_core_count(device)) is int
+        assert calls == devices
+    finally:
+        api._cube_core_count.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "cores",
+    [
+        None,
+        0,
+        -1,
+        True,
+        np.bool_(True),
+        np.int64(-1),
+        1.5,
+        "20",
+        AttributeError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+    ],
+)
+def test_varlen_packed_backward_routing_unknown_cores(monkeypatch, cores):
+    from flash_attn_npu import flash_attn_npu_interface as api
+
+    def unavailable(device):
+        if isinstance(cores, type):
+            raise cores
+        return SimpleNamespace(cube_core_num=cores)
+
+    monkeypatch.setattr(torch.npu, "get_device_properties", unavailable)
+    api._cube_core_count.cache_clear()
+    try:
+        q = torch.empty(512, 32, 128)
+        assert not api._prefer_packed_backward(q, q, make_cu_seqlens((512,)), 512, 512, True, 0.0)
+    finally:
+        api._cube_core_count.cache_clear()
+
+
+@pytest.mark.parametrize("dropout", [0.0, 0.1])
+def test_varlen_packed_backward_routing_tiny_skips_device_lookup(monkeypatch, dropout):
+    from flash_attn_npu import flash_attn_npu_interface as api
+
+    monkeypatch.setattr(api, "_cube_core_count", lambda device: pytest.fail("unexpected lookup"))
+    q = torch.empty(1536, 16, 128)
+    assert api._prefer_packed_backward(q, q, make_cu_seqlens((3,) * 512), 3, 3, True, dropout)
 
 
 def test_varlen_optional_determinism_preserves_strided_prefix_fallback(monkeypatch):

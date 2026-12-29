@@ -1,6 +1,8 @@
 # Copyright (c) 2023, Tri Dao.
 # Modified by Minghua Shen, 2026.
 
+from functools import lru_cache
+from numbers import Integral
 from typing import Optional, Tuple, Union
 
 from torch.utils import _python_dispatch
@@ -1537,6 +1539,16 @@ def flash_attn_varlen_kvpacked_func(
     )
 
 
+@lru_cache(maxsize=None)
+def _cube_core_count(device):
+    """Cache the Cube count by the query tensor's device, independent of the current device."""
+    cores = torch.npu.get_device_properties(device).cube_core_num
+    # Accept integer scalars without truncating floats or treating True as one core.
+    if isinstance(cores, bool) or not isinstance(cores, Integral):
+        return 0
+    return int(cores)
+
+
 def _prefer_packed_backward(q, k, cu_seqlens_q, max_q, max_k, causal, dropout_p):
     """Choose ordered A2 backward when determinism is optional, without reading device prefixes."""
     if not isinstance(max_q, int) or not isinstance(max_k, int):
@@ -1552,15 +1564,20 @@ def _prefer_packed_backward(q, k, cu_seqlens_q, max_q, max_k, causal, dropout_p)
     if len(q_shape) != 3 or len(k_shape) != 3 or q_shape[-1] not in (128, 192, 256):
         return False
 
-    # 910B3 has 20 cube cores. With too few independent heads, long or
-    # causal sequences benefit from parallelism across sequence tiles.
-    enough_heads = batch * q_shape[1] >= 20
-    if longest > 2048 and not enough_heads:
-        return False
+    # With too few independent heads, prefer parallelism across sequence
+    # tiles. Short sequences do not need a device property lookup.
     if not dropout_p and longest > 4:
-        if causal and (not enough_heads or q_shape[0] != k_shape[0]):
+        if causal and q_shape[0] != k_shape[0]:
             return False
-        if not enough_heads and q_shape[1] != k_shape[1] and max_q > 512:
+        check_heads = causal or (q_shape[1] != k_shape[1] and max_q > 512)
+    else:
+        check_heads = longest > 2048
+    if check_heads:
+        try:
+            cores = _cube_core_count(q.device)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return False
+        if cores <= 0 or batch * q_shape[1] < cores:
             return False
 
     # Bound the longest segment to 1.5x the mean on both sides so a
