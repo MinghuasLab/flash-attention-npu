@@ -52,6 +52,13 @@ struct FAGBlockInfo {
     bool initDkv = true;
     // shortQ: first S2 tile may overwrite zeroed dq workspace (no atomic).
     bool atomicDq = true;
+#ifdef FAG_BAND_SCHEDULE_KERNEL
+    // Only partial BAND columns need FP32 atomic dK/dV stores. A data member
+    // here would shift the deterministic fold state in other kernels.
+    bool splitBandColumn = false;
+#else
+    static constexpr bool splitBandColumn = false;
+#endif
 #ifdef FAG_COLUMN_SCHEDULE_KERNEL
     bool atomicSharedKv = true;
     uint8_t waitStage = 0;

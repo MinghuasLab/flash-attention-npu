@@ -3,7 +3,17 @@
 #pragma once
 
 #include "fag_bwd_dispatch.hpp"
+// As in the column dispatcher, give kernels with a different task layout
+// distinct device types. Keep the public launcher and tiling ABI unchanged.
+#ifdef FAG_BAND_SCHEDULE_KERNEL
+#define FAGBlockInfo FAGBandBlockInfo
+#define FlashAttentionScoreGrad950 FlashAttentionBandScoreGrad950
+#endif
 #include "fag_kernel.cpp"
+#ifdef FAG_BAND_SCHEDULE_KERNEL
+#undef FlashAttentionScoreGrad950
+#undef FAGBlockInfo
+#endif
 
 namespace fag_bwd {
 namespace detail {
