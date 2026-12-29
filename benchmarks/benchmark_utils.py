@@ -37,6 +37,7 @@ from torch_npu.profiler.profiler import analyse
 AUX_PATTERN = re.compile(r"(?:^|[_./])(Fill|ReduceSum|Cast)(?:$|[_./])", re.I)
 DEFAULT_FA_PATTERN = r"SplitFuse|FAInfer|FAG"
 DEFAULT_BASE_PATTERN = r"FlashAttention"
+DEFAULT_FIA_PATTERN = r"FusedInferAttention|FIA"
 
 L2_MIB = 1024**2
 
@@ -220,8 +221,9 @@ def measure_event_pair(
     evictor,
     warmup: int,
     repeat: int,
+    fia_fn=None,
 ):
-    """Measure FA and CANN separately with NPU Events, alternating sample order.
+    """Measure FA, CANN and optional FIA with NPU Events, alternating sample order.
 
     Event intervals contain the operator's queued device work; L2 eviction,
     input-grad clearing, and host synchronization are outside timed intervals.
@@ -230,35 +232,40 @@ def measure_event_pair(
     if warmup < 0 or repeat < 1:
         raise ValueError("Event warmup must be >= 0 and repeat must be >= 1")
 
-    fa_start = torch.npu.Event(enable_timing=True)
-    fa_end = torch.npu.Event(enable_timing=True)
-    base_start = torch.npu.Event(enable_timing=True)
-    base_end = torch.npu.Event(enable_timing=True)
+    operations = {
+        "fa": (fa_fn, fa_inputs, fa_grad),
+        "baseline": (baseline_fn, baseline_inputs, baseline_grad),
+    }
+    if fia_fn is not None:
+        if mode != "fwd":
+            raise ValueError("FIA event timing supports forward mode only")
+        operations["fia"] = (fia_fn, baseline_inputs, None)
 
-    def fa_event_step():
-        return _event_step(fa_fn, fa_inputs, fa_grad, mode, evictor, fa_start, fa_end)
-
-    def baseline_event_step():
-        return _event_step(
-            baseline_fn, baseline_inputs, baseline_grad, mode, evictor, base_start, base_end
+    event_pairs = {
+        name: (
+            torch.npu.Event(enable_timing=True),
+            torch.npu.Event(enable_timing=True),
         )
+        for name in operations
+    }
+    event_steps = {
+        name: lambda fn=fn, inputs=inputs, grad=grad, events=event_pairs[name]: _event_step(
+            fn, inputs, grad, mode, evictor, *events
+        )
+        for name, (fn, inputs, grad) in operations.items()
+    }
 
     for _ in range(warmup):
-        fa_event_step()
-        baseline_event_step()
+        for step in event_steps.values():
+            step()
     torch.npu.synchronize()
 
-    fa_samples = []
-    baseline_samples = []
+    samples = {name: [] for name in operations}
+    names = list(operations)
     for index in range(repeat):
-        if index % 2 == 0:
-            fa_sample = fa_event_step()
-            baseline_sample = baseline_event_step()
-        else:
-            baseline_sample = baseline_event_step()
-            fa_sample = fa_event_step()
-        fa_samples.append(fa_sample)
-        baseline_samples.append(baseline_sample)
+        order = names[index % len(names) :] + names[: index % len(names)]
+        for name in order:
+            samples[name].append(event_steps[name]())
 
     def summarize(samples, prefix):
         totals = [item["total_ms"] for item in samples]
@@ -277,7 +284,11 @@ def measure_event_pair(
         }
         return out
 
-    result = {**summarize(fa_samples, "fa"), **summarize(baseline_samples, "baseline")}
+    result = {
+        key: metric
+        for name, measured in samples.items()
+        for key, metric in summarize(measured, name).items()
+    }
     fa_mean = result["fa_event_mean_ms"]
     baseline_mean = result["baseline_event_mean_ms"]
     result.update(
@@ -289,6 +300,12 @@ def measure_event_pair(
         event_l2_flush_excluded=True,
         event_status="ok",
     )
+    if "fia" in samples:
+        fia_mean = result["fia_event_mean_ms"]
+        result.update(
+            event_delta_fa_over_fia_ms=fa_mean - fia_mean,
+            event_speedup_fa_over_fia=(fia_mean / fa_mean if fa_mean > 0 else None),
+        )
     return result
 
 
@@ -443,9 +460,11 @@ def profile_pair(
     prof_root: Path,
     fa_pattern: str = DEFAULT_FA_PATTERN,
     base_pattern: str = DEFAULT_BASE_PATTERN,
+    fia_step: Callable[[], None] | None = None,
+    fia_pattern: str = DEFAULT_FIA_PATTERN,
     sync: Callable[[], None] = torch.npu.synchronize,
 ) -> dict[str, Any]:
-    """Alternating FA/CANN in one profiler session.
+    """Profile alternating FA/CANN and optional FIA in one profiler session.
 
     Mean time is total matched kernel duration divided by repeat.
     Individual iteration boundaries are not inferred from CSV rows.
@@ -457,12 +476,15 @@ def profile_pair(
 
     fa_re = re.compile(fa_pattern, re.I)
     base_re = re.compile(base_pattern, re.I)
+    fia_re = re.compile(fia_pattern, re.I)
 
     sync()
     with build_profiler(prof_root, warmup, repeat) as prof:
         for _ in range(warmup + repeat):
             fa_step()
             base_step()
+            if fia_step is not None:
+                fia_step()
             sync()
             prof.step()
         prof.step()
@@ -470,6 +492,7 @@ def profile_pair(
     rows, kernel_csv = _load_kernels(prof_root)
     fa_hits = _select_kernel(rows, fa_re)
     base_hits = _select_kernel(rows, base_re)
+    fia_hits = _select_kernel(rows, fia_re) if fia_step is not None else None
 
     if not fa_hits or not base_hits:
         inventory = sorted({f"{r.get('Name', '')} | {r.get('Type', '')}" for r in rows})
@@ -480,13 +503,30 @@ def profile_pair(
         )
 
     results = {}
-    for key, hits in (("fa", fa_hits), ("baseline", base_hits)):
+    measured = [("fa", fa_hits), ("baseline", base_hits)]
+    if fia_step is not None:
+        measured.append(("fia", fia_hits))
+    for key, hits in measured:
+        if hits is None or not hits:
+            results[key] = None
+            continue
         total_ms = sum(duration for _, duration in hits)
         results[key] = {
             "mean_ms": total_ms / repeat,
             "kernels": len(hits),
             "kernels_per_iter": len(hits) / repeat,
         }
+    if fia_hits:
+        results["speedup_fa_over_fia"] = (
+            results["fia"]["mean_ms"] / results["fa"]["mean_ms"]
+            if results["fa"]["mean_ms"] > 0
+            else None
+        )
+    elif fia_step is not None:
+        inventory = sorted({f"{row.get('Name', '')} | {row.get('Type', '')}" for row in rows})
+        results["fia_kernel_match_error"] = (
+            f"No FIA kernels matched {fia_pattern!r}; inventory={inventory[:40]}"
+        )
 
     results["kernel_csv_last"] = str(kernel_csv)
     return results
@@ -500,11 +540,13 @@ def approx_attention_flops(
     dim: int,
     causal: bool,
     mode: str,
+    dim_v: int | None = None,
 ) -> float:
     """Approximate QK^T + PV FLOPs, assuming square causal attention.
 
     For equal-length sequences, causal triangle has s*(s+1)/2 valid pairs.
     For general cross-attention, noncausal approximation uses s_q*s_k.
+    ``dim_v`` defaults to ``dim`` for existing callers.
     """
     if len(seqlens_q) != len(seqlens_k):
         raise ValueError("Sequence lists have different sizes")
@@ -516,7 +558,7 @@ def approx_attention_flops(
             pairs += sq * (sq + 1) / 2
         else:
             pairs += sq * sk
-    forward = 4.0 * heads * dim * pairs
+    forward = 2.0 * heads * (dim + (dim if dim_v is None else dim_v)) * pairs
     return forward * (3.5 if mode == "fwd_bwd" else 1.0)
 
 

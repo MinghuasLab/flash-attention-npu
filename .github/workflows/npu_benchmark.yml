@@ -2,7 +2,12 @@ name: NPU Benchmark
 
 # 触发方式:
 #   - PR 评论触发: 例如 run-npu-benchmark arch=910 fa_version=fa3 commit_id=<sha>
+#                   benchmark 结束后会在 PR 评论区写入状态和 Actions 结果链接
 #                   未指定时默认全部 arch / FA version / layout / mode / causal
+#   - Actions 手动触发: Actions -> NPU Benchmark -> Run workflow
+#   - 场景测例: scenarios=case_1,case_2,case_3,case_4,case_5 或 scenarios=all
+#                   scenario_max_cases=<1..200> 限制场景总测例数 (default: 30)
+#                   指定场景后只运行场景测例，不再执行默认 BSND/TND 测例。
 #
 # 兼容参数:
 #   arch=both|910|950
@@ -10,24 +15,176 @@ name: NPU Benchmark
 #   layout=all|bsnd|tnd
 #   mode=all|fwd|fwd_bwd
 #   causal=both|true|false
-#   ref=<branch|tag>  (commit_id 为空时使用)
-#   commit_id=<sha>   (优先级高于 ref)
+#   scenarios=case_1,case_2,case_3,case_4,case_5|all
+#   scenario_max_cases=<1..200> (default: 30 when scenarios are enabled)
+#   workflow_dispatch requires pr_number; commit_id, when provided, must match that PR head.
 #   l2_flush=true|false (default: true)
 
 on:
   issue_comment:
     types: [created]
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "目标架构"
+        required: true
+        type: choice
+        default: both
+        options:
+          - both
+          - 910
+          - 950
+      fa_version:
+        description: "FlashAttention 版本"
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - fa2
+          - fa3
+          - fa4
+      layout:
+        description: "Benchmark layout"
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - bsnd
+          - tnd
+      mode:
+        description: "Benchmark mode"
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - fwd
+          - fwd_bwd
+      causal:
+        description: "Causal cases"
+        required: true
+        type: choice
+        default: both
+        options:
+          - both
+          - "true"
+          - "false"
+      l2_flush:
+        description: "Enable L2 cache flush"
+        required: true
+        type: choice
+        default: "true"
+        options:
+          - "true"
+          - "false"
+      scenarios:
+        description: "Scenario pack(s): none, all, or comma-separated case_1..case_5 (e.g. case_1)"
+        required: false
+        default: none
+        type: string
+      scenario_max_cases:
+        description: "Maximum sampled scenario cases (1-200)"
+        required: false
+        default: "30"
+        type: string
+      pr_number:
+        description: "PR number to benchmark; the current PR head must pass Trusted PR Security Audit"
+        required: true
+        type: string
+      commit_id:
+        description: "Optional SHA assertion; must match the selected PR head"
+        required: false
+        type: string
 
 permissions:
   contents: read
+  pull-requests: read
+  statuses: read
 
 
 jobs:
-  benchmark:
+  admission:
+    name: Verify trusted PR source
+    runs-on: ubuntu-latest
     if: >-
-        github.event_name == 'issue_comment'
-        && github.event.issue.pull_request != null
-        && contains(github.event.comment.body, 'run-npu-benchmark')
+      (github.event_name == 'issue_comment'
+      && github.event.issue.pull_request != null
+      && contains(github.event.comment.body, 'run-npu-benchmark'))
+      || (github.event_name == 'workflow_dispatch'
+      && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
+    steps:
+      - name: Resolve PR head and require trusted audit
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.NPU_CI_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          COMMENT_PR_NUMBER: ${{ github.event.issue.number || '' }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          COMMENT_BODY: ${{ github.event.comment.body || '' }}
+          INPUT_COMMIT_ID: ${{ inputs.commit_id }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "issue_comment" ]; then
+            pr_number="$COMMENT_PR_NUMBER"
+            requested_commit="$(printf '%s\n' "$COMMENT_BODY" |
+              grep -oE 'commit_id=[A-Fa-f0-9]{7,40}' | head -n1 | cut -d= -f2- || true)"
+          else
+            pr_number="$INPUT_PR_NUMBER"
+            requested_commit="$INPUT_COMMIT_ID"
+          fi
+
+          if ! [[ "$pr_number" =~ ^[1-9][0-9]*$ ]]; then
+            echo "[benchmark][ERROR] a valid PR number is required" >&2
+            exit 1
+          fi
+
+          repo="$GITHUB_REPOSITORY"
+          pr_json="$(gh api "repos/$repo/pulls/$pr_number")"
+          sha="$(printf '%s' "$pr_json" | jq -r '.head.sha')"
+          if ! [[ "$sha" =~ ^[A-Fa-f0-9]{40}$ ]]; then
+            echo "[benchmark][ERROR] GitHub returned an invalid PR head SHA" >&2
+            exit 1
+          fi
+
+          if [ -n "$requested_commit" ]; then
+            if ! [[ "$requested_commit" =~ ^[A-Fa-f0-9]{7,40}$ ]]; then
+              echo "[benchmark][ERROR] commit_id must be a 7-40 character hexadecimal SHA" >&2
+              exit 1
+            fi
+            sha_lower="$(printf '%s' "$sha" | tr '[:upper:]' '[:lower:]')"
+            requested_lower="$(printf '%s' "$requested_commit" | tr '[:upper:]' '[:lower:]')"
+            case "$sha_lower" in
+              "$requested_lower"*) ;;
+              *)
+                echo "[benchmark][ERROR] commit_id does not match PR #$pr_number head" >&2
+                exit 1
+                ;;
+            esac
+          fi
+
+          audit_state="$(gh api "repos/$repo/commits/$sha/status" \
+            --jq '[.statuses[] | select(.context == "Trusted PR Security Audit")] |
+              sort_by(.updated_at // .created_at // "") |
+              last |
+              (.state // "none")')"
+          if [ "$audit_state" != "success" ]; then
+            echo "[benchmark][ERROR] Trusted PR Security Audit is not successful for head=$sha (state=$audit_state)" >&2
+            exit 1
+          fi
+
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+          echo "[benchmark] admitted PR #$pr_number head=$sha after trusted audit"
+
+  benchmark:
+    needs: admission
+    if: needs.admission.result == 'success' && needs.admission.outputs.sha != ''
 
     name: Benchmark (${{ matrix.arch_label }})
 
@@ -93,13 +250,19 @@ jobs:
         shell: bash
         env:
           COMMENT_BODY: ${{ github.event.comment.body || '' }}
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_ARCH: ${{ inputs.arch }}
+          WORKFLOW_FA_VERSION: ${{ inputs.fa_version }}
+          WORKFLOW_LAYOUT: ${{ inputs.layout }}
+          WORKFLOW_MODE: ${{ inputs.mode }}
+          WORKFLOW_CAUSAL: ${{ inputs.causal }}
+          WORKFLOW_L2_FLUSH: ${{ inputs.l2_flush }}
+          WORKFLOW_SCENARIOS: ${{ inputs.scenarios }}
+          WORKFLOW_SCENARIO_MAX_CASES: ${{ inputs.scenario_max_cases }}
         run: |
           set -euo pipefail
 
-          # ============================================================
-          #  评论触发：保留原来的动态参数解析
-          # ============================================================
+          if [ "$EVENT_NAME" = "issue_comment" ]; then
             body="$COMMENT_BODY"
             arch="$(printf '%s\n' "$body" |
             grep -oE 'arch=(910|950|both)' | head -n1 | cut -d= -f2- || true)"
@@ -119,35 +282,94 @@ jobs:
             l2_flush="$(printf '%s\n' "$body" |
             grep -oE 'l2_flush=(true|false)' | head -n1 | cut -d= -f2- || true)"
 
-            ref="$(printf '%s\n' "$body" |
-            grep -oE 'ref=[A-Za-z0-9._/-]+' | head -n1 | cut -d= -f2- || true)"
+            scenarios="$(printf '%s\n' "$body" |
+            grep -oE 'scenarios=[A-Za-z0-9_,.-]+' | head -n1 | cut -d= -f2- || true)"
 
-            commit_id="$(printf '%s\n' "$body" |
-            grep -oE 'commit_id=[A-Fa-f0-9]{7,40}' | head -n1 | cut -d= -f2- || true)"
+            scenario_max_cases="$(printf '%s\n' "$body" |
+            grep -oE 'scenario_max_cases=[0-9]+' | head -n1 | cut -d= -f2- || true)"
+            scenario_max_cases_set=false
+            if printf '%s\n' "$body" | grep -qE '(^|[[:space:]])scenario_max_cases='; then
+              scenario_max_cases_set=true
+            fi
 
-            [ -n "$arch" ] || arch="both"
-            [ -n "$fa_version" ] || fa_version="all"
-            [ -n "$layout" ] || layout="all"
-            [ -n "$mode" ] || mode="all"
-            [ -n "$causal" ] || causal="both"
-            [ -n "$ref" ] || ref="refs/pull/${PR_NUMBER}/head"
-            [ -n "$l2_flush" ] || l2_flush="true"
+          else
+            arch="$WORKFLOW_ARCH"
+            fa_version="$WORKFLOW_FA_VERSION"
+            layout="$WORKFLOW_LAYOUT"
+            mode="$WORKFLOW_MODE"
+            causal="$WORKFLOW_CAUSAL"
+            l2_flush="$WORKFLOW_L2_FLUSH"
+            scenarios="$WORKFLOW_SCENARIOS"
+            scenario_max_cases="$WORKFLOW_SCENARIO_MAX_CASES"
+          fi
 
-          # ============================================================
-          # 输出统一参数，供后续 Steps 使用
-          # ============================================================
+          [ -n "$arch" ] || arch="both"
+          [ -n "$fa_version" ] || fa_version="all"
+          [ -n "$layout" ] || layout="all"
+          [ -n "$mode" ] || mode="all"
+          [ -n "$causal" ] || causal="both"
+          [ -n "$l2_flush" ] || l2_flush="true"
+
+          scenario_files=""
+          case "$scenarios" in
+            ""|none)
+              ;;
+            all)
+              scenario_files="benchmarks/scenarios/case_1.cases,benchmarks/scenarios/case_2.cases,benchmarks/scenarios/case_3.cases,benchmarks/scenarios/case_4.cases,benchmarks/scenarios/case_5.cases"
+              ;;
+            *)
+              IFS=',' read -r -a scenario_names <<< "$scenarios"
+              for scenario in "${scenario_names[@]}"; do
+                case "$scenario" in
+                  case_1|case_2|case_3|case_4|case_5)
+                    ;;
+                  *)
+                    echo "[benchmark][ERROR] unsupported scenario: $scenario" >&2
+                    exit 1
+                    ;;
+                esac
+                if [ -n "$scenario_files" ]; then
+                  scenario_files+=","
+                fi
+                scenario_files+="benchmarks/scenarios/${scenario}.cases"
+              done
+              ;;
+          esac
+
+          scenario_max_cases_set=false
+          if [ -n "$scenario_max_cases" ]; then
+            scenario_max_cases_set=true
+          fi
+          if [ "$scenario_max_cases_set" = true ]; then
+            if ! [[ "$scenario_max_cases" =~ ^[1-9][0-9]*$ ]]; then
+              echo "[benchmark][ERROR] scenario_max_cases must be a positive integer" >&2
+              exit 1
+            fi
+            if [ "${#scenario_max_cases}" -gt 3 ] ||
+               { [ "${#scenario_max_cases}" -eq 3 ] && [[ "$scenario_max_cases" > 200 ]]; }; then
+              echo "[benchmark][ERROR] scenario_max_cases must not exceed 200" >&2
+              exit 1
+            fi
+          fi
+          if [ -n "$scenario_files" ] && [ "$scenario_max_cases_set" = false ]; then
+            scenario_max_cases=30
+            echo "[benchmark] scenarios enabled; applying default cap: $scenario_max_cases cases"
+          fi
 
           echo "arch=$arch" >> "$GITHUB_OUTPUT"
           echo "fa_version=$fa_version" >> "$GITHUB_OUTPUT"
           echo "layout=$layout" >> "$GITHUB_OUTPUT"
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "causal=$causal" >> "$GITHUB_OUTPUT"
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
-          echo "commit_id=${commit_id:-}" >> "$GITHUB_OUTPUT"
           echo "l2_flush=$l2_flush" >> "$GITHUB_OUTPUT"
+          echo "scenarios=$scenario_files" >> "$GITHUB_OUTPUT"
+          echo "scenario_max_cases=${scenario_max_cases:-}" >> "$GITHUB_OUTPUT"
 
-          printf '[benchmark] arch=%s fa_version=%s layout=%s mode=%s causal=%s l2_flush=%s ref=%s commit_id=%s\n' \
-          "$arch" "$fa_version" "$layout" "$mode" "$causal" "$l2_flush" "${ref:-<none>}" "${commit_id:-<none>}"
+          printf '[benchmark] arch=%s fa_version=%s layout=%s mode=%s causal=%s ' \
+            "$arch" "$fa_version" "$layout" "$mode" "$causal"
+          printf 'l2_flush=%s scenarios=%s scenario_max_cases=%s\n' \
+            "$l2_flush" "${scenario_files:-<none>}" \
+            "${scenario_max_cases:-<none>}"
       # ======================================================================
       # 1. 根据输入判断当前 matrix job 是否需要执行
       # ======================================================================
@@ -184,8 +406,7 @@ jobs:
       #   - retry
       #
       # 增加：
-      #   commit_id 非空 -> fetch exact commit
-      #   commit_id 为空 -> fetch CI_REF
+      #   Fetch only the exact SHA admitted by the hosted audit job.
       # ======================================================================
       - name: Clone repo
         if: steps.arch.outputs.match == 'true'
@@ -194,8 +415,8 @@ jobs:
           CI_BENCHMARK_LAYOUT: ${{ steps.benchmark_inputs.outputs.layout }}
           CI_BENCHMARK_MODE: ${{ steps.benchmark_inputs.outputs.mode }}
           CI_BENCHMARK_CAUSAL: ${{ steps.benchmark_inputs.outputs.causal }}
-          CI_REF: ${{ steps.benchmark_inputs.outputs.ref }}
-          CI_COMMIT_ID: ${{ steps.benchmark_inputs.outputs.commit_id }}
+          CI_COMMIT_ID: ${{ needs.admission.outputs.sha }}
+          CI_PR_NUMBER: ${{ needs.admission.outputs.pr_number }}
 
         run: |
           set -euo pipefail
@@ -372,8 +593,8 @@ jobs:
             -v "$GITHUB_WORKSPACE:/workspace" \
             -w /workspace \
             -e GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
-            -e CI_REF="$CI_REF" \
             -e CI_COMMIT_ID="${CI_COMMIT_ID:-}" \
+            -e CI_PR_NUMBER="${CI_PR_NUMBER:-}" \
             "$CI_DOCKER_IMAGE" \
             bash -c '
               set -euo pipefail
@@ -386,31 +607,19 @@ jobs:
 
 
               # --------------------------------------------------------------
-              # 决定本次 benchmark 的 source
-              #
-              # commit_id 非空：
-              #   benchmark exact commit
-              #
-              # 否则：
-              #   benchmark ref
+              # Only the audited PR head SHA is accepted as source.
               # --------------------------------------------------------------
-              if [ -n "${CI_COMMIT_ID:-}" ]; then
-
-                FETCH_TARGET="$CI_COMMIT_ID"
-                FETCH_DEPTH=1
-
-                echo "[clone][docker] exact commit requested:"
-                echo "[clone][docker]   $CI_COMMIT_ID"
-
-              else
-
-                FETCH_TARGET="$CI_REF"
-                FETCH_DEPTH=50
-
-                echo "[clone][docker] ref requested:"
-                echo "[clone][docker]   $CI_REF"
-
+              if ! [[ "${CI_COMMIT_ID:-}" =~ ^[A-Fa-f0-9]{40}$ ]] ||
+                 ! [[ "${CI_PR_NUMBER:-}" =~ ^[1-9][0-9]*$ ]]; then
+                echo "[clone][docker][ERROR] an audited PR number and full commit SHA are required" >&2
+                exit 1
               fi
+
+              FETCH_TARGET="refs/pull/$CI_PR_NUMBER/head"
+              FETCH_DEPTH=1
+
+              echo "[clone][docker] audited PR ref requested:"
+              echo "[clone][docker]   $FETCH_TARGET"
 
 
               # --------------------------------------------------------------
@@ -505,8 +714,7 @@ jobs:
       - name: Record benchmark source
         if: steps.arch.outputs.match == 'true'
         env:
-          CI_REF: ${{ steps.benchmark_inputs.outputs.ref }}
-          CI_COMMIT_ID: ${{ steps.benchmark_inputs.outputs.commit_id }}
+          CI_COMMIT_ID: ${{ needs.admission.outputs.sha }}
         run: |
           set -euo pipefail
 
@@ -514,10 +722,12 @@ jobs:
 
 
           ACTUAL_COMMIT_SHA="$(git rev-parse HEAD)"
+          if [ "$ACTUAL_COMMIT_SHA" != "$CI_COMMIT_ID" ]; then
+            echo "[CI][ERROR] checked out SHA does not match audited PR head" >&2
+            echo "[CI][ERROR] expected=$CI_COMMIT_ID actual=$ACTUAL_COMMIT_SHA" >&2
+            exit 1
+          fi
 
-
-          echo "[CI] requested ref:"
-          echo "[CI]   ${CI_REF}"
 
           echo "[CI] requested commit:"
           echo "[CI]   ${CI_COMMIT_ID:-<none>}"
@@ -556,6 +766,8 @@ jobs:
           CI_BENCHMARK_CAUSAL: ${{ steps.benchmark_inputs.outputs.causal }}
           CI_BENCHMARK_FA_VERSION_EXPLICIT: "true"
           CI_BENCHMARK_L2_FLUSH: ${{ steps.benchmark_inputs.outputs.l2_flush }}
+          CI_BENCHMARK_SCENARIOS: ${{ steps.benchmark_inputs.outputs.scenarios }}
+          CI_BENCHMARK_SCENARIO_MAX_CASES: ${{ steps.benchmark_inputs.outputs.scenario_max_cases }}
         run: |
           set -euo pipefail
 
@@ -632,4 +844,69 @@ jobs:
             echo \
               "[CI] cleanup script not found; skipping cleanup"
 
+          fi
+
+  report:
+    name: Report benchmark result to PR
+    needs: [admission, benchmark]
+    if: >-
+      always()
+      && github.event_name == 'issue_comment'
+      && github.event.issue.pull_request != null
+      && contains(github.event.comment.body, 'run-npu-benchmark')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Publish result comment
+        env:
+          GH_TOKEN: ${{ secrets.NPU_CI_BOT_TOKEN || github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_USER: ${{ github.event.comment.user.login }}
+          ADMISSION_RESULT: ${{ needs.admission.result }}
+          BENCHMARK_RESULT: ${{ needs.benchmark.result }}
+          BENCHMARK_SHA: ${{ needs.admission.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          case "$ADMISSION_RESULT" in
+            success)
+              case "$BENCHMARK_RESULT" in
+                success) status="完成" ;;
+                failure) status="失败" ;;
+                cancelled) status="已取消" ;;
+                *) status="未完成（${BENCHMARK_RESULT}）" ;;
+              esac
+              ;;
+            *)
+              status="未启动（准入检查${ADMISSION_RESULT}）"
+              ;;
+          esac
+
+          if [[ "$BENCHMARK_SHA" =~ ^[A-Fa-f0-9]{40}$ ]]; then
+            commit="${BENCHMARK_SHA:0:8}"
+          else
+            commit="未取得"
+          fi
+
+          repo="$GITHUB_REPOSITORY"
+          marker="<!-- npu-benchmark-run:${RUN_ID}-${RUN_ATTEMPT} -->"
+          body="## NPU Benchmark 结果
+          $marker
+          - 触发人: @${COMMENT_USER}
+          - 状态: **${status}**
+          - commit: \`${commit}\`
+          - 运行记录及 benchmark 结果文件: [查看 Actions](${RUN_URL})"
+
+          comment_id="$(gh api "repos/$repo/issues/$PR_NUMBER/comments" \
+            --jq ".[] | select(.body | contains(\"$marker\")) | .id" | head -n1 || true)"
+          if [ -n "$comment_id" ]; then
+            gh api --method PATCH "repos/$repo/issues/comments/$comment_id" \
+              -f body="$body" >/dev/null
+          else
+            gh api --method POST "repos/$repo/issues/$PR_NUMBER/comments" \
+              -f body="$body" >/dev/null
           fi

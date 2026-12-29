@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026, Minghua Shen.
 
-"""FA2/FA3/FA4 vs CANN FusionAttention on Ascend NPU.
+"""FA2/FA3/FA4 vs CANN FusionAttention and FIA on Ascend NPU.
 
 BSND/TND, causal/noncausal, training FWD and FWD+BWD.
 Default mode runs the original BSND grid and original TND random-varlen cases,
 merging results into a single CSV/JSON. Optional style flags run only one suite.
 Kernel duration sums are device-kernel work estimates, not API wall latency.
+FIA is measured with npu_fused_infer_attention_score in forward-only rows.
+
+The BSND suite uses BSND for both FA and CANN baseline. BSND vs BNSD can show
+about 1.74x memory-traffic timing difference (BSND ~= 630 us vs BNSD ~= 360 us);
+keep layouts aligned to avoid mistaking MTE2 bandwidth differences for kernel
+performance differences. New BSND result rows carry a versioned
+``baseline_protocol``; do not pool them with historical BNSD-baseline results.
 """
 
 from __future__ import annotations
@@ -32,6 +39,7 @@ import torch_npu
 from benchmark_utils import (
     DEFAULT_FA_PATTERN,
     DEFAULT_BASE_PATTERN,
+    DEFAULT_FIA_PATTERN,
     step_forward,
     step_fwd_bwd,
     profile_pair,
@@ -48,6 +56,9 @@ from benchmark_utils import (
 )
 
 MODULES = {"fa2": "flash_attn_npu", "fa3": "flash_attn_npu_3", "fa4": "flash_attn_npu_4"}
+MAX_ATTENTION_MASK_BYTES = 64 * 1024 * 1024
+FIA_CAUSAL_MASK_SIZE = 2048
+BSND_BASELINE_PROTOCOL = "cann_fusion_attention_direct_bsnd_v2"
 
 
 def parse_args():
@@ -84,7 +95,7 @@ def parse_args():
     p.add_argument(
         "--bsnd-test-style",
         action="store_true",
-        help="Run the BSND reference grid with BNSD CANN baseline",
+        help="Run the BSND reference grid with BSND CANN baseline",
     )
     p.add_argument("--bsnd-batch", type=int, nargs="+", default=[1, 4, 16, 64, 256, 320, 1024])
     p.add_argument("--bsnd-seqlen", type=int, nargs="+", default=[64, 128, 256, 512, 1024, 2048])
@@ -97,6 +108,7 @@ def parse_args():
     p.add_argument("--profile-root", default="/tmp/fa_npu_benchmark_profiles")
     p.add_argument("--fa-kernel-pattern", default=DEFAULT_FA_PATTERN)
     p.add_argument("--base-kernel-pattern", default=DEFAULT_BASE_PATTERN)
+    p.add_argument("--fia-kernel-pattern", default=DEFAULT_FIA_PATTERN)
     p.add_argument("--commit-id", default=os.getenv("CI_BENCHMARK_COMMIT_SHA", ""))
     p.add_argument("--out", default="/tmp/fa_npu_benchmark.csv")
     p.add_argument("--json", default="/tmp/fa_npu_benchmark.json")
@@ -212,29 +224,64 @@ def backend_forward(backend: Backend, data, causal: bool):
     )
 
 
+def _make_attention_mask(q, max_seq_q, max_seq_k, window_size, causal):
+    mask_bytes = max_seq_q * max_seq_k * torch.empty((), dtype=torch.bool).element_size()
+    if mask_bytes > MAX_ATTENTION_MASK_BYTES:
+        raise NotImplementedError(
+            f"attention mask requires {mask_bytes / (1024 * 1024):.1f} MiB; "
+            f"limit is {MAX_ATTENTION_MASK_BYTES // (1024 * 1024)} MiB"
+        )
+    window_left, window_right = window_size
+    window_left = -1 if window_left is None else int(window_left)
+    window_right = -1 if window_right is None else int(window_right)
+    q_positions = torch.arange(max_seq_q, device=q.device)[:, None] + max_seq_k - max_seq_q
+    k_positions = torch.arange(max_seq_k, device=q.device)[None, :]
+    mask = torch.zeros((max_seq_q, max_seq_k), dtype=torch.bool, device=q.device)
+    if causal:
+        mask |= k_positions > q_positions
+    if window_left >= 0:
+        mask |= k_positions < q_positions - window_left
+    effective_right = 0 if causal else window_right
+    if effective_right >= 0:
+        mask |= k_positions > q_positions + effective_right
+    return mask
+
+
 def baseline_forward(data, causal: bool):
     q, k, v = data["base_qkv"]
     scale = data.get("scale", 1.0 / math.sqrt(data["dim"]))
     kwargs = dict(scale=scale, keep_prob=1.0)
-    if causal:
+    if data.get("bsnd_test_style"):
+        kwargs["atten_mask"] = data["atten_mask"] if causal else None
+        out = torch_npu.npu_fusion_attention(q, k, v, data["heads"], "BSND", **kwargs)
+        return out[0] if isinstance(out, (tuple, list)) else out
+
+    window_size = tuple(data.get("window_size", (-1, -1)))
+    if causal or window_size != (-1, -1):
         if data["layout"] == "tnd":
-            # TND requires actual maximum sequence length.
-            mask_size = max(data["lengths"])
+            max_seq_q = data.get("max_seq_q", max(data.get("lengths_q", data["lengths"])))
+            max_seq_k = data.get("max_seq_k", max(data["lengths"]))
         else:
-            mask_size = data["max_seq"]
+            max_seq_q = data.get("max_seq_q", data["max_seq"])
+            max_seq_k = data.get("max_seq_k", data["max_seq"])
 
         kwargs["atten_mask"] = data.get("atten_mask")
         if kwargs["atten_mask"] is None:
-            kwargs["atten_mask"] = torch.triu(
-                torch.ones((mask_size, mask_size), dtype=torch.bool, device=q.device), diagonal=1
+            kwargs["atten_mask"] = _make_attention_mask(
+                q, max_seq_q, max_seq_k, window_size, causal
             )
+        # CANN sparse_mode=0 applies these window bounds to the full mask.
+        window_left, window_right = window_size
+        kwargs["pre_tockens"] = 2147483647 if window_left < 0 else window_left
+        kwargs["next_tockens"] = 0 if causal else 2147483647 if window_right < 0 else window_right
+        kwargs["sparse_mode"] = 0
     if data["layout"] == "tnd":
-        kwargs.update(actual_seq_qlen=data["cumul"], actual_seq_kvlen=data["cumul"])
-    if data.get("bsnd_test_style"):
-        q, k, v = data["base_qkv"]
-        kwargs["atten_mask"] = data["atten_mask"] if causal else None
-        out = torch_npu.npu_fusion_attention(q, k, v, data["heads"], "BNSD", **kwargs)
-        return out[0] if isinstance(out, (tuple, list)) else out
+        # q and kv can have different lengths (cross-attention / decode).
+        # Keep old callers working via the cumul fallback.
+        kwargs.update(
+            actual_seq_qlen=data.get("cumul_q", data["cumul"]),
+            actual_seq_kvlen=data["cumul"],
+        )
     if data.get("tnd_test_style"):
         # sparse_mode=3 with next_tockens=0 is the original causal TND setup.
         # The noncausal path must use dense/unmasked attention instead.
@@ -248,6 +295,131 @@ def baseline_forward(data, causal: bool):
         )
     out = torch_npu.npu_fusion_attention(q, k, v, data["heads"], data["layout"].upper(), **kwargs)
     return out[0] if isinstance(out, (tuple, list)) else out
+
+
+def fia_forward(data, causal: bool):
+    q, k, v = data["base_qkv"]
+    lengths_q = data.get("lengths_q", data["lengths"])
+    lengths_k = data.get("lengths_k", data["lengths"])
+    max_seq_q, max_seq_k = max(lengths_q), max(lengths_k)
+    layout = data["layout"].upper()
+    sparse_mode = 3 if causal and max_seq_q > 1 else 0
+
+    if sparse_mode == 3:
+        mask = data.get("fia_atten_mask")
+        if mask is None:
+            mask = torch.triu(
+                torch.ones(
+                    (FIA_CAUSAL_MASK_SIZE, FIA_CAUSAL_MASK_SIZE),
+                    dtype=torch.bool,
+                    device=q.device,
+                ),
+                diagonal=1,
+            )
+            data["fia_atten_mask"] = mask
+    else:
+        mask = None
+
+    if layout == "BSND":
+        actual_q, actual_k = lengths_q, lengths_k
+    elif layout == "TND":
+        actual_q = data.get("fia_actual_seq_lengths")
+        actual_k = data.get("fia_actual_seq_lengths_kv")
+        if actual_q is None:
+            actual_q = torch.tensor(
+                data.get("cumul_q", data["cumul"]), dtype=torch.int64, device="cpu"
+            )
+            data["fia_actual_seq_lengths"] = actual_q
+        if actual_k is None:
+            actual_k = torch.tensor(data["cumul"], dtype=torch.int64, device="cpu")
+            data["fia_actual_seq_lengths_kv"] = actual_k
+    else:
+        raise ValueError(f"unsupported FIA input layout: {layout}")
+
+    return torch_npu.npu_fused_infer_attention_score(
+        q,
+        k,
+        v,
+        num_heads=data["heads"],
+        num_key_value_heads=data["kv_heads"],
+        input_layout=layout,
+        scale=data.get("scale", 1.0 / math.sqrt(data["dim"])),
+        atten_mask=mask,
+        sparse_mode=sparse_mode,
+        inner_precise=2 if sparse_mode == 3 and max_seq_q > max_seq_k else 0,
+        actual_seq_lengths=actual_q,
+        actual_seq_lengths_kv=actual_k,
+    )
+
+
+def make_fia_call(data, causal: bool, mode: str):
+    """Return a guarded forward-only FIA call and its visible measurement status."""
+    reason = None
+    if mode != "fwd":
+        reason = "FIA inference API supports forward timing only"
+    elif float(data.get("softcap", 0.0)) != 0.0:
+        reason = "FIA comparison does not support non-zero softcap"
+    elif tuple(data.get("window_size", (-1, -1))) != (-1, -1):
+        reason = "FIA comparison does not support custom window_size"
+    if reason:
+        return None, {"status": "unsupported", "error": reason}
+
+    state = {"status": "pending", "error": ""}
+    fallback = data["base_qkv"][0]
+
+    def call():
+        if state["status"] != "pending":
+            return fallback
+        try:
+            with torch.no_grad():
+                return fia_forward(data, causal)
+        except NotImplementedError as exc:
+            state.update(status="unsupported", error=f"{type(exc).__name__}: {exc}")
+        except Exception as exc:
+            state.update(status="error", error=f"{type(exc).__name__}: {exc}")
+        return fallback
+
+    return call, state
+
+
+def record_fia_kernel_result(row, profile, state):
+    measurement = profile.get("fia")
+    if measurement is None and profile.get("fia_mean_ms") is not None:
+        measurement = {
+            "mean_ms": profile["fia_mean_ms"],
+            "kernels": profile["fia_kernels"],
+            "kernels_per_iter": profile["fia_kernels_per_iter"],
+        }
+    if measurement is None:
+        row.update(fia_mean_ms=None, fia_kernels=None, fia_kernels_per_iter=None)
+        if state["status"] == "pending":
+            state.update(
+                status="error",
+                error=profile.get("fia_kernel_match_error", "FIA kernel was not measured"),
+            )
+        return
+    for field in ("mean_ms", "kernels", "kernels_per_iter"):
+        row[f"fia_{field}"] = measurement[field]
+    fa_mean = profile.get("fa", {}).get("mean_ms", profile.get("fa_mean_ms"))
+    row["speedup_fa_over_fia"] = (
+        measurement["mean_ms"] / fa_mean if fa_mean and fa_mean > 0 else None
+    )
+
+
+def finalize_fia_result(row, state):
+    if state["status"] == "pending":
+        state["status"] = "ok"
+    row["fia_status"] = state["status"]
+    row["fia_error"] = state["error"]
+    if state["status"] == "error":
+        row["status"] = "error"
+        row["error"] = "; ".join(filter(None, (row.get("error", ""), state["error"])))
+    if state["status"] != "ok":
+        for key in list(row):
+            if key.startswith("fia_event_"):
+                row[key] = None
+        row["event_delta_fa_over_fia_ms"] = None
+        row["event_speedup_fa_over_fia"] = None
 
 
 # tnd_test.py-inspired, opt-in analysis protocol. Does not affect default CI.
@@ -313,6 +485,7 @@ def _tnd_inputs(lengths, device, atten_mask):
     return {
         "layout": "tnd",
         "heads": 24,
+        "kv_heads": 4,
         "dim": 128,
         "fa_qkv": fa_qkv,
         "base_qkv": base_qkv,
@@ -327,13 +500,23 @@ def _tnd_inputs(lengths, device, atten_mask):
     }
 
 
-def _profile_tnd_third(fa_step, base_step, root, fa_pattern, base_pattern):
-    """Two unprofiled rounds, then profile the third pair only."""
+def _profile_tnd_third(
+    fa_step,
+    base_step,
+    root,
+    fa_pattern,
+    base_pattern,
+    fia_step=None,
+    fia_pattern=DEFAULT_FIA_PATTERN,
+):
+    """Two unprofiled rounds, then profile the third set of implementations only."""
     import re
 
     for _ in range(2):
         fa_step()
         base_step()
+        if fia_step is not None:
+            fia_step()
     torch.npu.synchronize()
     if root.exists():
         raise FileExistsError(root)
@@ -375,6 +558,9 @@ def _profile_tnd_third(fa_step, base_step, root, fa_pattern, base_pattern):
 
         base_step()
         t3 = time.perf_counter()
+        if fia_step is not None:
+            fia_step()
+        t_fia = time.perf_counter()
 
         torch.npu.synchronize()
         t4 = time.perf_counter()
@@ -389,7 +575,8 @@ def _profile_tnd_third(fa_step, base_step, root, fa_pattern, base_pattern):
         f"enter={t1 - t0:.3f}s "
         f"fa_submit={t2 - t1:.3f}s "
         f"cann_submit={t3 - t2:.3f}s "
-        f"sync={t4 - t3:.3f}s "
+        f"fia_submit={t_fia - t3:.3f}s "
+        f"sync={t4 - t_fia:.3f}s "
         f"step={t5 - t4:.3f}s "
         f"exit={t6 - t5:.3f}s",
         flush=True,
@@ -406,11 +593,12 @@ def _profile_tnd_third(fa_step, base_step, root, fa_pattern, base_pattern):
 
     fa_hits = _select_kernel(rows, re.compile(fa_pattern, re.I))
     base_hits = _select_kernel(rows, re.compile(base_pattern, re.I))
+    fia_hits = _select_kernel(rows, re.compile(fia_pattern, re.I)) if fia_step else None
     if not fa_hits or not base_hits:
         raise RuntimeError(
             f"No matching kernels: FA={len(fa_hits)}, CANN={len(base_hits)}; see {kernel_csv}"
         )
-    return {
+    result = {
         "fa_mean_ms": sum(duration for _, duration in fa_hits),
         "baseline_mean_ms": sum(duration for _, duration in base_hits),
         "fa_kernels": len(fa_hits),
@@ -419,6 +607,19 @@ def _profile_tnd_third(fa_step, base_step, root, fa_pattern, base_pattern):
         "baseline_kernels_per_iter": len(base_hits),
         "kernel_csv_last": str(kernel_csv),
     }
+    if fia_step is not None:
+        if fia_hits:
+            result.update(
+                fia_mean_ms=sum(duration for _, duration in fia_hits),
+                fia_kernels=len(fia_hits),
+                fia_kernels_per_iter=len(fia_hits),
+            )
+        else:
+            inventory = sorted({f"{row.get('Name', '')} | {row.get('Type', '')}" for row in rows})
+            result["fia_kernel_match_error"] = (
+                f"No FIA kernels matched {fia_pattern!r}; inventory={inventory[:40]}"
+            )
+    return result
 
 
 def _is_npu_oom(exc):
@@ -576,6 +777,10 @@ def _run_tnd_test_style(
                         "timing_scope": "matched_device_kernel_work_at_third_iteration",
                         "status": "ok",
                         "error": "",
+                        "fia_status": "pending" if mode == "fwd" else "unsupported",
+                        "fia_error": ""
+                        if mode == "fwd"
+                        else "FIA inference API supports forward timing only",
                     }
                     row.update(cache_metadata or {})
                     try:
@@ -593,6 +798,13 @@ def _run_tnd_test_style(
 
                         def base_call():
                             return baseline_forward(data, causal)
+
+                        fia_call, fia_state = make_fia_call(data, causal, mode)
+                        fia_step = (
+                            wrap_with_l2_flush(lambda: step_forward(fia_call), l2_evictor)
+                            if fia_call is not None
+                            else None
+                        )
 
                         if mode == "fwd":
 
@@ -649,7 +861,11 @@ def _run_tnd_test_style(
                                     profile_root,
                                     args.fa_kernel_pattern,
                                     args.base_kernel_pattern,
+                                    fia_step,
+                                    args.fia_kernel_pattern,
                                 )
+                                if fia_step is not None:
+                                    record_fia_kernel_result(row, measured, fia_state)
 
                                 if attempt > 0:
                                     print(
@@ -707,8 +923,10 @@ def _run_tnd_test_style(
                                 evictor=l2_evictor,
                                 warmup=args.warmup,
                                 repeat=args.event_repeat,
+                                fia_fn=(fia_call if fia_state["status"] == "pending" else None),
                             )
                         )
+                        finalize_fia_result(row, fia_state)
                     except NotImplementedError as exc:
                         row.update(status="unsupported", error=str(exc))
                     except Exception as exc:
@@ -720,7 +938,9 @@ def _run_tnd_test_style(
                         f"fa_ms={row.get('fa_mean_ms')} "
                         f"cann_ms={row.get('baseline_mean_ms')} "
                         f"fa_event_ms={row.get('fa_event_mean_ms')} "
-                        f"cann_event_ms={row.get('baseline_event_mean_ms')} {row['error']}",
+                        f"cann_event_ms={row.get('baseline_event_mean_ms')} "
+                        f"fia_ms={row.get('fia_mean_ms')} "
+                        f"fia_event_ms={row.get('fia_event_mean_ms')} {row['error']}",
                         flush=True,
                     )
     if rows_out is not None:
@@ -744,7 +964,7 @@ def _run_bsnd_test_style(
     cache_metadata=None,
     rows_out=None,
 ):
-    """Reference BSND test grid; CANN receives BNSD transposed inputs.
+    """Reference BSND test grid; FA and CANN receive BSND inputs.
 
     Preserve the shared profile_pair single-session aggregate timing protocol.
     The reference script's mean/min over *individual kernels* is not used,
@@ -772,7 +992,8 @@ def _run_bsnd_test_style(
                             "suite": "bsnd_reference",
                             "fa_version": version,
                             "layout": "bsnd",
-                            "baseline_layout": "bnsd",
+                            "baseline_layout": "bsnd",
+                            "baseline_protocol": BSND_BASELINE_PROTOCOL,
                             "mode": mode,
                             "causal": causal,
                             "batch": batch,
@@ -787,6 +1008,10 @@ def _run_bsnd_test_style(
                             "timing_scope": "mean_matched_device_kernel_work_per_iteration",
                             "status": "ok",
                             "error": "",
+                            "fia_status": "pending" if mode == "fwd" else "unsupported",
+                            "fia_error": ""
+                            if mode == "fwd"
+                            else "FIA inference API supports forward timing only",
                         }
                         row.update(cache_metadata or {})
                         try:
@@ -810,7 +1035,7 @@ def _run_bsnd_test_style(
 
                             if backend_error:
                                 raise RuntimeError(backend_error)
-                            # Match reference: FA is BSHD, CANN receives BNSD.
+                            # Keep FA and CANN baseline in the same BSND layout.
                             torch.manual_seed(args.seed)
                             qs = (batch, seqlen, args.nheads, args.headdim)
                             ks = (batch, seqlen, args.kv_heads, args.headdim)
@@ -820,8 +1045,7 @@ def _run_bsnd_test_style(
                             ]
                             fa_qkv = tuple(t.detach().clone().requires_grad_(True) for t in sources)
                             base_qkv = tuple(
-                                t.transpose(1, 2).contiguous().detach().requires_grad_(True)
-                                for t in sources
+                                t.detach().clone().requires_grad_(True) for t in sources
                             )
                             mask = (
                                 torch.triu(
@@ -835,6 +1059,7 @@ def _run_bsnd_test_style(
                                 "layout": "bsnd",
                                 "bsnd_test_style": True,
                                 "heads": args.nheads,
+                                "kv_heads": args.kv_heads,
                                 "dim": args.headdim,
                                 "fa_qkv": fa_qkv,
                                 "base_qkv": base_qkv,
@@ -844,13 +1069,15 @@ def _run_bsnd_test_style(
                                 "max_seq": seqlen,
                             }
                             grad = torch.randn(qs, device=device, dtype=dtype)
-                            grad_base = grad.transpose(1, 2).contiguous()
+                            grad_base = grad
 
                             def fa_call():
                                 return backend_forward(backend, data, causal)
 
                             def base_call():
                                 return baseline_forward(data, causal)
+
+                            fia_call, fia_state = make_fia_call(data, causal, mode)
 
                             if mode == "fwd":
 
@@ -859,7 +1086,15 @@ def _run_bsnd_test_style(
 
                                 def base_step():
                                     step_forward(base_call)
+
+                                fia_step = (
+                                    wrap_with_l2_flush(lambda: step_forward(fia_call), l2_evictor)
+                                    if fia_call is not None
+                                    else None
+                                )
                             else:
+                                fia_step = None
+
                                 flush = l2_evictor.flush if l2_evictor is not None else None
 
                                 def fa_step():
@@ -907,7 +1142,11 @@ def _run_bsnd_test_style(
                                         prof_root=profile_path / f"attempt_{attempt + 1}",
                                         fa_pattern=args.fa_kernel_pattern,
                                         base_pattern=args.base_kernel_pattern,
+                                        fia_step=fia_step,
+                                        fia_pattern=args.fia_kernel_pattern,
                                     )
+                                    if fia_step is not None:
+                                        record_fia_kernel_result(row, prof, fia_state)
 
                                     if attempt > 0:
                                         print(
@@ -984,8 +1223,10 @@ def _run_bsnd_test_style(
                                     evictor=l2_evictor,
                                     warmup=args.warmup,
                                     repeat=args.event_repeat,
+                                    fia_fn=(fia_call if fia_state["status"] == "pending" else None),
                                 )
                             )
+                            finalize_fia_result(row, fia_state)
                         except NotImplementedError as exc:
                             row.update(status="unsupported", error=str(exc))
                         except Exception as exc:
@@ -996,7 +1237,9 @@ def _run_bsnd_test_style(
                             f"B={batch} S={seqlen} FA={row.get('fa_mean_ms')} "
                             f"CANN={row.get('baseline_mean_ms')} "
                             f"FA_Event={row.get('fa_event_mean_ms')} "
-                            f"CANN_Event={row.get('baseline_event_mean_ms')} {row['error']}",
+                            f"CANN_Event={row.get('baseline_event_mean_ms')} "
+                            f"FIA={row.get('fia_mean_ms')} "
+                            f"FIA_Event={row.get('fia_event_mean_ms')} {row['error']}",
                             flush=True,
                         )
     if rows_out is not None:
