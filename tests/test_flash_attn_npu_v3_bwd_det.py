@@ -85,6 +85,7 @@ BSND_CASES = [
     ("bsnd_small_gqa_tail_causal", 2, 200, 300, 4, 2, 64, True, False, -1, -1),
     ("bsnd_small_mqa_tail_nc", 2, 300, 500, 4, 1, 64, False, False, -1, -1),
     ("bsnd_tiny_unaligned_causal", 2, 33, 77, 4, 4, 64, True, False, -1, -1),
+    ("bsnd_mha_causal_same_tiles_unequal", 2, 173, 256, 2, 2, 128, True, False, -1, -1),
     # ---- mid ----
     ("bsnd_mid_mha_square_causal", 1, 1024, 1024, 8, 8, 128, True, False, -1, -1),
     ("bsnd_mid_mha_square_nc", 1, 1024, 1024, 8, 8, 128, False, False, -1, -1),
