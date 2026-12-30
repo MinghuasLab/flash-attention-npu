@@ -78,6 +78,17 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+DOCKER_REPO_MOUNT="$REPO_ROOT:/workspace/flash-attention-npu"
+DOCKER_REPO_WORKDIR="/workspace/flash-attention-npu"
+if [ -f "$REPO_ROOT/.git" ]; then
+  git_common_dir="$(
+    git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir
+  )"
+  docker_repo_root="$(dirname -- "$git_common_dir")"
+  DOCKER_REPO_MOUNT="$docker_repo_root:$docker_repo_root"
+  DOCKER_REPO_WORKDIR="$REPO_ROOT"
+fi
+
 
 # ============================================================================
 # 基础配置
@@ -220,7 +231,6 @@ docker_mount_args() {
 
   printf '%s\n' "${mount_args[@]}"
 }
-
 
 privileged_args=()
 
@@ -365,7 +375,7 @@ run_build_phase() {
     "${GIT_PROXY_DOCKER_ARGS[@]}" \
     --network host \
     --ipc host \
-    -v "$REPO_ROOT:/workspace/flash-attention-npu" \
+    -v "$DOCKER_REPO_MOUNT" \
     "${cache_mount_args[@]}" \
     "${mount_args[@]}" \
     -e FLASH_ATTN_BUILD_VERSION="${FLASH_ATTN_BUILD_VERSION:-all}" \
@@ -373,10 +383,10 @@ run_build_phase() {
     -e FLASH_ATTN_SKIP_SUBMODULE_INIT=1 \
     -e GIT_CONFIG_GLOBAL=/tmp/gitconfig \
     -e CI_BENCHMARK_COMMIT_SHA="$CI_BENCHMARK_COMMIT_SHA" \
-    -w /workspace/flash-attention-npu \
+    -w "$DOCKER_REPO_WORKDIR" \
     "$CI_DOCKER_IMAGE" \
     bash -lc \
-      'git config --global --add safe.directory /workspace/flash-attention-npu && bash ci/run_ci_build.sh' &
+      'git config --global --add safe.directory "$PWD" && bash ci/run_ci_build.sh' &
 
 
   CURRENT_DOCKER_PID=$!
@@ -512,7 +522,7 @@ container=$GOLDEN_CACHE_DIR"
     "${GIT_PROXY_DOCKER_ARGS[@]}" \
     --network host \
     --ipc host \
-    -v "$REPO_ROOT:/workspace/flash-attention-npu" \
+    -v "$DOCKER_REPO_MOUNT" \
     -v "$CI_TEST_LOG_DIR_HOST:/tmp/ci_test_logs" \
     "${golden_mount_args[@]}" \
     "${mount_args[@]}" \
@@ -555,14 +565,14 @@ container=$GOLDEN_CACHE_DIR"
     -e FLASH_ATTN_BUILD_NPU="${FLASH_ATTN_BUILD_NPU:-auto}" \
     -e GIT_CONFIG_GLOBAL=/tmp/gitconfig \
     \
-    -w /workspace/flash-attention-npu \
+    -w "$DOCKER_REPO_WORKDIR" \
     "$CI_DOCKER_IMAGE" \
     bash -lc \
       'set -euo pipefail
        : "${ASCEND_RT_VISIBLE_DEVICES:?NPU visibility must be set}"
        [ "$CI_CONTAINER_DEVICE" = 0 ] || { echo "[CI][ERROR] logical NPU must be 0" >&2; exit 1; }
        echo "[CI] NPU mask: physical=$ASCEND_RT_VISIBLE_DEVICES logical=$CI_CONTAINER_DEVICE"
-       git config --global --add safe.directory /workspace/flash-attention-npu
+       git config --global --add safe.directory "$PWD"
        bash "$CI_ENTRY_SCRIPT"' &
 
 
@@ -863,7 +873,7 @@ run_reference_comparison() {
   local ref_parent ref_root ref_log comparison_csv run_rc
   local ref_worktree_added=false
   local ref_commit="$CI_BENCHMARK_REF_COMMIT"
-  ref_parent="$(mktemp -d /tmp/ci-benchmark-ref.XXXXXX)"
+  ref_parent="$(mktemp -d "$REPO_ROOT/.ci-benchmark-ref.XXXXXX")"
   ref_root="$ref_parent/worktree"
   ref_log="$CI_TEST_LOG_DIR_HOST/ref"
   comparison_csv="$CI_TEST_LOG_DIR_HOST/benchmark_comparison_${CI_BENCHMARK_ARCH_LABEL}.csv"
