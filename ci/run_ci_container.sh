@@ -868,8 +868,21 @@ run_reference_comparison() {
   ref_log="$CI_TEST_LOG_DIR_HOST/ref"
   comparison_csv="$CI_TEST_LOG_DIR_HOST/benchmark_comparison_${CI_BENCHMARK_ARCH_LABEL}.csv"
 
-  log "fetching comparison commit $CI_BENCHMARK_REF_COMMIT (depth=1)"
-  if ! git -C "$REPO_ROOT" fetch --no-tags --depth=1 origin "$ref_commit"; then
+  local fetch_attempt=1 fetch_attempts=3
+  local fetch_succeeded=false
+  while [ "$fetch_attempt" -le "$fetch_attempts" ]; do
+    log "fetching comparison commit $ref_commit (depth=1, attempt ${fetch_attempt}/${fetch_attempts})"
+    if git -C "$REPO_ROOT" fetch --no-tags --depth=1 origin "$ref_commit"; then
+      fetch_succeeded=true
+      break
+    fi
+    if [ "$fetch_attempt" -lt "$fetch_attempts" ]; then
+      log "comparison fetch failed; retrying in 15 seconds"
+      sleep 15
+    fi
+    fetch_attempt=$((fetch_attempt + 1))
+  done
+  if [ "$fetch_succeeded" != true ]; then
     cleanup_ref_worktree || true
     die "failed to fetch comparison commit"
   fi
