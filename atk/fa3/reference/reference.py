@@ -186,6 +186,7 @@ def compute_reference(context, low_precision=False):
         raise ValueError("Dropout golden requires the mask returned by the target call")
     k, v = expected_cache(context) if s["api"] == "kvcache" else (context["k"], context["v"])
     leaves = [context["q"].double(), k.double(), v.double()]
+    shared = context.get("_fp64_forward") if s["backward"] else None
     gradients = [torch.zeros_like(x) for x in leaves] if s["backward"] else None
     outputs = []
     lses = []
@@ -216,6 +217,9 @@ def compute_reference(context, low_precision=False):
         if mask is not None:
             mask = mask[b, :, :nq, :nk]
         out, lse, p, raw = _attention_parts(qb, kb, vb, s, slopes, mask, low_precision)
+        if shared is not None and not low_precision:
+            # Share the unpadded FP64 tensors, before any varlen output padding.
+            shared.publish(b, out, p, raw)
         if s["api"] == "varlen" and nq < allocated_q:
             out = torch.cat((out, out.new_zeros((allocated_q - nq, *out.shape[1:]))))
             lse = torch.cat(
@@ -228,7 +232,10 @@ def compute_reference(context, low_precision=False):
             # Reconstruct the saved output for delta from CPU probabilities.
             model_950 = low_precision and context.get("fa3_950", False) and mask is None
             if low_precision:
-                out_delta, _, p, raw = _attention_parts(qb, kb, vb, s, slopes, mask, False)
+                if shared is None:
+                    out_delta, _, p, raw = _attention_parts(qb, kb, vb, s, slopes, mask, False)
+                else:
+                    out_delta, p, raw = shared.take(b)
                 if model_950 and nk:
                     out_delta = _saved_output_950(p, vb, out_dtype)
             else:

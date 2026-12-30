@@ -2,21 +2,27 @@
 
 """Run ATK's standard comparison and retain named sweep verdicts."""
 
+from collections import deque
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 import importlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+from threading import Condition
 import time
 import traceback
 
 STANDARD_NAME = "cv_fused_double_benchmark"
+ACCURACY_LEVEL = os.getenv("ATK_ACCURACY_LEVEL", "L2")
+if ACCURACY_LEVEL not in ("L0", "L2"):
+    raise ValueError(f"Unknown ATK_ACCURACY_LEVEL: {ACCURACY_LEVEL}")
 ACCURACY = {
     STANDARD_NAME: {
-        "max_re_ratio": 2.0,
-        "avg_re_ratio": 1.2,
-        "root_mean_squared_ratio": 1.2,
+        "max_re_ratio": 10.0 if ACCURACY_LEVEL == "L0" else 2.0,
+        "avg_re_ratio": 2.0 if ACCURACY_LEVEL == "L0" else 1.2,
+        "root_mean_squared_ratio": 2.0 if ACCURACY_LEVEL == "L0" else 1.2,
     }
 }
 
@@ -106,6 +112,73 @@ def forward_outputs(outputs):
     return {name: outputs[name] for name in ("out", "lse") if name in outputs}
 
 
+class _ForwardBuffer:
+    """Pass FP64 forward tensors from high to low in batch order for one case."""
+
+    def __init__(self):
+        self._condition = Condition()
+        self._pending = deque()
+        self._closed = False
+
+    def publish(self, batch, out, prob, raw):
+        with self._condition:
+            # Limit the number of large score matrices held ahead of the consumer.
+            self._condition.wait_for(lambda: self._closed or len(self._pending) < 2)
+            if self._closed:
+                raise CancelledError("Low-precision backward stopped consuming FP64 results")
+            self._pending.append((batch, out, prob, raw))
+            self._condition.notify()
+
+    def take(self, batch):
+        with self._condition:
+            self._condition.wait_for(lambda: self._closed or self._pending)
+            if not self._pending:
+                raise CancelledError("FP64 forward stopped before producing all results")
+            if self._pending[0][0] != batch:
+                raise RuntimeError(f"Missing FP64 forward for batch element {batch}")
+            _, out, prob, raw = self._pending.popleft()
+            self._condition.notify()
+            return out, prob, raw
+
+    def close(self):
+        # Either model may fail while the other is waiting for data or space.
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+
+
+def _compute_references(context, compute_reference):
+    """Run both CPU models on the same read-only inputs, one in each thread."""
+    import torch
+
+    shared = _ForwardBuffer() if context["spec"].get("backward") else None
+    if shared is not None:
+        # Never add synchronization objects to the saved inputs or the caller's dict.
+        context = dict(context, _fp64_forward=shared)
+
+    def run(low_precision):
+        started = time.monotonic()
+        # Grad mode is thread-local. Keep the original mode in both callbacks.
+        try:
+            with torch.enable_grad():
+                result = compute_reference(context, low_precision=low_precision)
+        finally:
+            if shared is not None:
+                shared.close()
+        return result, time.monotonic() - started
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        high = pool.submit(run, False)
+        try:
+            low_result, low_s = run(True)
+        except CancelledError:
+            # Propagate the producer's error. A failing consumer keeps its own exception.
+            high.result()
+            raise
+        high_result, high_s = high.result()
+    return {"low": low_result, "high": high_result}, {"low": low_s, "high": high_s}
+
+
 def run_accuracy_api(api, run_npu, compute_reference, case_dir, save_tensor, write_json):
     import torch
 
@@ -146,22 +219,29 @@ def run_accuracy_api(api, run_npu, compute_reference, case_dir, save_tensor, wri
         return torch.zeros(1)
     started = time.monotonic()
     try:
-        context = torch.load(folder / "inputs.pt", map_location="cpu", weights_only=True)
-        if error is not None:
-            context["spec"] = context["spec"] | {"backward": False}
         phase = "high" if task.is_benchmark_task else "low"
-        with torch.enable_grad():
-            reference = compute_reference(context, low_precision=phase == "low")
         path = folder / "references.pt"
-        references = (
-            torch.load(path, map_location="cpu", weights_only=True) if path.exists() else {}
-        )
-        references[phase] = reference
-        save_tensor(path, references)
         times_path = folder / "cpu.json"
-        times = json.loads(times_path.read_text()) if times_path.exists() else {}
-        times[phase] = time.monotonic() - started
-        times["duration_s"] = sum(times[n] for n in ("high", "low") if n in times)
+        # ATK calls us twice in --single_process mode, in either phase order.
+        # run_npu clears both files before each attempt, including CT rounds.
+        references, times = {}, {}
+        if path.exists():
+            references = torch.load(path, map_location="cpu", weights_only=True)
+            times = json.loads(times_path.read_text())
+        if phase not in references:
+            context = torch.load(folder / "inputs.pt", map_location="cpu", weights_only=True)
+            if error is not None:
+                context["spec"] = context["spec"] | {"backward": False}
+            if os.getenv("ATK_PARALLEL_REFERENCE") == "1":
+                references, times = _compute_references(context, compute_reference)
+            else:
+                with torch.enable_grad():
+                    references[phase] = compute_reference(context, low_precision=phase == "low")
+                times[phase] = time.monotonic() - started
+            save_tensor(path, references)
+        reference = references[phase]
+        # low and high overlap. Sum only the elapsed time of the two ATK calls.
+        times["duration_s"] = times.get("duration_s", 0.0) + (time.monotonic() - started)
         write_json(times_path, times)
         return tuple(numeric_outputs(spec, reference).values())
     except Exception:
