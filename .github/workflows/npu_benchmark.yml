@@ -991,6 +991,7 @@ jobs:
           import csv
           import glob
           import math
+          import statistics
           import sys
           from pathlib import Path
 
@@ -1007,57 +1008,72 @@ jobs:
                           pr_ms = float(row["pr_fa_kernel_ms"])
                       except (KeyError, TypeError, ValueError):
                           continue
-                      if math.isfinite(ratio) and math.isfinite(ref_ms) and math.isfinite(pr_ms):
+                      if (
+                          math.isfinite(ratio)
+                          and math.isfinite(ref_ms)
+                          and math.isfinite(pr_ms)
+                          and ratio > 0
+                          and ref_ms > 0
+                          and pr_ms > 0
+                      ):
                           rows.append((ratio, row, ref_ms, pr_ms))
 
           def cell(value):
               return str(value or "-").replace("|", "\\|").replace("\n", " ")
 
-          lines = [
-              f"- 对比 ref: `{ref_sha}`",
-              "- Kernel speedup = ref kernel time / PR kernel time；小于 1 表示 PR 变慢。",
-          ]
-          if not rows:
-              lines.append("- 没有可比较的成功测例；请查看 Actions 日志和结果文件。")
-          else:
+          def tie_key(item):
+              row = item[1]
+              return tuple(
+                  row.get(field, "")
+                  for field in (
+                      "arch",
+                      "scenario",
+                      "group",
+                      "case_id",
+                      "layout",
+                      "fa_version",
+                      "mode",
+                      "causal",
+                  )
+              )
+
+          def case_name(row):
+              case_parts = [
+                  part
+                  for part in (row.get("scenario"), row.get("group"), row.get("case_id"))
+                  if part
+              ]
+              if case_parts:
+                  return "/".join(case_parts)
+              if row.get("batch") or row.get("seqlen"):
+                  shape = f"B={row.get('batch') or '?'} S={row.get('seqlen') or '?'}"
+              elif row.get("q_len") or row.get("kv_len"):
+                  shape = f"Q={row.get('q_len') or '?'} KV={row.get('kv_len') or '?'}"
+              else:
+                  shape = ""
+              return " ".join(part for part in (row.get("suite"), shape) if part) or "-"
+
+          def append_case_table(title, case_rows):
+              lines.extend([
+                  "",
+                  f"### {title}",
+              ])
+              if not case_rows:
+                  lines.append("- 无符合条件的测例。")
+                  return
               lines.extend([
                   "",
                   "| 架构 | Case | Layout | FA | Mode | Causal | Ref kernel ms | PR kernel ms | Speedup |",
                   "|---|---|---|---|---|---|---:|---:|---:|",
               ])
-              for ratio, row, ref_ms, pr_ms in sorted(
-                  rows,
-                  key=lambda item: (
-                      item[0],
-                      item[1].get("arch", ""),
-                      item[1].get("scenario", ""),
-                      item[1].get("group", ""),
-                      item[1].get("case_id", ""),
-                  ),
-              )[:10]:
-                  case_parts = [
-                      part
-                      for part in (row.get("scenario"), row.get("group"), row.get("case_id"))
-                      if part
-                  ]
-                  if case_parts:
-                      case_name = "/".join(case_parts)
-                  else:
-                      shape = ""
-                      if row.get("batch") or row.get("seqlen"):
-                          shape = f"B={row.get('batch') or '?'} S={row.get('seqlen') or '?'}"
-                      elif row.get("q_len") or row.get("kv_len"):
-                          shape = f"Q={row.get('q_len') or '?'} KV={row.get('kv_len') or '?'}"
-                      case_name = " ".join(
-                          part for part in (row.get("suite"), shape) if part
-                      ) or "-"
+              for ratio, row, ref_ms, pr_ms in case_rows:
                   lines.append(
                       "| "
                       + " | ".join(
                           cell(value)
                           for value in (
                               row.get("arch"),
-                              case_name,
+                              case_name(row),
                               row.get("layout"),
                               row.get("fa_version"),
                               row.get("mode"),
@@ -1069,6 +1085,61 @@ jobs:
                       )
                       + " |"
                   )
+
+          lines = [
+              f"- 对比 ref: `{ref_sha}`",
+              "- Kernel speedup = ref kernel time / PR kernel time；小于 1 表示 PR 变慢。",
+          ]
+          if not rows:
+              lines.append("- 没有可比较的成功测例；请查看 Actions 日志和结果文件。")
+          else:
+              worse = sorted(
+                  (item for item in rows if item[0] < 1.0),
+                  key=lambda item: (item[0], tie_key(item)),
+              )[:5]
+              best = sorted(
+                  (item for item in rows if item[0] > 1.0),
+                  key=lambda item: (-item[0], tie_key(item)),
+              )[:5]
+              append_case_table("PR 变慢 Top 5 (speedup < 1)", worse)
+              append_case_table("PR 提升 Top 5 (speedup > 1)", best)
+
+              ratios = [item[0] for item in rows]
+              slower_count = sum(ratio < 1.0 for ratio in ratios)
+              faster_count = sum(ratio > 1.0 for ratio in ratios)
+              equal_count = len(ratios) - slower_count - faster_count
+              lines.extend([
+                  "",
+                  "### 总体摘要",
+                  f"- 匹配测例：{len(ratios)}；PR 变慢：{slower_count}；PR 提升：{faster_count}；持平：{equal_count}",
+                  f"- 逐测例 speedup 中位数：{statistics.median(ratios):.3f}x；平均值：{statistics.mean(ratios):.3f}x",
+                  "- 均值和中位数均基于逐测例 speedup，不按运行时间加权。",
+              ])
+
+              scenario_groups = {}
+              for ratio, row, _, _ in rows:
+                  if row.get("suite") != "scenario":
+                      continue
+                  key = (row.get("arch") or "-", row.get("scenario") or row.get("group") or "-")
+                  scenario_groups.setdefault(key, []).append(ratio)
+
+              lines.extend([
+                  "",
+                  "### Scenario 摘要",
+              ])
+              if scenario_groups:
+                  lines.extend([
+                      "",
+                      "| 架构 | Scenario | 匹配测例数 | Speedup 中位数 | Speedup 平均值 |",
+                      "|---|---|---:|---:|---:|",
+                  ])
+                  for (arch, scenario), values in sorted(scenario_groups.items()):
+                      lines.append(
+                          f"| {cell(arch)} | {cell(scenario)} | {len(values)} | "
+                          f"{statistics.median(values):.3f}x | {statistics.mean(values):.3f}x |"
+                      )
+              else:
+                  lines.append("- 本次没有可汇总的 scenario 测例。")
 
           output_path.write_text("\n".join(lines), encoding="utf-8")
           PY
