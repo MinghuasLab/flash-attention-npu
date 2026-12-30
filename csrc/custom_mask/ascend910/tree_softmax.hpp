@@ -14,6 +14,17 @@
 
 #include "../../ascend910/flash_attn_npu_3/online_softmax.hpp"
 
+// CANN 9.0 renamed the tensor-scalar comparison API from CompareScalar to Compares.
+#ifndef FA3_MASK_COMPARES_API
+#define FA3_MASK_COMPARES_API 0
+#endif
+
+#if FA3_MASK_COMPARES_API
+#define FA3_TREE_COMPARE_SCALAR AscendC::Compares
+#else
+#define FA3_TREE_COMPARE_SCALAR AscendC::CompareScalar
+#endif
+
 namespace Catlass::Epilogue::Block {
 
 // A separate epilogue only for custom TND masks. The upstream epilogue still
@@ -86,8 +97,9 @@ class TreeSoftmax910 {
         // The packed prefetch ring can reuse treeBitsUbTensor. Keep both the
         // scalar and the predicate in separate blocks of vector scratch.
         auto visible = tvUbTensor.template ReinterpretCast<uint8_t>()[FLOAT_BLOCK_SIZE * sizeof(float)];
-        AscendC::Compares<float, uint8_t, false>(visible, gmUbTensor[offset], TREE_MASK_VALUE, AscendC::CMPMODE::GT,
-                                                 AscendC::MASK_PLACEHOLDER, 1, AscendC::UnaryRepeatParams{});
+        FA3_TREE_COMPARE_SCALAR<float, uint8_t, false>(visible, gmUbTensor[offset], TREE_MASK_VALUE,
+                                                       AscendC::CMPMODE::GT, AscendC::MASK_PLACEHOLDER, 1,
+                                                       AscendC::UnaryRepeatParams{});
         AscendC::Duplicate(tvUbTensor, static_cast<float>(static_cast<int64_t>(kvSeqlen)), FLOAT_BLOCK_SIZE);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::SetCmpMask(tvUbTensor);
@@ -289,7 +301,7 @@ class TreeSoftmax910 {
                 for (uint32_t i = 0; i < chunkRows; ++i) {
                     AscendC::Cast<half, uint8_t>(treeCastUbTensor, staging[i * copyBytes],
                                                  AscendC::RoundMode::CAST_NONE, columnNumRound);
-                    AscendC::Compares<half, uint8_t, false>(
+                    FA3_TREE_COMPARE_SCALAR<half, uint8_t, false>(
                         treeBitsUbTensor[i * TREE_BITS_SLOT_STRIDE], treeCastUbTensor, static_cast<half>(0),
                         AscendC::CMPMODE::EQ, AscendC::MASK_PLACEHOLDER, static_cast<uint8_t>(compareRepeats),
                         AscendC::UnaryRepeatParams{});
@@ -333,3 +345,5 @@ class TreeSoftmax910 {
 };
 
 } // namespace Catlass::Epilogue::Block
+
+#undef FA3_TREE_COMPARE_SCALAR
