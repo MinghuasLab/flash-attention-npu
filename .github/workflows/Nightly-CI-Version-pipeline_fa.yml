@@ -22,13 +22,13 @@ on:
         default: ''
         type: string
       atk_overlap:
-        description: '910B: overlap case generation and build (1/0, default 1)'
+        description: 'Both platforms: overlap case generation and build (1/0, default 1)'
         type: string
       atk_fa3_batch_size:
-        description: '910B: FA3 batch size (default 128)'
+        description: 'Both platforms: FA3 batch size (default 128)'
         type: string
       atk_accuracy_level:
-        description: '910B: ATK accuracy (L0/L2, default L0)'
+        description: 'Both platforms: ATK accuracy (L0/L2, default L0)'
         type: string
       count:
         description: 'Total cases per flavor (blank = sampling.json full counts)'
@@ -122,10 +122,12 @@ jobs:
       ATK_SEED: ${{ inputs.seed }}
       ATK_COUNT: ${{ inputs.count }}
       ATK_REF: ${{ inputs.ref || 'main' }}
-      ATK_OVERLAP: ${{ inputs.atk_overlap || vars.NIGHTLY_OVERLAP_910 || '1' }}
-      ATK_FA3_BATCH_SIZE: ${{ inputs.atk_fa3_batch_size || vars.NIGHTLY_FA3_BATCH_910 || '128' }}
-      ATK_ACCURACY_LEVEL: ${{ inputs.atk_accuracy_level || vars.NIGHTLY_ACCURACY_910 || 'L0' }}
-      ATK_PARALLEL_REFERENCE: ${{ vars.NIGHTLY_PARALLEL_REFERENCE_910 || '1' }}
+      ATK_OVERLAP: ${{ inputs.atk_overlap || vars[format('NIGHTLY_OVERLAP_{0}', matrix.arch)] || '1' }}
+      ATK_FA3_BATCH_SIZE: >-
+        ${{ inputs.atk_fa3_batch_size || vars[format('NIGHTLY_FA3_BATCH_{0}', matrix.arch)] || '128' }}
+      ATK_ACCURACY_LEVEL: >-
+        ${{ inputs.atk_accuracy_level || vars[format('NIGHTLY_ACCURACY_{0}', matrix.arch)] || 'L0' }}
+      ATK_PARALLEL_REFERENCE: ${{ vars[format('NIGHTLY_PARALLEL_REFERENCE_{0}', matrix.arch)] || '1' }}
       CI_CONTAINER_SCOPE: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.arch }}
     steps:
       - name: Allocate an isolated operator checkout
@@ -187,8 +189,12 @@ jobs:
         run: |
           set -euo pipefail
           prepare_pid=''
+          if [[ $ATK_FLAVOR != all && " $ATK_FLAVORS " != *" $ATK_FLAVOR "* ]]; then
+            echo "Unsupported flavor $ATK_FLAVOR on $CANN_NPU" >&2
+            exit 2
+          fi
           # Older operator refs do not contain the new ATK handoff code.
-          if [[ $CANN_NPU == 910 && -f $CI_HELPERS_DIR/atk/sweep/nightly_cases.py ]]; then
+          if [[ -f $CI_HELPERS_DIR/atk/sweep/nightly_cases.py ]]; then
             [[ $ATK_OVERLAP =~ ^[01]$ && $ATK_PARALLEL_REFERENCE =~ ^[01]$ ]]
             [[ $ATK_FA3_BATCH_SIZE =~ ^[1-9][0-9]*$ && $ATK_ACCURACY_LEVEL =~ ^L[02]$ ]]
             echo 'ATK_NIGHTLY_OPTIMIZED=1' >> "$GITHUB_ENV"
@@ -338,10 +344,6 @@ jobs:
           ATK_WORKSPACE: ${{ steps.atk_dir.outputs.path }}
         run: |
           set -euo pipefail
-          if [ "$FLASH_ATTN_BUILD_NPU" = 950 ] && [ "$ATK_FLAVOR" = fa2 ]; then
-            echo "fa2 has no 950 backend" >&2
-            exit 2
-          fi
           if [[ "$FLASH_ATTN_SKIP_PACKED" != 0 && "$FLASH_ATTN_SKIP_PACKED" != 1 ]]; then
             echo "FLASH_ATTN_SKIP_PACKED must be 0 or 1" >&2
             exit 2
