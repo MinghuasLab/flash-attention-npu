@@ -21,6 +21,15 @@ on:
         required: false
         default: ''
         type: string
+      atk_overlap:
+        description: 'Both platforms: overlap case generation and build (1/0, default 1)'
+        type: string
+      atk_fa3_batch_size:
+        description: 'Both platforms: FA3 batch size (default 128)'
+        type: string
+      atk_accuracy_level:
+        description: 'Both platforms: ATK accuracy (L0/L2, default L0)'
+        type: string
       count:
         description: 'Total cases per flavor (blank = sampling.json full counts)'
         required: false
@@ -108,6 +117,17 @@ jobs:
       ASCEND_OPP_PATH: ''
       ASCEND_AICPU_PATH: ''
       ATK_FLAVORS: ${{ matrix.flavors }}
+      ATK_FLAVOR: ${{ inputs.flavor || 'all' }}
+      FLASH_ATTN_SKIP_PACKED: ${{ vars.FLASH_ATTN_SKIP_PACKED || '0' }}
+      ATK_SEED: ${{ inputs.seed }}
+      ATK_COUNT: ${{ inputs.count }}
+      ATK_REF: ${{ inputs.ref || 'main' }}
+      ATK_OVERLAP: ${{ inputs.atk_overlap || vars[format('NIGHTLY_OVERLAP_{0}', matrix.arch)] || '1' }}
+      ATK_FA3_BATCH_SIZE: >-
+        ${{ inputs.atk_fa3_batch_size || vars[format('NIGHTLY_FA3_BATCH_{0}', matrix.arch)] || '128' }}
+      ATK_ACCURACY_LEVEL: >-
+        ${{ inputs.atk_accuracy_level || vars[format('NIGHTLY_ACCURACY_{0}', matrix.arch)] || 'L0' }}
+      ATK_PARALLEL_REFERENCE: ${{ vars[format('NIGHTLY_PARALLEL_REFERENCE_{0}', matrix.arch)] || '1' }}
       CI_CONTAINER_SCOPE: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ matrix.arch }}
     steps:
       - name: Allocate an isolated operator checkout
@@ -168,6 +188,39 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          prepare_pid=''
+          if [[ $ATK_FLAVOR != all && " $ATK_FLAVORS " != *" $ATK_FLAVOR "* ]]; then
+            echo "Unsupported flavor $ATK_FLAVOR on $CANN_NPU" >&2
+            exit 2
+          fi
+          # Older operator refs do not contain the new ATK handoff code.
+          if [[ -f $CI_HELPERS_DIR/atk/sweep/nightly_cases.py ]]; then
+            [[ $ATK_OVERLAP =~ ^[01]$ && $ATK_PARALLEL_REFERENCE =~ ^[01]$ ]]
+            [[ $ATK_FA3_BATCH_SIZE =~ ^[1-9][0-9]*$ && $ATK_ACCURACY_LEVEL =~ ^L[02]$ ]]
+            echo 'ATK_NIGHTLY_OPTIMIZED=1' >> "$GITHUB_ENV"
+            if [[ $ATK_OVERLAP == 1 ]]; then
+              prepared="${NIGHTLY_WHEEL_DIR%/*}/prepared"
+              mkdir "$prepared"
+              read -ra flavors <<< "$ATK_FLAVORS"
+              if [[ $ATK_FLAVOR != all ]]; then flavors=("$ATK_FLAVOR"); fi
+              docker run --rm --network none --user "$(id -u):$(id -g)" --entrypoint bash \
+                --label "com.flash-attention-npu.ci.scope=$CI_CONTAINER_SCOPE" \
+                --cpus 8 --memory 24g -e HOME=/tmp -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
+                -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
+                -e FLASH_ATTN_BUILD_NPU="$CANN_NPU" -e FLASH_ATTN_SKIP_PACKED \
+                -e ATK_SEED -e ATK_COUNT -e ATK_ACCURACY_LEVEL \
+                -v "$CI_HELPERS_DIR/atk:/src:ro" -v "$prepared:/prepared" "$CI_DOCKER_IMAGE" -ec '
+                  if [[ -f /usr/local/Ascend/ascend-toolkit/set_env.sh ]]; then
+                    source /usr/local/Ascend/ascend-toolkit/set_env.sh
+                  else
+                    source /usr/local/Ascend/cann/set_env.sh
+                  fi
+                  cp -r /src /tmp/atk
+                  cd /tmp/atk
+                  python3 sweep/nightly_cases.py prepare /prepared "$@"' bash "${flavors[@]}" &
+              prepare_pid=$!
+            fi
+          fi
           mount_args=()
           for path in /usr/local/dcmi /etc/ascend_install.info; do
             if [ -e "$path" ]; then
@@ -202,6 +255,10 @@ jobs:
               wheels=(/ws/wheels/*.whl)
               test "${#wheels[@]}" -eq 1
               chmod a+r "${wheels[0]}"'
+          if [[ -n $prepare_pid ]]; then
+            wait "$prepare_pid"
+            echo "ATK_PREPARED_DIR=$prepared" >> "$GITHUB_ENV"
+          fi
 
       - name: Upload Nightly wheel artifact
         if: >-
@@ -285,17 +342,8 @@ jobs:
         shell: bash
         env:
           ATK_WORKSPACE: ${{ steps.atk_dir.outputs.path }}
-          ATK_FLAVOR: ${{ inputs.flavor || 'all' }}
-          FLASH_ATTN_SKIP_PACKED: ${{ vars.FLASH_ATTN_SKIP_PACKED || '0' }}
-          ATK_SEED: ${{ inputs.seed }}
-          ATK_COUNT: ${{ inputs.count }}
-          ATK_REF: ${{ inputs.ref || 'main' }}
         run: |
           set -euo pipefail
-          if [ "$FLASH_ATTN_BUILD_NPU" = 950 ] && [ "$ATK_FLAVOR" = fa2 ]; then
-            echo "fa2 has no 950 backend" >&2
-            exit 2
-          fi
           if [[ "$FLASH_ATTN_SKIP_PACKED" != 0 && "$FLASH_ATTN_SKIP_PACKED" != 1 ]]; then
             echo "FLASH_ATTN_SKIP_PACKED must be 0 or 1" >&2
             exit 2
@@ -314,6 +362,12 @@ jobs:
           wheel_args=()
           if [ "$GITHUB_EVENT_NAME" = schedule ] || [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             wheel_args=(-e NIGHTLY_TEST_WHEEL=1 -v "$NIGHTLY_WHEEL_DIR:/ws/nightly-wheels:ro")
+          fi
+          if [[ ${ATK_NIGHTLY_OPTIMIZED:-0} == 1 ]]; then
+            wheel_args+=(-e ATK_FA3_BATCH_SIZE -e ATK_ACCURACY_LEVEL -e ATK_PARALLEL_REFERENCE)
+            if [[ $ATK_OVERLAP == 1 ]]; then
+              wheel_args+=(-e ATK_PREPARED_DIR=/prepared -v "${ATK_PREPARED_DIR:?}:/prepared:ro")
+            fi
           fi
           status=0
           for flavor in $flavors; do
