@@ -782,6 +782,36 @@ def test_flash_attn_varlen_metadata_flashdecode_matches_host_tiling():
     assert_fa_close(lse_metadata, lse_host, lse_host, name="metadata FlashDecode lse")
 
 
+@pytest.mark.skipif("Ascend910" not in _device_name, reason="Ascend910 only")
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("num_heads,kv_heads", [(0, 1), (3, 0)])
+@pytest.mark.parametrize("disable_scheduler_metadata", [True, False])
+def test_forward_rejects_zero_heads(varlen, num_heads, kv_heads, disable_scheduler_metadata):
+    q = torch.zeros((1, 8, num_heads, 64), dtype=torch.bfloat16, device="npu")
+    k = torch.zeros((1, 8, kv_heads, 64), dtype=q.dtype, device=q.device)
+    v = torch.zeros_like(k)
+    message = (
+        "heads in query and key/value must be positive"
+        if disable_scheduler_metadata
+        else "invalid batch or head dimensions"
+    )
+    with pytest.raises(RuntimeError, match=message):
+        if varlen:
+            cu = _int32_npu([0, 8])
+            flash_attn_varlen_func(
+                q[0],
+                k[0],
+                v[0],
+                cu_seqlens_q=cu,
+                cu_seqlens_k=cu,
+                max_seqlen_q=8,
+                max_seqlen_k=8,
+                disable_scheduler_metadata=disable_scheduler_metadata,
+            )
+        else:
+            flash_attn_func(q, k, v, disable_scheduler_metadata=disable_scheduler_metadata)
+
+
 @pytest.mark.skipif("Ascend910" not in _device_name, reason="Ascend910-only FD tiling ABI")
 @pytest.mark.parametrize(
     ("num_splits", "expected_fd"),
