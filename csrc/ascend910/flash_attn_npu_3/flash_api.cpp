@@ -81,6 +81,13 @@ static int32_t CheckedFwdDimension(int64_t value, const char* name)
     return static_cast<int32_t>(value);
 }
 
+static void CheckSplitKVLayout(int64_t num_splits, bool paged_KV, bool is_varlen_q, bool mlaDecodePerfShape)
+{
+    TORCH_CHECK(num_splits <= 1 || (paged_KV && is_varlen_q) || mlaDecodePerfShape,
+                "NPU FlashAttention num_splits>1 currently requires paged KV cache and varlen-q (TND) layout, "
+                "except for the MLA decode performance shape");
+}
+
 struct FwdMaskDerivation {
     bool is_causal;
     bool is_local;
@@ -311,6 +318,7 @@ std::vector<at::Tensor> mha_fwd(
     const int64_t kv_seqlen_allocated =
         is_bnsd ? static_cast<int64_t>(k.size(2)) : (k.dim() == 4 ? static_cast<int64_t>(k.size(1)) : 0);
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
+    TORCH_CHECK(num_heads > 0 && num_heads_k > 0, "Number of heads in query and key/value must be positive");
     if (paged_KV) {
         TORCH_CHECK(k.dim() == 4 && v.dim() == 4,
                     "paged KV cache must have shape (num_pages, page_size, num_heads, head_dim)");
@@ -370,6 +378,11 @@ std::vector<at::Tensor> mha_fwd(
     TORCH_CHECK(k.size(-1) == head_size_og, "query and key must have the same head dimension");
     TORCH_CHECK(is_mla || v.size(-1) == head_size_og, "query and value must have the same head dimension");
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+
+    const bool mlaDecodePerfShape =
+        MlaDecodePerf::MatchesShape(seqlen_q, num_heads, num_heads_k, head_size_og, k.size(-1), head_size_v);
+    TORCH_CHECK(has_q_v || !mlaDecodePerfShape, "MLA decode performance shape requires q_v");
+    CheckSplitKVLayout(num_splits, paged_KV, is_varlen_q, mlaDecodePerfShape);
 
     if (out_.has_value()) {
         out = out_.value();
@@ -457,10 +470,6 @@ std::vector<at::Tensor> mha_fwd(
         TORCH_CHECK(!appendKV, "TND total_q=0 does not support append-KV cache updates");
         return {out, softmaxlse};
     }
-
-    const bool mlaDecodePerfShape =
-        MlaDecodePerf::MatchesShape(seqlen_q, num_heads, num_heads_k, head_size_og, k.size(-1), head_size_v);
-    TORCH_CHECK(has_q_v || !mlaDecodePerfShape, "MLA decode performance shape requires q_v");
 
     if (scheduler_metadata_.has_value()) {
         auto schedMd = scheduler_metadata_.value();
@@ -868,9 +877,7 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
                 "] (0 = auto; upper bound = number of AI cores). ");
     const bool mlaDecodePerfShape =
         MlaDecodePerf::MatchesShape(max_seqlen_q, num_heads_q, num_heads_kv, headdim, headdim, headdim_v);
-    TORCH_CHECK(num_splits <= 1 || (page_size.has_value() && is_varlen_q) || mlaDecodePerfShape,
-                "NPU FlashAttention num_splits>1 currently requires paged KV cache and varlen-q (TND) layout, "
-                "except for the MLA decode performance shape");
+    CheckSplitKVLayout(num_splits, page_size.has_value(), is_varlen_q, mlaDecodePerfShape);
     FwdMaskDerivation maskDer = DeriveFwdMask(causal, window_size_left, window_size_right, max_seqlen_q, max_seqlen_k);
     FAMetadataArgs args{};
     args.seqlensQAddr = is_varlen_q ? reinterpret_cast<uint64_t>(seqlensQDev) : 0ULL;

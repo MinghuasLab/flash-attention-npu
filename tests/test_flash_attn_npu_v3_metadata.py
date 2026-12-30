@@ -847,6 +847,42 @@ def test_flash_attn_kvcache_metadata_flash_decode(
             )
 
 
+@pytest.mark.skipif(not _is_ascend910(), reason="Ascend910 only")
+@pytest.mark.parametrize("paged,varlen_q", [(False, False), (True, False), (False, True)])
+def test_kvcache_rejects_unsupported_split_layout(paged, varlen_q):
+    q = torch.zeros((1, 200, 3, 1), dtype=torch.bfloat16, device="npu")
+    k = torch.zeros((1, 128 if paged else 32, 1, 1), dtype=q.dtype, device=q.device)
+    v = torch.zeros_like(k)
+    table = _int32_npu([[0]]) if paged else None
+    kwargs = dict(
+        cache_seqlens=_int32_npu([32]),
+        cu_seqlens_q=_int32_npu([0, 200]) if varlen_q else None,
+        window_size=(0, 1),
+        num_splits=5,
+    )
+    message = "num_splits>1 currently requires paged KV cache and varlen-q"
+    with pytest.raises(RuntimeError, match=message):
+        flash_attn_with_kvcache(
+            q[0] if varlen_q else q,
+            k,
+            v,
+            page_table=table,
+            max_seqlen_q=200 if varlen_q else None,
+            **kwargs,
+        )
+    with pytest.raises(RuntimeError, match=message):
+        get_scheduler_metadata(
+            batch_size=1,
+            max_seqlen_q=200,
+            max_seqlen_k=k.size(1),
+            num_heads_q=3,
+            num_heads_kv=1,
+            headdim=1,
+            page_size=128 if paged else None,
+            **kwargs,
+        )
+
+
 @pytest.mark.parametrize("data_type, num_splits", KV_CACHE_FD_CONSTANT_CASES)
 @pytest.mark.skipif(not _is_ascend910(), reason="Ascend910 only")
 def test_flash_attn_kvcache_metadata_fd_constant_value(data_type, num_splits):

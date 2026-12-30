@@ -1985,6 +1985,14 @@ def _dimension_test_tensor(shape, dtype):
     reason="Ascend910 only",
 )
 class TestQueryDimensionBounds:
+    @pytest.mark.parametrize("num_heads,kv_heads", [(0, 1), (3, 0)])
+    def test_kvcache_rejects_zero_heads(self, num_heads, kv_heads):
+        q = torch.zeros((1, 200, num_heads, 1), dtype=torch.bfloat16, device="npu")
+        k = torch.zeros((1, 32, kv_heads, 1), dtype=q.dtype, device=q.device)
+        v = torch.zeros_like(k)
+        with pytest.raises(RuntimeError, match="heads in query and key/value must be positive"):
+            flash_attn_with_kvcache(q, k, v, cache_seqlens=32, window_size=(0, 1))
+
     @pytest.mark.parametrize("execution", ["eager", "fake"])
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("axis,name", [(0, "batch_size"), (1, "seqlen_q")])
