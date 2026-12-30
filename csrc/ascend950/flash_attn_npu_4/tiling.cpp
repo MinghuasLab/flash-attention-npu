@@ -200,9 +200,10 @@ void FAInferTiling::FillBasicTilingData(FAInferTilingData& faTilingData)
     faTilingData.set_innerPrec(0);
     faTilingData.set_actSeqAval(0);
     // Same helper the metadata kernel uses, so both cannot disagree.
-    faTilingData.set_taskOrderMode(fa950_task::TaskOrderMode(static_cast<uint32_t>(faInfo_.maskType),
-                                                             static_cast<uint32_t>(faInfo_.maxQSeqlen),
-                                                             faInfo_.maxKvSeqlen, faInfo_.embeddingSize));
+    faTilingData.set_taskOrderMode(
+        fa950_task::TaskOrderMode(static_cast<uint32_t>(faInfo_.maskType), static_cast<uint32_t>(faInfo_.maxQSeqlen),
+                                  faInfo_.maxKvSeqlen, faInfo_.embeddingSize, static_cast<uint32_t>(faInfo_.kvHeads),
+                                  qBaseTile_, blockNum_, static_cast<uint32_t>(faInfo_.batch)));
     faTilingData.set_qBaseTile(qBaseTile_);
     faTilingData.set_kvBaseTile(kvBaseTile_);
     faTilingData.set_qkL1TileM(qkL1TileM_);

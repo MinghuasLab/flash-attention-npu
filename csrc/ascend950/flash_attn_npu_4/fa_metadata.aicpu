@@ -684,7 +684,8 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args)
                                   minQSeqlen > 0U && maxQSeqlen <= 16 &&
                                   maxQSeqlen * groupSizeForFlashDecode <= 128 && maxKvSeqlen >= 1024;
     tilingData->taskOrderMode = fa950_task::TaskOrderMode(
-        metadataArgs->maskType, maxQSeqlen, maxKvSeqlen, metadataArgs->embeddingSize);
+        metadataArgs->maskType, maxQSeqlen, maxKvSeqlen, metadataArgs->embeddingSize, metadataArgs->numHeadsK,
+        tilingData->qBaseTile, metadataArgs->blockDim, metadataArgs->batch);
     const bool contiguous = (metadataArgs->layout == static_cast<uint32_t>(FwdLayout::BSND) ||
                              metadataArgs->layout == static_cast<uint32_t>(FwdLayout::TND)) &&
                             metadataArgs->pagedCacheFlag == 0U && metadataArgs->maskType == 0U &&

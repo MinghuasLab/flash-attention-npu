@@ -298,20 +298,21 @@ struct Task {
 //   bit0 S_MAJOR: S-major order (head inner), head-major otherwise
 //   bit1 SNAKE:   causal walk from the heaviest Q tile down, with odd waves reversed
 //   bit2 CONTIGUOUS: dense unmasked prefill, per-core contiguous task ranges with heads fastest inside a range
+//   bit3 LOCAL:  causal walk that keeps the head-major K/V stream (see TaskOrderMode)
 constexpr uint32_t TASK_ORDER_S_MAJOR = 1U;
 constexpr uint32_t TASK_ORDER_SNAKE = 2U;
 constexpr uint32_t TASK_ORDER_CONTIGUOUS = 4U;
+constexpr uint32_t TASK_ORDER_LOCAL = 8U;
 
-// Long Q with a tiny KV footprint favors head-major: K/V stays cache-resident
-// while many Q tiles are in flight, and spreading adjacent tasks across KV heads
-// avoids hammering one head's K/V lines. S-major wins for longer KV. Causal adds
-// SNAKE to cancel the triangular Q-tile skew across cores.
+constexpr uint64_t TASK_ORDER_HEAD_FAST_MAX_KV_BYTES = 128ULL << 20; // K+V of all batches and KV heads
+
 constexpr uint64_t TASK_ORDER_HEAD_MAJOR_MAX_KV_BYTES = 4ULL << 20; // K+V per KV head
 constexpr uint32_t TASK_ORDER_HEAD_MAJOR_MIN_Q_OVER_KV = 4U;
 
 // maskType: 0 = none, 1 = causal, 2 = band.
 FA950_TASK_INLINE uint32_t TaskOrderMode(uint32_t maskType, uint32_t maxQSeqlen, uint32_t maxKvSeqlen,
-                                         uint32_t embeddingSize)
+                                         uint32_t embeddingSize, uint32_t kvHeads = 0U, uint32_t qTile = 128U,
+                                         uint32_t cores = 0U, uint32_t batch = 1U)
 {
     if (maskType > 1U) {
         return 0U;
@@ -323,7 +324,18 @@ FA950_TASK_INLINE uint32_t TaskOrderMode(uint32_t maskType, uint32_t maxQSeqlen,
     if (headMajor) {
         return 0U;
     }
-    return TASK_ORDER_S_MAJOR | (maskType == 1U ? TASK_ORDER_SNAKE : 0U);
+    uint32_t mode = TASK_ORDER_S_MAJOR | (maskType == 1U ? TASK_ORDER_SNAKE : 0U);
+    if (maskType == 1U && kvHeads != 0U && cores > 1U) {
+        const uint64_t totalKvBytes = kvBytesPerHead * kvHeads * (batch == 0U ? 1U : batch);
+        const uint32_t qTiles = qTile == 0U ? 1U : CeilDiv(maxQSeqlen, qTile);
+        uint32_t width = (cores + qTiles / 2U) / qTiles;
+        width = width < 1U ? 1U : (width > kvHeads ? kvHeads : width);
+        const uint32_t waveHeads = cores < kvHeads ? cores : kvHeads;
+        if (totalKvBytes >= TASK_ORDER_HEAD_FAST_MAX_KV_BYTES && (cores % kvHeads) != 0U && waveHeads > width) {
+            mode |= TASK_ORDER_LOCAL;
+        }
+    }
+    return mode;
 }
 
 // One div/mod pair serves both walks: the stride is the fast axis of the chosen
@@ -340,45 +352,118 @@ FA950_TASK_INLINE Task Decode(const Shape& shape, uint32_t index, uint32_t group
     if (tail) {
         headIndex = index - shape.fullTasks;
         qTileIndex = shape.fullBlocks;
-    } else if ((orderMode & TASK_ORDER_SNAKE) != 0U && cores > 1U && shape.fullBlocks > 1U) {
-        // Causal tasks cost one extra KV tile per Q-tile step, so walk Q tiles from the
-        // heaviest down and reverse the lane order on odd waves. Every core gets one task
-        // per wave (index % cores), so pairing a light wave with a heavy one evens the
-        // per-core total; waves that straddle the task count are left in order.
+    } else if (shape.fullTasks < cores && cores > 1U && shape.fullBlocks > 1U && group == 1U &&
+               (orderMode & (TASK_ORDER_SNAKE | TASK_ORDER_LOCAL)) != 0U) {
+        // MHA below one wave: keep the S-major ascending walk (direction flipped
+        // on odd batches). With so few tasks per batch the descending walks
+        // concentrate the heavy tiles on the first cores of a wave and the light
+        // ones on the cores that straddle into the next batch; measured -0.10
+        // speedup on 2198/2637/2826 (fullTasks 16/16/24 on 28 cores).
+        headIndex = index / shape.fullBlocks;
+        qTileIndex = index - headIndex * shape.fullBlocks;
+        if ((batchIndex & 1U) != 0U) {
+            qTileIndex = shape.fullBlocks - 1U - qTileIndex;
+        }
+    } else if ((orderMode & TASK_ORDER_LOCAL) != 0U && cores > 1U && shape.fullBlocks > 1U) {
+        // LOCAL: longest-Q-first walk that keeps each wave's K/V in a small
+        // head slab. Tasks are grouped into slabs of W = round(cores/fullBlocks)
+        // head tasks (about one wave worth of q tiles per head), and inside a
+        // slab the heads are the fast axis with q tiles descending. A wave then
+        // covers ~fullBlocks*W tasks over W heads instead of min(cores, heads)
+        // heads, so the K/V read of a head stays resident across the q tiles of
+        // the same wave while the triangular work per core stays balanced.
+        // Odd-wave lane mirroring pairs a heavy q tile with a light one, exactly
+        // as in SNAKE.
         uint32_t p = index;
         const uint32_t wave = p / cores;
         const uint32_t lane = p - wave * cores;
-        // batchCount > 1 mirrors every odd wave; the caller keeps the mirrored odd
-        // last wave on in-range slots.
-        const bool mirror = (wave & 1U) != 0U && (batchCount > 1U || (wave + 1U) * cores <= shape.fullTasks);
-        if (mirror) {
+        if ((wave & 1U) != 0U && (wave + 1U) * cores <= shape.fullTasks) {
             p = wave * cores + (cores - 1U - lane);
         }
-        if (batchCount > 1U) {
-            // Uniform batches walked as one sequence: tail slots first (highest Q rows),
-            // then Q tile outer with batch and head inner.
-            const uint32_t tailTasks = shape.totalTasks - shape.fullTasks;
-            const uint32_t tailSlots = tailTasks * batchCount;
-            if (p < tailSlots) {
-                batch = p / tailTasks;
-                headIndex = p - batch * tailTasks;
-                qTileIndex = shape.fullBlocks;
-                tail = true;
+        const uint32_t fullBlocks = shape.fullBlocks;
+        const uint32_t headTasks = shape.fullHeadTasks;
+        uint32_t width = (cores + fullBlocks / 2U) / fullBlocks;
+        if (width < 1U) {
+            width = 1U;
+        }
+        if (width > headTasks) {
+            width = headTasks;
+        }
+        const uint32_t slabSize = fullBlocks * width;
+        const uint32_t fullSlabs = headTasks / width;
+        const uint32_t fullTasks = fullSlabs * slabSize;
+        if (p < fullTasks) {
+            const uint32_t slab = p / slabSize;
+            const uint32_t inSlab = p - slab * slabSize;
+            qTileIndex = fullBlocks - 1U - inSlab / width;
+            headIndex = slab * width + inSlab % width;
+        } else {
+            const uint32_t rem = p - fullTasks;
+            const uint32_t firstHead = fullSlabs * width;
+            const uint32_t remHeads = headTasks - firstHead;
+            if (remHeads != 0U) {
+                qTileIndex = fullBlocks - 1U - rem / remHeads;
+                headIndex = firstHead + rem % remHeads;
+            }
+        }
+        // fullTasks < cores: alternate Q-tile direction across adjacent batches.
+        if (shape.fullTasks < cores && (batchIndex & 1U) != 0U) {
+            qTileIndex = fullBlocks - 1U - qTileIndex;
+        }
+    } else if ((orderMode & TASK_ORDER_SNAKE) != 0U && cores > 1U && shape.fullBlocks > 1U) {
+        // SNAKE (causal/work-skewed walks): hand the heaviest Q tiles out first.
+        // Walking qTile descending with the head-task index fastest makes the
+        // round-robin launch (taskIdx = core + k*cores) a longest-processing-
+        // time-first walk: every full wave holds one descending rank per core.
+        //
+        // fullTasks >= cores: the round-robin launch spans batches, so a batch
+        // boundary lands in the middle of a core wave. The old per-batch lane
+        // mirroring assumed every batch started on core 0, so with a non-multiple
+        // batch size (e.g. 32 tasks on 28 cores, batch 2) the heavy ranks of
+        // batch 1 landed on the same cores that already owned batch 0's heavy
+        // ranks (measured core work 64 vs 37.7 average). Rank the slots by the
+        // core they actually land on: the slot's global position is
+        // batchIndex*fullTasks + index, its core is that position % cores and
+        // its layer is index / cores (a slot's position inside its core is
+        // index % cores). Directions alternate per layer and per batch so each
+        // core pairs a heavy layer with a light one both inside one batch and
+        // across adjacent batches; the partial last layer keeps its own order.
+        // On 28 cores / fullTasks 32 this cuts the worst core from 64 to 41
+        // (average 37.7); shapes whose batch fits a core multiple are unchanged.
+        //
+        // fullTasks < cores: keep the plain lane walk (one partial wave), with
+        // the Q-tile direction flipped on odd batches as before.
+        uint32_t p = index;
+        if (shape.fullTasks >= cores) {
+            const uint32_t layers = shape.fullTasks / cores;
+            const uint32_t rem = shape.fullTasks - layers * cores;
+            const uint32_t layer = index / cores;
+            const uint32_t lane = index - layer * cores;
+            const bool reverse = ((layer + batchIndex) & 1U) != 0U;
+            if (layer < layers) {
+                const uint32_t shift = (batchIndex % cores) * rem % cores;
+                const uint32_t core = (shift + lane) % cores;
+                const uint32_t pos = reverse ? cores - 1U - core : core;
+                p = layer * cores + pos;
             } else {
-                p -= tailSlots;
-                const uint32_t headStride = shape.fullHeadTasks * batchCount;
-                const uint32_t qStep = p / headStride;
-                const uint32_t rem = p - qStep * headStride;
-                batch = rem / shape.fullHeadTasks;
-                headIndex = rem - batch * shape.fullHeadTasks;
-                qTileIndex = shape.fullBlocks - 1U - qStep;
+                // Partial last layer: only the rem slots with lane in [0, rem)
+                // exist. Run it in reverse so its heaviest rank pairs with the
+                // core that just took the heaviest full layer.
+                const uint32_t pos = rem - 1U - lane;
+                p = layer * cores + pos;
             }
         } else {
-            const uint32_t qStep = p / shape.fullHeadTasks;
-            // fullTasks < cores: alternate Q-tile direction per batch so adjacent batches balance load.
-            const bool reverse = shape.fullTasks < cores ? (batchIndex & 1U) != 0U : true;
-            qTileIndex = reverse ? shape.fullBlocks - 1U - qStep : qStep;
-            headIndex = p % shape.fullHeadTasks;
+            const uint32_t wave = p / cores;
+            const uint32_t lane = p - wave * cores;
+            if ((wave & 1U) != 0U && (wave + 1U) * cores <= shape.fullTasks) {
+                p = wave * cores + (cores - 1U - lane);
+            }
+        }
+        headIndex = p % shape.fullHeadTasks;
+        qTileIndex = shape.fullBlocks - 1U - p / shape.fullHeadTasks;
+        // fullTasks < cores: alternate Q-tile direction across adjacent batches.
+        if (shape.fullTasks < cores && (batchIndex & 1U) != 0U) {
+            qTileIndex = shape.fullBlocks - 1U - qTileIndex;
         }
     } else {
         const bool qFirst = (orderMode & TASK_ORDER_S_MAJOR) != 0U && shape.fullBlocks > 1U;

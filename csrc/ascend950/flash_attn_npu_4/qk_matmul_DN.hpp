@@ -212,9 +212,19 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         auto l1ATensorTla = tla::MakeTensor(GetL1ATensor(qSlot.index), l1ALayoutTla, Arch::PositionL1{});
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(qSlot.FreeEvent());
-        auto l1QTile = GetTile(l1ATensorTla, tla::MakeCoord(0, 0), tla::MakeShape(embed, qSBlockSize));
-        auto gmQTile = GetTile(gATensor, tla::MakeCoord(0, 0), tla::MakeShape(embed, qSBlockSize));
-        copyGmToL1B(l1QTile, gmQTile, qNBlockSize, static_cast<uint32_t>(qHeadStride), qSBlockSize * C0_ELEMS);
+        // zN packs the N dim in 16-column fractal blocks; a >16-head fused unit
+        // would cross a block boundary with a single Nd2Nz, so load in chunks
+        // anchored on the head base offset inside the shared Q L1 slot.
+        constexpr uint32_t MAX_Q_HEADS_PER_COPY = 16U;
+        for (uint32_t headBase = 0; headBase < qNBlockSize; headBase += MAX_Q_HEADS_PER_COPY) {
+            uint32_t nHeads = min(MAX_Q_HEADS_PER_COPY, qNBlockSize - headBase);
+            auto gAChunk = tla::MakeTensor(gATensor.data()[static_cast<uint64_t>(headBase) * qHeadStride],
+                                           gATensor.layout(), Arch::PositionGM{});
+            auto l1QTile =
+                GetTile(l1ATensorTla, tla::MakeCoord(0, headBase * qSBlockSize), tla::MakeShape(embed, qSBlockSize));
+            auto gmQTile = GetTile(gAChunk, tla::MakeCoord(0, 0), tla::MakeShape(embed, qSBlockSize));
+            copyGmToL1B(l1QTile, gmQTile, nHeads, static_cast<uint32_t>(qHeadStride), qSBlockSize * C0_ELEMS);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
     }
@@ -294,14 +304,20 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                                                                intriParams);
     }
 
-    template <class TensorB, class TensorC>
-    __aicore__ inline void operator()(TensorB& gBTensor, TensorC& ubCTensor, AscendC::GlobalTensor<int32_t> gBlockTable,
-                                      GemmCoord actualOriShape, uint32_t blockSize, uint32_t kvSTileIdx,
-                                      uint32_t kvSTileRelIdx, uint32_t kvSeqlenTriDown, uint32_t kvHeads,
-                                      uint32_t kvNumTokens, uint32_t kvSBaseTile, uint32_t isShrink,
-                                      uint32_t globalWindowSize, uint32_t localWindowSize, uint32_t qSBlockSize,
-                                      uint32_t qNBlockSize, Arch::CrossCoreFlag qkReadyFlag,
-                                      uint64_t prefixSumL0AStages, uint64_t prefixSumL0BStages, QueryL1Slot qSlot)
+    // Segmented == true fuses several KV heads (one segment each) of one
+    // pipeline unit into a single GEMM tile: every segment loads its own K into
+    // a rotating L1 slot and accumulates its [kvTile, segmentRows] piece into
+    // its own L0C column range; the whole [kvTile, rowNum] tile is FixPiped
+    // once (dualDstCtl needs n % 32 == 0, i.e. exactly the merged row count).
+    template <bool Segmented = false, class TensorB, class TensorC>
+    __aicore__ inline void
+    operator()(TensorB& gBTensorArg, TensorC& ubCTensor, AscendC::GlobalTensor<int32_t> gBlockTable,
+               GemmCoord actualOriShape, uint32_t blockSize, uint32_t kvSTileIdx, uint32_t kvSTileRelIdx,
+               uint32_t kvSeqlenTriDown, uint32_t kvHeads, uint32_t kvNumTokens, uint32_t kvSBaseTile,
+               uint32_t isShrink, uint32_t globalWindowSize, uint32_t localWindowSize, uint32_t qSBlockSize,
+               uint32_t qNBlockSize, Arch::CrossCoreFlag qkReadyFlag, uint64_t prefixSumL0AStages,
+               uint64_t prefixSumL0BStages, QueryL1Slot qSlot, uint32_t segTotal = 1U, uint32_t segmentRows = 0U,
+               int64_t kHeadStride = 0, uint64_t l0AStageStride = 0U, uint64_t l0BStageStride = 0U)
     {
         using CopyL0CToDst = typename TileCopy_::template CopyL0CToDst<TensorC>;
         CopyL0CToDst copyL0CToDst;
@@ -314,8 +330,8 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         uint32_t embedPhysical = RoundUp(embed, C0_ELEMS);
         uint32_t curBaseTileSize = actualOriShape[1];
 
-        uint32_t l1BBufId = kvSTileRelIdx % l1BBufNum;
-        uint32_t l1BEventId = l1BBufId + 1;
+        const uint32_t segTotalAct = Segmented ? segTotal : 1U;
+        const uint32_t rowsPerSeg = Segmented ? segmentRows : rowNum;
 
         auto l1ALayoutTla = tla::MakeLayout<ElementB, LayoutTagL1B>(embedPhysical, rowNum);
         auto l1ATensorTla = tla::MakeTensor(GetL1ATensor(qSlot.index), l1ALayoutTla, Arch::PositionL1{});
@@ -323,7 +339,7 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         // P full base tile already on L1
         constexpr bool singleTile = std::is_same_v<ElementA, half> || std::is_same_v<ElementA, bfloat16_t>;
         static_assert(!singleTile || (L0_TILE_M >= fa950_task::MAX_Q_ROWS && L0_TILE_N >= fa950_task::KV_TILE));
-        const uint32_t mL0LoopNum = singleTile ? 1U : CeilDiv(rowNum, L0_TILE_M);
+        const uint32_t mL0LoopNum = singleTile ? 1U : CeilDiv(rowsPerSeg, L0_TILE_M);
         const uint32_t nL0LoopNum = singleTile ? 1U : CeilDiv(curBaseTileSize, L0_TILE_N);
         uint32_t kL0LoopNum = CeilDiv(embed, L0_TILE_K);
         const uint32_t l0TileKStep = RoundUp(CeilDiv(embed, kL0LoopNum), C0_ELEMS);
@@ -346,205 +362,216 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
             auto l0CLayoutTla = tla::MakeLayoutL0C(l0TileNAct, rowNum);
             auto l0CTensorTla = tla::MakeTensor(GetL0CTensor(l0CBufId), l0CLayoutTla, Arch::PositionL0C{});
             auto l1BLayoutTla = tla::MakeLayout<ElementA, LayoutTagL1A>(l0TileNAct, embedPhysical);
-            auto l1BTensorTla = tla::MakeTensor(GetL1BTensor(l1BBufId), l1BLayoutTla, Arch::PositionL1{});
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventId);
-            auto l1BTensorTlaTile = GetTile(l1BTensorTla, tla::MakeCoord(0, 0), tla::MakeShape(l0TileNAct, embed));
-            if constexpr (PAGED_CACHE_FLAG_) {
-                if constexpr (!PA_BNNBSD_FLAG_) {
-                    if constexpr (FULL_QUANT_FP8) {
-                        uint32_t l1RowOffset = 0;
-                        while (l1RowOffset < l0TileNAct) {
-                            uint32_t kvRowOffset = kvL0Start + l1RowOffset;
-                            uint32_t logicalPageIndex = kvRowOffset / blockSize;
-                            uint32_t pageOffset = kvRowOffset % blockSize;
-                            uint32_t copyRows = min(l0TileNAct - l1RowOffset, blockSize - pageOffset);
-                            auto physicalPageIndex = gBlockTable.GetValue(logicalPageIndex);
+            for (uint32_t seg = 0; seg < segTotalAct; ++seg) {
+                const uint32_t segBase = seg * rowsPerSeg;
+                const uint32_t segL1BBufId = (kvSTileRelIdx * segTotalAct + seg) % l1BBufNum;
+                const uint32_t segL1BEventId = segL1BBufId + 1;
+                auto gBTensor = Segmented
+                                    ? tla::MakeTensor(gBTensorArg.data()[static_cast<uint64_t>(seg) * kHeadStride],
+                                                      gBTensorArg.layout(), Arch::PositionGM{})
+                                    : gBTensorArg;
+                auto l1BTensorTla = tla::MakeTensor(GetL1BTensor(segL1BBufId), l1BLayoutTla, Arch::PositionL1{});
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(segL1BEventId);
+                auto l1BTensorTlaTile = GetTile(l1BTensorTla, tla::MakeCoord(0, 0), tla::MakeShape(l0TileNAct, embed));
+                if constexpr (PAGED_CACHE_FLAG_) {
+                    if constexpr (!PA_BNNBSD_FLAG_) {
+                        if constexpr (FULL_QUANT_FP8) {
+                            uint32_t l1RowOffset = 0;
+                            while (l1RowOffset < l0TileNAct) {
+                                uint32_t kvRowOffset = kvL0Start + l1RowOffset;
+                                uint32_t logicalPageIndex = kvRowOffset / blockSize;
+                                uint32_t pageOffset = kvRowOffset % blockSize;
+                                uint32_t copyRows = min(l0TileNAct - l1RowOffset, blockSize - pageOffset);
+                                auto physicalPageIndex = gBlockTable.GetValue(logicalPageIndex);
+                                auto gBTensorTlaTile =
+                                    GetTile(gBTensor, tla::MakeCoord(physicalPageIndex * blockSize + pageOffset, 0),
+                                            tla::MakeShape(copyRows, embed));
+                                auto l1BTensorTlaPart = GetTile(l1BTensorTla, tla::MakeCoord(l1RowOffset, 0),
+                                                                tla::MakeShape(copyRows, embed));
+                                copyGmToL1A(l1BTensorTlaPart, gBTensorTlaTile);
+                                l1RowOffset += copyRows;
+                            }
+                        } else {
+                            uint32_t blockTableIdx = kvL0Start / blockSize;
+                            uint32_t blockOffset = kvL0Start % blockSize;
+                            auto blockIdx = gBlockTable.GetValue(blockTableIdx);
+                            auto gPageTensor =
+                                tla::MakeTensor(gBTensor.data()[static_cast<uint64_t>(blockIdx) * pageStride],
+                                                gBTensor.layout(), Arch::PositionGM{});
                             auto gBTensorTlaTile =
-                                GetTile(gBTensor, tla::MakeCoord(physicalPageIndex * blockSize + pageOffset, 0),
-                                        tla::MakeShape(copyRows, embed));
-                            auto l1BTensorTlaPart =
-                                GetTile(l1BTensorTla, tla::MakeCoord(l1RowOffset, 0), tla::MakeShape(copyRows, embed));
-                            copyGmToL1A(l1BTensorTlaPart, gBTensorTlaTile);
-                            l1RowOffset += copyRows;
+                                GetTile(gPageTensor, tla::MakeCoord(blockOffset, 0), tla::MakeShape(l0TileNAct, embed));
+                            copyGmToL1A(l1BTensorTlaTile, gBTensorTlaTile);
                         }
                     } else {
-                        uint32_t blockTableIdx = kvL0Start / blockSize;
-                        uint32_t blockOffset = kvL0Start % blockSize;
-                        auto blockIdx = gBlockTable.GetValue(blockTableIdx);
-                        auto gPageTensor =
-                            tla::MakeTensor(gBTensor.data()[static_cast<uint64_t>(blockIdx) * pageStride],
-                                            gBTensor.layout(), Arch::PositionGM{});
-                        auto gBTensorTlaTile =
-                            GetTile(gPageTensor, tla::MakeCoord(blockOffset, 0), tla::MakeShape(l0TileNAct, embed));
-                        copyGmToL1A(l1BTensorTlaTile, gBTensorTlaTile);
-                    }
-                } else {
-                    if (isShrink == 1) {
-                        uint32_t globalRemain = 0;
-                        if (kvSTileIdx == 0) {
-                            globalRemain = globalWindowSize;
+                        if (isShrink == 1) {
+                            uint32_t globalRemain = 0;
+                            if (kvSTileIdx == 0) {
+                                globalRemain = globalWindowSize;
+                                uint32_t blockTableIdx = kvL0Start / blockSize;
+                                uint32_t blockOffset = kvL0Start % blockSize;
+                                auto blockIdx = gBlockTable.GetValue(blockTableIdx);
+                                auto gBTensorTlaTile =
+                                    GetTile(gBTensor, tla::MakeCoord((blockIdx * blockSize) * kvHeads + blockOffset, 0),
+                                            tla::MakeShape(globalRemain, embed));
+                                auto l1BTensorTlaTile0 = GetTile(l1BTensorTlaTile, tla::MakeCoord(0, 0),
+                                                                 tla::MakeShape(globalRemain, embed));
+                                if constexpr (NZ_LAYOUT_FLAG_) {
+                                    CopyGmToL1BwithNZ(gBTensorTlaTile, l1BTensorTlaTile0, blockIdx, blockOffset,
+                                                      globalRemain, embed, blockSize, kvHeads, l0TileNAct);
+                                } else {
+                                    copyGmToL1A(l1BTensorTlaTile0, gBTensorTlaTile);
+                                }
+                            }
+                            uint32_t curKvSeqlenStart = kvSeqlenTriDown - rowNum + 1 - localWindowSize + kvL0Start -
+                                                        globalWindowSize * !(kvSTileIdx == 0);
+                            uint32_t blockTableIdx = curKvSeqlenStart / blockSize;
+                            uint32_t blockOffset = curKvSeqlenStart % blockSize;
+                            uint32_t preRemain = (blockSize - blockOffset);
+                            preRemain = min(128 - globalRemain, preRemain);
+                            preRemain = min(l0TileNAct, preRemain);
+                            if (preRemain > 0) {
+                                auto blockIdx = gBlockTable.GetValue(blockTableIdx);
+                                auto gBTensorTlaTile =
+                                    GetTile(gBTensor, tla::MakeCoord((blockIdx * blockSize) * kvHeads + blockOffset, 0),
+                                            tla::MakeShape(preRemain, embed));
+                                auto l1BTensorTlaTile1 = GetTile(l1BTensorTlaTile, tla::MakeCoord(globalRemain, 0),
+                                                                 tla::MakeShape(preRemain, embed));
+                                if constexpr (NZ_LAYOUT_FLAG_) {
+                                    CopyGmToL1BwithNZ(gBTensorTlaTile, l1BTensorTlaTile1, blockIdx, blockOffset,
+                                                      preRemain, embed, blockSize, kvHeads, l0TileNAct);
+                                } else {
+                                    copyGmToL1A(l1BTensorTlaTile1, gBTensorTlaTile);
+                                }
+                            }
+                            if (preRemain + globalRemain < 128 && preRemain + globalRemain < l0TileNAct) {
+                                uint32_t lastRemain = l0TileNAct - preRemain - globalRemain;
+                                blockTableIdx += 1;
+                                blockOffset = 0;
+                                auto blockIdx = gBlockTable.GetValue(blockTableIdx);
+                                auto gBTensorTlaTile =
+                                    GetTile(gBTensor, tla::MakeCoord((blockIdx * blockSize) * kvHeads + blockOffset, 0),
+                                            tla::MakeShape(lastRemain, embed));
+                                auto l1BTensorTlaTile2 =
+                                    GetTile(l1BTensorTlaTile, tla::MakeCoord(preRemain + globalRemain, 0),
+                                            tla::MakeShape(lastRemain, embed));
+                                if constexpr (NZ_LAYOUT_FLAG_) {
+                                    CopyGmToL1BwithNZ(gBTensorTlaTile, l1BTensorTlaTile2, blockIdx, blockOffset,
+                                                      lastRemain, embed, blockSize, kvHeads, l0TileNAct);
+                                } else {
+                                    copyGmToL1A(l1BTensorTlaTile2, gBTensorTlaTile);
+                                }
+                            }
+                        } else {
                             uint32_t blockTableIdx = kvL0Start / blockSize;
                             uint32_t blockOffset = kvL0Start % blockSize;
                             auto blockIdx = gBlockTable.GetValue(blockTableIdx);
                             auto gBTensorTlaTile =
                                 GetTile(gBTensor, tla::MakeCoord((blockIdx * blockSize) * kvHeads + blockOffset, 0),
-                                        tla::MakeShape(globalRemain, embed));
-                            auto l1BTensorTlaTile0 =
-                                GetTile(l1BTensorTlaTile, tla::MakeCoord(0, 0), tla::MakeShape(globalRemain, embed));
+                                        tla::MakeShape(l0TileNAct, embed));
                             if constexpr (NZ_LAYOUT_FLAG_) {
-                                CopyGmToL1BwithNZ(gBTensorTlaTile, l1BTensorTlaTile0, blockIdx, blockOffset,
-                                                  globalRemain, embed, blockSize, kvHeads, l0TileNAct);
-                            } else {
-                                copyGmToL1A(l1BTensorTlaTile0, gBTensorTlaTile);
-                            }
-                        }
-                        uint32_t curKvSeqlenStart = kvSeqlenTriDown - rowNum + 1 - localWindowSize + kvL0Start -
-                                                    globalWindowSize * !(kvSTileIdx == 0);
-                        uint32_t blockTableIdx = curKvSeqlenStart / blockSize;
-                        uint32_t blockOffset = curKvSeqlenStart % blockSize;
-                        uint32_t preRemain = (blockSize - blockOffset);
-                        preRemain = min(128 - globalRemain, preRemain);
-                        preRemain = min(l0TileNAct, preRemain);
-                        if (preRemain > 0) {
-                            auto blockIdx = gBlockTable.GetValue(blockTableIdx);
-                            auto gBTensorTlaTile =
-                                GetTile(gBTensor, tla::MakeCoord((blockIdx * blockSize) * kvHeads + blockOffset, 0),
-                                        tla::MakeShape(preRemain, embed));
-                            auto l1BTensorTlaTile1 = GetTile(l1BTensorTlaTile, tla::MakeCoord(globalRemain, 0),
-                                                             tla::MakeShape(preRemain, embed));
-                            if constexpr (NZ_LAYOUT_FLAG_) {
-                                CopyGmToL1BwithNZ(gBTensorTlaTile, l1BTensorTlaTile1, blockIdx, blockOffset, preRemain,
+                                CopyGmToL1BwithNZ(gBTensorTlaTile, l1BTensorTlaTile, blockIdx, blockOffset, l0TileNAct,
                                                   embed, blockSize, kvHeads, l0TileNAct);
                             } else {
-                                copyGmToL1A(l1BTensorTlaTile1, gBTensorTlaTile);
+                                copyGmToL1A(l1BTensorTlaTile, gBTensorTlaTile);
                             }
-                        }
-                        if (preRemain + globalRemain < 128 && preRemain + globalRemain < l0TileNAct) {
-                            uint32_t lastRemain = l0TileNAct - preRemain - globalRemain;
-                            blockTableIdx += 1;
-                            blockOffset = 0;
-                            auto blockIdx = gBlockTable.GetValue(blockTableIdx);
-                            auto gBTensorTlaTile =
-                                GetTile(gBTensor, tla::MakeCoord((blockIdx * blockSize) * kvHeads + blockOffset, 0),
-                                        tla::MakeShape(lastRemain, embed));
-                            auto l1BTensorTlaTile2 =
-                                GetTile(l1BTensorTlaTile, tla::MakeCoord(preRemain + globalRemain, 0),
-                                        tla::MakeShape(lastRemain, embed));
-                            if constexpr (NZ_LAYOUT_FLAG_) {
-                                CopyGmToL1BwithNZ(gBTensorTlaTile, l1BTensorTlaTile2, blockIdx, blockOffset, lastRemain,
-                                                  embed, blockSize, kvHeads, l0TileNAct);
-                            } else {
-                                copyGmToL1A(l1BTensorTlaTile2, gBTensorTlaTile);
-                            }
-                        }
-                    } else {
-                        uint32_t blockTableIdx = kvL0Start / blockSize;
-                        uint32_t blockOffset = kvL0Start % blockSize;
-                        auto blockIdx = gBlockTable.GetValue(blockTableIdx);
-                        auto gBTensorTlaTile =
-                            GetTile(gBTensor, tla::MakeCoord((blockIdx * blockSize) * kvHeads + blockOffset, 0),
-                                    tla::MakeShape(l0TileNAct, embed));
-                        if constexpr (NZ_LAYOUT_FLAG_) {
-                            CopyGmToL1BwithNZ(gBTensorTlaTile, l1BTensorTlaTile, blockIdx, blockOffset, l0TileNAct,
-                                              embed, blockSize, kvHeads, l0TileNAct);
-                        } else {
-                            copyGmToL1A(l1BTensorTlaTile, gBTensorTlaTile);
-                        }
-                    }
-                }
-            } else {
-                if constexpr (NZ_LAYOUT_FLAG_) {
-                    auto gBTensorTlaTile =
-                        GetTile(gBTensor, tla::MakeCoord(kvL0Start, 0), tla::MakeShape(l0TileNAct, embed));
-
-                    const uint32_t blockCount = embed / 16; // headdim / 16
-                    const uint32_t blockLen = l0TileNAct;
-                    const uint32_t srcStride = kvNumTokens - blockLen;
-
-                    AscendC::DataCopyParams repeatParams;
-
-                    if (srcStride <= STRIDE_LIMIT) {
-                        repeatParams.blockCount = blockCount;
-                        repeatParams.blockLen = blockLen;
-                        repeatParams.srcStride = srcStride; // num tokens - blockLen
-                        repeatParams.dstStride = RoundUp(blockLen, 16) - curBaseTileSize;
-                        auto dstOffset = 0;
-                        auto srcOffset = kvL0Start * 16;
-
-                        AscendC::DataCopy(l1BTensorTlaTile.data()[dstOffset], gBTensorTlaTile.data()[srcOffset],
-                                          repeatParams);
-                    } else {
-                        repeatParams.blockCount = 1;
-                        repeatParams.blockLen = blockLen;
-                        repeatParams.srcStride = 0;
-                        repeatParams.dstStride = 0;
-                        for (uint32_t i = 0; i < blockCount; ++i) {
-                            auto dstOffset = i * RoundUp(blockLen, 16) * 16;
-                            auto srcOffset = kvL0Start * 16 + kvNumTokens * i * 16;
-                            AscendC::DataCopy(l1BTensorTlaTile.data()[dstOffset], gBTensorTlaTile.data()[srcOffset],
-                                              repeatParams);
                         }
                     }
                 } else {
-                    auto gBTensorTlaTile =
-                        GetTile(gBTensor, tla::MakeCoord(kvL0Start, 0), tla::MakeShape(l0TileNAct, embed));
-                    copyGmToL1A(l1BTensorTlaTile, gBTensorTlaTile);
-                }
-            }
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventId);
-            for (uint32_t mL0Itr = 0; mL0Itr < mL0LoopNum; mL0Itr++) {
-                uint32_t l0TileMAct = (mL0Itr == mL0LoopNum - 1) ? (rowNum - mL0Itr * L0_TILE_M) : L0_TILE_M;
-                // uint32_t mLoopCounter = GetCurLoopCounter(kvSTileIdx, mL0LoopNum, mL0Itr);
-                // different m chunks will be concated in the same piece of l0C buffer
-                auto l0CTensorTlaTile = GetTile(l0CTensorTla, tla::MakeCoord(0, mL0Itr * L0_TILE_M),
-                                                tla::MakeShape(l0TileNAct, l0TileMAct));
-                for (uint32_t kL0Itr = 0; kL0Itr < kL0LoopNum; kL0Itr++) {
-                    uint32_t l0ALoopCounter = prefixSumL0AStages + GetCurLoopCounter(mL0Itr, kL0LoopNum, kL0Itr);
-                    uint32_t l0BLoopCounter = prefixSumL0BStages + GetCurLoopCounter(nLoopCounter, kL0LoopNum, kL0Itr);
-                    uint32_t l0TileKAct = (kL0Itr == kL0LoopNum - 1) ? (embed - kL0Itr * l0TileKStep) : l0TileKStep;
-                    uint32_t l0ABufId = l0ALoopCounter % L0_STAGES;
-                    uint32_t l0BBufId = l0BLoopCounter % L0_STAGES;
-                    uint32_t l0AEventId = l0ABufId;
-                    uint32_t l0BEventId = l0BBufId + 2;
-                    // when L0B buffers wouldn't be reused across the k loop
-                    // redundant L0B load caused by m loop can be avoided
-                    auto l0BLayoutTla = tla::MakeLayout<ElementB, LayoutTagL0B>(l0TileKAct, l0TileMAct);
-                    auto l0BTensorTla = tla::MakeTensor(GetL0BTensor(l0BBufId), l0BLayoutTla, Arch::PositionL0B{});
-                    auto l1ATensorTlaTile =
-                        GetTile(l1ATensorTla, tla::MakeCoord(kL0Itr * l0TileKStep, mL0Itr * L0_TILE_M),
-                                tla::MakeShape(l0TileKAct, l0TileMAct));
-                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventId);
-                    copyL1ToL0B(l0BTensorTla, l1ATensorTlaTile);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0BEventId);
-                    // first consumption of this tile's K: only now wait for the ND2NZ to land
-                    if ((mL0Itr == 0) && (kL0Itr == 0)) {
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventId);
-                    }
-                    auto l0ALayoutTla = tla::MakeLayout<ElementA, LayoutTagL0A>(l0TileNAct, l0TileKAct);
-                    auto l0ATensorTla = tla::MakeTensor(GetL0ATensor(l0ABufId), l0ALayoutTla, Arch::PositionL0A{});
-                    auto l1BTensorTlaTile = GetTile(l1BTensorTla, tla::MakeCoord(0, kL0Itr * l0TileKStep),
-                                                    tla::MakeShape(l0TileNAct, l0TileKAct));
+                    if constexpr (NZ_LAYOUT_FLAG_) {
+                        auto gBTensorTlaTile =
+                            GetTile(gBTensor, tla::MakeCoord(kvL0Start, 0), tla::MakeShape(l0TileNAct, embed));
 
-                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventId);
-                    copyL1ToL0A(l0ATensorTla, l1BTensorTlaTile);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0AEventId);
-                    if ((mL0Itr == mL0LoopNum - 1) && (kL0Itr == kL0LoopNum - 1)) {
-                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventId);
-                    }
+                        const uint32_t blockCount = embed / 16; // headdim / 16
+                        const uint32_t blockLen = l0TileNAct;
+                        const uint32_t srcStride = kvNumTokens - blockLen;
 
-                    bool initMmad = (kL0Itr == 0);
-                    uint32_t l0TileNAligned = RoundUp(l0TileNAct, 16);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0AEventId);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0BEventId);
-                    if (mL0Itr == 0 && kL0Itr == 0) {
-                        AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CEventId);
+                        AscendC::DataCopyParams repeatParams;
+
+                        if (srcStride <= STRIDE_LIMIT) {
+                            repeatParams.blockCount = blockCount;
+                            repeatParams.blockLen = blockLen;
+                            repeatParams.srcStride = srcStride; // num tokens - blockLen
+                            repeatParams.dstStride = RoundUp(blockLen, 16) - curBaseTileSize;
+                            auto dstOffset = 0;
+                            auto srcOffset = kvL0Start * 16;
+
+                            AscendC::DataCopy(l1BTensorTlaTile.data()[dstOffset], gBTensorTlaTile.data()[srcOffset],
+                                              repeatParams);
+                        } else {
+                            repeatParams.blockCount = 1;
+                            repeatParams.blockLen = blockLen;
+                            repeatParams.srcStride = 0;
+                            repeatParams.dstStride = 0;
+                            for (uint32_t i = 0; i < blockCount; ++i) {
+                                auto dstOffset = i * RoundUp(blockLen, 16) * 16;
+                                auto srcOffset = kvL0Start * 16 + kvNumTokens * i * 16;
+                                AscendC::DataCopy(l1BTensorTlaTile.data()[dstOffset], gBTensorTlaTile.data()[srcOffset],
+                                                  repeatParams);
+                            }
+                        }
+                    } else {
+                        auto gBTensorTlaTile =
+                            GetTile(gBTensor, tla::MakeCoord(kvL0Start, 0), tla::MakeShape(l0TileNAct, embed));
+                        copyGmToL1A(l1BTensorTlaTile, gBTensorTlaTile);
                     }
-                    tileMmad(l0CTensorTlaTile, l0ATensorTla, l0BTensorTla, l0TileNAligned, l0TileMAct, l0TileKAct,
-                             initMmad);
-                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventId);
-                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEventId);
                 }
-            }
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(segL1BEventId);
+                for (uint32_t mL0Itr = 0; mL0Itr < mL0LoopNum; mL0Itr++) {
+                    uint32_t l0TileMAct = (mL0Itr == mL0LoopNum - 1) ? (rowsPerSeg - mL0Itr * L0_TILE_M) : L0_TILE_M;
+                    // uint32_t mLoopCounter = GetCurLoopCounter(kvSTileIdx, mL0LoopNum, mL0Itr);
+                    // different m chunks will be concated in the same piece of l0C buffer
+                    auto l0CTensorTlaTile = GetTile(l0CTensorTla, tla::MakeCoord(0, segBase + mL0Itr * L0_TILE_M),
+                                                    tla::MakeShape(l0TileNAct, l0TileMAct));
+                    for (uint32_t kL0Itr = 0; kL0Itr < kL0LoopNum; kL0Itr++) {
+                        uint32_t l0ALoopCounter = prefixSumL0AStages + static_cast<uint64_t>(seg) * l0AStageStride +
+                                                  GetCurLoopCounter(mL0Itr, kL0LoopNum, kL0Itr);
+                        uint32_t l0BLoopCounter = prefixSumL0BStages + static_cast<uint64_t>(seg) * l0BStageStride +
+                                                  GetCurLoopCounter(nLoopCounter, kL0LoopNum, kL0Itr);
+                        uint32_t l0TileKAct = (kL0Itr == kL0LoopNum - 1) ? (embed - kL0Itr * l0TileKStep) : l0TileKStep;
+                        uint32_t l0ABufId = l0ALoopCounter % L0_STAGES;
+                        uint32_t l0BBufId = l0BLoopCounter % L0_STAGES;
+                        uint32_t l0AEventId = l0ABufId;
+                        uint32_t l0BEventId = l0BBufId + 2;
+                        // when L0B buffers wouldn't be reused across the k loop
+                        // redundant L0B load caused by m loop can be avoided
+                        auto l0BLayoutTla = tla::MakeLayout<ElementB, LayoutTagL0B>(l0TileKAct, l0TileMAct);
+                        auto l0BTensorTla = tla::MakeTensor(GetL0BTensor(l0BBufId), l0BLayoutTla, Arch::PositionL0B{});
+                        auto l1ATensorTlaTile =
+                            GetTile(l1ATensorTla, tla::MakeCoord(kL0Itr * l0TileKStep, segBase + mL0Itr * L0_TILE_M),
+                                    tla::MakeShape(l0TileKAct, l0TileMAct));
+                        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventId);
+                        copyL1ToL0B(l0BTensorTla, l1ATensorTlaTile);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0BEventId);
+                        // first consumption of this tile's K: only now wait for the ND2NZ to land
+                        if ((mL0Itr == 0) && (kL0Itr == 0)) {
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(segL1BEventId);
+                        }
+                        auto l0ALayoutTla = tla::MakeLayout<ElementA, LayoutTagL0A>(l0TileNAct, l0TileKAct);
+                        auto l0ATensorTla = tla::MakeTensor(GetL0ATensor(l0ABufId), l0ALayoutTla, Arch::PositionL0A{});
+                        auto l1BTensorTlaTile = GetTile(l1BTensorTla, tla::MakeCoord(0, kL0Itr * l0TileKStep),
+                                                        tla::MakeShape(l0TileNAct, l0TileKAct));
+
+                        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventId);
+                        copyL1ToL0A(l0ATensorTla, l1BTensorTlaTile);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0AEventId);
+                        if ((mL0Itr == mL0LoopNum - 1) && (kL0Itr == kL0LoopNum - 1)) {
+                            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(segL1BEventId);
+                        }
+
+                        bool initMmad = (kL0Itr == 0);
+                        uint32_t l0TileNAligned = RoundUp(l0TileNAct, 16);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0AEventId);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0BEventId);
+                        if (seg == 0 && mL0Itr == 0 && kL0Itr == 0) {
+                            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CEventId);
+                        }
+                        tileMmad(l0CTensorTlaTile, l0ATensorTla, l0BTensorTla, l0TileNAligned, l0TileMAct, l0TileKAct,
+                                 initMmad);
+                        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventId);
+                        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEventId);
+                    }
+                }
+            } // end of segment loop
             // fixpipe
             if (nL0Itr == 0) {
                 // reverse crossCoreSync, do fixPipe only after ubCTensor is fully released

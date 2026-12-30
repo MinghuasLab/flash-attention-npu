@@ -496,26 +496,6 @@ class FAIKernel950 {
             qSeqlen = GetQSeqLen(curBatch, maxQSeqlen, gActualQseqlen, gSeqUsedQ);
             taskShape = buildTaskShape(static_cast<uint32_t>(qSeqlen));
         }
-        // Causal S-major over uniform, unsplit batches: decode the whole batch list as
-        // one sequence (Decode batchCount), so batches shorter than a core wave no
-        // longer pin the heavy Q tiles to the same lanes on every batch. FD and the
-        // tail split enumerate the per-batch base tasks and keep their own order.
-        const bool globalSnake = (taskOrderMode_ & (fa950_task::TASK_ORDER_S_MAJOR | fa950_task::TASK_ORDER_SNAKE)) ==
-                                     (fa950_task::TASK_ORDER_S_MAJOR | fa950_task::TASK_ORDER_SNAKE) &&
-                                 uniformTasks != 0U && tailSplitFlag_ == 0U && flashDecodeFlag_ == 0U && coreNum > 1U &&
-                                 faiTilingData->batch > 1U && taskShape.fullBlocks > 1U &&
-                                 static_cast<uint64_t>(faiTilingData->batch) * taskShape.totalTasks == totalTaskNum_ &&
-                                 (qFormat != Format::TND || !hasSeqUsedQ);
-        if (globalSnake) {
-            // The mirrored odd last wave lands on the highest lanes: give them one more
-            // slot (past totalTaskNum_) and stop the lowest lanes before it.
-            const uint32_t waves = (totalTaskNum_ + coreNum - 1U) / coreNum;
-            const uint32_t lastStart = (waves - 1U) * coreNum;
-            const uint32_t lastCount = totalTaskNum_ - lastStart;
-            if (lastCount < coreNum && ((waves - 1U) & 1U) != 0U) {
-                taskEnd = coreIdx < coreNum - lastCount ? lastStart : waves * coreNum;
-            }
-        }
         // Cross-task pipelining state
         uint32_t tileIssued = 0U;
         uint32_t pvIssued = 0U;
@@ -532,26 +512,20 @@ class FAIKernel950 {
         bool tailLaunched = false;
         for (uint32_t taskIdx = taskBegin; taskIdx < taskEnd;) {
             if (headOffset == 0U) {
-                if (globalSnake) {
-                    task = fa950_task::Decode(taskShape, taskIdx, groupSize, kvHeads_, taskOrderMode_, coreNum, 0U,
-                                              static_cast<uint32_t>(faiTilingData->batch));
-                    curBatch = task.batch;
-                } else {
-                    while (taskIdx >= curTotalTaskNum) {
-                        if (uniformTasks != 0U) {
-                            curBatch = taskIdx / uniformTasks;
-                            preTotalTaskNum = curBatch * uniformTasks;
-                        } else {
-                            ++curBatch;
-                            preTotalTaskNum = curTotalTaskNum;
-                        }
-                        const int64_t nextQ = GetQSeqLen(curBatch, maxQSeqlen, gActualQseqlen, gSeqUsedQ);
-                        if (nextQ != qSeqlen) {
-                            qSeqlen = nextQ;
-                            taskShape = buildTaskShape(static_cast<uint32_t>(qSeqlen));
-                        }
-                        curTotalTaskNum = preTotalTaskNum + taskShape.totalTasks;
+                while (taskIdx >= curTotalTaskNum) {
+                    if (uniformTasks != 0U) {
+                        curBatch = taskIdx / uniformTasks;
+                        preTotalTaskNum = curBatch * uniformTasks;
+                    } else {
+                        ++curBatch;
+                        preTotalTaskNum = curTotalTaskNum;
                     }
+                    const int64_t nextQ = GetQSeqLen(curBatch, maxQSeqlen, gActualQseqlen, gSeqUsedQ);
+                    if (nextQ != qSeqlen) {
+                        qSeqlen = nextQ;
+                        taskShape = buildTaskShape(static_cast<uint32_t>(qSeqlen));
+                    }
+                    curTotalTaskNum = preTotalTaskNum + taskShape.totalTasks;
                 }
                 if (curBatch != cachedBatch) {
                     // Storage offsets follow the packed prefix or the allocated batch stride.
@@ -587,31 +561,56 @@ class FAIKernel950 {
                     kvSeqlen = GetKvSeqLen(curBatch, gActualKvseqlen, gSeqUsedKv);
                     cachedBatch = curBatch;
                 }
-                if (!globalSnake) {
-                    const uint32_t orderMode = taskOrderMode_;
-                    task = fa950_task::Decode(taskShape, taskIdx - preTotalTaskNum, groupSize, kvHeads_, orderMode,
-                                              coreNum, curBatch);
-                }
+                const uint32_t orderMode = taskOrderMode_;
+                task = fa950_task::Decode(taskShape, taskIdx - preTotalTaskNum, groupSize, kvHeads_, orderMode, coreNum,
+                                          curBatch);
             }
             const uint32_t qSTileIdx = task.qTileIndex;
             const uint32_t qNStartIdx = task.firstHead + headOffset;
             const uint32_t kvHeadIdx = qNStartIdx / groupSize;
 
-            const uint32_t qNBlockSize = IsDN ? AscendC::Std::min(task.heads, groupSize) : task.heads;
-            const bool lastUnit = headOffset + qNBlockSize == task.heads;
             int64_t gmOffsetQ = 0;
             int64_t gmOffsetK = 0;
             int64_t gmOffsetV = 0;
             int64_t gmOffsetO = 0;
             int64_t qSOffset = qSTileIdx * qBaseTile_;
-            uint32_t qSBlockSize = AscendC::Std::min(qBaseTile_, static_cast<uint32_t>(qSeqlen - qSOffset));
+            const uint32_t qSBlockSize = AscendC::Std::min(qBaseTile_, static_cast<uint32_t>(qSeqlen - qSOffset));
+            const uint32_t headsRemaining = task.heads - headOffset;
+            // DN fuseTask: merge several whole KV-head groups into one pipeline
+            // unit to fill the 32-row FixPipe width. Paged caches keep the legacy
+            // single-KV-head unit because fused segments need dense per-head strides.
+            uint32_t qNBlockSize = task.heads;
+            uint32_t dnSegHeads = 0U;
+            if constexpr (IsDN) {
+                if constexpr (kvcacheType == CacheMode::normalCache) {
+                    dnSegHeads = AscendC::Std::min(headsRemaining, groupSize);
+                    const uint32_t rowBudget = 64U / AscendC::Std::max(1U, qSBlockSize);
+                    const uint32_t segCap = AscendC::Std::max(1U, rowBudget / dnSegHeads);
+                    const uint32_t segWant = AscendC::Std::max(1U, (32U + dnSegHeads - 1U) / dnSegHeads);
+                    constexpr bool kDnFuseOn = true;
+                    const uint32_t segs = kDnFuseOn ? AscendC::Std::min(segCap, segWant) : 1U;
+                    // Never cut a KV-head group in half: leave a sub-group tail to
+                    // the next pipeline unit (which then runs one segment).
+                    const uint32_t wholeGroups = headsRemaining / dnSegHeads;
+                    const uint32_t usableGroups = AscendC::Std::min(segs, wholeGroups);
+                    qNBlockSize = usableGroups * dnSegHeads;
+                } else {
+                    qNBlockSize = AscendC::Std::min(headsRemaining, groupSize);
+                }
+            }
+            const bool lastUnit = headOffset + qNBlockSize == task.heads;
             // Tasks owning several KV heads run one serial segment per KV head.
             // All segments share the single Q tile loaded for the task; only the
             // P rows and the O/LSE rows differ, so the epilogue still runs once
             // per KV tile over every merged row.
             uint32_t segmentCount = 1U;
             uint32_t segmentHeads = qNBlockSize;
-            if constexpr (!IsDN) {
+            if constexpr (IsDN) {
+                if (dnSegHeads != 0U && qNBlockSize > dnSegHeads) {
+                    segmentCount = qNBlockSize / dnSegHeads;
+                    segmentHeads = dnSegHeads;
+                }
+            } else {
                 if (qNBlockSize > groupSize) {
                     segmentCount = qNBlockSize / groupSize;
                     segmentHeads = qNBlockSize / segmentCount;
@@ -905,7 +904,20 @@ class FAIKernel950 {
 #ifdef __DAV_CUBE__
                     uint64_t prefixSumL0AStages = l0AStagesIssued;
                     uint64_t prefixSumL0BStages = l0BStagesIssued;
-                    if constexpr (IsDN) {
+                    if constexpr (IsDN && kvcacheType == CacheMode::normalCache) {
+                        if (segmentCount > 1U) {
+                            blockMmadQK.template operator()<true>(
+                                gmKTensorTlaDN, ubSTensorTlaDN, gBlockTable[blockBOffset], actualBlockShapeQK,
+                                blockSize_, kvSTileIdx, pipelineTileSeq, 0, kvHeads_, kvNumTokens, kvBaseTile_, 0, 0, 0,
+                                qSBlockSize, segmentHeads, qkReadyFlag, prefixSumL0AStages, prefixSumL0BStages, qSlot,
+                                segmentCount, segmentRows, kHeadStrideL1, qkL0ATotalStages_, qkL0BTotalStages_);
+                        } else {
+                            blockMmadQK(gmKTensorTlaDN, ubSTensorTlaDN, gBlockTable[blockBOffset], actualBlockShapeQK,
+                                        blockSize_, kvSTileIdx, pipelineTileSeq, 0, kvHeads_, kvNumTokens, kvBaseTile_,
+                                        0, 0, 0, qSBlockSize, qNBlockSize, qkReadyFlag, prefixSumL0AStages,
+                                        prefixSumL0BStages, qSlot);
+                        }
+                    } else if constexpr (IsDN) {
                         blockMmadQK(gmKTensorTlaDN, ubSTensorTlaDN, gBlockTable[blockBOffset], actualBlockShapeQK,
                                     blockSize_, kvSTileIdx, pipelineTileSeq, 0, kvHeads_, kvNumTokens, kvBaseTile_, 0,
                                     0, 0, qSBlockSize, qNBlockSize, qkReadyFlag, prefixSumL0AStages, prefixSumL0BStages,
@@ -1058,7 +1070,26 @@ class FAIKernel950 {
                     Arch::CrossCoreFlag pvReadyFlag(pvReadyFlagId);
                     auto gmVLayoutTlaNow = tla::MakeLayout<ElementV, LayoutV>(pvTask.kShapeRow, pvTask.vShapeCol);
                     auto gmVTensorTlaNow = tla::MakeTensor(gV[pvTask.gmOffsetV], gmVLayoutTlaNow, Arch::PositionGM{});
-                    if (pvTask.segmentCount == 1U) {
+                    if constexpr (IsDN && kvcacheType == CacheMode::normalCache) {
+                        if (pvTask.segmentCount > 1U) {
+                            blockMmadPV.template operator()<false, true>(
+                                gmVTensorTlaNow, ubOTmpTensorTla, gBlockTable[pvTask.blockBOffset], actualBlockShapePV,
+                                blockSize_, pvTile.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_, pvTask.kvNumTokens,
+                                kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag, l0AStagesIssued, l0BStagesIssued,
+                                d512, 0U, 0U, pvTask.rowNum, true, true, 0U, pvTask.segmentCount, pvTask.segmentRows,
+                                pvTask.vHeadStride, pvL0ATotalStages_, pvL0BTotalStages_);
+                            l0AStagesIssued += pvL0ATotalStages_ * pvTask.segmentCount;
+                            l0BStagesIssued += pvL0BTotalStages_ * pvTask.segmentCount;
+                        } else {
+                            blockMmadPV.template operator()<false>(
+                                gmVTensorTlaNow, ubOTmpTensorTla, gBlockTable[pvTask.blockBOffset], actualBlockShapePV,
+                                blockSize_, pvTile.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_, pvTask.kvNumTokens,
+                                kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag, l0AStagesIssued, l0BStagesIssued,
+                                d512);
+                            l0AStagesIssued += pvL0ATotalStages_;
+                            l0BStagesIssued += pvL0BTotalStages_;
+                        }
+                    } else if (pvTask.segmentCount == 1U) {
                         blockMmadPV.template operator()<false>(
                             gmVTensorTlaNow, ubOTmpTensorTla, gBlockTable[pvTask.blockBOffset], actualBlockShapePV,
                             blockSize_, pvTile.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_, pvTask.kvNumTokens,
