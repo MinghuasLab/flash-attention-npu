@@ -140,6 +140,18 @@ class BlockSparseTensorsTorch(NamedTuple):
     spt: bool | None = None
 
 
+class _BlockMaskBackward(NamedTuple):
+    """Both orientations from a single fixed-layout PyTorch BlockMask.
+
+    Q lists are the normal KV-major backward input. KV lists are their
+    precomputed transpose, including for masks created without Q lists.
+    As for the public sparse metadata, the caller owns their consistency.
+    """
+
+    q: BlockSparseTensorsTorch | None
+    kv: BlockSparseTensorsTorch
+
+
 _CACHE = OrderedDict()
 _CACHE_LOCK = RLock()
 
@@ -208,20 +220,25 @@ def _pad_indices(idx, width):
     return torch.nn.functional.pad(idx, (0, width - idx.shape[-1])).contiguous()
 
 
+def _check_fixed_pair(cnt, idx, B, H, M, N):
+    if cnt.ndim != 3 or idx.ndim != 4:
+        raise ValueError("fixed sparse counts/indices must have rank 3/4")
+    b, h = cnt.shape[:2]
+    if b not in (1, B) or h not in (1, H) or cnt.shape[2] != M:
+        raise ValueError("sparse count dimensions do not match attention")
+    if (
+        idx.shape[0] not in (1, B)
+        or idx.shape[1] not in (1, H)
+        or idx.shape[2] != M
+        or idx.shape[-1] > N
+    ):
+        raise ValueError("sparse index dimensions/capacity do not match counts")
+    return b, h
+
+
 def _unpack_pair(cnt, idx, s, B, H, M, N, cu_rows, cu_cols, row_len, col_len):
     if s.cu_total_m_blocks is None:
-        if cnt.ndim != 3 or idx.ndim != 4:
-            raise ValueError("fixed sparse counts/indices must have rank 3/4")
-        b, h = cnt.shape[:2]
-        if b not in (1, B) or h not in (1, H) or cnt.shape[2] != M:
-            raise ValueError("sparse count dimensions do not match attention")
-        if (
-            idx.shape[0] not in (1, B)
-            or idx.shape[1] not in (1, H)
-            or idx.shape[2] != M
-            or idx.shape[-1] > N
-        ):
-            raise ValueError("sparse index dimensions/capacity do not match counts")
+        b, h = _check_fixed_pair(cnt, idx, B, H, M, N)
         b, h = max(b, idx.shape[0]), max(h, idx.shape[1])
         return (
             cnt.expand(b, h, M).contiguous(),
@@ -332,6 +349,31 @@ def _canonical(s, B, H, Sq, Sk, cq, ck, backward=False):
     return pc, _pad_indices(pi, max(1, pi.shape[-1])), fc, _pad_indices(fi, max(1, fi.shape[-1]))
 
 
+def _ready_fixed(s, batch, heads, sq, sk):
+    """Check for already canonical lists which need no copies or stream event."""
+    pc, pi, fc, fi = s[:4]
+    if fc is None or s.cu_total_m_blocks is not None or s.block_size not in (None, (128, 128)):
+        return False
+    if pc.ndim != 3 or pi.ndim != 4 or fi.ndim != 4 or fc.shape != pc.shape:
+        return False
+    b, h, rows = pc.shape
+    width = (sk + 127) // 128
+    return (
+        b in (1, batch)
+        and h in (1, heads)
+        and rows == (sq + 127) // 128
+        and pi.shape[:3] == pc.shape
+        and fi.shape[:3] == pc.shape
+        and 0 < pi.shape[3] <= width
+        and 0 < fi.shape[3] <= width
+        and pc.numel() * max(pi.shape[3], fi.shape[3]) < 2**31
+        and pc.is_contiguous()
+        and pi.is_contiguous()
+        and fc.is_contiguous()
+        and fi.is_contiguous()
+    )
+
+
 def normalize_block_sparse_tensors(
     tensors,
     *,
@@ -354,7 +396,29 @@ def normalize_block_sparse_tensors(
     """
     if tensors is None:
         return None
+    if backward and isinstance(tensors, _BlockMaskBackward):
+        # The NPU backward iterates query rows. Use BlockMask's inverse
+        # directly instead of sorting the Q lists back into KV lists.
+        q, tensors = tensors.q, tensors.kv
+        if q is not None:
+            _validate_sparse(q, device)
+            if q.cu_total_m_blocks is not None:
+                raise ValueError("BlockMask requires fixed Q lists")
+            rows, cols = (seqlen_k + 127) // 128, (seqlen_q + 127) // 128
+            _check_fixed_pair(*q[:2], batch_size, num_heads, rows, cols)
+            if q.full_block_cnt is not None:
+                _check_fixed_pair(*q[2:4], batch_size, num_heads, rows, cols)
+        backward = False
     _validate_sparse(tensors, device)
+    if (
+        not backward
+        and cu_seqlens_q is None
+        and cu_seqlens_k is None
+        and all(type(x) is int and x > 0 for x in (batch_size, num_heads, seqlen_q, seqlen_k))
+        and max(seqlen_q, seqlen_k) <= _MAX_SEQUENCE_LENGTH
+        and _ready_fixed(tensors, batch_size, num_heads, seqlen_q, seqlen_k)
+    ):
+        return tensors
     boundaries = (cu_seqlens_q, cu_seqlens_k)
     inputs = tuple(t for t in tensors if isinstance(t, torch.Tensor)) + tuple(
         t for t in boundaries if t is not None
@@ -369,7 +433,11 @@ def normalize_block_sparse_tensors(
         backward,
         tensors.block_size,
     )
-    cacheable = all(v is not None for v in versions)
+    # A graph cannot wait on an event recorded by a previous eager launch.
+    # Capture layout copies in the graph so replay reads the current lists.
+    cacheable = all(v is not None for v in versions) and not (
+        device.type == "npu" and torch.npu.is_current_stream_capturing()
+    )
     with _CACHE_LOCK:
         entry = _CACHE.get(key) if cacheable else None
         if entry is not None and all(_version(t) == version for t, version in entry[1]):
@@ -386,12 +454,12 @@ def normalize_block_sparse_tensors(
             tensors, batch_size, num_heads, seqlen_q, seqlen_k, cu_seqlens_q, cu_seqlens_k, backward
         )
     normalized = BlockSparseTensorsTorch(pc, pi, fc, fi, block_size=(128, 128))
-    saved = sparse_tensor_versions(tensors, normalized, boundaries=boundaries)
-    event = None
-    if device.type == "npu":
-        event = torch.npu.Event()
-        event.record(torch.npu.current_stream(device))
     if cacheable:
+        saved = sparse_tensor_versions(tensors, normalized, boundaries=boundaries)
+        event = None
+        if device.type == "npu":
+            event = torch.npu.Event()
+            event.record(torch.npu.current_stream(device))
         with _CACHE_LOCK:
             _CACHE[key] = (normalized, saved, event)
             while len(_CACHE) > 64:

@@ -1,6 +1,6 @@
 # Copyright (c) 2026, Minghua Shen.
 
-"""Public autograd interface. No Torch math is used to compute attention."""
+"""Autograd and private launch interfaces. No Torch math is used to compute attention."""
 
 from __future__ import annotations
 
@@ -205,26 +205,27 @@ def _validate(
     )
 
 
-def _forward(q, k, v, config):
+def _lse_shape(q, config):
+    if q.ndim == 3:
+        return q.shape[1], q.shape[0]
+    return (q.shape[0], q.shape[2], q.shape[1]) if config.get("layout") == "BSND" else q.shape[:-1]
+
+
+def _forward(q, k, v, config, *, out=None, lse=None):
     """Allocate and launch once, shared by eager autograd and graph operators."""
     from .runtime import launch_attention
 
-    output_dtype = torch.bfloat16 if config.get("mxfp8_scales") is not None else q.dtype
-    output = torch.empty_like(q, dtype=output_dtype)
-    if q.ndim == 4:
-        lse_shape = (
-            (q.shape[0], q.shape[2], q.shape[1]) if config.get("layout") == "BSND" else q.shape[:-1]
-        )
-    else:
-        lse_shape = (q.shape[1], q.shape[0])
-    # LSE is head-major in both the kernel and the public API.
-    lse = torch.empty(lse_shape, dtype=torch.float32, device=q.device)
+    if out is None:
+        output_dtype = torch.bfloat16 if config.get("mxfp8_scales") is not None else q.dtype
+        out = torch.empty_like(q, dtype=output_dtype)
+    if lse is None:
+        lse = torch.empty(_lse_shape(q, config), dtype=torch.float32, device=q.device)
     if q.numel() == 0 or k.numel() == 0:
-        output.zero_()
+        out.zero_()
         lse.fill_(-torch.inf)
     else:
-        launch_attention(q, k, v, output, lse, config)
-    return output, lse
+        launch_attention(q, k, v, out, lse, config)
+    return out, lse
 
 
 def _attention_forward(ctx, q, k, v, config, *aux):
@@ -237,7 +238,24 @@ def _attention_forward(ctx, q, k, v, config, *aux):
     return output, lse
 
 
-def _backward(q, k, v, out, lse, config, dout, dlse):
+def _backward_kv_group(config):
+    """Use complete KV heads so a group owns all GQA reductions for its outputs."""
+    heads = config["KH"]
+    # Smaller dense workloads lose throughput to the extra launch waves.
+    if (
+        config["cu_q"] is None
+        and config["cu_k"] is None
+        and config["Sq"] >= 16384
+        and config["Sk"] >= 16384
+        and config["Sk"] % 32 == 0
+        and heads > 8
+        and heads % 8 == 0
+    ):
+        return 8
+    return heads
+
+
+def _backward(q, k, v, out, lse, config, dout, dlse, *, dq=None, dk=None, dv=None):
     from .runtime import launch_attention
 
     if config.get("mxfp8_scales") is not None:
@@ -245,18 +263,27 @@ def _backward(q, k, v, out, lse, config, dout, dlse):
     if not config.get("return_lse", False):
         dlse = None
     if q.numel() == 0 or k.numel() == 0 or (dout is None and dlse is None):
-        return tuple(torch.zeros_like(t) for t in (q, k, v))
+        return tuple(
+            torch.zeros_like(t) if grad is None else grad.zero_()
+            for t, grad in ((q, dq), (k, dk), (v, dv))
+        )
     if dout is None:
         dout = torch.zeros_like(out)
     validate_sparse_versions(config.get("sparse_versions", ()))
     # Autograd routinely supplies broadcast/strided gradients. Materializing
     # dO changes layout only, not the attention computation.
     dout = dout.contiguous()
-    dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-    dk_acc, dv_acc = (
-        torch.empty_like(k, dtype=torch.float32),
-        torch.empty_like(v, dtype=torch.float32),
-    )
+    if dq is None:
+        dq = torch.empty_like(q)
+    if dk is None:
+        dk = torch.empty_like(k)
+    if dv is None:
+        dv = torch.empty_like(v)
+    group = _backward_kv_group(config)
+    # Grouped launches reuse one head-major pair on the current stream.
+    acc_shape = k.shape if group == config["KH"] else (config["B"], group, config["Sk"], 128)
+    dk_acc = torch.empty(acc_shape, device=k.device, dtype=torch.float32)
+    dv_acc = torch.empty_like(dk_acc)
     launch_attention(
         q,
         k,
@@ -386,11 +413,8 @@ def _prepare_config(
     layout="BSND",
     training=False,
     scales=None,
+    cute_window=False,
 ):
-    from . import builtin
-    from .callbacks import prepare_mod
-    from .mods import callback_mode
-
     if scales is not None:
         require_mxfp8_runtime()
     mxfp8_scales = _resolve_mxfp8_scales(q, k, v, scales, layout=layout, canonical=True)
@@ -402,7 +426,11 @@ def _prepare_config(
     ):
         raise ValueError("window bounds must be None or signed int32")
     left, right = window_size
-    if left is not None and right is not None and left < 0 and right < 0:
+    if cute_window:
+        # CuTe treats only -1 as unbounded, independently on each side.
+        left = None if left == -1 else left
+        right = None if right == -1 else right
+    elif left is not None and right is not None and left < 0 and right < 0:
         left = right = None
     cap = float(softcap)
     if not math.isfinite(cap) or abs(cap) > _FLOAT32_MAX:
@@ -413,21 +441,38 @@ def _prepare_config(
         x is not None for x in (score_mod, score_mod_bwd, score_mod_simd, score_mod_bwd_simd)
     ):
         raise ValueError("softcap and score_mod/score_mod_bwd cannot be used together")
-    score = prepare_mod(score_mod, "score", bool(scalars), score_mod_simd)
-    grad = prepare_mod(score_mod_bwd, "score_bwd", bool(scalars), score_mod_bwd_simd)
-    if cap != 0:
-        score, grad = builtin.softcap_value(cap)
-    if score is None and grad is not None:
-        raise ValueError("score_mod_bwd requires score_mod")
-    if training and score is not None and grad is None:
-        raise ValueError("score_mod_bwd is required for training with a custom score_mod")
-    mask = prepare_mod(mask_mod, "mask", bool(scalars), mask_mod_simd)
-    if mask is None:
-        if causal:
-            right = 0
-        if left is not None or right is not None:
-            mask = builtin.local_window(left, right)
-    callback_mode(score, mask, grad if training else None)
+    score = grad = mask = None
+    if (
+        cap != 0
+        or causal
+        or left is not None
+        or right is not None
+        or score_mod is not None
+        or score_mod_bwd is not None
+        or mask_mod is not None
+        or score_mod_simd is not None
+        or score_mod_bwd_simd is not None
+        or mask_mod_simd is not None
+    ):
+        from . import builtin
+        from .callbacks import prepare_mod
+        from .mods import callback_mode
+
+        score = prepare_mod(score_mod, "score", bool(scalars), score_mod_simd)
+        grad = prepare_mod(score_mod_bwd, "score_bwd", bool(scalars), score_mod_bwd_simd)
+        if cap != 0:
+            score, grad = builtin.softcap_value(cap)
+        if score is None and grad is not None:
+            raise ValueError("score_mod_bwd requires score_mod")
+        if training and score is not None and grad is None:
+            raise ValueError("score_mod_bwd is required for training with a custom score_mod")
+        mask = prepare_mod(mask_mod, "mask", bool(scalars), mask_mod_simd)
+        if mask is None:
+            if causal:
+                right = 0
+            if left is not None or right is not None:
+                mask = builtin.local_window(left, right)
+        callback_mode(score, mask, grad if training else None)
     config = _validate(
         q,
         k,
@@ -442,6 +487,10 @@ def _prepare_config(
         layout=layout,
         mxfp8_scales=mxfp8_scales,
     )
+    config.update(score_mod=score, score_mod_bwd=grad, mask_mod=mask, return_lse=return_lse)
+    if block_sparse_tensors is None and block_sparse_tensors_bwd is None:
+        config["sparse_versions"] = ()
+        return config
     if q.numel() == 0 or k.numel() == 0:
         blocks = [None, None]
     else:
@@ -461,15 +510,11 @@ def _prepare_config(
                 for s, backward in ((block_sparse_tensors, False), (block_sparse_tensors_bwd, True))
             ]
     config.update(
-        score_mod=score,
-        score_mod_bwd=grad,
-        mask_mod=mask,
         block_sparse_tensors=blocks[0],
         block_sparse_tensors_bwd=blocks[1],
         sparse_versions=sparse_tensor_versions(
             block_sparse_tensors, block_sparse_tensors_bwd, *blocks
         ),
-        return_lse=return_lse,
     )
     return config
 
@@ -1167,3 +1212,298 @@ def _flash_attn_varlen(
         max_k=max_seqlen_k,
         **({"scales": scales} if scales is not None else {}),
     )
+
+
+def _launch_inputs(q, k, v, *, cu_q, cu_k, max_q, max_k, **options):
+    # Inductor passes BSND views of BNSD storage. Keep the input layout even
+    # with preallocated outputs, so a destination never forces Q/K/V copies.
+    if (
+        not isinstance(q, torch.Tensor)
+        or not isinstance(k, torch.Tensor)
+        or not isinstance(v, torch.Tensor)
+    ):
+        raise TypeError("q/k/v must be tensors")
+    transposed = False
+    if q.ndim == k.ndim == v.ndim == 4 and (
+        not q.is_contiguous() or (q.shape[1] == 1 and not k.is_contiguous())
+    ):
+        # A single query token is contiguous in both layouts.
+        qt, kt, vt = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        transposed = qt.is_contiguous() and (q.shape[1] != 1 or kt.is_contiguous())
+        if transposed:
+            q, k, v = qt, kt, vt
+    if transposed:
+        scales = options.get("scales")
+        if isinstance(scales, BlockScales) and all(
+            isinstance(t, torch.Tensor) and t.ndim == 5 for t in scales
+        ):
+            options["scales"] = BlockScales(*(t.transpose(1, 2) for t in scales))
+    q, k, v = _canonical_input(q), _canonical_input(k), _canonical_input(v)
+    layout = "BNSD" if transposed else "BSND"
+    if q.ndim == 3 or max_q is not None:
+        max_q = _maximum_length(q, max_q, layout=layout)
+    if k.ndim == 3 or max_k is not None:
+        max_k = _maximum_length(k, max_k, layout=layout)
+    config = _prepare_config(
+        q,
+        k,
+        v,
+        cu_q=cu_q,
+        cu_k=cu_k,
+        max_q=max_q,
+        max_k=max_k,
+        layout=layout,
+        cute_window=True,
+        **options,
+    )
+    return q, k, v, config
+
+
+def _launch_tensor(t, name, shape, dtype, device, *, transpose=False, writable=False):
+    if not isinstance(t, torch.Tensor):
+        raise TypeError(f"{name} must be a tensor")
+    if transpose and t.ndim == 4:
+        t = t.transpose(1, 2)
+    if t.shape != shape or t.dtype != dtype or t.device != device:
+        raise ValueError(
+            f"{name} must have shape {tuple(shape)}, dtype {dtype} and device {device}"
+        )
+    if writable:
+        # Never silently replace a caller's buffer with a contiguous copy.
+        if not t.is_contiguous() or (t.numel() and t.data_ptr() % 16):
+            raise ValueError(f"{name} must be contiguous in the launch layout and 16-byte aligned")
+        return t
+    if t.ndim == 2:  # Packed LSE is [H, total_q].
+        return _canonical_input(t.unsqueeze(0)).squeeze(0)
+    return _canonical_input(t)
+
+
+def _check_launch_outputs(outputs, inputs):
+    # Only contiguous views reach this point. Disjoint slices of one compiler
+    # allocation are valid, but a write must not clobber another live tensor.
+    ranges = []
+    for index, t in enumerate((*inputs, *outputs)):
+        if t is not None and t.numel():
+            start = t.data_ptr()
+            end = start + t.nbytes
+            if index >= len(inputs) and any(start < hi and lo < end for lo, hi in ranges):
+                raise ValueError(
+                    "attention output buffers must not overlap inputs or other outputs"
+                )
+            ranges.append((start, end))
+
+
+@torch.no_grad()
+def _flash_attn_fwd(
+    q: Optional[torch.Tensor],
+    k: Optional[torch.Tensor],
+    v: torch.Tensor,
+    qv: Optional[torch.Tensor] = None,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
+    seqused_q: Optional[torch.Tensor] = None,
+    seqused_k: Optional[torch.Tensor] = None,
+    max_seqlen_q: Optional[int] = None,
+    max_seqlen_k: Optional[int] = None,
+    min_seqlen_k: Optional[int] = None,
+    page_table: Optional[torch.Tensor] = None,
+    softmax_scale: Optional[float] = None,
+    causal: bool = False,
+    softcap: Optional[float] = None,
+    window_size_left: Optional[int] = None,
+    window_size_right: Optional[int] = None,
+    learnable_sink: Optional[torch.Tensor] = None,
+    tile_mn: Optional[Tuple[int, int]] = None,
+    mma_pv_is_rs: Optional[bool] = None,
+    intra_wg_overlap: Optional[bool] = None,
+    num_splits: int = 1,
+    pack_gqa: Optional[bool] = None,
+    _arch: Optional[int] = None,
+    score_mod: Optional[Callable] = None,
+    mask_mod: Optional[Callable] = None,
+    block_sparse_tensors: Optional[BlockSparseTensorsTorch] = None,
+    return_lse: bool = False,
+    out: Optional[torch.Tensor] = None,
+    lse: Optional[torch.Tensor] = None,
+    aux_tensors: Optional[list[torch.Tensor]] = None,
+    aux_scalars: Optional[tuple] = None,
+    scales: TensorwiseScales | BlockScales | None = None,
+    gather_kv_indices: Optional[torch.Tensor] = None,
+    scheduler_metadata: Optional[SchedulerMetadataTensorsTorch] = None,
+    seqlen_k_per_split: Optional[int] = None,
+    disable_scheduler_metadata: bool = False,
+    gather_bwd_recompute_p: bool = False,
+    *,
+    config: None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, None, None, None]:
+    """CuTe-compatible private launch. Return O, natural-log LSE and three unused MLA slots."""
+    _unsupported(
+        qv=(qv, None),
+        seqused_q=(seqused_q, None),
+        seqused_k=(seqused_k, None),
+        min_seqlen_k=(min_seqlen_k, None),
+        page_table=(page_table, None),
+        learnable_sink=(learnable_sink, None),
+        tile_mn=(tile_mn, None),
+        mma_pv_is_rs=(mma_pv_is_rs, None),
+        intra_wg_overlap=(intra_wg_overlap, None),
+        num_splits=(num_splits, 1),
+        pack_gqa=(pack_gqa, None),
+        _arch=(_arch, None),
+        gather_kv_indices=(gather_kv_indices, None),
+        scheduler_metadata=(scheduler_metadata, None),
+        seqlen_k_per_split=(seqlen_k_per_split, None),
+        disable_scheduler_metadata=(disable_scheduler_metadata, False),
+        gather_bwd_recompute_p=(gather_bwd_recompute_p, False),
+        config=(config, None),
+    )
+    needs_lse = (
+        return_lse
+        or lse is not None
+        or any(isinstance(t, torch.Tensor) and t.requires_grad for t in (q, k, v))
+    )
+    q, k, v, params = _launch_inputs(
+        q,
+        k,
+        v,
+        cu_q=cu_seqlens_q,
+        cu_k=cu_seqlens_k,
+        max_q=max_seqlen_q,
+        max_k=max_seqlen_k,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        window_size=(window_size_left, window_size_right),
+        softcap=0.0 if softcap is None else softcap,
+        score_mod=score_mod,
+        score_mod_bwd=None,
+        mask_mod=mask_mod,
+        aux_tensors=aux_tensors,
+        aux_scalars=aux_scalars,
+        block_sparse_tensors=block_sparse_tensors,
+        block_sparse_tensors_bwd=None,
+        return_lse=needs_lse,
+        scales=scales,
+    )
+    transposed = params["layout"] == "BNSD"
+    output = None
+    if out is not None:
+        dtype = torch.bfloat16 if scales is not None else q.dtype
+        output = _launch_tensor(
+            out, "out", q.shape, dtype, q.device, transpose=transposed, writable=True
+        )
+    if lse is not None:
+        lse = _launch_tensor(
+            lse, "lse", _lse_shape(q, params), torch.float32, q.device, writable=True
+        )
+    if out is not None or lse is not None:
+        _check_launch_outputs((output, lse), (q, k, v))
+    output, logs = _forward(q, k, v, params, out=output, lse=lse)
+    if out is None:
+        out = output.transpose(1, 2) if transposed else output
+    return out, logs if needs_lse else None, None, None, None
+
+
+@torch.no_grad()
+def _flash_attn_bwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    dout: Optional[torch.Tensor],
+    lse: torch.Tensor,
+    softmax_scale: Optional[float] = None,
+    causal: bool = False,
+    softcap: Optional[float] = 0.0,
+    window_size_left: Optional[int] = None,
+    window_size_right: Optional[int] = None,
+    m_block_size: int = 64,
+    n_block_size: int = 128,
+    num_threads: int = 256,
+    pack_gqa: bool = False,
+    num_stages_Q: int = 2,
+    num_stages_dO: int = 2,
+    SdP_swapAB: bool = False,
+    dKV_swapAB: bool = False,
+    dQ_swapAB: bool = False,
+    AtomLayoutMSdP: int = 2,
+    AtomLayoutNdKV: int = 2,
+    AtomLayoutMdQ: int = 2,
+    V_in_regs: bool = False,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
+    seqused_q: Optional[torch.Tensor] = None,
+    seqused_k: Optional[torch.Tensor] = None,
+    max_seqlen_q: Optional[int] = None,
+    max_seqlen_k: Optional[int] = None,
+    deterministic: bool = False,
+    dq: Optional[torch.Tensor] = None,
+    dk: Optional[torch.Tensor] = None,
+    dv: Optional[torch.Tensor] = None,
+    score_mod: Optional[Callable] = None,
+    score_mod_bwd: Optional[Callable] = None,
+    mask_mod: Optional[Callable] = None,
+    aux_tensors: Optional[list[torch.Tensor]] = None,
+    aux_scalars: Optional[tuple] = None,
+    block_sparse_tensors: Optional[BlockSparseTensorsTorch] = None,
+    dlse: Optional[torch.Tensor] = None,
+    learnable_sink: Optional[torch.Tensor] = None,
+    *,
+    config: None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Launch the backward directly, with KV-major sparse lists and optional destinations."""
+    _unsupported(
+        seqused_q=(seqused_q, None),
+        seqused_k=(seqused_k, None),
+        deterministic=(deterministic, False),
+        learnable_sink=(learnable_sink, None),
+        config=(config, None),
+        V_in_regs=(V_in_regs, False),
+    )
+    # As in CuTe, legacy CUDA tiling and pipeline hints do not select the kernel.
+    destinations = (dq, dk, dv)
+    q, k, v, params = _launch_inputs(
+        q,
+        k,
+        v,
+        cu_q=cu_seqlens_q,
+        cu_k=cu_seqlens_k,
+        max_q=max_seqlen_q,
+        max_k=max_seqlen_k,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        window_size=(window_size_left, window_size_right),
+        softcap=0.0 if softcap is None else softcap,
+        score_mod=score_mod,
+        score_mod_bwd=score_mod_bwd,
+        mask_mod=mask_mod,
+        aux_tensors=aux_tensors,
+        aux_scalars=aux_scalars,
+        block_sparse_tensors=None,
+        block_sparse_tensors_bwd=block_sparse_tensors,
+        return_lse=True,
+        training=True,
+    )
+    transposed = params["layout"] == "BNSD"
+    out = _launch_tensor(out, "out", q.shape, q.dtype, q.device, transpose=transposed)
+    lse = _launch_tensor(lse, "lse", _lse_shape(q, params), torch.float32, q.device)
+    if dout is not None:
+        dout = _launch_tensor(dout, "dout", q.shape, q.dtype, q.device, transpose=transposed)
+    if dlse is not None:
+        dlse = _launch_tensor(dlse, "dlse", lse.shape, torch.float32, q.device)
+    if dq is not None or dk is not None or dv is not None:
+        dq, dk, dv = (
+            _launch_tensor(
+                t, name, ref.shape, ref.dtype, ref.device, transpose=transposed, writable=True
+            )
+            if t is not None
+            else None
+            for t, name, ref in zip(destinations, ("dq", "dk", "dv"), (q, k, v))
+        )
+        _check_launch_outputs((dq, dk, dv), (q, k, v, out, lse, dout, dlse))
+    grads = _backward(q, k, v, out, lse, params, dout, dlse, dq=dq, dk=dk, dv=dv)
+    if transposed:
+        return tuple(
+            dst if dst is not None else grad.transpose(1, 2)
+            for grad, dst in zip(grads, destinations)
+        )
+    return grads

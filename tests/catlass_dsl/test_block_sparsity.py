@@ -266,6 +266,30 @@ def test_sparse_versions_and_cache_invalidation():
     assert active_lists(updated) == [[0], [1]]
 
 
+@pytest.mark.parametrize("has_q", [False, True])
+@pytest.mark.parametrize("block_size", [None, (128, 128)])
+def test_block_mask_precomputed_transpose(monkeypatch, has_q, block_size):
+    from flash_attn_npu_4.catlass_dsl import block_sparsity as bs
+
+    def lists(rows, columns):
+        count = torch.ones(1, 1, rows, dtype=torch.int32)
+        index = torch.zeros(1, 1, rows, columns, dtype=torch.int32)
+        count[..., 1:] = 0
+        return BlockSparseTensorsTorch(
+            count, index, torch.zeros_like(count), torch.zeros_like(index), block_size=block_size
+        )
+
+    kv, q = lists(2, 3), lists(3, 2) if has_q else None
+    kwargs = dict(batch_size=1, num_heads=2, seqlen_q=193, seqlen_k=257, device=torch.device("cpu"))
+    monkeypatch.setattr(bs, "_transpose_pair", lambda *args: pytest.fail("unexpected transpose"))
+    pair = bs._BlockMaskBackward(q, kv)
+    assert normalize_block_sparse_tensors(kv, **kwargs) is kv
+    assert normalize_block_sparse_tensors(pair, backward=True, **kwargs) is kv
+    if has_q:
+        with pytest.raises(ValueError, match="sparse count dimensions"):
+            normalize_block_sparse_tensors(bs._BlockMaskBackward(kv, kv), backward=True, **kwargs)
+
+
 def test_inference_mode_metadata_versions():
     class InferenceStub:
         @property
