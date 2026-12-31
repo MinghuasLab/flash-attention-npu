@@ -102,6 +102,10 @@ struct BlockMmadFAG {
 } // namespace Catlass::Gemm::Block
 
 namespace Catlass::Epilogue {
+// Short-key cutoff shared by the two D-recompute gates in fag_epilogue_op.hpp
+// (SameAbVec vector epilogue and FAGOp dropout path). Change both together.
+constexpr int64_t kFagShortKeyWidth = 16;
+
 // For AtlasA2, MLAG Pre
 struct EpilogueAtlasA2FAGPre {
     using ArchTag = Arch::AtlasA2;
