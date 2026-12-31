@@ -2,8 +2,8 @@
 
 """Prepared TLA launches with fresh Tensor bindings on a warm cache.
 
-Compiled functions use dynamic tensor descriptors. Geometry and descriptors
-are rebuilt for each invocation; only code-generation features key the cache.
+Compiled functions use dynamic tensor descriptors. Only host scalars and static
+specialization choices are reused. Tensor descriptors are rebound on every launch.
 Cross-stream records protect allocations after asynchronous launches without
 delaying reuse of buffers allocated on the launch stream.
 """
@@ -175,6 +175,8 @@ def _aux_key(tensors):
 
 
 def _aux(tensors, scalars):
+    if not tensors and not scalars:
+        return (), ()
     tla = _tla()
     ts = tuple(_buffer(t) for t in tensors)
     ss = tuple(
@@ -232,8 +234,10 @@ def _launch(executor, runtime, *, block_num, device, tensor_shapes=None, fp8=Fal
     stream = torch.npu.current_stream(device)
     erase_stream = _same_stream_eraser() if device.type == "npu" else None
     seen = set()
+    shapes = tensor_shapes or {}
+    bindings = {}
 
-    def record(value):
+    def bind(value, shape=None, *, logical=False, quantized=False):
         if isinstance(value, torch.Tensor):
             if id(value) not in seen:
                 seen.add(id(value))
@@ -248,17 +252,6 @@ def _launch(executor, runtime, *, block_num, device, tensor_shapes=None, fp8=Fal
                     # live until submission, then FIFO ordering makes reuse
                     # on this stream safe without a device synchronization.
                     erase_stream(value, stream)
-        elif isinstance(value, tuple):
-            for item in value:
-                record(item)
-
-    record(runtime)
-    shapes = tensor_shapes or {}
-
-    bindings = {}
-
-    def bind(value, shape=None, *, logical=False, quantized=False):
-        if isinstance(value, torch.Tensor):
             key = (id(value), shape, logical, quantized)
             if key not in bindings:
                 bindings[key] = _tensor(value, shape, logical=logical, fp8=quantized)
@@ -365,6 +358,22 @@ def launch_mask(
     )
 
 
+def _kv_group_executor(executor, heads, group):
+    """Bind the shared tensors once and vary only the first KV head per launch."""
+
+    def run(*bound, **kwargs):
+        # The first launch already has offset zero. Keep the stream and
+        # descriptors live for the whole group loop, as in a single launch.
+        executor(*bound, **kwargs)
+        prefix, workspace, dlse = bound[:-2], bound[-2], bound[-1]
+        dk, dv, size, _, width = workspace
+        int32 = _tla().Int32
+        for start in range(group, heads, group):
+            executor(*prefix, (dk, dv, size, int32(start), width), dlse, **kwargs)
+
+    return run
+
+
 @dataclass(frozen=True)
 class _AttentionPlan:
     """Per-invocation launch geometry referencing a cached compiled function.
@@ -377,8 +386,8 @@ class _AttentionPlan:
     integers: tuple
     total_tokens: object
     workspace_size: object
+    kv_group: int
     scale_type: object
-    scalar_types: tuple
     dummy: torch.Tensor
     backward: bool
     block_num: int
@@ -423,10 +432,13 @@ class _AttentionPlan:
         )
         if self.backward:
             workspace = (
-                (_buffer(dk), _buffer(dv), self.workspace_size[0], self.workspace_size[1])
+                (_buffer(dk), _buffer(dv), self.workspace_size)
                 if self.workspace_size is not None
                 else ()
             )
+            if self.kv_group:
+                tla = _tla()
+                workspace += (tla.Int32(0), tla.Int32(self.kv_group))
             args += (workspace, () if dlse is None else (_buffer(dlse),))
         return args
 
@@ -619,59 +631,39 @@ def launch_attention(
     plan(q, k, v, out, lse, config, sparse, dout, dq, dk_acc, dv_acc, dk, dv, dlse)
 
 
-def _make_attention_plan(
-    q,
-    k,
-    v,
-    out,
-    lse,
-    config,
-    *,
-    dout=None,
-    dq=None,
-    dk_acc=None,
-    dv_acc=None,
-    dk=None,
-    dv=None,
-    dlse=None,
+@lru_cache(maxsize=256)
+def _attention_specialization(
+    score_mod,
+    mask_mod,
+    score_mod_bwd,
+    specs,
+    varlen,
+    sequence_major,
+    dense,
+    backward,
+    uniform_layout,
+    mha,
+    aligned,
+    qk_dim=128,
+    v_dim=128,
 ):
-    tla = _tla()
-    backward = dout is not None
-    sparse = (config.get("block_sparse_tensors_bwd") if backward else None) or config[
-        "block_sparse_tensors"
-    ]
-    dense = sparse is None
+    """Only code-generation choices. Never retain a launch tensor or executor."""
     from .builtin import identity, identity_bwd, all_visible, pipeline_adapter
     from .mods import builtin_info, callback_mode
 
-    program = config["score_mod"] or identity
-    mask_program = config.get("mask_mod") or all_visible
+    program = score_mod or identity
+    mask_program = mask_mod or all_visible
     dense_mask = dense and mask_program is not all_visible
-    backward_program = config["score_mod_bwd"] or identity_bwd
+    backward_program = score_mod_bwd or identity_bwd
     # Never classify user code as identity, even if its forward is equivalent.
-    identity_score = config["score_mod"] is None or (
-        program is identity and backward_program is identity_bwd
-    )
+    identity_score = score_mod is None or (program is identity and backward_program is identity_bwd)
     mode = callback_mode(*(program, mask_program, backward_program)[: 3 if backward else 2])
     indexed = mode == "simt"
     from .auxiliary import bind_aux
 
-    specs = _aux_specs(config["aux_tensors"])
     grad = bind_aux(getattr(backward_program, mode), "score_bwd", specs)
-    varlen = (config["cu_q"] is not None, config["cu_k"] is not None)
-    # BSND and TND interleave heads between consecutive sequence rows. Keep
-    # this separate from varlen: fixed BSND still has batch-major LSE and no cu.
-    sequence_major = tuple(packed or config.get("layout", "BNSD") == "BSND" for packed in varlen)
-    if dense:
-        mb, mh = 1, 1
-    else:
-        mb, mh = sparse.mask_block_cnt.shape[:2]
-    B, H, KH, Sq, Sk = (config[n] for n in ("B", "H", "KH", "Sq", "Sk"))
-    uniform_layout = (not varlen[0] or q.shape[0] == B * Sq) and (
-        not varlen[1] or k.shape[0] == B * Sk
-    )
     # The SIMD fast path supports fixed layouts and uniform packed MHA.
-    pipeline_layout = not any(varlen) or (uniform_layout and H == KH)
+    pipeline_layout = not any(varlen) or (uniform_layout and mha)
     # Only registered built-ins can replace a dense mask with analytic bounds.
     # Explicit sparse lists remain authoritative, including caller-supplied subsets.
     implicit_window = ()
@@ -681,7 +673,7 @@ def _make_attention_plan(
         and identity_score
         and not indexed
         and known_mask is not None
-        and (H == KH or (not any(varlen) and Sq % 128 == 0 and Sk % 128 == 0))
+        and (mha or (not any(varlen) and aligned))
     ):
         if known_mask[0] == "local_window" and all(x is None or x >= 0 for x in known_mask[1]):
             implicit_window = (*(-1 if x is None else x for x in known_mask[1]), True)
@@ -689,29 +681,21 @@ def _make_attention_plan(
             implicit_window = (-1, 0, known_mask[0] == "causal_bottom_right")
         elif known_mask[0] == "window":
             implicit_window = (known_mask[1] - 1, 0, False)
-    core_count = _cores(q.device)
     # SIMT-only masks need scalar evaluation only on partial sparse blocks.
     # Identity scores let us scale/mask those scores before the SIMD pipeline.
     simt_mask_pipeline = (
-        not dense
-        and mask_program.simd is None
-        and identity_score
-        and pipeline_layout
-        and Sq % 128 == 0
-        and Sk % 128 == 0
+        not dense and mask_program.simd is None and identity_score and pipeline_layout and aligned
     )
     # The bounded DN kernels also support fixed-layout MHA tails. Their
     # ragged flag enables padded tile loads and bounded stores independently
     # of the packed-layout flags.
     ragged = (
-        (not uniform_layout or Sq % 128 != 0 or Sk % 128 != 0)
-        and H == KH
+        (not uniform_layout or not aligned)
+        and mha
         and identity_score
         and (not dense_mask or bool(implicit_window))
     )
-    aligned_pipeline = (
-        not dense_mask and pipeline_layout and not indexed and Sq % 128 == 0 and Sk % 128 == 0
-    )
+    aligned_pipeline = not dense_mask and pipeline_layout and not indexed and aligned
     if backward:
         from .kernels.flash_bwd_arch35 import flash_bwd_kernel as kernel
     else:
@@ -724,7 +708,7 @@ def _make_attention_plan(
         or (aligned_pipeline and (identity_score or not backward))
     )
     if generic:
-        ragged = not uniform_layout or Sq % 128 != 0 or Sk % 128 != 0
+        ragged = not uniform_layout or not aligned
     # Both DN kernels use head-major packed LSE, including nonuniform TND.
     score = pipeline_adapter(
         program,
@@ -764,27 +748,94 @@ def _make_attention_plan(
             vector_score = pipeline_adapter(program, "score", specs, mode="simd", varlen=varlen)
         # Preserve unsigned storage metadata across the signed auxiliary ABI.
         temporal_aux = bool(specs) and all(spec[2] for spec in specs)
-        static += (vector_score, temporal_aux, q.shape[-1], v.shape[-1])
-    constructors = {bool: tla.Bool, int: tla.Int32, float: tla.Float32}
+        static += (vector_score, temporal_aux, qk_dim, v_dim)
+    return kernel, static
+
+
+@lru_cache(maxsize=128)
+def _geometry(int32, batch, heads, kv_heads, sq, sk, mb, mh, tokens, workspace):
+    # Host scalars only. Tensor bindings and streams are always per launch.
+    return (
+        tuple(int32(x) for x in (batch, heads, kv_heads, sq, sk, (sq + 127) // 128, mb, mh)),
+        int32(tokens),
+        None if workspace is None else int32(workspace),
+    )
+
+
+def _make_attention_plan(
+    q,
+    k,
+    v,
+    out,
+    lse,
+    config,
+    *,
+    dout=None,
+    dq=None,
+    dk_acc=None,
+    dv_acc=None,
+    dk=None,
+    dv=None,
+    dlse=None,
+):
+    tla = _tla()
+    backward = dout is not None
+    sparse = (config.get("block_sparse_tensors_bwd") if backward else None) or config[
+        "block_sparse_tensors"
+    ]
+    dense = sparse is None
+    varlen = (config["cu_q"] is not None, config["cu_k"] is not None)
+    # BSND and TND interleave heads between consecutive sequence rows. Keep
+    # this separate from varlen: fixed BSND still has batch-major LSE and no cu.
+    sequence_major = tuple(packed or config.get("layout", "BNSD") == "BSND" for packed in varlen)
+    if dense:
+        mb, mh = 1, 1
+    else:
+        mb, mh = sparse.mask_block_cnt.shape[:2]
+    B, H, KH, Sq, Sk = (config[n] for n in ("B", "H", "KH", "Sq", "Sk"))
+    uniform_layout = (not varlen[0] or q.shape[0] == B * Sq) and (
+        not varlen[1] or k.shape[0] == B * Sk
+    )
+    kernel, static = _attention_specialization(
+        config["score_mod"],
+        config.get("mask_mod"),
+        config["score_mod_bwd"],
+        _aux_specs(config["aux_tensors"]),
+        varlen,
+        sequence_major,
+        dense,
+        backward,
+        uniform_layout,
+        H == KH,
+        Sq % 128 == 0 and Sk % 128 == 0,
+        q.shape[-1],
+        v.shape[-1],
+    )
+    core_count = _cores(q.device)
+    integers, tokens, workspace = _geometry(
+        tla.Int32,
+        B,
+        H,
+        KH,
+        Sq,
+        Sk,
+        mb,
+        mh,
+        q.shape[0] if varlen[0] else B * Sq,
+        dk_acc.numel() if backward and dk is not None and dv is not None else None,
+    )
+    grouped = backward and dk is not None and dk_acc is not None and dk_acc.numel() < dk.numel()
     plan = _AttentionPlan(
         executor=None,
-        integers=tuple(tla.Int32(x) for x in (B, H, KH, Sq, Sk, (Sq + 127) // 128, mb, mh)),
-        total_tokens=tla.Int32(q.shape[0] if varlen[0] else B * Sq),
-        workspace_size=(
-            (tla.Int32(dk.numel()), tla.Int32(dv.numel()))
-            if backward and dk is not None and dv is not None
-            else None
-        ),
+        integers=integers,
+        total_tokens=tokens,
+        workspace_size=workspace,
+        kv_group=dk_acc.shape[1] if grouped else 0,
         scale_type=tla.Float32,
-        scalar_types=tuple(constructors[type(value)] for value in config["aux_scalars"]),
         dummy=_sentinel(q.device),
         backward=backward,
         block_num=max(1, min(B * H * ((Sq + 127) // 128), core_count)),
     )
-    args = plan.arguments(q, k, v, out, lse, config, sparse, dout, dq, dk_acc, dv_acc, dk, dv, dlse)
-    # The backward workspace and optional dLSE follow the Constexpr slots in
-    # the kernel signature. Empty tuples must keep their ABI positions too.
-    compile_args = (*args[:-2], *static, *args[-2:]) if backward else (*args, *static)
     key = (
         "bwd" if backward else "fwd",
         q.device,
@@ -796,9 +847,23 @@ def _make_attention_plan(
         _aux_key(config["aux_tensors"]),
         tuple(type(x).__name__ for x in config["aux_scalars"]),
         plan.workspace_size is not None,
+        grouped,
         dlse is not None,
     )
-    executor = _compile(key, kernel, compile_args, _index_shapes(sparse))
+
+    def compile_kernel():
+        # Only a cache miss needs sample arguments. The launch binds the
+        # current tensors, geometry, scalar values and stream independently.
+        args = plan.arguments(
+            q, k, v, out, lse, config, sparse, dout, dq, dk_acc, dv_acc, dk, dv, dlse
+        )
+        # Backward workspace and optional dLSE follow the Constexpr slots.
+        compile_args = (*args[:-2], *static, *args[-2:]) if backward else (*args, *static)
+        return _compile_kernel(kernel, compile_args, _index_shapes(sparse))
+
+    executor = compile_cache.get_or_compile(key, compile_kernel)
+    if plan.kv_group:
+        executor = _kv_group_executor(executor, KH, plan.kv_group)
     return replace(plan, executor=executor)
 
 
@@ -1260,4 +1325,6 @@ def launch_mxfp8(q, k, v, out, lse, config):
 
 def clear_compile_cache(*, persistent=False):
     """Drop executors; optionally purge this frontend cache namespace on disk."""
+    _attention_specialization.cache_clear()
+    _geometry.cache_clear()
     compile_cache.clear(persistent=persistent)

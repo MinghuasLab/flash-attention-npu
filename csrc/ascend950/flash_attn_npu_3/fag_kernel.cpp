@@ -99,7 +99,11 @@ static constexpr uint16_t SYNC_V6_TO_C5_FLAG = 14;  // dv buffer free
 template <typename DataType, class BlockMmadSdP_, class BlockMmaddQKV_, class EpilogueScaledMaskSoftmax_,
           class EpilogueSubMul_, FAGTiling950::Layout INPUT_LAYOUT, bool IS_ATTEN_MASK, bool IS_DTM, bool IS_SOFTCAP,
 #ifndef FAG_COLUMN_SCHEDULE_KERNEL
+#ifdef FAG_DENSE_BSND_KERNEL
+          bool SINGLE_VEC = false, bool PlannedKernel = false, unsigned DenseDim = 0>
+#else
           bool SINGLE_VEC = false, bool PlannedKernel = false>
+#endif
 #else
           bool SINGLE_VEC = false, bool PlannedKernel = false, unsigned HeadDim = 0, unsigned ColumnGroup = 0,
           bool WideDenseSwizzle = false, unsigned PairGroups = 0>
@@ -110,7 +114,15 @@ class FlashAttentionScoreGrad950 {
     using PairTile = FAGTiling950::PairTile;
     static constexpr bool ShortFoldGqa = PairGroups == 2;
     static constexpr bool PREFETCH_COLUMN_ROWS = ColumnGroup == 4 && INPUT_LAYOUT == FAGTiling950::Layout::TND;
+    // The ordered BSND column kernel never splits Q. Leave the legacy scheduler unchanged.
+    static constexpr bool OrderedMaskedBsnd = IS_DTM && IS_ATTEN_MASK && INPUT_LAYOUT == FAGTiling950::Layout::BSND;
+#else
+    static constexpr bool OrderedMaskedBsnd = false;
 #endif /* FAG_COLUMN_SCHEDULE_KERNEL */
+#ifdef FAG_DENSE_BSND_KERNEL
+    // Fixed-dimension unmasked kernel: balanced split and overlapped gradients.
+    static constexpr bool DenseWide = DenseDim == 256;
+#endif
     using BlockMmadSdP = BlockMmadSdP_;
     using BlockMmaddQKV = BlockMmaddQKV_;
     using EpilogueScaledMaskSoftmax = EpilogueScaledMaskSoftmax_;
@@ -150,8 +162,14 @@ class FlashAttentionScoreGrad950 {
         // *Used* lengths (seqused); cu tensors above stay the region layout.
         seqUsedQGm_.SetGlobalBuffer((__gm__ int32_t*)params.seqUsedQ);
         seqUsedKvGm_.SetGlobalBuffer((__gm__ int32_t*)params.seqUsedKv);
+#ifdef FAG_DENSE_BSND_KERNEL
+        denseSplit_ = tiling_->splitQColumns != 0;
+        denseNoClear_ = tiling_->skipDkvClear != 0;
+        denseTotalQ_ = tiling_->totalQ;
+#else
         hasSeqUsedQ_ = params.seqUsedQ != nullptr;
         hasSeqUsedKv_ = params.seqUsedKv != nullptr;
+#endif
 
 #ifdef FAG_COLUMN_SCHEDULE_KERNEL
         if constexpr (HeadDim != 0)
@@ -161,12 +179,14 @@ class FlashAttentionScoreGrad950 {
         dkWorkspaceGm_.SetGlobalBuffer((__gm__ float*)(params.workspace + tiling_->dkOffset));
         dvWorkspaceGm_.SetGlobalBuffer((__gm__ float*)(params.workspace + tiling_->dvOffset));
 
+#ifndef FAG_DENSE_BSND_KERNEL
         earlyDkvCast_ = tiling_->earlyDkvCast != 0;
         dkUbPending_ = false;
         shortBiDir_ = tiling_->shortBiDir != 0;
         shortBiDirUniform_ = tiling_->shortBiDirUniform != 0;
         shortQ_ = tiling_->shortQ != 0;
         shortQUniformS1_ = tiling_->shortQUniformS1 != 0;
+#endif
         if constexpr (IS_DTM) {
             dqDetWorkspaceGm_.SetGlobalBuffer((__gm__ float*)(params.workspace + tiling_->dqDetOffset));
             dkDetWorkspaceGm_.SetGlobalBuffer((__gm__ float*)(params.workspace + tiling_->dkDetOffset));
@@ -181,7 +201,11 @@ class FlashAttentionScoreGrad950 {
             dvGm_.SetGlobalBuffer(reinterpret_cast<__gm__ DataType*>(params.dv));
             cuSeqQPtr_ = reinterpret_cast<__gm__ int32_t*>(params.cuSeqQlen);
             cuSeqKvPtr_ = reinterpret_cast<__gm__ int32_t*>(params.cuSeqKvlen);
+#ifdef FAG_DENSE_BSND_KERNEL
+        } else if (false) {
+#else
         } else if (earlyDkvCast_ || tiling_->wideDvDirect != 0) {
+#endif
             // Non-det early dk/dv: cube Fixpipe casts fp32 L0C → bf16 outputs
             // directly (skips FagPost dk/dv and the AIV cast path).
             dkGm_.SetGlobalBuffer(reinterpret_cast<__gm__ DataType*>(params.dk));
@@ -195,9 +219,11 @@ class FlashAttentionScoreGrad950 {
         kvHeadNum_ = tiling_->kvHeadNum;
         groupNum_ = static_cast<uint32_t>(tiling_->groupSize);
 #ifndef FAG_COLUMN_SCHEDULE_KERNEL
+#ifndef FAG_DENSE_BSND_KERNEL
         qkHeadDim_ = PlannedKernel ? 128U : tiling_->qkHeadDim;
         vHeadDim_ = PlannedKernel ? 128U : tiling_->vHeadDim;
         qBlockSize_ = PlannedKernel ? 128U : tiling_->qTile;
+#endif
         kvBlockSize_ = PlannedKernel ? 128U : tiling_->kvTile;
 #else
         if constexpr (ColumnGroup)
@@ -337,7 +363,11 @@ class FlashAttentionScoreGrad950 {
         // Offsets come from fag_ub_layout.hpp (also used by host CheckLegacyUb).
         static_assert(sizeof(DataType) == FagUbLayout::P_ELEMENT_BYTES, "FagUbLayout assumes 2-byte P/dS elements");
         const FagUbLayout::PipelineSlots ubSlots =
+#ifdef FAG_DENSE_BSND_KERNEL
+            FagUbLayout::MakePipelineSlots(qBlockSize_, SINGLE_VEC, false);
+#else
             FagUbLayout::MakePipelineSlots(qBlockSize_, SINGLE_VEC, tiling_->dkCastInUb != 0);
+#endif
         const uint32_t mm1SlotOffset = ubSlots.mm1;
         const uint32_t mm2SlotOffset = ubSlots.mm2;
         const uint32_t attenMaskSlotOffset = ubSlots.attenMask;
@@ -368,14 +398,20 @@ class FlashAttentionScoreGrad950 {
                 FagUbLayout::PipelineBytes(128, false, false) + 2 * 32 * 128 * sizeof(DataType) <= tiling_->ubSize;
         }
 #endif
+#ifdef FAG_DENSE_BSND_KERNEL
+        if (false) {
+#else
         if (tiling_->dkCastInUb != 0) {
+#endif
             const uint32_t dkUbOffset = TASK_PINGPONG * pingPongHalfBytes;
             inlineDkUb_ = resource.ubBuf.template GetBufferByByte<float>(dkUbOffset);
             inlineDkOutUb_ = resource.ubBuf.template GetBufferByByte<DataType>(dkUbOffset + 64U * 128U * sizeof(float));
         }
+#ifndef FAG_DENSE_BSND_KERNEL
         if (batchNum_ != 0 && qBlockSize_ != 0 && kvBlockSize_ != 0) {
             LoadDecoderBatch();
         }
+#endif
         InitEvents();
     }
 
@@ -414,7 +450,9 @@ class FlashAttentionScoreGrad950 {
 #else
         epilogueSoftmaxGradFront_.Init(resource, params.dout, params.out, params.workspace, params.tiling);
 #endif
+#ifndef FAG_DENSE_BSND_KERNEL
         epilogueDetAdd_.Init(resource, params.dq, params.cuSeqQlen, params.cuSeqKvlen, params.workspace, params.tiling);
+#endif
         epiloguePost_.Init(resource, params.dq, params.dk, params.dv, params.workspace, params.tiling);
         const uint32_t vectorCoreNum = coreNum_ * subBlockNum;
         // A/B: splitting AIVs across Pre || SoftmaxGradFront slowed mid-seq
@@ -436,7 +474,11 @@ class FlashAttentionScoreGrad950 {
         else
 #endif
             AscendC::SyncAll<false>();
+#ifdef FAG_DENSE_BSND_KERNEL
+        RunDense(coreIdx, subBlockIdx);
+#else
         RunTasks<PlannedKernel>(coreIdx, subBlockIdx);
+#endif
 #ifdef FAG_COLUMN_SCHEDULE_KERNEL
         if (HeadDim && tailStart_ != ~0U)
             AscendC::PipeBarrier<PIPE_ALL>();
@@ -495,7 +537,11 @@ class FlashAttentionScoreGrad950 {
             castMte3ToMte2_ = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_MTE2>());
             castMte2ToV_ = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE2_V>());
             castVToMte3_ = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE3>());
+#ifdef FAG_DENSE_BSND_KERNEL
+        } else if (false) {
+#else
         } else if (earlyDkvCast_ || tiling_->wideDvDirect != 0) {
+#endif
             castMte3ToMte2_ = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_MTE2>());
             castMte2ToV_ = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE2_V>());
             castVToMte3_ = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE3>());
@@ -1629,6 +1675,221 @@ class FlashAttentionScoreGrad950 {
 #endif
     }
 
+#ifdef FAG_DENSE_BSND_KERNEL
+    // Walks the (batch, n2, s2Block) columns of the fixed-dimension kernel.
+    // A balanced split indexes flattened (column, group, row) tasks; otherwise
+    // each core strides over whole columns.
+    struct DenseCursor {
+        uint32_t batch = 0;
+        uint32_t n2 = 0;
+        uint32_t col = 0;
+        uint32_t rows = 0;
+        uint32_t cols = 0;
+        uint32_t s1 = 0;
+        uint32_t s2 = 0;
+        uint64_t qStart = 0;
+        uint64_t kStart = 0;
+        uint64_t base = 0;
+    };
+
+    CATLASS_DEVICE void DenseLoad(DenseCursor& c)
+    {
+        for (; c.batch < batchNum_; ++c.batch) {
+            GetBatchShape(c.batch, c.qStart, c.kStart, c.s1, c.s2);
+            c.rows = (c.s1 + 127U) >> 7U;
+            c.cols = (c.s2 + kvBlockSize_ - 1U) / kvBlockSize_;
+            if (c.rows != 0 && c.cols != 0) {
+                return;
+            }
+        }
+    }
+
+    CATLASS_DEVICE bool DenseSeek(DenseCursor& c, uint64_t pos)
+    {
+        while (c.batch < batchNum_) {
+            const uint64_t perCol = denseSplit_ ? static_cast<uint64_t>(c.rows) * groupNum_ : 1U;
+            const uint64_t span = perCol * c.cols * kvHeadNum_;
+            if (pos < c.base + span) {
+                const uint32_t local = static_cast<uint32_t>((pos - c.base) / perCol);
+                c.n2 = local / c.cols;
+                c.col = local - c.n2 * c.cols;
+                return true;
+            }
+            c.base += span;
+            ++c.batch;
+            DenseLoad(c);
+        }
+        return false;
+    }
+
+    CATLASS_DEVICE void DenseFill(const DenseCursor& c, uint32_t group, uint32_t row, uint32_t s2Start,
+                                  uint32_t s2Extend, uint64_t kOffset, FAGBlockInfo& b)
+    {
+        const uint32_t s1Start = row << 7U;
+        const uint32_t s1Extend = Min(128U, c.s1 - s1Start);
+        const uint64_t total = c.qStart + s1Start;
+        const uint64_t head = static_cast<uint64_t>(c.n2) * groupNum_ + group;
+        b.batchIdx = c.batch;
+        b.n2Idx = c.n2;
+        b.groupIdx = group;
+        b.s1Start = s1Start;
+        b.s2Start = s2Start;
+        b.s1Extend = s1Extend;
+        b.s2Extend = s2Extend;
+        b.firstHalfRealS1 = (s1Extend + 1U) >> 1U;
+        b.totalS1Start = total;
+        b.totalS2Start = c.kStart + s2Start;
+        b.qOffset = (total * qHeadNum_ + head) * DenseDim;
+        b.kOffset = kOffset;
+        b.vOffset = kOffset;
+    }
+
+    CATLASS_DEVICE void RunDense(uint32_t coreIdx, uint32_t subBlockIdx)
+    {
+        constexpr bool depth2 = cvDepth2_;
+#ifdef __DAV_CUBE__
+        BlockMmadSdP mm12(resource, Mm12L1Offset(), 0, depth2);
+        BlockMmaddQKV mm345(resource, Mm12L1Offset(), 0, depth2);
+        SetCubeEvents();
+#endif
+#ifdef __DAV_VEC__
+        SetVecEvents();
+#endif
+        DenseCursor c;
+        DenseLoad(c);
+        uint64_t pos = coreIdx;
+        uint64_t end = 0;
+        if (denseSplit_) {
+            const uint64_t total = tiling_->detMaxRound;
+            pos = total * coreIdx / coreNum_;
+            end = total * (coreIdx + 1) / coreNum_;
+        }
+        // Holds the current task, its two predecessors and the prefetched successor.
+        FAGBlockInfo ring[4];
+        uint64_t taskId = 0;
+        bool resident = false;
+        bool prefetched = false;
+        while ((!denseSplit_ || pos < end) && DenseSeek(c, pos)) {
+            const uint32_t perCol = c.rows * groupNum_;
+            uint32_t first = 0;
+            uint32_t count = perCol;
+            uint32_t rotation = 0;
+            if (denseSplit_) {
+                const uint64_t colBegin = c.base + static_cast<uint64_t>(c.n2 * c.cols + c.col) * perCol;
+                first = static_cast<uint32_t>(pos - colBegin);
+                count = static_cast<uint32_t>(Min(static_cast<uint64_t>(perCol - first), end - pos));
+                pos += count;
+            } else {
+                pos += coreNum_;
+                if (DenseDim == 128 && kvBlockSize_ == 128 && qSeqlen_ >= 1024 && c.s1 == c.s2 && c.col < c.rows) {
+                    rotation = c.col;
+                }
+            }
+            const uint32_t s2Start = c.col * kvBlockSize_;
+            const uint32_t s2Extend = Min(kvBlockSize_, c.s2 - s2Start);
+            const uint64_t kOffset = ((c.kStart + s2Start) * kvHeadNum_ + c.n2) * DenseDim;
+            uint32_t group = first / c.rows;
+            uint32_t row = first - group * c.rows + rotation;
+            for (uint32_t i = 0; i < count; ++i, ++taskId) {
+                FAGBlockInfo& block = ring[taskId & 3U];
+                const bool usePrefetch = prefetched;
+                prefetched = false;
+                if (!usePrefetch) {
+                    block.taskId = taskId;
+                    DenseFill(c, group, row, s2Start, s2Extend, kOffset, block);
+                }
+                block.loadKv = i == 0;
+                block.initDkv = i == 0;
+                block.flushDkv = i + 1 == count;
+                const FAGBlockInfo& prev = ring[(taskId - 1) & 3U];
+#ifdef __DAV_CUBE__
+                if constexpr (DenseWide) {
+                    const bool drain = block.loadKv && taskId > 0;
+                    if (drain) {
+                        ProcessC5Stage(prev, true, mm345);
+                        ProcessC34Stage(prev, true, mm345, true);
+                    }
+                    if (block.loadKv && resident) {
+                        mm12.ReleaseResidentKT();
+                        mm12.ReleaseResidentVT();
+                    }
+                    ProcessC1Stage(block, mm12, !usePrefetch);
+                    if (taskId > 0 && !drain) {
+                        ProcessC5Stage(prev, true, mm345);
+                        ProcessC34Stage(prev, true, mm345, true);
+                    }
+                    ProcessC2Stage(block, mm12, !usePrefetch);
+                } else {
+                    if (block.loadKv && resident) {
+                        mm12.ReleaseResidentKT();
+                        mm12.ReleaseResidentVT();
+                    }
+                    ProcessC1Stage(block, mm12, !usePrefetch);
+                    if (taskId > 1) {
+                        const FAGBlockInfo& prev2 = ring[(taskId - 2) & 3U];
+                        mm345.SetL0ABStage(mm12.L0ABStage());
+                        ProcessC5Stage(prev2, true, mm345);
+                        ProcessC34Stage(prev2, true, mm345);
+                        mm12.SetL0ABStage(mm345.L0ABStage());
+                    }
+                    ProcessC2Stage(block, mm12, !usePrefetch);
+                }
+                resident = true;
+#endif
+                if (++row == c.rows) {
+                    row = 0;
+                }
+                if (row == rotation) {
+                    ++group;
+                }
+#ifdef __DAV_CUBE__
+                if (taskId >= (depth2 ? 2U : 1U) && i + 1 < count) {
+                    FAGBlockInfo& next = ring[(taskId + 1) & 3U];
+                    next.taskId = taskId + 1;
+                    DenseFill(c, group, row, s2Start, s2Extend, kOffset, next);
+                    PrefetchQDY(next, mm12);
+                    prefetched = true;
+                }
+#endif
+#ifdef __DAV_VEC__
+                if (taskId > 0) {
+                    ProcessV1Stage(prev, subBlockIdx);
+                    ProcessV2Stage(prev, subBlockIdx, depth2);
+                }
+#endif
+            }
+        }
+#ifdef __DAV_CUBE__
+        if constexpr (depth2) {
+            mm345.SetL0ABStage(mm12.L0ABStage());
+            if (taskId > 1) {
+                const FAGBlockInfo& prev2 = ring[(taskId - 2) & 3U];
+                ProcessC5Stage(prev2, false, mm345);
+                ProcessC34Stage(prev2, false, mm345);
+                WaitC12UbFree(prev2.taskId & 1U);
+            }
+        }
+        if (taskId > 0) {
+            const FAGBlockInfo& prev = ring[(taskId - 1) & 3U];
+            ProcessC5Stage(prev, false, mm345);
+            ProcessC34Stage(prev, false, mm345, DenseWide && resident);
+        }
+        if (resident) {
+            mm12.ReleaseResidentKT();
+            mm12.ReleaseResidentVT();
+        }
+        WaitCubeEvents();
+#endif
+#ifdef __DAV_VEC__
+        if (taskId > 0) {
+            const FAGBlockInfo& prev = ring[(taskId - 1) & 3U];
+            ProcessV1Stage(prev, subBlockIdx);
+            ProcessV2Stage(prev, subBlockIdx);
+        }
+        WaitVecEvents();
+#endif
+    }
+#else
     template <bool UseColumnPlan>
     CATLASS_DEVICE void RunTasks(uint32_t coreIdx, uint32_t subBlockIdx)
     {
@@ -1636,10 +1897,19 @@ class FlashAttentionScoreGrad950 {
             return;
         }
         if constexpr (IS_DTM) {
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+            // Column det instantiations only launch BN2S2. Dropping the
+            // unreachable generic scheduler recovered the 4104 causal tail.
+            RunTasksBn2s2(coreIdx, subBlockIdx);
+            return;
+#else
+            // Generic det kernels keep the runtime BN2S2 gate so BNSD
+            // unmasked 4096/4104 retain the previous codegen.
             if (detBn2s2_) {
                 RunTasksBn2s2(coreIdx, subBlockIdx);
                 return;
             }
+#endif
         }
         // Isolated short-biDir schedule: do not share the B×N2 scan / dual-AIV
         // handshake with longer S1/S2 shapes.
@@ -1667,8 +1937,14 @@ class FlashAttentionScoreGrad950 {
             !UseColumnPlan && !IS_DTM && INPUT_LAYOUT == FAGTiling950::Layout::TND &&
             ((batchNum_ >= 16 && qkHeadDim_ == 256 && vHeadDim_ == 256) || residentD192 || streamKAtColumnBoundary) &&
             !depth2;
+        // Long BNSD windows use the same depth-two buffering as TND. Pass the
+        // L0A/B cursor between MM blocks to issue older gradients between S and dP.
+        const bool bandPipeline = INPUT_LAYOUT == FAGTiling950::Layout::BNSD && IS_ATTEN_MASK && !IS_DTM &&
+                                  !IS_SOFTCAP && qkHeadDim_ == 128 && vHeadDim_ == 128 && qSeqlen_ <= kvSeqlen_ &&
+                                  qSeqlen_ >= 1024 && groupNum_ == 1 &&
+                                  tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::BAND);
         const bool shareL0AB =
-            (INPUT_LAYOUT == FAGTiling950::Layout::TND ||
+            (bandPipeline || INPUT_LAYOUT == FAGTiling950::Layout::TND ||
              (INPUT_LAYOUT == FAGTiling950::Layout::BSND && !IS_ATTEN_MASK && !IS_SOFTCAP && qkHeadDim_ == 128 &&
               vHeadDim_ == 128 && groupNum_ > 1 && qSeqlen_ == kvSeqlen_ &&
               ((qSeqlen_ >= 4096 && qSeqlen_ % 128 == 0) ||
@@ -1683,9 +1959,9 @@ class FlashAttentionScoreGrad950 {
             !UseColumnPlan && !IS_SOFTCAP && !IS_DTM &&
             (!IS_ATTEN_MASK || tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::CAUSAL)) &&
             INPUT_LAYOUT == FAGTiling950::Layout::TND && qkHeadDim_ == 256 && vHeadDim_ == 256;
-        const bool moveDqkvBeforeDp =
-            shareL0AB && !IS_SOFTCAP &&
-            (!IS_ATTEN_MASK || tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::CAUSAL));
+        const bool moveDqkvBeforeDp = shareL0AB && !IS_SOFTCAP &&
+                                      (bandPipeline || !IS_ATTEN_MASK ||
+                                       tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::CAUSAL));
         BlockMmadSdP mm12(resource, Mm12L1Offset(), 0, depth2);
         BlockMmaddQKV mm345(resource, Mm12L1Offset(), 0, depth2);
         SetCubeEvents();
@@ -1693,7 +1969,9 @@ class FlashAttentionScoreGrad950 {
 #ifdef __DAV_VEC__
         SetVecEvents();
 #endif
-        // Assign each (batch, n2, s2Block) group to exactly one AIC so that
+        const uint32_t splitColumns = UseColumnPlan || OrderedMaskedBsnd ? 0U : tiling_->splitQColumns;
+        const uint32_t columnOwner = splitColumns ? coreIdx % splitColumns : coreIdx;
+        // By default assign each (batch, n2, s2Block) group to one AIC so that
         // contiguous s1 ranges stay on the same core (KV L1 residency + local
         // dk/dv accumulate). Full mask round-robins kvGroupId. Causal pairs
         // column i with its complement so the heavy prefix is not piled onto
@@ -1779,8 +2057,70 @@ class FlashAttentionScoreGrad950 {
             const uint32_t pairCount = (s2BlockNum + 1U) / 2U;
             const bool directPairs = causalPair && pairCount <= coreNum_ && !varlenSchedule;
             const bool directRoundRobin = !UseColumnPlan && !wideHeadOwn && !causalPair && !varlenSchedule;
-            const uint32_t columnStep = UseColumnPlan ? s2BlockNum : (directRoundRobin ? coreNum_ : 1U);
-            for (uint32_t logicalHead = firstHead; logicalHead < logicalHeads;
+            // With whole waves of KV columns, round-robin assigns the short BAND tail to
+            // the same cores on every head. Rotate owners without splitting a KV column.
+            const bool rotateBand = directRoundRobin && !IS_DTM && IS_ATTEN_MASK &&
+                                    INPUT_LAYOUT == FAGTiling950::Layout::BNSD &&
+                                    tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::BAND) &&
+                                    s2BlockNum % coreNum_ == 0 && logicalHeads >= coreNum_;
+#ifdef FAG_BAND_SCHEDULE_KERNEL
+            // Flatten the visible tiles in (head, KV column, Q row) order. Only
+            // columns crossing a core boundary require atomic dK/dV accumulation.
+            // With equal tile sizes and Q <= KV, both axes (including the
+            // possible virtual column) fit in this square. Bound the flattened
+            // task offsets and triangular products by their uint32_t storage.
+            const uint64_t side = static_cast<uint64_t>(s2BlockNum) + 1;
+            const bool fitsOffsets = side <= UINT16_MAX && side * side * logicalHeads <= UINT32_MAX;
+            const bool splitBand =
+                directRoundRobin && !IS_DTM && IS_ATTEN_MASK && INPUT_LAYOUT == FAGTiling950::Layout::BNSD &&
+                tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::BAND) && tiling_->s2Token == 0 &&
+                tiling_->s1Token >= UB_S2_ROW_STRIDE && tiling_->s1Token < INT32_MAX && s1Length <= s2Length &&
+                tiling_->s1Token >= s2Length - s1Length &&
+                !(rotateBand && s1Length == s2Length && logicalHeads % coreNum_ == 0) && qkHeadDim_ == 128 &&
+                vHeadDim_ == 128 && groupNum_ == 1 && !IS_SOFTCAP && s1Length > 1024 && fitsOffsets &&
+                qBlockSize_ == UB_S2_ROW_STRIDE && kvBlockSize_ == UB_S2_ROW_STRIDE && !earlyDkvCast_ &&
+                !tiling_->wideDvDirect && !tiling_->skipDkvClear;
+#else
+            constexpr bool splitBand = false;
+#endif
+            uint32_t startHead = firstHead;
+            uint32_t startColumn = 0;
+            uint32_t skipRows = 0;
+            uint32_t remaining = 0;
+            if (splitBand) {
+                // Right-aligned column j covers Q blocks [max(0, j - shift),
+                // min(qTiles, j + width)). Subtract the clipped triangles at both ends.
+                const uint32_t delta = s2Length - s1Length;
+                const uint32_t shift = CeilDiv(delta, UB_S2_ROW_STRIDE);
+                const uint32_t end = CeilDiv(s1Length, UB_S2_ROW_STRIDE) + shift;
+                const uint32_t width = 1U + CeilDiv(static_cast<uint32_t>(tiling_->s1Token) - delta, UB_S2_ROW_STRIDE);
+                const uint32_t span = Min(end, width + shift);
+                // Rounding Q and the shift separately can add one fictitious
+                // final column of height one. Exclude it from the task count.
+                const uint32_t tiles =
+                    span * end - span * (span - 1) / 2 - shift * (shift + 1) / 2 - (end - s2BlockNum);
+                const uint64_t total = static_cast<uint64_t>(tiles) * logicalHeads;
+                const uint32_t begin = total * coreIdx / coreNum_;
+                remaining = total * (coreIdx + 1) / coreNum_ - begin;
+                startHead = begin / tiles;
+                skipRows = begin % tiles;
+                // Skip a rectangular prefix in one step for self-attention.
+                if (shift == 0) {
+                    startColumn = Min(skipRows / span, end - span);
+                    skipRows -= startColumn * span;
+                }
+                while (startColumn < s2BlockNum) {
+                    const uint32_t rows =
+                        Min(span, end - startColumn) - (startColumn < shift ? shift - startColumn : 0U);
+                    if (skipRows < rows) {
+                        break;
+                    }
+                    skipRows -= rows;
+                    ++startColumn;
+                }
+            }
+            const uint32_t columnStep = UseColumnPlan ? s2BlockNum : (directRoundRobin && !splitBand ? coreNum_ : 1U);
+            for (uint32_t logicalHead = startHead; logicalHead < logicalHeads && (!splitBand || remaining);
                  logicalHead += headStep, kvGroupId += s2BlockNum) {
                 const uint32_t n2Idx = splitGroups ? logicalHead / 2 : logicalHead;
                 const uint32_t firstGroup = splitGroups ? (logicalHead & 1U) * groupsPerSegment : 0;
@@ -1797,11 +2137,15 @@ class FlashAttentionScoreGrad950 {
                     if (complement != firstColumn) {
                         secondColumn = complement;
                     }
+                } else if (splitBand) {
+                    firstColumn = startColumn;
+                    startColumn = 0;
                 } else if (directRoundRobin) {
-                    firstColumn = (coreNum_ + coreIdx - static_cast<uint32_t>(kvGroupId % coreNum_)) % coreNum_;
+                    const uint32_t owner = rotateBand ? head % coreNum_ : static_cast<uint32_t>(kvGroupId % coreNum_);
+                    firstColumn = (coreNum_ + columnOwner - owner) % coreNum_;
                 }
                 const uint32_t varlenColumns = varlenSchedule ? tiling_->legacyVarlenColumns[coreIdx][head] : 0;
-                for (uint32_t s2BlockIdx = firstColumn; s2BlockIdx < s2BlockNum;
+                for (uint32_t s2BlockIdx = firstColumn; s2BlockIdx < s2BlockNum && (!splitBand || remaining);
                      s2BlockIdx = directPairs ? (s2BlockIdx == firstColumn ? secondColumn : s2BlockNum)
                                               : s2BlockIdx + columnStep) {
                     if (varlenSchedule && ((varlenColumns >> s2BlockIdx) & 1U) == 0) {
@@ -1821,6 +2165,20 @@ class FlashAttentionScoreGrad950 {
                     } else {
                         GetValidS1BlockRange(s1Length, s2Length, s2BlockIdx, firstValidS1, validS1Num);
                     }
+                    if (splitColumns) {
+                        SplitQueryRows(coreIdx, coreNum_, splitColumns, firstValidS1, validS1Num);
+                    }
+#ifdef FAG_BAND_SCHEDULE_KERNEL
+                    bool splitColumn = false;
+                    if (splitBand) {
+                        const uint32_t count = Min(remaining, validS1Num - skipRows);
+                        splitColumn = count != validS1Num;
+                        firstValidS1 += skipRows;
+                        validS1Num = count;
+                        skipRows = 0;
+                        remaining -= count;
+                    }
+#endif
                     uint32_t groupStart = firstGroup;
                     uint32_t groupCount = groupsPerSegment;
                     // Dense MQA/GQA: a short KV tail is shared by the owners of the full
@@ -1872,6 +2230,9 @@ class FlashAttentionScoreGrad950 {
                             if (wideHeadOwn || encoderPlan) {
                                 block.atomicDq = s2BlockIdx != 0;
                             }
+#ifdef FAG_BAND_SCHEDULE_KERNEL
+                            block.splitBandColumn = splitColumn;
+#endif
                             block.loadKv = (taskInGroup == 0);
                             block.initDkv = (taskInGroup == 0);
                             block.flushDkv = (taskInGroup + 1 == tasksInGroup);
@@ -2048,6 +2409,7 @@ class FlashAttentionScoreGrad950 {
         WaitVecEvents();
 #endif
     }
+#endif
 
     // Short-Q long-KV (maxS1<=16, maxS2>16): core-strided (b,n2) with S2
     // inner so per-head setup is amortized across the few kvTiles. In-order
@@ -2519,7 +2881,11 @@ class FlashAttentionScoreGrad950 {
         // earlyDkvCast (TND D<=128): Fixpipe fp32→bf16/fp16 into user dk/dv.
         // Use dense TND output pitches (same as CastRegionRows / FagPost) —
         // input K/V may be padded/strided and must not drive the write pitch.
+#ifdef FAG_DENSE_BSND_KERNEL
+        if (false) {
+#else
         if (earlyDkvCast_ || tiling_->wideDvDirect != 0) {
+#endif
             const uint64_t dvRow = static_cast<uint64_t>(kvHeadNum_) * vHeadDim_;
             const uint64_t dvOff = block.totalS2Start * dvRow + static_cast<uint64_t>(block.n2Idx) * vHeadDim_;
             auto dv = MakeGmTensor(dvGm_, dvOff, block.s2Extend, vHeadDim_, dvRow);
@@ -2530,11 +2896,16 @@ class FlashAttentionScoreGrad950 {
             auto dv = MakeGmTensor(dvWorkspaceGm_, block.vOffset, block.s2Extend, vHeadDim_, kvHeadNum_ * vHeadDim_);
             mm345.ComputeDv(l1PTensor[pdsSlot], dv, Catlass::GemmCoord(block.s1Extend, vHeadDim_, block.s2Extend),
                             qdyPing, block.initDkv, block.flushDkv,
-                            /*enAtomicDv=*/tiling_->legacyVarlenSchedule == 2U ||
+#ifdef FAG_DENSE_BSND_KERNEL
+                            /*enAtomicDv=*/denseSplit_, /*fixpipeScaleDv=*/1.0f, DenseWide);
+#else
+                            /*enAtomicDv=*/(!OrderedMaskedBsnd && tiling_->splitQColumns != 0) ||
+                                block.splitBandColumn || tiling_->legacyVarlenSchedule == 2U ||
                                 (tiling_->legacyVarlenSchedule == 3U && block.s2Extend < 128U) ||
                                 (vHeadDim_ > BlockMmaddQKV::BASE && tiling_->wideDvResident == 0 &&
                                  !(tiling_->skipDkvClear != 0 && block.initDkv)),
                             /*fixpipeScaleDv=*/1.0f, tiling_->wideDvResident != 0);
+#endif
         }
         if (returnL1) {
             AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_MTE1>(SYNC_C5_TO_V1_FLAG);
@@ -2569,7 +2940,11 @@ class FlashAttentionScoreGrad950 {
         // D<=128: waitResidentK on first task (C5 prefetched); later tasks hit
         // resident K. D>128 streams K via DY scratch. With skipDkvClear,
         // initDkv disables atomic add for every slice of the first task.
+#ifdef FAG_DENSE_BSND_KERNEL
+        if (false) {
+#else
         if (tiling_->dkCastInUb != 0) {
+#endif
             // The previous dK slab can be reused only after both stores complete.
             if (block.flushDkv && dkUbPending_) {
                 WaitInlineDkFree();
@@ -2583,7 +2958,9 @@ class FlashAttentionScoreGrad950 {
             if (block.flushDkv) {
                 AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(SYNC_C34_TO_V5_FLAG);
                 AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(SYNC_C34_TO_V5_FLAG + V0_V1_FLAG_ID_OFFSET);
+#ifndef FAG_DENSE_BSND_KERNEL
                 dkUbPending_ = true;
+#endif
             }
         } else if (earlyDkvCast_) {
             const uint64_t dkRow = static_cast<uint64_t>(kvHeadNum_) * qkHeadDim_;
@@ -2598,11 +2975,17 @@ class FlashAttentionScoreGrad950 {
             mm345.ComputeDqDk(
                 l1dSTensor[pdsSlot], k, dq, dk, Catlass::GemmCoord(block.s1Extend, qkHeadDim_, block.s2Extend), qdyPing,
                 /*waitResidentK=*/block.initDkv, /*enAtomicDq=*/block.atomicDq, block.initDkv, block.flushDkv,
-                /*enAtomicDk=*/tiling_->legacyVarlenSchedule == 2U ||
+#ifdef FAG_DENSE_BSND_KERNEL
+                /*enAtomicDk=*/denseSplit_ || (DenseWide && !(denseNoClear_ && block.initDkv)),
+                /*fixpipeScaleDk=*/1.0f, reuseKT, DenseWide, DenseWide);
+#else
+                /*enAtomicDk=*/(!OrderedMaskedBsnd && tiling_->splitQColumns != 0) || block.splitBandColumn ||
+                    tiling_->legacyVarlenSchedule == 2U ||
                     (tiling_->legacyVarlenSchedule == 3U && block.s2Extend < 128U) ||
                     (qkHeadDim_ > BlockMmaddQKV::BASE && !(tiling_->skipDkvClear != 0 && block.initDkv)),
                 /*fixpipeScaleDk=*/1.0f, reuseKT, tiling_->wideDvResident != 0,
                 !IS_ATTEN_MASK && !IS_DTM && qkHeadDim_ == 256 && qSeqlen_ >= 2048 && tiling_->wideDvResident != 0);
+#endif
         }
         if (returnL1) {
             AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_MTE1>(SYNC_C34_TO_V2_FLAG);
@@ -2906,7 +3289,11 @@ class FlashAttentionScoreGrad950 {
     CATLASS_DEVICE
     void SetVecEvents()
     {
+#ifdef FAG_DENSE_BSND_KERNEL
+        if (false) {
+#else
         if (tiling_->dkCastInUb != 0) {
+#endif
             inlineDkMte3ToV_ = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>());
         }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(lseMte2WaitVPing);
@@ -2923,7 +3310,11 @@ class FlashAttentionScoreGrad950 {
                 // across cast chunks and flush points.
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(castMte3ToMte2_);
             }
+#ifdef FAG_DENSE_BSND_KERNEL
+        } else if (false) {
+#else
         } else if (earlyDkvCast_ || tiling_->wideDvDirect != 0) {
+#endif
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(castMte3ToMte2_);
         }
     }
@@ -3332,7 +3723,11 @@ class FlashAttentionScoreGrad950 {
         if constexpr (INPUT_LAYOUT == FAGTiling950::Layout::TND) {
             // TND:  [N1, totalS1]
             lseRows = qHeadNum_;
+#ifdef FAG_DENSE_BSND_KERNEL
+            lseColumns = denseTotalQ_;
+#else
             lseColumns = tiling_->totalQ;
+#endif
             lseRowOffset = n1Idx;
             lseColOffset = block.totalS1Start + subBlockS1Offset;
         } else {
@@ -3463,8 +3858,16 @@ class FlashAttentionScoreGrad950 {
     AscendC::GlobalTensor<int32_t> cuSeqKvGm_;
     AscendC::GlobalTensor<int32_t> seqUsedQGm_;
     AscendC::GlobalTensor<int32_t> seqUsedKvGm_;
+#ifdef FAG_DENSE_BSND_KERNEL
+    static constexpr bool hasSeqUsedQ_ = false;
+    static constexpr bool hasSeqUsedKv_ = false;
+    bool denseSplit_ = false;
+    bool denseNoClear_ = false;
+    uint64_t denseTotalQ_ = 0;
+#else
     bool hasSeqUsedQ_ = false;
     bool hasSeqUsedKv_ = false;
+#endif
     __gm__ int32_t* cuSeqQPtr_ = nullptr;
     __gm__ int32_t* cuSeqKvPtr_ = nullptr;
 #ifdef FAG_COLUMN_SCHEDULE_KERNEL
@@ -3498,8 +3901,13 @@ class FlashAttentionScoreGrad950 {
     uint32_t detColumnRounds_ = 0;
     uint32_t detBufNum_ = 1;
     bool detPrivDkv_ = false;
+#ifdef FAG_DENSE_BSND_KERNEL
+    static constexpr bool earlyDkvCast_ = false;
+    static constexpr bool dkUbPending_ = false;
+#else
     bool earlyDkvCast_ = false;
     bool dkUbPending_ = false;
+#endif
 #ifdef FAG_COLUMN_SCHEDULE_KERNEL
     bool partialDelta_ = false;
     uint32_t ownedDeltaHead_ = ~0U;
@@ -3509,11 +3917,19 @@ class FlashAttentionScoreGrad950 {
     AscendC::LocalTensor<float> inlineDkUb_;
     AscendC::LocalTensor<DataType> inlineDkOutUb_;
     // RunTasks D<=128: C5/C34 of t-2 overlaps C1/C2 of t (fusion ProcessPreloadTwoTimes).
+#ifdef FAG_DENSE_BSND_KERNEL
+    static constexpr bool cvDepth2_ = DenseDim == 128;
+    static constexpr bool shortBiDir_ = false;
+    static constexpr bool shortBiDirUniform_ = false;
+    static constexpr bool shortQ_ = false;
+    static constexpr bool shortQUniformS1_ = false;
+#else
     bool cvDepth2_ = false;
     bool shortBiDir_ = false;
     bool shortBiDirUniform_ = false;
     bool shortQ_ = false;
     bool shortQUniformS1_ = false;
+#endif
     uint64_t dkPrivSlotElems_ = 0;
     uint64_t dvPrivSlotElems_ = 0;
 #ifdef FAG_COLUMN_SCHEDULE_KERNEL
@@ -3576,9 +3992,15 @@ class FlashAttentionScoreGrad950 {
     uint64_t qHeadNum_ = 0;
     uint64_t kvHeadNum_ = 0;
     uint32_t groupNum_ = 0;
+#ifdef FAG_DENSE_BSND_KERNEL
+    static constexpr uint64_t qkHeadDim_ = DenseDim;
+    static constexpr uint64_t vHeadDim_ = DenseDim;
+    static constexpr uint32_t qBlockSize_ = 128;
+#else
     uint64_t qkHeadDim_ = 0;
     uint64_t vHeadDim_ = 0;
     uint32_t qBlockSize_ = 0;
+#endif
     uint32_t kvBlockSize_ = 0;
     uint32_t coreNum_ = 0;
     uint32_t continuousBlockNum_ = 0;
@@ -3611,7 +4033,11 @@ class FlashAttentionScoreGrad950 {
 
 template <typename DataType, FAGTiling950::Layout INPUT_LAYOUT, bool IS_CAUSAL, bool IS_DETERMINISTIC, bool IS_SOFTCAP,
 #ifndef FAG_COLUMN_SCHEDULE_KERNEL
+#ifdef FAG_DENSE_BSND_KERNEL
+          bool SINGLE_VEC = false, bool PlannedKernel = false, bool HeadOwned = false, unsigned DenseDim = 0>
+#else
           bool SINGLE_VEC = false, bool PlannedKernel = false, bool HeadOwned = false>
+#endif
 #else
           bool SINGLE_VEC, bool PlannedKernel, bool ColumnSchedule, unsigned HeadDim = 0, unsigned ColumnGroup = 0,
           bool WideDenseSwizzle = false, unsigned PairGroups = 0>
@@ -3667,7 +4093,11 @@ __schedmode__(1) CATLASS_GLOBAL
         FlashAttentionScoreGrad950<DataType, BlockMmadSdP, BlockMmaddQKV, EpilogueScaledMaskSoftmax, EpilogueSubMul,
 #ifndef FAG_COLUMN_SCHEDULE_KERNEL
                                    INPUT_LAYOUT, IS_CAUSAL, IS_DETERMINISTIC && !HeadOwned, IS_SOFTCAP, SINGLE_VEC,
+#ifdef FAG_DENSE_BSND_KERNEL
+                                   PlannedKernel, DenseDim>;
+#else
                                    PlannedKernel>;
+#endif
 #else
                                    INPUT_LAYOUT, IS_CAUSAL, IS_DETERMINISTIC, IS_SOFTCAP, SINGLE_VEC, PlannedKernel,
                                    HeadDim, ColumnGroup, WideDenseSwizzle, PairGroups>;

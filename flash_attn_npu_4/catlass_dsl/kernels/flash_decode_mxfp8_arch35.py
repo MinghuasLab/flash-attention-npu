@@ -1,4 +1,4 @@
-# Copyright (c) 2026, Huawei Technologies Co., Ltd.
+# Copyright (c) 2026, Minghua Shen.
 # Pure CATLASS Python DSL GQA-packed MXFP8 FlashDecode forward kernel (Ascend 950 / DAV_3510).
 #
 # Architecture (S^T = K @ Q^T, O^T = V^T @ P^T):

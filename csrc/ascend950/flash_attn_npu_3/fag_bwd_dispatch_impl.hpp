@@ -3,7 +3,17 @@
 #pragma once
 
 #include "fag_bwd_dispatch.hpp"
+// As in the column dispatcher, give kernels with a different task layout
+// distinct device types. Keep the public launcher and tiling ABI unchanged.
+#ifdef FAG_BAND_SCHEDULE_KERNEL
+#define FAGBlockInfo FAGBandBlockInfo
+#define FlashAttentionScoreGrad950 FlashAttentionBandScoreGrad950
+#endif
 #include "fag_kernel.cpp"
+#ifdef FAG_BAND_SCHEDULE_KERNEL
+#undef FlashAttentionScoreGrad950
+#undef FAGBlockInfo
+#endif
 
 namespace fag_bwd {
 namespace detail {
@@ -44,6 +54,14 @@ void LaunchGeneric(const LaunchArgs& a, bool singleVec)
                     return;
             }
             return LaunchDetColumns<DType, L>(a);
+        }
+    }
+    if constexpr (!Deterministic && (L == Layout::BSND || L == Layout::TND)) {
+        if (a.denseHalfDim == 64) {
+            return LaunchDense<DType, L, 128>(a);
+        }
+        if (a.denseHalfDim == 128) {
+            return LaunchDense<DType, L, 256>(a);
         }
     }
     // Only HEAD_OWNED above can use one vector in deterministic mode.

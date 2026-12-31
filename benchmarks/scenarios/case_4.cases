@@ -1,0 +1,11 @@
+# Case DSL v1
+# description: Causal local-window TND shapes with grouped-query heads; contiguous KV approximates paged-cache geometry.
+
+group causal_local_window_gqa layout=tnd
+defaults dtype=bf16 softcap=0.0 causal=true dim_q=192 dim_v=192 kv_heads=1 mode=[fwd] nheads=16 num_splits=0 scale=0.07216878364870322 window_size=[511,0]
+case case_4_001 layout=tnd lengths_q=[1] lengths_k=[49] notes='Profile A; TND decode q=1 kv=49; hq=16 hkv=1 d=192; causal local window=(511,0); contiguous KV approximation, paging metadata not exercised'
+case case_4_002 layout=tnd lengths_q=[4096] lengths_k=[4096] notes='Profile A; TND prefill q=4096 kv=4096; hq=16 hkv=1 d=192; causal local window=(511,0); contiguous KV approximation, paging metadata not exercised'
+case case_4_003 layout=tnd lengths_q=[4096] lengths_k=[8192] notes='Profile A; TND prefill q=4096 kv=8192; hq=16 hkv=1 d=192; causal local window=(511,0); contiguous KV approximation, paging metadata not exercised'
+case case_4_004 layout=tnd lengths_q=[1] lengths_k=[49] notes='Profile B; TND decode q=1 kv=49; hq=16 hkv=1 d=192; causal local window=(511,0); contiguous KV approximation, paging metadata not exercised'
+case case_4_005 layout=tnd lengths_q=[4096] lengths_k=[4096] notes='Profile B; TND prefill q=4096 kv=4096; hq=16 hkv=1 d=192; causal local window=(511,0); contiguous KV approximation, paging metadata not exercised'
+case case_4_006 layout=tnd lengths_q=[4096] lengths_k=[8192] notes='Profile B; TND prefill q=4096 kv=8192; hq=16 hkv=1 d=192; causal local window=(511,0); contiguous KV approximation, paging metadata not exercised'

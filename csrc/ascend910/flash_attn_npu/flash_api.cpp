@@ -62,6 +62,12 @@ using fa_window::NormalizeAttentionWindow;
 #define CHECK_SHAPE(x, ...)                                                                                            \
     TORCH_CHECK(x.sizes() == torch::IntArrayRef({__VA_ARGS__}), #x " must have shape (" #__VA_ARGS__ ")")
 
+static void CheckHeadCounts(int64_t num_heads, int64_t num_heads_k)
+{
+    TORCH_CHECK(num_heads > 0 && num_heads_k > 0, "Number of heads in query and key/value must be positive");
+    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+}
+
 struct AlibiSlopes {
     uint8_t* ptr;
     int64_t batchStride;
@@ -410,7 +416,7 @@ std::vector<at::Tensor> mha_fwd_kvcache(
 
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size_og >= 1 && head_size_og <= 256, "FlashAttention only supports head dimension in [1, 256]");
-    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+    CheckHeadCounts(num_heads, num_heads_k);
 
     if (is_bnsd) {
         TORCH_CHECK(!paged_KV, "fwd_kvcache: BNSD layout does not support a block table (paged KV cache)");
@@ -787,7 +793,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
     }
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size >= 1 && head_size <= 256, "FlashAttention only supports head dimension in [1, 256]");
-    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+    CheckHeadCounts(num_heads, num_heads_k);
 
     bool is_local = false;
     NormalizeAttentionWindow(is_causal, seqlen_q, seqlen_k, window_size_left, window_size_right, is_causal, is_local);
@@ -1094,7 +1100,7 @@ std::vector<at::Tensor> mha_varlen_fwd(
     const int num_heads_k = paged_KV ? k.size(2) : k.size(1);
 
     TORCH_CHECK(head_size_og >= 1 && head_size_og <= 256, "FlashAttention only supports head dimension in [1, 256]");
-    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+    CheckHeadCounts(num_heads, num_heads_k);
 
     if (!paged_KV) {
         const int total_k = k.size(0);
@@ -1906,6 +1912,7 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
                                   int64_t alibi_slopes_batch_stride, int64_t num_splits)
 {
     const c10::OptionalDeviceGuard device_guard(device_of(cache_seqlens));
+    CheckHeadCounts(num_heads_q, num_heads_kv);
     const bool is_varlen_q = cu_seqlens_q.has_value();
     void* cuSeqlensQDev = nullptr;
     if (is_varlen_q) {

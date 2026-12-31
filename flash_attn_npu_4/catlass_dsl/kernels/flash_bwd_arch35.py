@@ -368,7 +368,15 @@ def flash_bwd_kernel(
     workspace: tuple = (),
     lse_gradient: tuple = (),
 ):
-    # Q/dO/dQ and K/V/dK/dV share the input layout, including FP32 workspaces.
+    # Only task ownership and FP32 workspace indexing are local to the group.
+    # Callbacks, masks, LSE and the user tensors always use global heads.
+    grouped = tla.const_expr(len(workspace) == 5)
+    task_heads = q_heads
+    head_offset = 0
+    if tla.const_expr(grouped):
+        kv_start, group_heads = workspace[3], workspace[4]
+        task_heads = group_heads * (q_heads // kv_heads)
+        head_offset = kv_start * (q_heads // kv_heads)
     q_stride = q_heads * 128 if tla.const_expr(sequence_major[0]) else 128
     k_stride = kv_heads * 128 if tla.const_expr(sequence_major[1]) else 128
     q_head_stride = 128 if tla.const_expr(sequence_major[0]) else max_q * 128
@@ -408,7 +416,7 @@ def flash_bwd_kernel(
         workspace_all = tla.cross_flag("workspace_all", mode=0)
         workspace_handoff = tla.cross_flag("workspace_handoff", mode=4)
         # Initialize shared FP32 targets before any core starts atomics; reuse UB.
-        ws_init_dk_size, ws_init_dv_size = workspace[2], workspace[3]
+        ws_init_size = workspace[2]
         with tla.vector():
             ws_init_zeros_ub = tla.make_tensor(
                 scores, tla.make_layout(tla.make_shape(4096), tla.make_stride(1))
@@ -423,41 +431,23 @@ def flash_bwd_kernel(
                     ).store(ws_init_zero)
             tla.pipe_barrier(tla.pipes.ALL)
             ws_init_worker = tla.arch.block_idx() * 2 + tla.arch.sub_block_idx()
-            for ws_init_k_base in tla.range(
-                ws_init_worker * 4096, ws_init_dk_size, tla.arch.block_num() * 2 * 4096
+            for ws_init_base in tla.range(
+                ws_init_worker * 4096, ws_init_size, tla.arch.block_num() * 2 * 4096
             ):
-                ws_init_k_count = (
-                    4096
-                    if ws_init_dk_size - ws_init_k_base > 4096
-                    else ws_init_dk_size - ws_init_k_base
+                ws_init_count = (
+                    4096 if ws_init_size - ws_init_base > 4096 else ws_init_size - ws_init_base
                 )
-                ws_init_k_layout = tla.make_layout(
-                    tla.make_shape(ws_init_k_count), tla.make_stride(1)
-                )
-                ws_init_k_src = tla.tile_view(
-                    ws_init_zeros_ub, tla.make_shape(ws_init_k_count), tla.make_coord(0)
+                ws_init_layout = tla.make_layout(tla.make_shape(ws_init_count), tla.make_stride(1))
+                ws_init_src = tla.tile_view(
+                    ws_init_zeros_ub, tla.make_shape(ws_init_count), tla.make_coord(0)
                 )
                 tla.copy(
-                    tla.make_tensor(dk_acc.ptr + ws_init_k_base, ws_init_k_layout),
-                    ws_init_k_src,
-                )
-            for ws_init_v_base in tla.range(
-                ws_init_worker * 4096, ws_init_dv_size, tla.arch.block_num() * 2 * 4096
-            ):
-                ws_init_v_count = (
-                    4096
-                    if ws_init_dv_size - ws_init_v_base > 4096
-                    else ws_init_dv_size - ws_init_v_base
-                )
-                ws_init_v_layout = tla.make_layout(
-                    tla.make_shape(ws_init_v_count), tla.make_stride(1)
-                )
-                ws_init_v_src = tla.tile_view(
-                    ws_init_zeros_ub, tla.make_shape(ws_init_v_count), tla.make_coord(0)
+                    tla.make_tensor(dk_acc.ptr + ws_init_base, ws_init_layout),
+                    ws_init_src,
                 )
                 tla.copy(
-                    tla.make_tensor(dv_acc.ptr + ws_init_v_base, ws_init_v_layout),
-                    ws_init_v_src,
+                    tla.make_tensor(dv_acc.ptr + ws_init_base, ws_init_layout),
+                    ws_init_src,
                 )
             # All zero stores, on all AIVs, precede the first atomic update.
             tla.cross_core_set_flag(workspace_all, tla.pipes.MTE3)
@@ -548,16 +538,24 @@ def flash_bwd_kernel(
     consumer_qb = tla.as_numeric(0)
     consumer_qbase = tla.as_numeric(0)
     consumer_kbase = tla.as_numeric(0)
+    consumer_acc_base = tla.as_numeric(0)
+    acc_stride = 128 if tla.const_expr(grouped) else k_stride
     consumer_lq = lq0
     consumer_ld = ld0
     consumer_cq = cq0
 
-    for task in tla.range(tla.arch.block_idx(), batch * q_heads * q_blocks, tla.arch.block_num()):
+    for task in tla.range(
+        tla.arch.block_idx(), batch * task_heads * q_blocks, tla.arch.block_num()
+    ):
         # Nearby tasks share a KV head, limiting the active cache working set.
         qb = task % q_blocks
-        head = task // q_blocks % q_heads
-        batch_idx = task // (q_blocks * q_heads)
+        head = task // q_blocks % task_heads + head_offset
+        batch_idx = task // (q_blocks * task_heads)
         kh = head // (q_heads // kv_heads)
+        # Balance long and short causal rows within each group.
+        if tla.const_expr(grouped and (not dense or len(implicit_window) > 0)):
+            if head % 2 == 1:
+                qb = q_blocks - 1 - qb
         qstart = qb * 128
         qbase = batch_idx * q_heads * max_q * 128 + head * q_head_stride + qstart * q_stride
         kbase = batch_idx * kv_heads * max_k * 128 + kh * k_head_stride
@@ -877,7 +875,7 @@ def flash_bwd_kernel(
         if count == 0:
             steps = tla.as_numeric(1)
         drain = tla.as_numeric(0)
-        if task + tla.arch.block_num() >= batch * q_heads * q_blocks:
+        if task + tla.arch.block_num() >= batch * task_heads * q_blocks:
             drain = tla.as_numeric(1)
         for selected in tla.range(steps + drain):
             stage1_kind = stage0_kind
@@ -1203,9 +1201,12 @@ def flash_bwd_kernel(
                     # Reconstruct consumer metadata only at this query's FIRST.
                     consumer_task = tla.arch.block_idx() + consumer_serial * tla.arch.block_num()
                     consumer_qb = consumer_task % q_blocks
-                    consumer_head = consumer_task // q_blocks % q_heads
-                    consumer_batch = consumer_task // (q_blocks * q_heads)
+                    consumer_head = consumer_task // q_blocks % task_heads + head_offset
+                    consumer_batch = consumer_task // (q_blocks * task_heads)
                     consumer_kh = consumer_head // (q_heads // kv_heads)
+                    if tla.const_expr(grouped and (not dense or len(implicit_window) > 0)):
+                        if consumer_head % 2 == 1:
+                            consumer_qb = q_blocks - 1 - consumer_qb
                     consumer_qbase = (
                         consumer_batch * q_heads * max_q * 128
                         + consumer_head * q_head_stride
@@ -1229,6 +1230,10 @@ def flash_bwd_kernel(
                             consumer_ks = cu_k[consumer_batch]
                             consumer_klen = cu_k[consumer_batch + 1] - consumer_ks
                             consumer_kbase = consumer_ks * k_stride + consumer_kh * 128
+                    consumer_acc_base = consumer_kbase
+                    if tla.const_expr(grouped):
+                        acc_head = consumer_batch * group_heads + consumer_kh - kv_start
+                        consumer_acc_base = acc_head * max_k * 128
                     consumer_qslot = consumer_serial % 2
                     consumer_lq = lq0
                     consumer_ld = ld0
@@ -1301,10 +1306,12 @@ def flash_bwd_kernel(
                             c0_free,
                             c0_ready,
                         )
+                        acc_base = consumer_acc_base + stage1_kb * 128 * acc_stride
                         dkgm = tla.make_tensor(
-                            dk_acc.ptr + previous_base,
+                            dk_acc.ptr + acc_base,
                             tla.make_layout(
-                                tla.make_shape(consumer_valid_k, 128), tla.make_stride(k_stride, 1)
+                                tla.make_shape(consumer_valid_k, 128),
+                                tla.make_stride(acc_stride, 1),
                             ),
                         )
                         tla.copy(
@@ -1325,9 +1332,10 @@ def flash_bwd_kernel(
                             c1_ready,
                         )
                         dvgm = tla.make_tensor(
-                            dv_acc.ptr + previous_base,
+                            dv_acc.ptr + acc_base,
                             tla.make_layout(
-                                tla.make_shape(consumer_valid_k, 128), tla.make_stride(k_stride, 1)
+                                tla.make_shape(consumer_valid_k, 128),
+                                tla.make_stride(acc_stride, 1),
                             ),
                         )
                         tla.copy(
@@ -1439,7 +1447,7 @@ def flash_bwd_kernel(
 
     if tla.const_expr(len(workspace) > 0):
         # All cores join before final dK scaling and dK/dV conversion; reuse UB.
-        ws_finish_dk, ws_finish_dv, ws_finish_dk_size, ws_finish_dv_size = workspace
+        ws_finish_dk, ws_finish_dv, ws_finish_size = workspace[0], workspace[1], workspace[2]
         # Caller has drained attention's buffer handshakes. FIX includes every
         # atomic add; the all-AIV join extends that completion to all AICs.
         with tla.cube():
@@ -1460,40 +1468,51 @@ def flash_bwd_kernel(
             ws_finish_ko = tla.make_tensor(probs, ws_finish_layout_ub)
             ws_finish_vo = tla.make_tensor(derivs, ws_finish_layout_ub)
             ws_finish_worker = tla.arch.block_idx() * 2 + tla.arch.sub_block_idx()
-            for ws_finish_k_base in tla.range(
-                ws_finish_worker * 4096, ws_finish_dk_size, tla.arch.block_num() * 2 * 4096
+            for ws_finish_base in tla.range(
+                ws_finish_worker * 4096, ws_finish_size, tla.arch.block_num() * 2 * 4096
             ):
-                ws_finish_k_count = (
+                ws_finish_count = (
                     4096
-                    if ws_finish_dk_size - ws_finish_k_base > 4096
-                    else ws_finish_dk_size - ws_finish_k_base
+                    if ws_finish_size - ws_finish_base > 4096
+                    else ws_finish_size - ws_finish_base
                 )
-                ws_finish_k_layout = tla.make_layout(
-                    tla.make_shape(ws_finish_k_count), tla.make_stride(1)
+                ws_finish_layout = tla.make_layout(
+                    tla.make_shape(ws_finish_count), tla.make_stride(1)
                 )
                 ws_finish_kut = tla.tile_view(
-                    ws_finish_ku, tla.make_shape(ws_finish_k_count), tla.make_coord(0)
+                    ws_finish_ku, tla.make_shape(ws_finish_count), tla.make_coord(0)
+                )
+                ws_finish_vut = tla.tile_view(
+                    ws_finish_vu, tla.make_shape(ws_finish_count), tla.make_coord(0)
                 )
                 ws_finish_kot = tla.tile_view(
-                    ws_finish_ko, tla.make_shape(ws_finish_k_count), tla.make_coord(0)
+                    ws_finish_ko, tla.make_shape(ws_finish_count), tla.make_coord(0)
+                )
+                ws_finish_vot = tla.tile_view(
+                    ws_finish_vo, tla.make_shape(ws_finish_count), tla.make_coord(0)
                 )
                 tla.copy(
                     ws_finish_kut,
-                    tla.make_tensor(dk_acc.ptr + ws_finish_k_base, ws_finish_k_layout),
+                    tla.make_tensor(dk_acc.ptr + ws_finish_base, ws_finish_layout),
+                )
+                tla.copy(
+                    ws_finish_vut,
+                    tla.make_tensor(dv_acc.ptr + ws_finish_base, ws_finish_layout),
                 )
                 tla.pipe_barrier(tla.pipes.ALL)
                 with tla.vec.func(mode="simd"):
-                    ws_finish_k_mask = tla.create_mask(
+                    ws_finish_mask = tla.create_mask(
                         pattern=tla.mask.ALL, dtype=ws_finish_dk.ptr.dtype
                     )
-                    for ws_finish_k_row in tla.range(ws_finish_k_count // 64):
-                        ws_finish_k_coord = tla.make_coord(ws_finish_k_row)
+                    for ws_finish_row in tla.range(ws_finish_count // 64):
+                        ws_finish_coord = tla.make_coord(ws_finish_row)
                         ws_finish_kval = tla.mul(
-                            tla.tile_view(
-                                ws_finish_ku, tla.make_shape(64), ws_finish_k_coord
-                            ).load(),
+                            tla.tile_view(ws_finish_ku, tla.make_shape(64), ws_finish_coord).load(),
                             scale,
                         )
+                        ws_finish_vval = tla.tile_view(
+                            ws_finish_vu, tla.make_shape(64), ws_finish_coord
+                        ).load()
                         ws_finish_kc = ws_finish_kval.to(
                             ws_finish_dk.ptr.dtype,
                             tla.params.CastParams(
@@ -1502,52 +1521,6 @@ def flash_bwd_kernel(
                                 reg_slot=tla.params.RegSlot.ZERO,
                             ),
                         )
-                        tla.tile_view(
-                            ws_finish_ko, tla.make_shape(64), ws_finish_k_coord
-                        ).store(
-                            ws_finish_kc,
-                            tla.params.NormalStoreParams(
-                                store_dist=tla.params.StoreDist.DIST_PACK_B32
-                            ),
-                            mask=ws_finish_k_mask,
-                        )
-                tla.pipe_barrier(tla.pipes.ALL)
-                tla.copy(
-                    tla.make_tensor(ws_finish_dk.ptr + ws_finish_k_base, ws_finish_k_layout),
-                    ws_finish_kot,
-                )
-                tla.pipe_barrier(tla.pipes.ALL)
-            for ws_finish_v_base in tla.range(
-                ws_finish_worker * 4096, ws_finish_dv_size, tla.arch.block_num() * 2 * 4096
-            ):
-                ws_finish_v_count = (
-                    4096
-                    if ws_finish_dv_size - ws_finish_v_base > 4096
-                    else ws_finish_dv_size - ws_finish_v_base
-                )
-                ws_finish_v_layout = tla.make_layout(
-                    tla.make_shape(ws_finish_v_count), tla.make_stride(1)
-                )
-                ws_finish_vut = tla.tile_view(
-                    ws_finish_vu, tla.make_shape(ws_finish_v_count), tla.make_coord(0)
-                )
-                ws_finish_vot = tla.tile_view(
-                    ws_finish_vo, tla.make_shape(ws_finish_v_count), tla.make_coord(0)
-                )
-                tla.copy(
-                    ws_finish_vut,
-                    tla.make_tensor(dv_acc.ptr + ws_finish_v_base, ws_finish_v_layout),
-                )
-                tla.pipe_barrier(tla.pipes.ALL)
-                with tla.vec.func(mode="simd"):
-                    ws_finish_v_mask = tla.create_mask(
-                        pattern=tla.mask.ALL, dtype=ws_finish_dv.ptr.dtype
-                    )
-                    for ws_finish_v_row in tla.range(ws_finish_v_count // 64):
-                        ws_finish_v_coord = tla.make_coord(ws_finish_v_row)
-                        ws_finish_vval = tla.tile_view(
-                            ws_finish_vu, tla.make_shape(64), ws_finish_v_coord
-                        ).load()
                         ws_finish_vc = ws_finish_vval.to(
                             ws_finish_dv.ptr.dtype,
                             tla.params.CastParams(
@@ -1556,18 +1529,48 @@ def flash_bwd_kernel(
                                 reg_slot=tla.params.RegSlot.ZERO,
                             ),
                         )
-                        tla.tile_view(
-                            ws_finish_vo, tla.make_shape(64), ws_finish_v_coord
-                        ).store(
+                        tla.tile_view(ws_finish_ko, tla.make_shape(64), ws_finish_coord).store(
+                            ws_finish_kc,
+                            tla.params.NormalStoreParams(
+                                store_dist=tla.params.StoreDist.DIST_PACK_B32
+                            ),
+                            mask=ws_finish_mask,
+                        )
+                        tla.tile_view(ws_finish_vo, tla.make_shape(64), ws_finish_coord).store(
                             ws_finish_vc,
                             tla.params.NormalStoreParams(
                                 store_dist=tla.params.StoreDist.DIST_PACK_B32
                             ),
-                            mask=ws_finish_v_mask,
+                            mask=ws_finish_mask,
                         )
                 tla.pipe_barrier(tla.pipes.ALL)
-                tla.copy(
-                    tla.make_tensor(ws_finish_dv.ptr + ws_finish_v_base, ws_finish_v_layout),
-                    ws_finish_vot,
-                )
+                if tla.const_expr(grouped):
+                    # Sk is a multiple of 32, so a 4096-element transfer
+                    # never crosses a head, including the last group.
+                    local_head = ws_finish_base // (max_k * 128)
+                    ws_row = ws_finish_base // 128 % max_k
+                    ws_head = kv_start + local_head % group_heads
+                    base = (
+                        (local_head // group_heads) * kv_heads * max_k * 128
+                        + ws_head * k_head_stride
+                        + ws_row * k_stride
+                    )
+                    shape = tla.make_shape(32, 128)
+                    dst = tla.make_layout(shape, tla.make_stride(k_stride, 1))
+                    src = tla.make_layout(shape, tla.make_stride(128, 1))
+                    tla.copy(
+                        tla.make_tensor(ws_finish_dk.ptr + base, dst), tla.make_tensor(probs, src)
+                    )
+                    tla.copy(
+                        tla.make_tensor(ws_finish_dv.ptr + base, dst), tla.make_tensor(derivs, src)
+                    )
+                else:
+                    tla.copy(
+                        tla.make_tensor(ws_finish_dk.ptr + ws_finish_base, ws_finish_layout),
+                        ws_finish_kot,
+                    )
+                    tla.copy(
+                        tla.make_tensor(ws_finish_dv.ptr + ws_finish_base, ws_finish_layout),
+                        ws_finish_vot,
+                    )
                 tla.pipe_barrier(tla.pipes.ALL)

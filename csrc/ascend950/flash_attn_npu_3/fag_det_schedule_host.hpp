@@ -114,6 +114,9 @@ inline Selection SelectSchedule(bool causal, int64_t batchBh, int64_t m, int64_t
         }
         // Top-left aligned square causal with an even batch count: the
         // LEFT_UP fold zips adjacent batches, which is the cheapest schedule.
+        // m and n are tile counts. The caller must pass causal=true only when
+        // Q and KV token lengths are equal; otherwise bottom-right alignment
+        // needs tiles that this fold never visits.
         // Exception for tiny single-tile squares (m == n == 1): the fold
         // collapses both (batch, head) lanes into one serial column (two
         // rounds on a single core), while the dense schedule runs them on two

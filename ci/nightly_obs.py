@@ -12,7 +12,7 @@ from obs import ObsClient, PutObjectHeader
 
 
 STAGING_PREFIX = "pypi/packages/ascend/repos/pypi/nightly/flash-attn-npu"
-PUBLISH_PREFIX = "pypi/packages/ascend/repos/pypi/flash-attn-npu"
+PUBLISH_PREFIX = "pypi/packages/ascend/repos/pypi/nightly/flash-attn-npu"
 SYSTEM_CA_FILES = ("/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem")
 WHEEL_NAME = re.compile(
     r"flash_attn_npu-[^-]+\.dev(?P<date>\d{8})"
@@ -63,11 +63,6 @@ def upload_release_wheel(client, bucket, key, wheel):
         md5=base64.b64encode(md5.digest()).decode("ascii"), contentLength=size
     )
     check_response(client.putFile(bucket, key, str(wheel), headers=headers), key)
-    stored = client.getObjectMetadata(bucket, key)
-    check_response(stored, key)
-    etag = (stored.body.etag or "").strip('"').lower()
-    if stored.body.contentLength != size or etag != md5.hexdigest():
-        raise RuntimeError(f"Uploaded wheel does not match local file: {key}")
     return {"key": key, "sha256": sha256.hexdigest()}
 
 
@@ -110,11 +105,7 @@ def publish_release(client, bucket, wheel):
     match = WHEEL_NAME.fullmatch(wheel.name)
     if match is None:
         raise ValueError(f"Invalid Nightly wheel name: {wheel.name}")
-    release_prefix = (
-        f"{PUBLISH_PREFIX}/releases/"
-        f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
-    )
-    release_key = f"{release_prefix}/{wheel.name}"
+    release_key = f"{PUBLISH_PREFIX}/{wheel.name}"
     upload_release_wheel(client, bucket, release_key, wheel)
     print(f"Published obs://{bucket}/{release_key}")
 

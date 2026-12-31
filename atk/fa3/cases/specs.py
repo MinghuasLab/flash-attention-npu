@@ -202,13 +202,16 @@ def validate(s, cores):
     return cost
 
 
-def _sample(api, case_id, attempt, cores):
+def _sample(api, case_id, attempt, cores, *, npu="910"):
     if api == "combine":
         return _sample_combine(case_id, attempt)
     n, dtype_index = divmod(case_id, 2)
     seed = SPACE["seed"] + list(APIS).index(api) * 100000 + case_id
     rng = random.Random(seed + attempt * 1000000007)
     mode = _mode(api, n)
+    kv950 = api == "kvcache" and npu == "950"
+    if kv950 and mode == "append":
+        mode = ("dense", "paged", "metadata", "metadata")[n % 4]
     paged = mode == "paged" or (api == "kvcache" and mode in ("append", "metadata") and n % 2 == 1)
     layout = (
         "BNSD"
@@ -217,7 +220,8 @@ def _sample(api, case_id, attempt, cores):
     )
     if api == "kvcache":
         paged = n % 2 == 1
-        layout = "TND" if (n // 2) % 2 else "BSND"
+        # TND queries on 950 require paged storage for the rank-4 KV cache.
+        layout = "TND" if (n // 2) % 2 and (not kv950 or paged) else "BSND"
     if api == "varlen":
         layout = "TND"
     b, h, d = pick(rng, "batch"), pick(rng, "heads"), pick(rng, "head_dim")
@@ -225,7 +229,7 @@ def _sample(api, case_id, attempt, cores):
     sq, sk = pick(rng, "q_length"), pick(rng, "kv_length")
     append = api == "kvcache" and mode == "append"
     metadata = api == "kvcache" and mode == "metadata"
-    split = api == "kvcache" and paged and not append and n % 4 == 1
+    split = api == "kvcache" and paged and not append and n % 4 == 1 and not (kv950 and metadata)
     # 910 split-KV is implemented only for paged cache with varlen-Q/TND.
     if split:
         layout = "TND"
@@ -261,6 +265,8 @@ def _sample(api, case_id, attempt, cores):
         pages = min(pages, 16384 // page_size)
         capacity = pages * page_size
     cache_kind = ["none", "int", "tensor"][(n // 5) % 3] if api == "kvcache" else "tensor"
+    if kv950 and cache_kind == "none":
+        cache_kind = "tensor"
     old = []
     new_length = 0
     if append:
@@ -342,11 +348,11 @@ def _sample(api, case_id, attempt, cores):
     return spec
 
 
-def generate(api, cores):
+def generate(api, cores, *, npu="910"):
     cases, seen = [], set()
     for i in range(SPACE["case_counts"][api]):
         for attempt in range(100000):
-            s = _sample(api, i, attempt, cores)
+            s = _sample(api, i, attempt, cores, npu=npu)
             try:
                 validate(s, cores)
             except AssertionError:

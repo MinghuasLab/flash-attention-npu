@@ -229,8 +229,8 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
     TORCH_CHECK(layout_enum != FwdLayout::TND || paged_KV || k.size(0) == v.size(0),
                 "key and value must have the same TND token count");
     const bool empty_query = is_varlen_q && q.size(0) == 0 && seqlen_q == 0;
-    TORCH_CHECK((seqlen_q > 0 || empty_query) && num_heads > 0,
-                "query sequence length and head count must be positive");
+    TORCH_CHECK((seqlen_q > 0 || empty_query || (!is_varlen_q && seqlen_q == 0)) && num_heads > 0,
+                "invalid query length or head count");
     TORCH_CHECK(layout_enum != FwdLayout::TND || paged_KV || q.size(0) > 0 || empty_query,
                 "total_q must be positive when max_seqlen_q is positive");
     TORCH_CHECK(!is_varlen_kv || cu_seqlens_k.numel() == batch_size + 1,
@@ -353,7 +353,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
             const int64_t kv_len = kv_is_cumulative
                                        ? static_cast<int64_t>(kv_len_ptr[batch_idx + 1]) - kv_len_ptr[batch_idx]
                                        : kv_len_ptr[batch_idx];
-            TORCH_CHECK(q_len > 0 && kv_len > 0, "950 backend (v4) requires positive Q and KV lengths");
+            TORCH_CHECK(q_len >= 0 && kv_len >= 0, "950 backend (v4) requires non-negative Q and KV lengths");
             if (q_used_ptr != nullptr) {
                 TORCH_CHECK(q_len <= static_cast<int64_t>(q_cu_ptr[batch_idx + 1]) - q_cu_ptr[batch_idx],
                             "seqused_q must lie within the allocated sequence length");

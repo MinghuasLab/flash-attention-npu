@@ -305,6 +305,7 @@ std::vector<at::Tensor> mha_fwd(
     // -> heads at dim 2.
     const int num_heads_k = (is_bnsd_layout || k.dim() == 3) ? k.size(1) : k.size(2);
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
+    TORCH_CHECK(num_heads > 0 && num_heads_k > 0, "Number of heads in query and key/value must be positive");
     // head dim 512 routes to the head-dim-split layout; Q rank and page_table
     // select TND/BSND and paged/dense, so neither is restricted.
     if (head_size_og > 256) {

@@ -246,7 +246,9 @@ class CombineScale {
             AscendC::Exp(glUbTensor, glUbTensor, count);
             AscendC::PipeBarrier<PIPE_V>();
 
+            // Keep each tile start aligned for the float UB broadcast source.
             uint32_t tokenTile = UB_UINT8_LINE_SIZE / (headSizeVPad * sizeof(float));
+            tokenTile = tokenTile / FLOAT_PER_BLOCK * FLOAT_PER_BLOCK;
             if (q_len > 1 && tokenTile >= n_len && n_len % 8 == 0) {
                 tokenTile = (tokenTile / n_len) * n_len;
             }

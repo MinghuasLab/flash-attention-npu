@@ -99,7 +99,11 @@ class FagPre {
         constexpr uint32_t tileElements = 20U * 1024U;
         if (vectorCoreNum == 0U)
             return;
+#ifdef FAG_DENSE_BSND_KERNEL
+        const uint64_t perCore = ((elementCount + vectorCoreNum - 1U) / vectorCoreNum + 127U) / 128U * 128U;
+#else
         const uint64_t perCore = (elementCount + vectorCoreNum - 1U) / vectorCoreNum;
+#endif
         const uint64_t rangeBegin = static_cast<uint64_t>(vectorCoreId) * perCore;
         if (rangeBegin >= elementCount)
             return;

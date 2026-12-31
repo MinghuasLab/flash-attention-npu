@@ -17,6 +17,18 @@
 #include "kernel_operator.h"
 #endif
 
+// Cores c, c + columns, ... own disjoint row intervals of KV column c.
+// Divide the actual row count so ragged batches and an incomplete wave are safe.
+CATLASS_DEVICE
+inline void SplitQueryRows(uint32_t core, uint32_t cores, uint32_t columns, uint32_t& first, uint32_t& count)
+{
+    const uint32_t lane = core / columns;
+    const uint32_t lanes = 1U + (cores - 1U - core % columns) / columns;
+    const uint32_t begin = count * lane / lanes;
+    first += begin;
+    count = count * (lane + 1U) / lanes - begin;
+}
+
 struct FAGBlockInfo {
     uint64_t blockId = 0;
     uint64_t taskId = 0;
@@ -52,6 +64,13 @@ struct FAGBlockInfo {
     bool initDkv = true;
     // shortQ: first S2 tile may overwrite zeroed dq workspace (no atomic).
     bool atomicDq = true;
+#ifdef FAG_BAND_SCHEDULE_KERNEL
+    // Only partial BAND columns need FP32 atomic dK/dV stores. A data member
+    // here would shift the deterministic fold state in other kernels.
+    bool splitBandColumn = false;
+#else
+    static constexpr bool splitBandColumn = false;
+#endif
 #ifdef FAG_COLUMN_SCHEDULE_KERNEL
     bool atomicSharedKv = true;
     uint8_t waitStage = 0;

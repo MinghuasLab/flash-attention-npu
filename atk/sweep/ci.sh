@@ -26,7 +26,8 @@
 #                (default <harness>/runs/seed_history.log)
 #
 # Nightly sets FLASH_ATTN_CT_RECHECK=1 to rerun each numerical failure with
-# 30 seeds on its original worker and use the CT dual verdict for that case.
+# 30 seeds on its original worker. CT evaluates only initially failed outputs.
+# ATK_NPU_WAIT_SECONDS bounds the automatic idle-card wait (default 30 minutes).
 # Exit code: 0 iff every case passed (and at least one ran).
 set -eo pipefail
 
@@ -53,6 +54,14 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [[ -n ${ATK_PREPARED_DIR:-} ]]; then
+  # Use the same random draw as this job's CPU preparation container.
+  prepared_seed=$(<"$ATK_PREPARED_DIR/${ATK_FLAVOR:-fa3}/seed")
+  [[ $prepared_seed =~ ^[0-9]+$ && ( -z $SEED || $SEED == "$prepared_seed" ) ]] || {
+    echo 'Invalid or mismatched pre-generated seed' >&2; exit 2;
+  }
+  SEED=$prepared_seed
+fi
 [ -n "$SEED" ] || SEED=$(( $(date +%s) % 1000000000 ))
 [ -n "$OUT" ] || OUT="$HARNESS_ROOT/runs/atk_ci_$(date +%Y%m%d_%H%M%S)_seed${SEED}"
 mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
@@ -108,6 +117,7 @@ if [ "$NPU" = 950 ]; then
 fi
 export ATK_VERSION
 echo "ATK-CI flavor=$FLAVOR version=$ATK_VERSION build=$BUILD_VERSION npu=$NPU"
+echo "ATK-CI accuracy=${ATK_ACCURACY_LEVEL:-L2} parallel_reference=${ATK_PARALLEL_REFERENCE:-0}"
 
 # --- build the selected generation ---
 OPERATOR_PATH="$REPO"
@@ -185,7 +195,11 @@ gen_args=(--cores 20 --replace-manifests --seed "$SEED")
 if [ -n "$COUNT" ]; then
   gen_args+=(--count "$COUNT")
 fi
+if [[ -n ${ATK_PREPARED_DIR:-} ]]; then gen_args+=(--freeze-only); fi
 "$ATK_PYTHON" "$AUDIT/generate.py" "${gen_args[@]}" 2>&1 | tee "$OUT/generate.log"
+if [[ -n ${ATK_PREPARED_DIR:-} ]]; then
+  "$ATK_PYTHON" "$HARNESS_ROOT/nightly_cases.py" restore "$ATK_PREPARED_DIR" "$FLAVOR"
+fi
 mkdir -p "$OUT/manifests"
 # Only archive the APIs selected by this run's generator.
 "$ATK_PYTHON" - "$AUDIT/manifests" "$OUT/manifests" <<'PYEOF'
@@ -205,7 +219,12 @@ PYEOF
 if [ -n "$DEVICE" ]; then
   RUNNER=(bash "$HARNESS_ROOT/run.sh" --repo "$REPO" --device "$DEVICE" --api all)
 else
-  RUNNER=(bash "$HARNESS_ROOT/run_auto.sh" --repo "$REPO" --api all)
+  RUNNER=(bash "$HARNESS_ROOT/run_auto.sh" --repo "$REPO" --api all
+          --wait-seconds "${ATK_NPU_WAIT_SECONDS:-1800}")
+fi
+if [[ $FLAVOR == fa3 && -n ${ATK_FA3_BATCH_SIZE:-} ]]; then
+  [[ $ATK_FA3_BATCH_SIZE =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid ATK_FA3_BATCH_SIZE' >&2; exit 2; }
+  RUNNER+=(--batch-size "$ATK_FA3_BATCH_SIZE")
 fi
 runner_status=0
 "${RUNNER[@]}" --run-dir "$OUT/run" 2>&1 | tee "$OUT/run.log" || runner_status=$?
@@ -238,10 +257,16 @@ if rechecks:
 json.dump(cls, open(f'{out}/classify.json', 'w'), indent=2, ensure_ascii=False)
 bi = json.load(open(f'{out}/build_info.json'))
 seed = open(f'{out}/seed').read().strip()
-expected = json.load(open(f'{out}/manifests/coverage.json'))['total_cases']
+coverage = json.load(open(f'{out}/manifests/coverage.json'))
+expected = coverage['total_cases']
+expected_ids = {(api, case['id']) for api in coverage['interfaces']
+                for case in json.load(open(f'{out}/manifests/{api}.json'))}
+actual_ids = {(row['api'], row['id']) for row in rows}
 summary_path = f'{out}/run/summary.json'
 summary = json.load(open(summary_path)) if os.path.isfile(summary_path) else {}
 complete = (expected > 0 and cls['total'] == cls['passed'] == expected
+            and actual_ids == expected_ids and len(expected_ids) == expected
+            and summary.get('totals', {}).get('not_executed') == 0
             and summary.get('expected') == summary.get('totals', {}).get('passed') == expected)
 verdict = 'PASS' if sys.argv[2] == '0' and complete else 'FAIL'
 with open(f'{out}/report.txt', 'w') as rpt:
@@ -252,7 +277,8 @@ with open(f'{out}/report.txt', 'w') as rpt:
         rpt.write(f"expected={expected} runner_exit={sys.argv[2]} summary={summary.get('totals')}\n")
     for check in rechecks:
         rpt.write(f"CT {check['api']} id={check['id']} rounds={check['rounds']} "
-                  f"status={check['status']} details={check['directory']}\n")
+                  f"status={check['status']} outputs={','.join(check.get('checked_outputs', []))} "
+                  f"details={check['directory']}\n")
         if check.get('message'):
             rpt.write(f"  {check['message']}\n")
     for g in cls['failed_groups']:

@@ -1,4 +1,4 @@
-# Copyright (c) 2026, Huawei Technologies Co., Ltd.
+# Copyright (c) 2026, Minghua Shen.
 
 """Unit and accuracy tests for dedicated BF16/FP16 and MXFP8 FlashDecode kernels."""
 

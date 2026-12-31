@@ -76,6 +76,7 @@ if BUILD_EXTENSIONS:
 #          via torch_npu.npu.get_device_name(), so an "all" wheel runs on
 #          both 910 and 950.
 BUILD_VERSION = os.getenv("FLASH_ATTN_BUILD_VERSION", "all").lower()
+ENABLE_CUSTOM_MASK = os.getenv("FLASH_ATTN_ENABLE_CUSTOM_MASK", "FALSE").upper() == "TRUE"
 
 BUILD_VERSION_ALIASES = {
     "fa2": "v2",
@@ -492,6 +493,10 @@ class BishengBuildExt(build_ext):
             # through the Msprof software node instead.
             *(["-DFA_PROFILE_RANGE_API=1"] if cann_version >= parse("9.0.0") else []),
         ]
+        if ENABLE_CUSTOM_MASK and ext_src_dir.name == "flash_attn_npu_3":
+            host_compile_common.append("-DFLASHATTENTION_ENABLE_CUSTOM_MASK")
+            if not is_ascend950 and cann_version >= parse("9.0.0"):
+                device_compile_common.append("-DFA3_MASK_COMPARES_API=1")
         if use_ms_static:
             # --cce-enable-sanitizer 开启内存异常检测插桩。不追加 -g。
             device_compile_common += ["--cce-enable-sanitizer"]
@@ -950,8 +955,6 @@ src_ascend910_v3 += glob.glob(
 src_ascend910_v3 += glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_3", "combine_kernel.cpp"), recursive=True
 )
-tree_dir = os.path.join(this_dir, "csrc", "custom_mask")
-src_ascend910_v3.append(os.path.join(tree_dir, "ascend910", "tree_dispatch.cpp"))
 ascend950_v3_dir = os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3")
 ascend950_bwd_entry = os.path.join(ascend950_v3_dir, "fag_bwd_dispatch_entry.cpp")
 ascend950_d512_bwd = os.path.join(ascend950_v3_dir, "fag_bwd_d512_partial.cpp")
@@ -965,7 +968,10 @@ src_ascend950_v3 += [ascend950_bwd_entry, ascend950_d512_bwd]
 src_ascend950_v3 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "combine_kernel.cpp"), recursive=True
 )
-src_ascend950_v3.append(os.path.join(tree_dir, "ascend950", "tree_dispatch.cpp"))
+if ENABLE_CUSTOM_MASK:
+    tree_dir = os.path.join(this_dir, "csrc", "custom_mask")
+    src_ascend910_v3.append(os.path.join(tree_dir, "ascend910", "tree_dispatch.cpp"))
+    src_ascend950_v3.append(os.path.join(tree_dir, "ascend950", "tree_dispatch.cpp"))
 src_ascend910_v4 = glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_4", "flash_api.cpp"), recursive=True
 )
@@ -1078,7 +1084,8 @@ class CachedWheelsCommand(_bdist_wheel):
     """
 
     def run(self):
-        if FORCE_BUILD:
+        # Release wheels omit the optional FA3 custom-mask kernels.
+        if FORCE_BUILD or (ENABLE_CUSTOM_MASK and BUILD_VERSION in ("v3", "all")):
             return super().run()
 
         wheel_url, wheel_filename = get_wheel_url()
@@ -1114,6 +1121,8 @@ if ext_modules:
 
 print("[BUILD-CONFIG] version =", BUILD_VERSION)
 print("[BUILD-CONFIG] npu =", BUILD_NPU)
+if BUILD_VERSION in ("v3", "all"):
+    print("[BUILD-CONFIG] custom_mask =", ENABLE_CUSTOM_MASK)
 print(
     "[BUILD-CONFIG] extensions =",
     [ext.name for ext in ext_modules],
@@ -1121,6 +1130,7 @@ print(
 setup(
     name=PACKAGE_NAME,
     version=get_package_version(),
+    py_modules=["_flash_attn_npu_950"],
     packages=find_packages(
         exclude=(
             "build",

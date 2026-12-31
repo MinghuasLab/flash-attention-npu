@@ -1,0 +1,10 @@
+# Case DSL v1
+# description: Prefill 与 Decode 的原生输入几何；只存输入定义，不存 tensor
+
+group prefill_equal_qk
+defaults causal=[true] dim_q=192 dim_v=128 dtype=bf16 kv_heads=32 lengths_k=[198] lengths_q=[198] mode=[fwd] nheads=32 notes='TND prefill q=198 kv=198; hq=32 hkv=32; dq=192 dv=128; cache metadata not exercised' num_splits=0 scale=0.1446796 softcap=0.0 window_size=[-1x2]
+case prefill_equal_qk layout=tnd
+
+group decode_unequal_qk
+defaults B=1 S_kv=1025 S_q=1 causal=[true] dim_q=256 dim_v=256 dtype=bf16 kv_heads=1 mode=[fwd] nheads=32 notes='TND decode q=1 kv=1025; hq=32 hkv=1; supported dq=dv=256; cache metadata not exercised' num_splits=0 softcap=0.0 window_size=[-1x2]
+case decode_unequal_qk layout=tnd

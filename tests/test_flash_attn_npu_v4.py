@@ -9,6 +9,7 @@ import pytest
 from tests.common.attention_ref import cached_autograd_grads, ref_flash_attention_pair
 from tests.common.compare import assert_fa_close
 from tests.common.test_utils import (
+    CrossPrefix950Mixin,
     gather_paged_kv_batch,
     make_attention_inputs,
     make_block_table,
@@ -2398,3 +2399,10 @@ def test_v4_mla_flash_attn_varlen_func(case):
     )
     assert tuple(out.shape) == (sq, heads, dv)
     assert_fa_close(out, out_ref[0], out_pt[0], name="v4_mla_varlen_out")
+
+
+@pytest.mark.skipif("Ascend950" not in torch_npu.npu.get_device_name(), reason="Ascend950 only")
+class TestCrossPrefix950(CrossPrefix950Mixin):
+    dense = staticmethod(flash_attn_func)
+    varlen = staticmethod(flash_attn_varlen_func)
+    fusion = staticmethod(torch_npu.npu_fusion_attention)

@@ -81,6 +81,7 @@ BSND_CASES = [
     ("bsnd_small_gqa_tail_causal", 2, 200, 300, 4, 2, 64, True, False, -1, -1),
     ("bsnd_small_mqa_tail_nc", 2, 300, 500, 4, 1, 64, False, False, -1, -1),
     ("bsnd_tiny_unaligned_causal", 2, 33, 77, 4, 4, 64, True, False, -1, -1),
+    ("bsnd_mha_causal_same_tiles_unequal", 2, 173, 256, 2, 2, 128, True, False, -1, -1),
     # ---- mid ----
     ("bsnd_mid_mha_square_causal", 1, 1024, 1024, 8, 8, 128, True, False, -1, -1),
     ("bsnd_mid_mha_square_nc", 1, 1024, 1024, 8, 8, 128, False, False, -1, -1),
@@ -508,6 +509,7 @@ def test_fa_bwd_det_varlen(
         for name, layouts, lengths, hq, hkv, dim, causal, dtype in [
             ("head-dense", ("bsnd", "tnd"), (512,) * 7, 16, 16, 128, False, torch.bfloat16),
             ("head-causal", ("bsnd", "tnd"), (512,) * 7, 16, 16, 128, True, torch.bfloat16),
+            ("causal-tail", ("bsnd",), (4104,), 8, 8, 128, True, torch.bfloat16),
             ("gqa-fold", ("bsnd", "tnd"), (256,) * 2, 32, 16, 128, True, torch.bfloat16),
             ("gqa-columns", ("bsnd", "tnd-max-kv"), (1024,) * 7, 2, 1, 128, False, torch.bfloat16),
             ("balanced", ("bsnd",), (256,), 2, 1, 128, True, torch.bfloat16),

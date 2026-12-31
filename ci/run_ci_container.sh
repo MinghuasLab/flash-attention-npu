@@ -78,6 +78,17 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+DOCKER_REPO_MOUNT="$REPO_ROOT:/workspace/flash-attention-npu"
+DOCKER_REPO_WORKDIR="/workspace/flash-attention-npu"
+if [ -f "$REPO_ROOT/.git" ]; then
+  git_common_dir="$(
+    git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir
+  )"
+  docker_repo_root="$(dirname -- "$git_common_dir")"
+  DOCKER_REPO_MOUNT="$docker_repo_root:$docker_repo_root"
+  DOCKER_REPO_WORKDIR="$REPO_ROOT"
+fi
+
 
 # ============================================================================
 # 基础配置
@@ -93,6 +104,10 @@ CI_BENCHMARK_FA_VERSION="${CI_BENCHMARK_FA_VERSION:-all}"
 CI_BENCHMARK_LAYOUT="${CI_BENCHMARK_LAYOUT:-all}"
 CI_BENCHMARK_MODE="${CI_BENCHMARK_MODE:-all}"
 CI_BENCHMARK_CAUSAL="${CI_BENCHMARK_CAUSAL:-both}"
+CI_BENCHMARK_SCENARIOS="${CI_BENCHMARK_SCENARIOS:-}"
+CI_BENCHMARK_SCENARIO_MAX_CASES="${CI_BENCHMARK_SCENARIO_MAX_CASES:-}"
+CI_BENCHMARK_REF_COMMIT="${CI_BENCHMARK_REF_COMMIT:-}"
+CI_BENCHMARK_ARCH_LABEL="${CI_BENCHMARK_ARCH_LABEL:-unknown}"
 # 用于检测 Benchmark 参数与任务类型是否匹配。
 # 正常 correctness Test 不传 CI_BENCHMARK_FA_VERSION。
 if [ "${CI_BENCHMARK_FA_VERSION_EXPLICIT:-false}" = "true" ] &&
@@ -217,7 +232,6 @@ docker_mount_args() {
   printf '%s\n' "${mount_args[@]}"
 }
 
-
 privileged_args=()
 
 if [ "$CI_DOCKER_PRIVILEGED" = "true" ]; then
@@ -238,6 +252,36 @@ fi
 CURRENT_DOCKER_PID=""
 
 
+cleanup_ref_worktree() {
+  local cleanup_failed=0
+
+  if [ "${ref_worktree_added:-false}" = true ] &&
+     git -C "$REPO_ROOT" worktree list --porcelain |
+       grep -Fqx -- "worktree ${ref_root:-}"; then
+    if [ -d "${ref_root:-}" ]; then
+      if ! docker run --rm --user 0:0 \
+        -v "$ref_root:/ref" \
+        "$CI_DOCKER_IMAGE" \
+        bash -lc 'find /ref -type d -exec chmod a+rwx {} +'; then
+        log "[WARN] could not adjust reference worktree permissions before removal: $ref_root"
+      fi
+    fi
+
+    if ! git -C "$REPO_ROOT" worktree remove --force "$ref_root"; then
+      log "[ERROR] failed to remove reference worktree: $ref_root"
+      cleanup_failed=1
+    fi
+  fi
+
+  if [ -n "${ref_parent:-}" ] && [ -d "$ref_parent" ] && ! rmdir "$ref_parent"; then
+    log "[ERROR] failed to remove reference worktree directory: $ref_parent"
+    cleanup_failed=1
+  fi
+
+  return "$cleanup_failed"
+}
+
+
 cleanup_on_signal() {
 
   log \
@@ -254,6 +298,11 @@ cleanup_on_signal() {
 
   CI_CONTAINER_SCOPE="$CI_CONTAINER_SCOPE" \
     bash "$SCRIPT_DIR/cleanup_ci_containers.sh" || true
+
+  CI_CONTAINER_SCOPE="${CI_CONTAINER_SCOPE}-ref" \
+    bash "$SCRIPT_DIR/cleanup_ci_containers.sh" || true
+
+  cleanup_ref_worktree || true
 
   exit 130
 }
@@ -326,7 +375,7 @@ run_build_phase() {
     "${GIT_PROXY_DOCKER_ARGS[@]}" \
     --network host \
     --ipc host \
-    -v "$REPO_ROOT:/workspace/flash-attention-npu" \
+    -v "$DOCKER_REPO_MOUNT" \
     "${cache_mount_args[@]}" \
     "${mount_args[@]}" \
     -e FLASH_ATTN_BUILD_VERSION="${FLASH_ATTN_BUILD_VERSION:-all}" \
@@ -334,10 +383,10 @@ run_build_phase() {
     -e FLASH_ATTN_SKIP_SUBMODULE_INIT=1 \
     -e GIT_CONFIG_GLOBAL=/tmp/gitconfig \
     -e CI_BENCHMARK_COMMIT_SHA="$CI_BENCHMARK_COMMIT_SHA" \
-    -w /workspace/flash-attention-npu \
+    -w "$DOCKER_REPO_WORKDIR" \
     "$CI_DOCKER_IMAGE" \
     bash -lc \
-      'git config --global --add safe.directory /workspace/flash-attention-npu && bash ci/run_ci_build.sh' &
+      'git config --global --add safe.directory "$PWD" && bash ci/run_ci_build.sh' &
 
 
   CURRENT_DOCKER_PID=$!
@@ -473,7 +522,7 @@ container=$GOLDEN_CACHE_DIR"
     "${GIT_PROXY_DOCKER_ARGS[@]}" \
     --network host \
     --ipc host \
-    -v "$REPO_ROOT:/workspace/flash-attention-npu" \
+    -v "$DOCKER_REPO_MOUNT" \
     -v "$CI_TEST_LOG_DIR_HOST:/tmp/ci_test_logs" \
     "${golden_mount_args[@]}" \
     "${mount_args[@]}" \
@@ -487,7 +536,9 @@ container=$GOLDEN_CACHE_DIR"
     -e CI_BENCHMARK_LAYOUT="$CI_BENCHMARK_LAYOUT" \
     -e CI_BENCHMARK_MODE="$CI_BENCHMARK_MODE" \
     -e CI_BENCHMARK_CAUSAL="$CI_BENCHMARK_CAUSAL" \
-    -e CI_BENCHMARK_L2_FLUSH="${CI_BENCHMARK_L2_FLUSH:-true}"\
+    -e CI_BENCHMARK_L2_FLUSH="${CI_BENCHMARK_L2_FLUSH:-true}" \
+    -e CI_BENCHMARK_SCENARIOS="$CI_BENCHMARK_SCENARIOS" \
+    -e CI_BENCHMARK_SCENARIO_MAX_CASES="$CI_BENCHMARK_SCENARIO_MAX_CASES" \
     \
     -e CI_MODE="$CI_MODE" \
     -e CI_RUN_EXAMPLE_ST="$CI_RUN_EXAMPLE_ST" \
@@ -514,14 +565,14 @@ container=$GOLDEN_CACHE_DIR"
     -e FLASH_ATTN_BUILD_NPU="${FLASH_ATTN_BUILD_NPU:-auto}" \
     -e GIT_CONFIG_GLOBAL=/tmp/gitconfig \
     \
-    -w /workspace/flash-attention-npu \
+    -w "$DOCKER_REPO_WORKDIR" \
     "$CI_DOCKER_IMAGE" \
     bash -lc \
       'set -euo pipefail
        : "${ASCEND_RT_VISIBLE_DEVICES:?NPU visibility must be set}"
        [ "$CI_CONTAINER_DEVICE" = 0 ] || { echo "[CI][ERROR] logical NPU must be 0" >&2; exit 1; }
        echo "[CI] NPU mask: physical=$ASCEND_RT_VISIBLE_DEVICES logical=$CI_CONTAINER_DEVICE"
-       git config --global --add safe.directory /workspace/flash-attention-npu
+       git config --global --add safe.directory "$PWD"
        bash "$CI_ENTRY_SCRIPT"' &
 
 
@@ -808,4 +859,90 @@ total=$((total_end - total_start))s"
 }
 
 
+run_reference_comparison() {
+  [ "$CI_TASK" = "benchmark" ] || return 0
+  [ -n "$CI_BENCHMARK_REF_COMMIT" ] || return 0
+
+  if ! [[ "$CI_BENCHMARK_REF_COMMIT" =~ ^[A-Fa-f0-9]{40}$ ]]; then
+    die "comparison ref must be a resolved full commit SHA"
+  fi
+  if [ "$CI_BENCHMARK_REF_COMMIT" = "$CI_BENCHMARK_COMMIT_SHA" ]; then
+    die "comparison ref is identical to the PR commit"
+  fi
+
+  local ref_parent ref_root ref_log comparison_csv run_rc
+  local ref_worktree_added=false
+  local ref_commit="$CI_BENCHMARK_REF_COMMIT"
+  ref_parent="$(mktemp -d "$REPO_ROOT/.ci-benchmark-ref.XXXXXX")"
+  ref_root="$ref_parent/worktree"
+  ref_log="$CI_TEST_LOG_DIR_HOST/ref"
+  comparison_csv="$CI_TEST_LOG_DIR_HOST/benchmark_comparison_${CI_BENCHMARK_ARCH_LABEL}.csv"
+
+  local fetch_attempt=1 fetch_attempts=3
+  local fetch_succeeded=false
+  while [ "$fetch_attempt" -le "$fetch_attempts" ]; do
+    log "fetching comparison commit $ref_commit (depth=1, attempt ${fetch_attempt}/${fetch_attempts})"
+    if git -C "$REPO_ROOT" fetch --no-tags --depth=1 origin "$ref_commit"; then
+      fetch_succeeded=true
+      break
+    fi
+    if [ "$fetch_attempt" -lt "$fetch_attempts" ]; then
+      log "comparison fetch failed; retrying in 15 seconds"
+      sleep 15
+    fi
+    fetch_attempt=$((fetch_attempt + 1))
+  done
+  if [ "$fetch_succeeded" != true ]; then
+    cleanup_ref_worktree || true
+    die "failed to fetch comparison commit"
+  fi
+  if ! git -C "$REPO_ROOT" cat-file -e "$ref_commit^{commit}"; then
+    cleanup_ref_worktree || true
+    die "fetched comparison ref is not a commit object"
+  fi
+  ref_worktree_added=true
+  if ! git -C "$REPO_ROOT" worktree add --detach "$ref_root" "$CI_BENCHMARK_REF_COMMIT"; then
+    cleanup_ref_worktree || true
+    die "failed to create comparison worktree"
+  fi
+
+  # Use the admitted PR's CI drivers and benchmark definitions for both runs;
+  # the reference worktree supplies only the source and build inputs.
+  if ! {
+    rm -rf -- "$ref_root/benchmarks" "$ref_root/ci" &&
+    mkdir -p "$ref_root/benchmarks" "$ref_root/ci" &&
+      cp -a "$REPO_ROOT/benchmarks/." "$ref_root/benchmarks/" &&
+      cp -a "$REPO_ROOT/ci/." "$ref_root/ci/" &&
+      mkdir -p "$ref_log"
+  }; then
+    cleanup_ref_worktree || true
+    die "failed to prepare reference benchmark worktree"
+  fi
+
+  env \
+    CI_TEST_LOG_DIR_HOST="$ref_log" \
+    CI_CONTAINER_SCOPE="${CI_CONTAINER_SCOPE}-ref" \
+    CI_BENCHMARK_COMMIT_SHA="$ref_commit" \
+    CI_BENCHMARK_REF_COMMIT= \
+    bash "$ref_root/ci/run_ci_container.sh" &
+  CURRENT_DOCKER_PID=$!
+  if wait "$CURRENT_DOCKER_PID"; then
+    run_rc=0
+  else
+    run_rc=$?
+  fi
+  CURRENT_DOCKER_PID=""
+
+  cleanup_ref_worktree || die "failed to clean up reference benchmark worktree"
+  [ "$run_rc" -eq 0 ] || die "reference benchmark failed (exit=$run_rc)"
+
+  python3 "$REPO_ROOT/ci/compare_benchmark_results.py" \
+    --current "$CI_TEST_LOG_DIR_HOST/benchmark_results.csv" \
+    --reference "$ref_log/benchmark_results.csv" \
+    --arch "$CI_BENCHMARK_ARCH_LABEL" \
+    --out "$comparison_csv"
+}
+
+
 main "$@"
+run_reference_comparison

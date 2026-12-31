@@ -124,6 +124,26 @@ out, lse = sparse_attention(q, k, v)
 out.float().square().mean().backward()
 ```
 
+## Backward workspace
+
+For fixed-length BSND and BNSD attention with both sequence lengths at
+least 16,384, a KV length divisible by 32 and more than eight KV heads in
+multiples of eight, backward processes eight KV heads per launch. All
+query heads sharing a KV head stay together. Launches on the current
+stream reuse the same two FP32 buffers and write the final dK/dV into
+the requested layout.
+
+The two accumulators together use `2 * B * Sk * 8 * 128 * 4` bytes on
+this path. All other cases, including packed sequences, use
+`2 * K.numel() * 4` bytes. The formulas exclude gradient outputs,
+saved tensors and any copies required to make inputs contiguous.
+
+| Padded KV length (B=1, 32 KV heads) | Full FP32 pair | Grouped FP32 pair |
+| ---: | ---: | ---: |
+| 16,768 | 524 MiB | 131 MiB |
+| 20,736 | 648 MiB | 162 MiB |
+| 37,120 | 1,160 MiB | 290 MiB |
+
 ## torch.compile
 
 ```python
@@ -136,6 +156,46 @@ compiled_attention = torch.compile(
 out, lse = compiled_attention(q, k, v)
 (out.float().square().mean() + lse.mean()).backward()
 ```
+
+## Private compiler launches
+
+Compilers that own the differentiated graph can import the private launchers
+from the implementation module. They follow the argument order, defaults and
+result slots of [CuTe FA4](https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/flash_attn/cute/interface.py).
+They are internal to the backend and are not exported by the package.
+
+```python
+from flash_attn_npu_4.catlass_dsl.interface import _flash_attn_fwd, _flash_attn_bwd
+
+options = dict(softmax_scale=128**-0.5, causal=True)
+out, lse, *_ = _flash_attn_fwd(q, k, v, return_lse=True, **options)
+dq, dk, dv = _flash_attn_bwd(q, k, v, out, dout, lse, **options)
+```
+
+- For FP16 or BF16 training, use head dimension 128. Fixed-length inputs
+  have logical shape [B, S, H, D]. Pass `x.transpose(1, 2)` for BNSD storage.
+  Packed [T, H, D] inputs use `cu_seqlens_q` and/or `cu_seqlens_k` with the
+  corresponding maximum lengths. The usual attention restrictions still apply.
+- Forward returns `(out, lse, None, None, None)`. Natural-log LSE is FP32
+  [B, Hq, Sq] or [Hq, Tq]. It is returned when requested, when a destination
+  is supplied or when any Q/K/V input requires gradients. For an LSE-only
+  loss pass `None` for `dout` and supply `dlse`.
+- Optional `out`, `lse`, `dq`, `dk` and `dv` buffers are written directly.
+  Use non-overlapping, 16-byte-aligned destinations contiguous in the same
+  physical layout as the inputs, with contiguous LSE. For BNSD, allocate
+  buffers in BNSD and pass transposed views, just as for Q/K/V.
+- Preserve the inputs, captures, sparse lists, O and LSE until backward.
+  Reuse the same score and mask callbacks. A custom score also needs
+  `score_mod_bwd`. Forward takes query-major KV lists in `block_sparse_tensors`.
+  Backward takes KV-major query lists under the same keyword. Use
+  `transpose_block_sparsity` if only the forward lists are available.
+- Both launches use the current stream on the input device without creating
+  an autograd context. Order cross-stream dependencies explicitly. For NPU
+  graph replay, update sparse counts and indices in place before each pair
+  and keep shapes and storage fixed.
+- Matching call signatures does not enable CUDA-specific scheduling, MLA,
+  paged KV or deterministic backward on Ascend. Use the default settings
+  for unsupported options.
 
 ## Prequantized MXFP8 inference
 

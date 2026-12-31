@@ -73,7 +73,31 @@ def attention(q, k, v, spec, slopes=None, drop_mask=None, low_precision=False):
     return _attention_parts(q, k, v, spec, slopes, drop_mask, low_precision)[:2]
 
 
-def _backward(q, k, v, dout, p, raw, s, drop_mask, low, out=None):
+def _saved_output_950(p, v, dtype):
+    """Model the saved training output from CPU probabilities, with 128-key KV tiles."""
+    heads, nq, _ = p.shape
+    _, hk, dim = v.shape
+    prob = p.unflatten(0, (hk, heads // hk))
+    values = v.float().transpose(0, 1).unsqueeze(1)
+    peak = prob.new_zeros((*prob.shape[:-1], 1))
+    total = peak.float()
+    acc = total.new_zeros((*prob.shape[:-1], dim))
+    for block, tile in zip(prob.split(128, -1), values.split(128, -2)):
+        # Dividing P by its running maximum recovers exp(score - running_max)
+        # without importing an operator or consuming the measured NPU output.
+        new_peak = torch.maximum(peak, block.amax(-1, keepdim=True))
+        divisor = new_peak.masked_fill(new_peak == 0, 1)
+        rescale = (peak / divisor).float()
+        weights = (block / divisor).float()
+        # Only the PV matmul rounds the weights. The denominator uses FP32.
+        acc = acc * rescale + weights.to(dtype).float() @ tile
+        total = total * rescale + weights.sum(-1, keepdim=True)
+        peak = new_peak
+    saved = acc / total.masked_fill(total == 0, 1)
+    return saved.reshape(heads, nq, dim).transpose(0, 1).to(dtype)
+
+
+def _backward(q, k, v, dout, p, raw, s, drop_mask, low, out=None, *, post_scale=False):
     nq, h, d = q.shape
     nk, hk, _ = k.shape
     g = h // hk
@@ -103,12 +127,17 @@ def _backward(q, k, v, dout, p, raw, s, drop_mask, low, out=None):
     if s["softcap"]:
         ds = ds * (1 - torch.tanh(raw.to(accum) / s["softcap"]).square())
     scale = d**-0.5 if s["softmax_scale"] is None else s["softmax_scale"]
-    ds = ds * scale
+    # On 950, round dS before the FP32 matmuls and scale after GQA reduction.
+    if not post_scale:
+        ds = ds * scale
     if low:
         ds = ds.to(input_dtype).to(accum)
     ds = ds.reshape(hk, g, nq, nk)
     dq = (ds @ kh.unsqueeze(1)).reshape(h, nq, d)
     dk = (ds.transpose(-2, -1) @ qh.reshape(hk, g, nq, d)).sum(1)
+    if post_scale:
+        dq = dq * scale
+        dk = dk * scale
     return tuple(x.transpose(0, 1) for x in (dq, dk, dv))
 
 
@@ -157,6 +186,7 @@ def compute_reference(context, low_precision=False):
         raise ValueError("Dropout golden requires the mask returned by the target call")
     k, v = expected_cache(context) if s["api"] == "kvcache" else (context["k"], context["v"])
     leaves = [context["q"].double(), k.double(), v.double()]
+    shared = context.get("_fp64_forward") if s["backward"] else None
     gradients = [torch.zeros_like(x) for x in leaves] if s["backward"] else None
     outputs = []
     lses = []
@@ -187,6 +217,9 @@ def compute_reference(context, low_precision=False):
         if mask is not None:
             mask = mask[b, :, :nq, :nk]
         out, lse, p, raw = _attention_parts(qb, kb, vb, s, slopes, mask, low_precision)
+        if shared is not None and not low_precision:
+            # Share the unpadded FP64 tensors, before any varlen output padding.
+            shared.publish(b, out, p, raw)
         if s["api"] == "varlen" and nq < allocated_q:
             out = torch.cat((out, out.new_zeros((allocated_q - nq, *out.shape[1:]))))
             lse = torch.cat(
@@ -195,15 +228,32 @@ def compute_reference(context, low_precision=False):
         outputs.append(out)
         lses.append(lse)
         if s["backward"]:
-            # The kernel rescale reads the fp32-accumulated forward output after its
-            # storage-dtype round; model that from the exact output, not the
-            # low-arithmetic recomputation.
+            # 950 rounds unnormalized weights before PV even without softcap.
+            # Reconstruct the saved output for delta from CPU probabilities.
+            model_950 = low_precision and context.get("fa3_950", False) and mask is None
             if low_precision:
-                out_delta, _, p, raw = _attention_parts(qb, kb, vb, s, slopes, mask, False)
+                if shared is None:
+                    out_delta, _, p, raw = _attention_parts(qb, kb, vb, s, slopes, mask, False)
+                else:
+                    out_delta, p, raw = shared.take(b)
+                if model_950 and nk:
+                    out_delta = _saved_output_950(p, vb, out_dtype)
             else:
                 out_delta = out
             do = context["dout"][qi : qi + nq] if s["api"] == "varlen" else context["dout"][b]
-            dq, dk, dv = _backward(qb, kb, vb, do, p, raw, s, mask, low_precision, out_delta[:nq])
+            dq, dk, dv = _backward(
+                qb,
+                kb,
+                vb,
+                do,
+                p,
+                raw,
+                s,
+                mask,
+                low_precision,
+                out_delta[:nq],
+                post_scale=model_950,
+            )
             if s["api"] == "varlen":
                 gradients[0][qi : qi + nq] = dq
                 gradients[1][ki : ki + nk] = dk

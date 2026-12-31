@@ -1,9 +1,12 @@
 # Copyright (c) 2026, Minghua Shen.
 
 from contextlib import nullcontext
+from types import SimpleNamespace
+
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 import os
+import numpy as np
 import torch
 import torch_npu
 import pytest
@@ -11,7 +14,15 @@ import pytest
 if "Ascend950" in (torch_npu.npu.get_device_name() if torch_npu.npu.device_count() > 0 else ""):
     pytest.skip("flash_attn_npu (v2) not supported on Ascend950", allow_module_level=True)
 
-from flash_attn_npu import flash_attn_with_kvcache, flash_attn_func, flash_attn_varlen_func
+from flash_attn_npu import (
+    flash_attn_func,
+    flash_attn_kvpacked_func,
+    flash_attn_qkvpacked_func,
+    flash_attn_varlen_func,
+    flash_attn_varlen_kvpacked_func,
+    flash_attn_varlen_qkvpacked_func,
+    flash_attn_with_kvcache,
+)
 from tests.common.attention_ref import (
     cached_autograd_grads,
     ref_flash_attention_pair,
@@ -1519,7 +1530,8 @@ def test_varlen_opt_dropout_saturated_short_rows(deterministic):
 
 
 @pytest.mark.parametrize("create_graph", [False, True])
-def test_eager_varlen_dropout_reuses_forward_mask(create_graph):
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_eager_varlen_dropout_reuses_forward_mask(create_graph, deterministic):
     q, k, v, dout = make_attention_inputs(
         (258, 8, 128),
         (258, 2, 128),
@@ -1530,13 +1542,13 @@ def test_eager_varlen_dropout_reuses_forward_mask(create_graph):
         device="npu",
     )
     cu = make_cu_seqlens((129, 129)).npu()
-    options = dict(dropout_p=0.2, causal=True, deterministic=True)
+    options = dict(dropout_p=0.2, causal=True, deterministic=deterministic)
     with torch.random.fork_rng(devices=[torch.npu.current_device()], device_type="npu"):
         torch.npu.manual_seed(174)
         eager = flash_attn_varlen_func(q, k, v, cu, cu, 129, 129, **options)
         torch.npu.manual_seed(174)
         replay, _, _ = flash_attn_varlen_func(
-            q, k, v, cu, cu, 129, 129, return_attn_probs=True, **options
+            q, k, v, cu, cu, 129, 129, return_attn_probs=True, **dict(options, deterministic=True)
         )
     assert torch.equal(eager, replay)
     actual = torch.autograd.grad(eager, (q, k, v), dout, create_graph=create_graph)
@@ -1862,6 +1874,37 @@ def test_fa_varlen_swa_invalid_prefix_clear_regression():
         softcap=softcap,
         name="swa_invalid_prefix_out",
     )
+
+
+@pytest.mark.parametrize("entry", ["dense", "varlen", "kvpacked", "varlen_kvpacked", "kvcache"])
+@pytest.mark.parametrize("num_heads,kv_heads", [(0, 1), (3, 0)])
+def test_forward_rejects_zero_heads(entry, num_heads, kv_heads):
+    q = torch.zeros((1, 8, num_heads, 64), dtype=torch.bfloat16, device="npu")
+    k = torch.zeros((1, 8, kv_heads, 64), dtype=q.dtype, device=q.device)
+    v = torch.zeros_like(k)
+    cu = torch.tensor([0, 8], dtype=torch.int32, device=q.device)
+    with pytest.raises(RuntimeError, match="heads in query and key/value must be positive"):
+        if entry == "dense":
+            flash_attn_func(q, k, v)
+        elif entry == "varlen":
+            flash_attn_varlen_func(q[0], k[0], v[0], cu, cu, 8, 8)
+        elif entry == "kvpacked":
+            flash_attn_kvpacked_func(q, torch.stack((k, v), dim=2))
+        elif entry == "varlen_kvpacked":
+            flash_attn_varlen_kvpacked_func(q[0], torch.stack((k[0], v[0]), dim=1), cu, cu, 8, 8)
+        else:
+            flash_attn_with_kvcache(q, k, v, cache_seqlens=8)
+
+
+@pytest.mark.parametrize("varlen", [False, True])
+def test_qkvpacked_rejects_zero_heads(varlen):
+    qkv = torch.zeros((1, 8, 3, 0, 64), dtype=torch.bfloat16, device="npu")
+    cu = torch.tensor([0, 8], dtype=torch.int32, device=qkv.device)
+    with pytest.raises(RuntimeError, match="heads in query and key/value must be positive"):
+        if varlen:
+            flash_attn_varlen_qkvpacked_func(qkv[0], cu, 8)
+        else:
+            flash_attn_qkvpacked_func(qkv)
 
 
 def _varlen_validation_inputs(dtype):
@@ -2342,7 +2385,10 @@ def test_varlen_tiny_deterministic_uses_saved_state(causal):
         ((4, 2, 128), (3, 2, 128), "fallback"),
     ],
 )
-def test_eager_packed_attention_requires_compatible_shapes(monkeypatch, k_shape, v_shape, expected):
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_eager_packed_attention_requires_compatible_shapes(
+    monkeypatch, k_shape, v_shape, expected, deterministic
+):
     from flash_attn_npu import flash_attn_npu_interface as api
 
     monkeypatch.setattr(api.flash_attn_npu, "_eager_packed_attention", lambda *args: "eager")
@@ -2350,7 +2396,9 @@ def test_eager_packed_attention_requires_compatible_shapes(monkeypatch, k_shape,
     q = torch.empty(4, 4, 128, requires_grad=True)
     k, v = torch.empty(k_shape), torch.empty(v_shape)
     cu = make_cu_seqlens((4,))
-    assert api.flash_attn_varlen_func(q, k, v, cu, cu, 4, 4, deterministic=True) == expected
+    assert (
+        api.flash_attn_varlen_func(q, k, v, cu, cu, 4, 4, deterministic=deterministic) == expected
+    )
 
 
 @pytest.mark.parametrize(
@@ -2368,6 +2416,140 @@ def test_eager_packed_attention_rejects_malformed_kv_prefixes(bad_prefixes, erro
     cu = make_cu_seqlens((4,))
     with pytest.raises(RuntimeError, match=error):
         flash_attn_varlen_func(q, k, k, cu, bad_prefixes, 4, 4, deterministic=True)
+
+
+@pytest.mark.parametrize(
+    ("q_lens", "k_lens", "hq", "hk", "causal", "dropout", "use_packed"),
+    [
+        ((3,) * 512, (3,) * 512, 16, 16, True, 0.0, True),  # T5 decoder
+        ((3,) * 512, (3,) * 512, 16, 16, True, 0.1, True),
+        ((4096,), (4096,), 8, 8, False, 0.0, False),
+        ((8192,), (8192,), 8, 2, True, 0.1, False),
+        ((2048,) * 4, (2048,) * 4, 8, 2, True, 0.0, True),
+        ((2049,) * 4, (2049,) * 4, 8, 2, True, 0.0, False),
+        ((4096,) * 4, (4096,) * 4, 8, 2, True, 0.1, True),
+        ((64,) * 31 + (1024,), (128,) * 31 + (2048,), 8, 2, False, 0.0, False),
+        ((128,) * 4, (64, 64, 64, 512), 8, 2, False, 0.1, False),
+        ((64, 64, 64, 512), (128,) * 4, 8, 2, False, 0.0, False),
+        ((128,) * 4, (256,) * 4, 8, 2, True, 0.0, False),
+        ((128,) * 2, (256,) * 2, 8, 2, False, 0.0, True),
+        ((1024,) * 2, (1024,) * 2, 8, 2, False, 0.0, False),
+        ((512,) * 2, (512,) * 2, 8, 2, True, 0.0, False),
+        ((512,) * 2, (512,) * 2, 10, 2, True, 0.0, True),
+    ],
+)
+def test_varlen_packed_backward_routing(
+    monkeypatch, q_lens, k_lens, hq, hk, causal, dropout, use_packed
+):
+    from flash_attn_npu import flash_attn_npu_interface as api
+
+    monkeypatch.setattr(api, "_cube_core_count", lambda device: 20)
+    monkeypatch.setattr(api.flash_attn_npu, "_eager_packed_attention", lambda *args: "packed")
+    monkeypatch.setattr(api.FlashAttnVarlenFunc, "apply", lambda *args: "fallback")
+    q = torch.empty(sum(q_lens), hq, 128, requires_grad=True)
+    k = torch.empty(sum(k_lens), hk, 128)
+    args = (q, k, k, make_cu_seqlens(q_lens), make_cu_seqlens(k_lens), max(q_lens), max(k_lens))
+    for required in (False, True):
+        path = api.flash_attn_varlen_func(
+            *args, causal=causal, dropout_p=dropout, deterministic=required
+        )
+        assert path == ("packed" if required or use_packed else "fallback")
+
+
+@pytest.mark.parametrize("cores", [16, 20, 24, 32])
+@pytest.mark.parametrize(
+    ("length", "causal", "dropout", "gqa"),
+    [(2049, False, 0.1, False), (512, True, 0.0, False), (513, False, 0.0, True)],
+)
+def test_varlen_packed_backward_routing_core_boundary(
+    monkeypatch, cores, length, causal, dropout, gqa
+):
+    from flash_attn_npu import flash_attn_npu_interface as api
+
+    monkeypatch.setattr(api, "_cube_core_count", lambda device: cores)
+    cu = make_cu_seqlens((length,))
+    for heads in (cores - 1, cores, cores + 1):
+        q = torch.empty(length, heads, 128, device="meta")
+        k = torch.empty(length, 1, 128, device="meta") if gqa else q
+        assert api._prefer_packed_backward(q, k, cu, length, length, causal, dropout) == (
+            heads >= cores
+        )
+
+
+@pytest.mark.parametrize("count_type", [int, np.int32, np.int64, np.uint32])
+def test_varlen_packed_backward_routing_device_cache(monkeypatch, count_type):
+    from flash_attn_npu import flash_attn_npu_interface as api
+
+    devices = [torch.device("npu:0"), torch.device("npu:1")]
+    calls = []
+
+    def properties(device):
+        calls.append(device)
+        return SimpleNamespace(cube_core_num=count_type(20 if device == devices[0] else 21))
+
+    monkeypatch.setattr(torch.npu, "get_device_properties", properties)
+    api._cube_core_count.cache_clear()
+    try:
+        cu = make_cu_seqlens((512, 512))
+        for device, expected in zip(devices * 2, [True, False] * 2):
+            q = SimpleNamespace(shape=(1024, 10, 128), device=device)
+            assert api._prefer_packed_backward(q, q, cu, 512, 512, True, 0.0) is expected
+            assert type(api._cube_core_count(device)) is int
+        assert calls == devices
+    finally:
+        api._cube_core_count.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "cores",
+    [
+        None,
+        0,
+        -1,
+        True,
+        np.bool_(True),
+        np.int64(-1),
+        1.5,
+        "20",
+        AttributeError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+    ],
+)
+def test_varlen_packed_backward_routing_unknown_cores(monkeypatch, cores):
+    from flash_attn_npu import flash_attn_npu_interface as api
+
+    def unavailable(device):
+        if isinstance(cores, type):
+            raise cores
+        return SimpleNamespace(cube_core_num=cores)
+
+    monkeypatch.setattr(torch.npu, "get_device_properties", unavailable)
+    api._cube_core_count.cache_clear()
+    try:
+        q = torch.empty(512, 32, 128)
+        assert not api._prefer_packed_backward(q, q, make_cu_seqlens((512,)), 512, 512, True, 0.0)
+    finally:
+        api._cube_core_count.cache_clear()
+
+
+@pytest.mark.parametrize("dropout", [0.0, 0.1])
+def test_varlen_packed_backward_routing_tiny_skips_device_lookup(monkeypatch, dropout):
+    from flash_attn_npu import flash_attn_npu_interface as api
+
+    monkeypatch.setattr(api, "_cube_core_count", lambda device: pytest.fail("unexpected lookup"))
+    q = torch.empty(1536, 16, 128)
+    assert api._prefer_packed_backward(q, q, make_cu_seqlens((3,) * 512), 3, 3, True, dropout)
+
+
+def test_varlen_optional_determinism_preserves_strided_prefix_fallback(monkeypatch):
+    from flash_attn_npu import flash_attn_npu_interface as api
+
+    monkeypatch.setattr(api.FlashAttnVarlenFunc, "apply", lambda *args: "fallback")
+    q = torch.empty(4, 4, 128, requires_grad=True)
+    cu = torch.tensor([0, 0, 4, 4], dtype=torch.int32)[::2]
+    assert api.flash_attn_varlen_func(q, q, q, cu, cu, 4, 4) == "fallback"
 
 
 def test_varlen_autograd_skips_unused_softmax_d(monkeypatch):

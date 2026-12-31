@@ -104,6 +104,7 @@ def execute(context):
         flash_attn_varlen_func,
         flash_attn_with_kvcache,
         get_scheduler_metadata,
+        is_ascend950,
     )
 
     if s["api"] == "combine":
@@ -116,6 +117,9 @@ def execute(context):
         if s["layout"] == "BNSD":
             return x.transpose(1, 2).contiguous().to("npu").transpose(1, 2)
         return x.to("npu").requires_grad_(s["backward"])
+
+    if s["backward"] and is_ascend950():
+        context["fa3_950"] = True
 
     q, k, v = [operand(context[name]) for name in ("q", "k", "v")]
     kwargs = dict(

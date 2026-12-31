@@ -1,4 +1,4 @@
-# Copyright (c) 2026, Huawei Technologies Co., Ltd.
+# Copyright (c) 2026, Minghua Shen.
 
 """Dedicated Decode / small-Sq FlashAttention kernels for Ascend 950 (arch35).
 

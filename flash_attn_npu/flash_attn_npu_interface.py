@@ -1,6 +1,8 @@
 # Copyright (c) 2023, Tri Dao.
 # Modified by Minghua Shen, 2026.
 
+from functools import lru_cache
+from numbers import Integral
 from typing import Optional, Tuple, Union
 
 from torch.utils import _python_dispatch
@@ -578,7 +580,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
         is_grad = is_grad_enabled and qkv.requires_grad
         if softmax_scale is None:
             softmax_scale = qkv.shape[-1] ** (-0.5)
-        q, k, v = qkv[:, :, 0].detach(), qkv[:, :, 1].detach(), qkv[:, :, 2].detach()
+        q, k, v = (qkv[:, :, index].detach().contiguous() for index in range(3))
         head_size_og = q.size(3)
         if head_size_og % 8 != 0:
             q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
@@ -660,7 +662,7 @@ class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
         is_grad = is_grad_enabled and qkv.requires_grad
         if softmax_scale is None:
             softmax_scale = qkv.shape[-1] ** (-0.5)
-        q, k, v = qkv[:, 0].detach(), qkv[:, 1].detach(), qkv[:, 2].detach()
+        q, k, v = (qkv[:, index].detach().contiguous() for index in range(3))
         head_size_og = q.size(2)
         if head_size_og % 8 != 0:
             q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
@@ -752,7 +754,7 @@ class FlashAttnKVPackedFunc(torch.autograd.Function):
         is_grad = is_grad_enabled and any(x.requires_grad for x in [q, kv])
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
-        k, v = kv[:, :, 0].detach(), kv[:, :, 1].detach()
+        k, v = (kv[:, :, index].detach().contiguous() for index in range(2))
         head_size_og = q.size(3)
         if head_size_og % 8 != 0:
             q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
@@ -839,7 +841,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
         is_grad = is_grad_enabled and any(x.requires_grad for x in [q, kv])
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
-        k, v = kv[:, 0].detach(), kv[:, 1].detach()
+        k, v = (kv[:, index].detach().contiguous() for index in range(2))
         head_size_og = q.size(2)
         if head_size_og % 8 != 0:
             q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
@@ -1537,6 +1539,52 @@ def flash_attn_varlen_kvpacked_func(
     )
 
 
+@lru_cache(maxsize=None)
+def _cube_core_count(device):
+    """Cache the Cube count by the query tensor's device, independent of the current device."""
+    cores = torch.npu.get_device_properties(device).cube_core_num
+    # Accept integer scalars without truncating floats or treating True as one core.
+    if isinstance(cores, bool) or not isinstance(cores, Integral):
+        return 0
+    return int(cores)
+
+
+def _prefer_packed_backward(q, k, cu_seqlens_q, max_q, max_k, causal, dropout_p):
+    """Choose ordered A2 backward when determinism is optional, without reading device prefixes."""
+    if not isinstance(max_q, int) or not isinstance(max_k, int):
+        return False
+    longest = max(max_q, max_k)
+    if not dropout_p and (longest > 2048 or (causal and longest > 4 and max_q != max_k)):
+        return False
+
+    batch = cu_seqlens_q.numel() - 1
+    if batch <= 0 or min(max_q, max_k) <= 0:
+        return False
+    q_shape, k_shape = q.shape, k.shape
+    if len(q_shape) != 3 or len(k_shape) != 3 or q_shape[-1] not in (128, 192, 256):
+        return False
+
+    # With too few independent heads, prefer parallelism across sequence
+    # tiles. Short sequences do not need a device property lookup.
+    if not dropout_p and longest > 4:
+        if causal and q_shape[0] != k_shape[0]:
+            return False
+        check_heads = causal or (q_shape[1] != k_shape[1] and max_q > 512)
+    else:
+        check_heads = longest > 2048
+    if check_heads:
+        try:
+            cores = _cube_core_count(q.device)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return False
+        if cores <= 0 or batch * q_shape[1] < cores:
+            return False
+
+    # Bound the longest segment to 1.5x the mean on both sides so a
+    # single long tail cannot dominate the work of a few head owners.
+    return 2 * batch * max_q <= 3 * q_shape[0] and 2 * batch * max_k <= 3 * k_shape[0]
+
+
 def flash_attn_varlen_func(
     q,
     k,
@@ -1596,8 +1644,8 @@ def flash_attn_varlen_func(
         alibi_slopes: (nheads,) or (batch_size, nheads), fp32. A bias of
             (-alibi_slope * |i + seqlen_k - seqlen_q - j|)
             is added to the attention score of query i and key j.
-        deterministic: bool. Whether to use the deterministic implementation of the backward pass,
-            which is slightly slower and uses more memory. The forward pass is always deterministic.
+        deterministic: bool. Require deterministic backward. When False, eligible eager
+            inputs may still use the deterministic implementation. The forward pass is always deterministic.
         return_attn_probs: bool. Whether to return the attention probabilities. This option is for
            testing only. The returned probabilities are not guaranteed to be correct
            (they might not have the right scaling).
@@ -1633,8 +1681,7 @@ def flash_attn_varlen_func(
 
     tensors = (q, k, v, cu_seqlens_q, cu_seqlens_k)
     if (
-        deterministic
-        and window_size == (-1, -1)
+        window_size == (-1, -1)
         and softcap == 0.0
         and alibi_slopes is None
         and block_table is None
@@ -1645,6 +1692,17 @@ def flash_attn_varlen_func(
         and not torch._C._are_functorch_transforms_active()
         and not _python_dispatch.is_in_torch_dispatch_mode()
         and all(type(x) is torch.Tensor for x in tensors)
+        and (
+            deterministic
+            or (
+                _prefer_packed_backward(
+                    q, k, cu_seqlens_q, max_seqlen_q, max_seqlen_k, causal, dropout_p
+                )
+                and cu_seqlens_q.dtype == cu_seqlens_k.dtype == torch.int32
+                and cu_seqlens_q.is_contiguous()
+                and cu_seqlens_k.is_contiguous()
+            )
+        )
         and not torch.overrides.has_torch_function(tensors)
         and (q.requires_grad or k.requires_grad or v.requires_grad)
         and q.dim() == k.dim() == v.dim() == 3

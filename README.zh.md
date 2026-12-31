@@ -388,7 +388,8 @@ def flash_attn_varlen_func(
         alibi_slopes: (nheads,) 或 (batch_size, nheads)，fp32。
             将 (-alibi_slope * |i + seqlen_k - seqlen_q - j|) 的偏置加到
             query i 和 key j 的注意力分数上。
-        deterministic: bool。是否使用反向传播的确定性实现（稍慢且占用更多内存）。
+        deterministic: bool。设为 True 时，要求反向传播具有确定性。设为 False 时，
+            eager 模式下符合条件的输入仍可能使用确定性反向实现。
             前向传播始终是确定性的。
         return_attn_probs: bool。是否返回注意力概率。此选项仅用于测试。
         block_table [可选]: 分页 KV 缓存的块表。
