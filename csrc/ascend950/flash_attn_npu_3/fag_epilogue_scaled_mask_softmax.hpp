@@ -57,7 +57,8 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
 #ifndef FAG_COLUMN_SCHEDULE_KERNEL
                                    uint64_t s1RealSize, uint32_t subBlockIdx)
 #else
-                                   uint64_t s1RealSize, uint32_t subBlockIdx, bool rowsPrefetched = false)
+                                   uint64_t s1RealSize, uint32_t subBlockIdx, bool rowsPrefetched = false,
+                                   bool skipUnmasked = false)
 #endif
     {
         // Intermediate row stride is always 128 elements. s2Extend is the
@@ -68,6 +69,9 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
         // ubPTensor: [128 / C0, s1RealSize + 1, C0]
         // l1PTensor: [128 / C0, AlignUp(block.s1Extend, 16), C0]
 
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        bool needMask = IS_ATTEN_MASK;
+#endif
         // 1. Copy in attenMask
         if constexpr (IS_ATTEN_MASK) {
             if (tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::CAUSAL)) {
@@ -98,6 +102,11 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
                         AscendC::DataCopyPad(attenMaskUbTensor, attenMaskGm.data()[maskGmOffset], maskCopyParams,
                                              maskPadParams);
                     }
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+                } else if (skipUnmasked) {
+                    // The whole slice is below the diagonal. The unmasked VF ignores the previous tile's mask.
+                    needMask = false;
+#endif
                 } else {
                     // This AIV slice lies completely below the causal diagonal.
                     // Clear the reusable ping/pong mask slot so a previous masked
@@ -126,7 +135,7 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
             const auto lseGmOffset = softmaxLseGm.layout()(softmaxLseGm.coord());
             AscendC::DataCopyPad(lseUbTensor, softmaxLseGm.data()[lseGmOffset], copyParams, padParams);
         }
-        if (!rowsPrefetched || IS_ATTEN_MASK) {
+        if (!rowsPrefetched || needMask) {
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
         }
@@ -138,12 +147,22 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
         }
 
         // 3. scale + optional softcap + mask + exp(S-LSE) + Cast + Nd2Nz
-        MulsMaskSimpleSoftmax<IS_ATTEN_MASK, IS_SOFTCAP>(
-            reinterpret_cast<__ubuf__ ElementP*>(ubPTensor.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ ElementS*>(ubMm1Tensor.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint8_t*>(attenMaskUbTensor.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(lseUbTensor.GetPhyAddr()), static_cast<uint16_t>(s1RealSize),
-            block.s2Extend, scaleValue, softcapValue);
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if (IS_ATTEN_MASK && !needMask) {
+            MulsMaskSimpleSoftmax<false, IS_SOFTCAP>(
+                reinterpret_cast<__ubuf__ ElementP*>(ubPTensor.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ ElementS*>(ubMm1Tensor.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint8_t*>(attenMaskUbTensor.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float*>(lseUbTensor.GetPhyAddr()), static_cast<uint16_t>(s1RealSize),
+                block.s2Extend, scaleValue, softcapValue);
+        } else
+#endif
+            MulsMaskSimpleSoftmax<IS_ATTEN_MASK, IS_SOFTCAP>(
+                reinterpret_cast<__ubuf__ ElementP*>(ubPTensor.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ ElementS*>(ubMm1Tensor.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint8_t*>(attenMaskUbTensor.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float*>(lseUbTensor.GetPhyAddr()), static_cast<uint16_t>(s1RealSize),
+                block.s2Extend, scaleValue, softcapValue);
         if constexpr (IS_SOFTCAP) {
             AscendC::PipeBarrier<PIPE_V>();
         }

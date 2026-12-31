@@ -53,6 +53,7 @@ struct FagD512PartialLaunchArgs {
     // MLA template capabilities come from the same Host plan copied to device.
     bool mlaEnableDenseOpt{true};
     bool mlaEnableTilePost{true};
+    bool longColumns{false};
 };
 
 // Cross-frontend ABI guard: the host TU builds this struct and the ASC TU
@@ -71,6 +72,7 @@ static_assert(offsetof(FagD512PartialLaunchArgs, headOwned) == 155, "cross-front
 static_assert(offsetof(FagD512PartialLaunchArgs, fixedDetDim) == 160, "cross-frontend launch ABI");
 static_assert(offsetof(FagD512PartialLaunchArgs, mlaEnableDenseOpt) == 175, "cross-frontend launch ABI");
 static_assert(offsetof(FagD512PartialLaunchArgs, mlaEnableTilePost) == 176, "cross-frontend launch ABI");
+static_assert(offsetof(FagD512PartialLaunchArgs, longColumns) == 177, "cross-frontend launch ABI");
 static_assert(sizeof(FagD512PartialLaunchArgs) == 184, "cross-frontend launch ABI");
 
 // This struct is the only type crossing the host/partial-TU boundary.  Being
