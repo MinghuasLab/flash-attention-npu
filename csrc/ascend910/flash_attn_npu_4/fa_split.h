@@ -380,10 +380,8 @@ inline uint32_t countForceSplitSegments(uint32_t groupSize, const SplitContext& 
     uint32_t nsplit = static_cast<uint32_t>(ctx.num_splits);
     for (int32_t b = 0; b < ctx.batch_size; b++) {
         BatchParams p = getBatchParams(b, groupSize, ctx);
-        uint32_t curKSBlockNum = p.curKSBlockNum;
-        if (curKSBlockNum == 0) {
-            continue;
-        }
+        // An empty cache still needs one task per query tile to initialize O and LSE.
+        const uint32_t curKSBlockNum = FaMax(p.curKSBlockNum, 1U);
         uint32_t blocksPerSplit = (curKSBlockNum + nsplit - 1) / nsplit;
         if (blocksPerSplit == 0) {
             blocksPerSplit = 1;
@@ -411,10 +409,8 @@ inline void fillCoreInfoForceSplit(FAInferStaticTilingData* tiling, uint32_t gro
     uint32_t coreIdx = 0;
     for (int32_t b = 0; b < ctx.batch_size; b++) {
         BatchParams p = getBatchParams(b, groupSize, ctx);
-        uint32_t curKSBlockNum = p.curKSBlockNum;
-        if (curKSBlockNum == 0) {
-            continue;
-        }
+        // An empty cache still needs one task per query tile to initialize O and LSE.
+        const uint32_t curKSBlockNum = FaMax(p.curKSBlockNum, 1U);
         uint32_t blocksPerSplit = (curKSBlockNum + nsplit - 1) / nsplit;
         if (blocksPerSplit == 0) {
             blocksPerSplit = 1;
@@ -422,7 +418,8 @@ inline void fillCoreInfoForceSplit(FAInferStaticTilingData* tiling, uint32_t gro
         for (uint32_t n1 = 0; n1 < p.curQNBlockNum; n1++) {
             for (uint32_t s1 = 0; s1 < p.curQSBlockNum; s1++) {
                 for (uint32_t segStart = 0; segStart < curKSBlockNum; segStart += blocksPerSplit) {
-                    uint32_t segEnd = FaMin(segStart + blocksPerSplit, curKSBlockNum);
+                    // Keep the actual range empty so the kernel never reads a KV page.
+                    uint32_t segEnd = FaMin(segStart + blocksPerSplit, p.curKSBlockNum);
                     if (coreIdx >= ctx.blockDim) {
                         break;
                     }

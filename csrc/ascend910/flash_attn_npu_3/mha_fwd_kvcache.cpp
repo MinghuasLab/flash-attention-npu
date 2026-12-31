@@ -985,6 +985,19 @@ class FAInferKernel {
                 (enS2IdxNow == static_cast<int32_t>(curKSBlockNum)) ? winKvEnd : static_cast<uint32_t>(enS2IdxNow);
             kvStart = AscendC::Std::max(fdStart, winKvStart);
             kvEnd = AscendC::Std::min(fdEnd, winKvEnd);
+            if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_CAUSAL) {
+                // A split sees no keys until the causal window reaches its first logical key.
+                // Appended KV starts at the actual cache length, even for a partial last page.
+                if (qSeqlen > 1U && isSplitKV && kvStart != 0U && kvStart < kvEnd) {
+                    const uint32_t firstKey = appendKVFlag && kvStart >= kvStartOld
+                                                  ? kvSeqlenOld + (kvStart - kvStartOld) * kvStackLen
+                                                  : kvStart * kvStackLen;
+                    const uint32_t remaining = kvSeqlen - firstKey;
+                    if (__builtin_expect(remaining < qSeqlen, false)) {
+                        invalidPrefixEndRow = static_cast<int32_t>(qSeqlen - remaining);
+                    }
+                }
+            }
         }
 
         int32_t stackSeqCount = 0;
@@ -1343,8 +1356,9 @@ class FAInferKernel {
                                      gLse[task.gmOffsetLse], layoutO, layoutOTmp, layoutUpdate, layoutLse,
                                      actualBlockShapePV, task.rescaleTaskPlan, pvReady, task.qSBlockSize,
                                      task.qNBlockSize, pvDesc.firstStack, pvDesc.lastStack, pvDesc.slot,
-                                     pvDesc.taskStateSlot, splitParams, 0, 0, 0, 0, 1, static_cast<uint32_t>(strideO),
-                                     static_cast<uint32_t>(oHeadStride));
+                                     pvDesc.taskStateSlot, splitParams, task.invalidSuffixStartRow,
+                                     task.invalidPrefixEndRow, task.qSeqlen, task.qSBlockIdx, task.curQNBlockTile,
+                                     static_cast<uint32_t>(strideO), static_cast<uint32_t>(oHeadStride));
                 } else {
                     epilogueRescaleO(
                         gO[task.gmOffsetO], gOTmp[gmOffsetOTmp], gOUpdate[gmOffsetUpdate], gLse[task.gmOffsetLse],
@@ -1495,7 +1509,8 @@ __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_A
         Epilogue::Block::BlockEpilogue<DispatchPolicyRescaleO, OType, OTmpType, OUpdateType, LseType>;
 
     using SplitInfoType = splitNode[25];
-    using CombineScale = Epilogue::Block::CombineScale<OType, LseType, SplitInfoType>;
+    using CombineScale =
+        Epilogue::Block::CombineScale<OType, LseType, SplitInfoType, maskCategory == FaiKenel::MaskType::MASK_CAUSAL>;
     FAIKernelParams params{q,         k,      v,    mask, blockTables, actualQseqlen, actualKvseqlen,    o, lse,
                            workspace, tiling, kNew, vNew, seqUsedQ,    seqUsedKv,     kvSeqlenAllocated, qv};
     auto* fATilingData = reinterpret_cast<__gm__ FAInferTilingData*>(tiling.tilingDataAddr);

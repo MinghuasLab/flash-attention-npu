@@ -21,7 +21,7 @@ namespace Catlass {
 namespace Epilogue {
 namespace Block {
 
-template <class OutputType_, class LseType_, typename SplitInfoType>
+template <class OutputType_, class LseType_, typename SplitInfoType, bool FINAL_ATTENTION_LSE = false>
 class CombineScale {
   public:
     using ElementOutput = typename OutputType_::Element;
@@ -29,8 +29,10 @@ class CombineScale {
     using ArchTag = Arch::AtlasA2;
 
     // Placeholder constants matching original logic
-    static constexpr uint32_t STAGE2_UB_UINT8_BLOCK_SIZE = 6144; // 24 * 64 * 4
-    static constexpr uint32_t UB_UINT8_LINE_SIZE = 32768;        // 1 * 64 * 128 * 4
+    // FD limits Q * heads per group to 128. With odd Q, the second vector subblock
+    // can own 84 rows (Q=3, heads=42). Align to 8 floats for each of up to 24 splits.
+    static constexpr uint32_t STAGE2_UB_UINT8_BLOCK_SIZE = 24U * 88U * sizeof(float);
+    static constexpr uint32_t UB_UINT8_LINE_SIZE = 32768;
     static constexpr uint32_t FLOAT_PER_BLOCK = 8;
 
     __aicore__ inline CombineScale() {}
@@ -51,6 +53,7 @@ class CombineScale {
         constexpr uint32_t GO_UB_OFFSET = 7 * STAGE2_UB_UINT8_BLOCK_SIZE + 1 * UB_UINT8_LINE_SIZE;
         constexpr uint32_t GO16_UB_OFFSET = 7 * STAGE2_UB_UINT8_BLOCK_SIZE + 2 * UB_UINT8_LINE_SIZE;
         constexpr uint32_t TEMP_REDUCE_OFFSET = 7 * STAGE2_UB_UINT8_BLOCK_SIZE + 3 * UB_UINT8_LINE_SIZE;
+        static_assert(TEMP_REDUCE_OFFSET + UB_UINT8_LINE_SIZE <= ArchTag::UB_SIZE, "Insufficient UB for CombineScale");
 
         llUbTensor = resource.ubBuf.template GetBufferByByte<float>(LL_UB_OFFSET);
         lmUbTensor = resource.ubBuf.template GetBufferByByte<float>(LM_UB_OFFSET);
@@ -157,6 +160,12 @@ class CombineScale {
                                                                            reduceMaxShape, true);
             AscendC::PipeBarrier<PIPE_V>();
 
+            // Padded splits already supply a finite floor for all-masked rows.
+            if (splitNum == splitNumAlign) {
+                AscendC::Maxs(lmUbTensor, lmUbTensor, std::numeric_limits<float>::lowest(), lnCount);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+
             // Broadcast Max
             uint32_t dstShapeBroadcast[] = {splitNum, lseBlockAlign};
             uint32_t srcShapeBroadcast[] = {1, lseBlockAlign};
@@ -209,7 +218,23 @@ class CombineScale {
                 uint32_t gmLseBase = batchBase + headBase * headStride + qPos;
                 uint32_t lseDstStride = (headStride - 1) * sizeof(float);
 
-                AscendC::Brcb(loFloatUbTensor.ReinterpretCast<uint32_t>(), tsUbTensor.ReinterpretCast<uint32_t>(),
+                // Keep the reduction result for scaling. Only the forward output uses +inf for empty rows.
+                auto output = tsUbTensor;
+                // A single causal query sees the last key of every non-empty split.
+                if (FINAL_ATTENTION_LSE && q_len > 1U) {
+                    constexpr float inf = std::numeric_limits<float>::infinity();
+                    // CompareScalar operates on full 64-lane repeats. Select consumes only the live lanes.
+                    const uint8_t repeats = (lseBlockAlign + 63U) / 64U;
+                    AscendC::CompareScalar<float, uint8_t, false>(tempReduceSum, tsUbTensor, -inf, AscendC::CMPMODE::NE,
+                                                                  AscendC::MASK_PLACEHOLDER, repeats,
+                                                                  AscendC::UnaryRepeatParams{});
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Select(rsUbTensor, tempReduceSum, tsUbTensor, inf,
+                                    AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, lnCount);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    output = rsUbTensor;
+                }
+                AscendC::Brcb(loFloatUbTensor.ReinterpretCast<uint32_t>(), output.ReinterpretCast<uint32_t>(),
                               (lseBlockAlign + FLOAT_PER_BLOCK - 1) / FLOAT_PER_BLOCK, AscendC::BrcbRepeatParams(1, 8));
                 AscendC::PipeBarrier<PIPE_V>();
                 if (q_len == 1) {
@@ -234,6 +259,10 @@ class CombineScale {
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
             }
+
+            // Use a finite shift for weights after writing the true final LSE.
+            AscendC::Maxs(tsUbTensor, tsUbTensor, std::numeric_limits<float>::lowest(), lnCount);
+            AscendC::PipeBarrier<PIPE_V>();
 
             // Broadcast scale
             AscendC::BroadCast<float, 2, 0>(broadCastScaleTensor, tsUbTensor, dstShapeBroadcast, srcShapeBroadcast,
