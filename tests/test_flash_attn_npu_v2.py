@@ -14,7 +14,15 @@ import pytest
 if "Ascend950" in (torch_npu.npu.get_device_name() if torch_npu.npu.device_count() > 0 else ""):
     pytest.skip("flash_attn_npu (v2) not supported on Ascend950", allow_module_level=True)
 
-from flash_attn_npu import flash_attn_with_kvcache, flash_attn_func, flash_attn_varlen_func
+from flash_attn_npu import (
+    flash_attn_func,
+    flash_attn_kvpacked_func,
+    flash_attn_qkvpacked_func,
+    flash_attn_varlen_func,
+    flash_attn_varlen_kvpacked_func,
+    flash_attn_varlen_qkvpacked_func,
+    flash_attn_with_kvcache,
+)
 from tests.common.attention_ref import (
     cached_autograd_grads,
     ref_flash_attention_pair,
@@ -1866,6 +1874,37 @@ def test_fa_varlen_swa_invalid_prefix_clear_regression():
         softcap=softcap,
         name="swa_invalid_prefix_out",
     )
+
+
+@pytest.mark.parametrize("entry", ["dense", "varlen", "kvpacked", "varlen_kvpacked", "kvcache"])
+@pytest.mark.parametrize("num_heads,kv_heads", [(0, 1), (3, 0)])
+def test_forward_rejects_zero_heads(entry, num_heads, kv_heads):
+    q = torch.zeros((1, 8, num_heads, 64), dtype=torch.bfloat16, device="npu")
+    k = torch.zeros((1, 8, kv_heads, 64), dtype=q.dtype, device=q.device)
+    v = torch.zeros_like(k)
+    cu = torch.tensor([0, 8], dtype=torch.int32, device=q.device)
+    with pytest.raises(RuntimeError, match="heads in query and key/value must be positive"):
+        if entry == "dense":
+            flash_attn_func(q, k, v)
+        elif entry == "varlen":
+            flash_attn_varlen_func(q[0], k[0], v[0], cu, cu, 8, 8)
+        elif entry == "kvpacked":
+            flash_attn_kvpacked_func(q, torch.stack((k, v), dim=2))
+        elif entry == "varlen_kvpacked":
+            flash_attn_varlen_kvpacked_func(q[0], torch.stack((k[0], v[0]), dim=1), cu, cu, 8, 8)
+        else:
+            flash_attn_with_kvcache(q, k, v, cache_seqlens=8)
+
+
+@pytest.mark.parametrize("varlen", [False, True])
+def test_qkvpacked_rejects_zero_heads(varlen):
+    qkv = torch.zeros((1, 8, 3, 0, 64), dtype=torch.bfloat16, device="npu")
+    cu = torch.tensor([0, 8], dtype=torch.int32, device=qkv.device)
+    with pytest.raises(RuntimeError, match="heads in query and key/value must be positive"):
+        if varlen:
+            flash_attn_varlen_qkvpacked_func(qkv[0], cu, 8)
+        else:
+            flash_attn_qkvpacked_func(qkv)
 
 
 def _varlen_validation_inputs(dtype):

@@ -1491,6 +1491,25 @@ def test_flash_attn_kvcache_metadata_copied_matches(copy_mode, is_causal, softca
     assert_fa_close(lse, lse_ref, lse_pt, name="copied metadata lse")
 
 
+@pytest.mark.parametrize("varlen_q", [False, True])
+@pytest.mark.parametrize(
+    "num_heads,kv_heads,message",
+    [(0, 1, "must be positive"), (3, 0, "must be positive"), (3, 2, "must divide")],
+)
+def test_metadata_rejects_invalid_head_counts(varlen_q, num_heads, kv_heads, message):
+    with pytest.raises(RuntimeError, match=message):
+        get_scheduler_metadata(
+            batch_size=1,
+            max_seqlen_q=8,
+            max_seqlen_k=8,
+            num_heads_q=num_heads,
+            num_heads_kv=kv_heads,
+            headdim=64,
+            cache_seqlens=_int32_npu([8]),
+            cu_seqlens_q=_int32_npu([0, 8]) if varlen_q else None,
+        )
+
+
 @pytest.mark.parametrize(
     "invalid, message",
     [
