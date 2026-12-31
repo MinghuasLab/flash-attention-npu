@@ -423,7 +423,7 @@ class _AttentionPlan:
         )
         if self.backward:
             workspace = (
-                (_buffer(dk), _buffer(dv), self.workspace_size)
+                (_buffer(dk), _buffer(dv), self.workspace_size[0], self.workspace_size[1])
                 if self.workspace_size is not None
                 else ()
             )
@@ -633,14 +633,16 @@ def _make_attention_plan(
             vector_score = pipeline_adapter(program, "score", specs, mode="simd", varlen=varlen)
         # Preserve unsigned storage metadata across the signed auxiliary ABI.
         temporal_aux = bool(specs) and all(spec[2] for spec in specs)
-        static += (vector_score, temporal_aux)
+        static += (vector_score, temporal_aux, q.shape[-1], v.shape[-1])
     constructors = {bool: tla.Bool, int: tla.Int32, float: tla.Float32}
     plan = _AttentionPlan(
         executor=None,
         integers=tuple(tla.Int32(x) for x in (B, H, KH, Sq, Sk, (Sq + 127) // 128, mb, mh)),
         total_tokens=tla.Int32(q.shape[0] if varlen[0] else B * Sq),
         workspace_size=(
-            tla.Int32(dk.numel()) if backward and dk is not None and dv is not None else None
+            (tla.Int32(dk.numel()), tla.Int32(dv.numel()))
+            if backward and dk is not None and dv is not None
+            else None
         ),
         scale_type=tla.Float32,
         scalar_types=tuple(constructors[type(value)] for value in config["aux_scalars"]),
@@ -692,6 +694,8 @@ class _MXFP8Features(NamedTuple):
     key_aux_scope: tuple = ()
     periodic_prefix: bool = False
     schedule_l2_bytes: int = 0
+    qk_dim: int = 128
+    v_dim: int = 128
 
 
 @dataclass(frozen=True)
@@ -912,6 +916,8 @@ def _make_mxfp8_plan(q, k, v, out, lse, config):
         and mask_tree is not None
         and not aux_scalars
         and _mx_is_periodic_prefix(mask_program.simt, len(aux_scalars), packed),
+        qk_dim=q.shape[-1],
+        v_dim=v.shape[-1],
     )
     static = (
         varlen,

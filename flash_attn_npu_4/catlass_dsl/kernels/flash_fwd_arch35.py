@@ -10,6 +10,8 @@ stages. A separate LSE output buffer protects m/l reuse from asynchronous DMA.
 
 import catlass.tla as tla
 from .common import (
+    chunk_offsets,
+    head_dim_chunks,
     pipeline_load_rows,
     l1_matrix as _matrix,
     vector_signal as _vset,
@@ -41,10 +43,13 @@ def _mm(
     done1,
     init_c: tla.Constexpr = True,
     publish=True,
+    n_cols: tla.Constexpr = 128,
 ):
     la = tla.make_tensor_like(ap, a, tla.arch.zN)
     lb = tla.make_tensor_like(bp, b, tla.arch.nZ)
-    cr = tla.make_tensor(cp, tla.make_layout(tla.make_shape(128, 128), tla.make_stride(128, 1)))
+    cr = tla.make_tensor(
+        cp, tla.make_layout(tla.make_shape(128, n_cols), tla.make_stride(n_cols, 1))
+    )
     lc = tla.make_tensor_like(cp, cr, tla.arch.L0Clayout)
     if abslot == 0:
         tla.wait_flag(abfree0)
@@ -88,6 +93,7 @@ def _fix(
     channel0,
     channel1,
     split_n: tla.Constexpr,
+    n_cols: tla.Constexpr = 128,
 ):
     if slot == 0:
         tla.wait_flag(done0)
@@ -108,7 +114,7 @@ def _fix(
         )
     else:
         ub = tla.make_tensor(
-            ubptr, tla.make_layout(tla.make_shape(128, 128), tla.make_stride(128, 1))
+            ubptr, tla.make_layout(tla.make_shape(128, n_cols), tla.make_stride(n_cols, 1))
         )
         tla.copy(
             ub,
@@ -786,10 +792,14 @@ def _accumulate_pv(
     lse_pv,
     dtype: tla.Constexpr,
     final: tla.Constexpr,
+    cols: tla.Constexpr = 128,
+    first: tla.Constexpr = False,
+    compute_lse: tla.Constexpr = True,
 ):
     full_pv_store = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.Float32)
     half_pv_store = tla.create_mask(pattern=tla.mask.ALL, dtype=dtype)
-    if tla.const_expr(final):
+    vec_cols = cols // 64
+    if tla.const_expr(final and compute_lse):
         final_m = m_pv.load()
         final_l = l_pv.load()
         safe_l = tla.where(
@@ -799,17 +809,21 @@ def _accumulate_pv(
         l_pv.store(tla.div(tla.full(1.0, dtype=tla.Float32), safe_l))
         tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
     for rr in tla.range(64):
-        ar = tla.tile_view(aub, tla.make_shape(1), tla.make_coord(rr)).load(
-            tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B32)
-        )
+        if tla.const_expr(not first):
+            ar = tla.tile_view(aub, tla.make_shape(1), tla.make_coord(rr)).load(
+                tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B32)
+            )
         if tla.const_expr(final):
             inv_l = tla.tile_view(l_pv, tla.make_shape(1), tla.make_coord(rr)).load(
                 tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B32)
             )
-        for cc in tla.range(2):
-            old = tla.tile_view(acc_source, tla.make_shape(1, 64), tla.make_coord(rr, cc)).load()
+        for cc in tla.range_constexpr(vec_cols):
             cur = tla.tile_view(pvub, tla.make_shape(1, 64), tla.make_coord(rr, cc)).load()
-            value = tla.add(tla.mul(old, ar), cur)
+            if tla.const_expr(first):
+                value = cur
+            else:
+                old = tla.tile_view(acc_source, tla.make_shape(1, 64), tla.make_coord(rr, cc)).load()
+                value = tla.add(tla.mul(old, ar), cur)
             if tla.const_expr(final):
                 oval = tla.mul(value, inv_l).to(
                     dtype,
@@ -2624,9 +2638,13 @@ def flash_fwd_kernel(
     dense_mask: tla.Constexpr = False,
     vector_score_mod: tla.Constexpr = None,
     temporal_aux: tla.Constexpr = False,
+    qk_dim: tla.Constexpr = 128,
+    v_dim: tla.Constexpr = 128,
 ):
+    is_default_128 = qk_dim == 128 and v_dim == 128
     if tla.const_expr(
-        dense
+        is_default_128
+        and dense
         and generic
         and indexed
         and vector_score_mod is not None
@@ -2667,7 +2685,10 @@ def flash_fwd_kernel(
             temporal_aux,
         )
     elif tla.const_expr(
-        not generic and not any(varlen) and (not dense_mask or len(implicit_window) > 0)
+        is_default_128
+        and not generic
+        and not any(varlen)
+        and (not dense_mask or len(implicit_window) > 0)
     ):
         _paired_pipeline(
             q,
@@ -2703,41 +2724,62 @@ def flash_fwd_kernel(
             temporal_aux,
         )
     else:
-        # BSND/TND use interleaved heads in GM; on-chip tiles stay unchanged.
-        q_stride = q_heads * 128 if tla.const_expr(sequence_major[0]) else 128
-        k_stride = kv_heads * 128 if tla.const_expr(sequence_major[1]) else 128
-        q_head_stride = 128 if tla.const_expr(sequence_major[0]) else max_q * 128
-        k_head_stride = 128 if tla.const_expr(sequence_major[1]) else max_k * 128
+        # BSND/TND use interleaved heads in GM; on-chip tiles keep BM=BN=128
+        # and split Dqk/Dv into <=128 chunks on L1->L0 / UB boundaries.
+        qk_chunks = head_dim_chunks(qk_dim)
+        qk_chunk_offs = chunk_offsets(qk_chunks)
+        max_qk_chunk = max(qk_chunks)
+        v_chunks = head_dim_chunks(v_dim)
+        v_chunk_offs = chunk_offsets(v_chunks)
+        max_v_chunk = max(v_chunks)
+        max_chunk = max(max_qk_chunk, max_v_chunk)
+        use_single_us = (not is_default_128) and v_dim > 128 and generic and indexed
+        reuse_ua_mask8 = (
+            is_default_128
+            and dense
+            and generic
+            and indexed
+            and vector_score_mod is not None
+            and not ragged
+        )
+        q_stride = q_heads * qk_dim if tla.const_expr(sequence_major[0]) else qk_dim
+        k_stride = kv_heads * qk_dim if tla.const_expr(sequence_major[1]) else qk_dim
+        v_stride = kv_heads * v_dim if tla.const_expr(sequence_major[1]) else v_dim
+        out_stride = q_heads * v_dim if tla.const_expr(sequence_major[0]) else v_dim
+        q_head_stride = qk_dim if tla.const_expr(sequence_major[0]) else max_q * qk_dim
+        k_head_stride = qk_dim if tla.const_expr(sequence_major[1]) else max_k * qk_dim
+        v_head_stride = v_dim if tla.const_expr(sequence_major[1]) else max_k * v_dim
+        out_head_stride = v_dim if tla.const_expr(sequence_major[0]) else max_q * v_dim
         l_stride = 1
         l_head_stride = total_q if tla.const_expr(varlen[0]) else max_q
         l_batch_stride = max_q if tla.const_expr(varlen[0]) else q_heads * max_q
         dtype = q.ptr.dtype
-        lq = tla.allocate(16384, dtype, tla.AddressSpace.l1, 512)
-        lk0 = tla.allocate(16384, dtype, tla.AddressSpace.l1, 512)
-        lk1 = tla.allocate(16384, dtype, tla.AddressSpace.l1, 512)
-        lv0 = tla.allocate(16384, dtype, tla.AddressSpace.l1, 512)
-        lv1 = tla.allocate(16384, dtype, tla.AddressSpace.l1, 512)
+        lq = tla.allocate(128 * qk_dim, dtype, tla.AddressSpace.l1, 512)
+        lk0 = tla.allocate(128 * qk_dim, dtype, tla.AddressSpace.l1, 512)
+        lk1 = tla.allocate(128 * qk_dim, dtype, tla.AddressSpace.l1, 512)
+        lv0 = tla.allocate(128 * v_dim, dtype, tla.AddressSpace.l1, 512)
+        lv1 = tla.allocate(128 * v_dim, dtype, tla.AddressSpace.l1, 512)
         lp0 = tla.allocate(16384, dtype, tla.AddressSpace.l1, 512)
         lp1 = tla.allocate(16384, dtype, tla.AddressSpace.l1, 512)
         lp2 = tla.allocate(16384, dtype, tla.AddressSpace.l1, 512)
         la0 = tla.allocate(16384, dtype, tla.AddressSpace.l0a, 512)
         la1 = tla.allocate(16384, dtype, tla.AddressSpace.l0a, 512)
-        lb0 = tla.allocate(16384, dtype, tla.AddressSpace.l0b, 512)
-        lb1 = tla.allocate(16384, dtype, tla.AddressSpace.l0b, 512)
+        lb0 = tla.allocate(128 * max_chunk, dtype, tla.AddressSpace.l0b, 512)
+        lb1 = tla.allocate(128 * max_chunk, dtype, tla.AddressSpace.l0b, 512)
         ls0 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 1024)
         ls1 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 1024)
-        lo0 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 1024)
-        lo1 = tla.allocate(16384, tla.Float32, tla.AddressSpace.l0c, 1024)
+        lo0 = tla.allocate(128 * max_v_chunk, tla.Float32, tla.AddressSpace.l0c, 1024)
+        lo1 = tla.allocate(128 * max_v_chunk, tla.Float32, tla.AddressSpace.l0c, 1024)
         us0 = tla.allocate(8192, tla.Float32, tla.AddressSpace.ub, 256)
-        us1 = tla.allocate(8192, tla.Float32, tla.AddressSpace.ub, 256)
+        us1 = us0 if tla.const_expr(use_single_us) else tla.allocate(8192, tla.Float32, tla.AddressSpace.ub, 256)
         up0 = tla.allocate(8256, dtype, tla.AddressSpace.ub, 256)
         up1 = tla.allocate(8256, dtype, tla.AddressSpace.ub, 256)
-        uo0 = tla.allocate(8192, tla.Float32, tla.AddressSpace.ub, 256)
-        uo1 = tla.allocate(8192, tla.Float32, tla.AddressSpace.ub, 256)
-        ua = tla.allocate(8192, tla.Float32, tla.AddressSpace.ub, 256)
-        # Aligned dense SIMT keeps its accumulator in the PV ping-pong slots,
+        uo0 = tla.allocate(64 * max_v_chunk, tla.Float32, tla.AddressSpace.ub, 256)
+        uo1 = tla.allocate(8192, tla.Float32, tla.AddressSpace.ub, 256) if tla.const_expr(is_default_128) else uo0
+        ua = tla.allocate(64 * v_dim, tla.Float32, tla.AddressSpace.ub, 256)
+        # Aligned dense SIMT (128/128) keeps its accumulator in the PV ping-pong slots,
         # so this allocation instead holds eight 4KiB packed predicate maps.
-        uout = tla.allocate(8192, dtype, tla.AddressSpace.ub, 256)
+        uout = tla.allocate(64 * max_chunk, dtype, tla.AddressSpace.ub, 256)
         um0 = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 256)
         um1 = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 256)
         um2 = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 256)
@@ -2845,8 +2887,8 @@ def flash_fwd_kernel(
             b = task // (q_blocks * q_heads)
             kh = head // (q_heads // kv_heads)
             qstart = qb * 128
-            qbase = b * q_heads * max_q * 128 + head * q_head_stride + qstart * q_stride
-            kbase = b * kv_heads * max_k * 128 + kh * k_head_stride
+            qbase = b * q_heads * max_q * qk_dim + head * q_head_stride + qstart * q_stride
+            kbase = b * kv_heads * max_k * qk_dim + kh * k_head_stride
             qlen = max_q
             klen = max_k
             qs = tla.as_numeric(0)
@@ -2858,11 +2900,11 @@ def flash_fwd_kernel(
                 if tla.const_expr(varlen[0]):
                     qs = cu_q[b]
                     qlen = cu_q[b + 1] - qs
-                    qbase = qs * q_stride + head * 128 + qstart * q_stride
+                    qbase = qs * q_stride + head * qk_dim + qstart * q_stride
                 if tla.const_expr(varlen[1]):
                     ks = cu_k[b]
                     klen = cu_k[b + 1] - ks
-                    kbase = ks * k_stride + kh * 128
+                    kbase = ks * k_stride + kh * qk_dim
                 info = (qlen, klen, qs, ks)
             if tla.const_expr(generic):
                 if tla.const_expr(not ragged):
@@ -2919,6 +2961,7 @@ def flash_fwd_kernel(
                     tail_ready,
                     True,
                     (outfree,),
+                    qk_dim,
                 )
             with tla.vector():
                 # No output wait or accumulator write here: older queries can
@@ -3035,6 +3078,7 @@ def flash_fwd_kernel(
                 if iteration < count:
                     stage0_kind = tla.as_numeric(1)
                     slot = tick % 2
+                    sslot = tla.as_numeric(0) if tla.const_expr(use_single_us) else slot
                     pslot = tick % 3
                     full = iteration >= pc
                     if tla.const_expr(dense_mask and len(implicit_window) == 0):
@@ -3053,8 +3097,8 @@ def flash_fwd_kernel(
                     stage0_kb = kb
                     kstart = kb * 128
                     lkptr = lk0 if slot == 0 else lk1
-                    lsptr = ls0 if slot == 0 else ls1
-                    usptr = us0 if slot == 0 else us1
+                    lsptr = ls0 if sslot == 0 else ls1
+                    usptr = us0 if sslot == 0 else us1
                     upptr = up0 if slot == 0 else up1
                     lpptr = lp0
                     alphaptr = alpha0
@@ -3064,9 +3108,6 @@ def flash_fwd_kernel(
                     elif pslot == 2:
                         lpptr = lp2
                         alphaptr = alpha2
-                    abslot = mm_serial % 2
-                    laptr = la0 if abslot == 0 else la1
-                    lbptr = lb0 if abslot == 0 else lb1
                     valid_k = min(128, klen - kstart)
                     tail_tile = (valid_q < 128) | (valid_k < 128)
                     pipeline_load_rows(
@@ -3090,25 +3131,34 @@ def flash_fwd_kernel(
                         tail_ready,
                         True,
                         (outfree,),
+                        qk_dim,
                     )
                     with tla.cube():
-                        product = _mm(
-                            _matrix(lkptr, False),
-                            _matrix(lq, True),
-                            laptr,
-                            lbptr,
-                            lsptr,
-                            abslot,
-                            slot,
-                            abload0,
-                            abload1,
-                            abfree0,
-                            abfree1,
-                            sfree0,
-                            sfree1,
-                            sdone0,
-                            sdone1,
-                        )
+                        for kc_idx in tla.range_constexpr(len(qk_chunks)):
+                            kc_off = qk_chunk_offs[kc_idx]
+                            kc_w = qk_chunks[kc_idx]
+                            abslot = (mm_serial + kc_idx) % 2
+                            laptr = la0 if abslot == 0 else la1
+                            lbptr = lb0 if abslot == 0 else lb1
+                            product = _mm(
+                                _matrix(lkptr + kc_off * 128, False, kc_w),
+                                _matrix(lq + kc_off * 128, True, kc_w),
+                                laptr,
+                                lbptr,
+                                lsptr,
+                                abslot,
+                                sslot,
+                                abload0,
+                                abload1,
+                                abfree0,
+                                abfree1,
+                                sfree0,
+                                sfree1,
+                                sdone0,
+                                sdone1,
+                                kc_idx == 0,
+                                kc_idx == len(qk_chunks) - 1,
+                            )
                         if slot == 0:
                             tla.set_flag(kfree0)
                         else:
@@ -3118,7 +3168,7 @@ def flash_fwd_kernel(
                         _fix(
                             product,
                             usptr,
-                            slot,
+                            sslot,
                             sdone0,
                             sdone1,
                             sfree0,
@@ -3127,15 +3177,9 @@ def flash_fwd_kernel(
                             sch1,
                             True,
                         )
-                    mm_serial = mm_serial + 1
+                    mm_serial = mm_serial + len(qk_chunks)
                     with tla.vector():
-                        if tla.const_expr(
-                            dense
-                            and generic
-                            and indexed
-                            and vector_score_mod is not None
-                            and not ragged
-                        ):
+                        if tla.const_expr(reuse_ua_mask8):
                             if iteration % 8 == 0:
                                 mask_visibility = tla.make_tensor(
                                     tla.recast_ptr(ua, dtype=tla.Int32),
@@ -3223,11 +3267,13 @@ def flash_fwd_kernel(
                                 tla.pipe_barrier(tla.pipes.ALL)
                                 tla.set_flag(pfree0)
                                 tla.set_flag(pfree1)
-                        if slot == 0:
+                        if sslot == 0:
                             _vwait(sch0, tla.pipes.VECTOR)
-                            tla.wait_flag(pfree0)
                         else:
                             _vwait(sch1, tla.pipes.VECTOR)
+                        if slot == 0:
+                            tla.wait_flag(pfree0)
+                        else:
                             tla.wait_flag(pfree1)
                         vi = tla.arch.sub_block_idx()
                         scores = tla.make_tensor(
@@ -3257,13 +3303,7 @@ def flash_fwd_kernel(
                         # FP32 predicates use one low bit per four-bit lane. Eight
                         # callback results share one word; each key row is 32 bytes.
                         visibility_ptr = tla.recast_ptr(upptr, dtype=tla.Int32)
-                        if tla.const_expr(
-                            dense
-                            and generic
-                            and indexed
-                            and vector_score_mod is not None
-                            and not ragged
-                        ):
+                        if tla.const_expr(reuse_ua_mask8):
                             visibility_ptr = (
                                 tla.recast_ptr(ua, dtype=tla.Int32) + (iteration % 8) * 1024
                             )
@@ -3512,10 +3552,12 @@ def flash_fwd_kernel(
                         if slot == 0:
                             tla.set_flag(pready0)
                             tla.wait_flag(pready0)
-                            _vset(sch0, tla.pipes.VECTOR)
                         else:
                             tla.set_flag(pready1)
                             tla.wait_flag(pready1)
+                        if sslot == 0:
+                            _vset(sch0, tla.pipes.VECTOR)
+                        else:
                             _vset(sch1, tla.pipes.VECTOR)
                         if pslot == 0:
                             _vwait(pch0, tla.pipes.MTE3)
@@ -3554,12 +3596,12 @@ def flash_fwd_kernel(
                     pv_b = pv_task // (q_blocks * q_heads)
                     pv_kh = pv_head // (q_heads // kv_heads)
                     pv_qstart = pv_qb * 128
-                    pv_qbase = (
-                        pv_b * q_heads * max_q * 128
-                        + pv_head * q_head_stride
-                        + pv_qstart * q_stride
+                    pv_outbase = (
+                        pv_b * q_heads * max_q * v_dim
+                        + pv_head * out_head_stride
+                        + pv_qstart * out_stride
                     )
-                    pv_kbase = pv_b * kv_heads * max_k * 128 + pv_kh * k_head_stride
+                    pv_vbase = pv_b * kv_heads * max_k * v_dim + pv_kh * v_head_stride
                     pv_lbase = (
                         pv_b * l_batch_stride + pv_head * l_head_stride + pv_qstart * l_stride
                     )
@@ -3569,12 +3611,12 @@ def flash_fwd_kernel(
                         if tla.const_expr(varlen[0]):
                             pv_qs = cu_q[pv_b]
                             pv_qlen = cu_q[pv_b + 1] - pv_qs
-                            pv_qbase = pv_qs * q_stride + pv_head * 128 + pv_qstart * q_stride
+                            pv_outbase = pv_qs * out_stride + pv_head * v_dim + pv_qstart * out_stride
                             pv_lbase = pv_head * total_q + pv_qs + pv_qstart
                         if tla.const_expr(varlen[1]):
                             pv_ks = cu_k[pv_b]
                             pv_klen = cu_k[pv_b + 1] - pv_ks
-                            pv_kbase = pv_ks * k_stride + pv_kh * 128
+                            pv_vbase = pv_ks * v_stride + pv_kh * v_dim
                     pv_qslot = pv_q_serial % 3
                     pv_um = um0
                     pv_ul = ul0
@@ -3584,181 +3626,435 @@ def flash_fwd_kernel(
                     elif pv_qslot == 2:
                         pv_um = um2
                         pv_ul = ul2
-                    if stage2_kind == 1:
-                        pv_iter = pv_tile_index
-                        pvslot = (tick - 2) % 2
-                        pvpslot = (tick - 2) % 3
-                        vblock = stage2_kb
-                        lvptr = lv0 if pvslot == 0 else lv1
-                        loptr = lo0 if pvslot == 0 else lo1
-                        uoptr = uo0 if pvslot == 0 else uo1
-                        pvlpptr = lp0
-                        pvalphaptr = alpha0
-                        if pvpslot == 1:
-                            pvlpptr = lp1
-                            pvalphaptr = alpha1
-                        elif pvpslot == 2:
-                            pvlpptr = lp2
-                            pvalphaptr = alpha2
-                        pvabslot = mm_serial % 2
-                        pvlaptr = la0 if pvabslot == 0 else la1
-                        pvlbptr = lb0 if pvabslot == 0 else lb1
-                        valid_v = min(128, pv_klen - vblock * 128)
-                        pipeline_load_rows(
-                            v,
-                            pv_kbase + vblock * 128 * k_stride,
-                            k_stride,
-                            valid_v,
-                            lvptr,
-                            False,
-                            pvslot,
-                            vfree0,
-                            vfree1,
-                            vload0,
-                            vload1,
-                            ragged,
-                            tail_scratch,
-                            tail_zero,
-                            tail_loaded,
-                            tail_stored,
-                            tail_free,
-                            tail_ready,
-                            True,
-                            (outfree,),
-                        )
-                        with tla.cube():
-                            if pvpslot == 0:
-                                _cwait(pch0, tla.pipes.MTE1)
-                            elif pvpslot == 1:
-                                _cwait(pch1, tla.pipes.MTE1)
-                            else:
-                                _cwait(pch2, tla.pipes.MTE1)
-                            pv = _mm(
-                                _matrix(pvlpptr, True),
-                                _matrix(lvptr, False),
-                                pvlaptr,
-                                pvlbptr,
-                                loptr,
-                                pvabslot,
-                                pvslot,
-                                abload0,
-                                abload1,
-                                abfree0,
-                                abfree1,
-                                ofree0,
-                                ofree1,
-                                odone0,
-                                odone1,
-                            )
-                            if pvslot == 0:
-                                tla.set_flag(vfree0)
-                            else:
-                                tla.set_flag(vfree1)
-                            if pvpslot == 0:
-                                _cset(pch0, tla.pipes.MTE1)
-                            elif pvpslot == 1:
-                                _cset(pch1, tla.pipes.MTE1)
-                            else:
-                                _cset(pch2, tla.pipes.MTE1)
-                            _fix(
-                                pv,
-                                uoptr,
-                                pvslot,
-                                odone0,
-                                odone1,
-                                ofree0,
-                                ofree1,
-                                och0,
-                                och1,
+                    if tla.const_expr(not is_default_128):
+                        if stage2_kind == 1:
+                            pv_iter = pv_tile_index
+                            pvslot = (tick - 2) % 2
+                            pvpslot = (tick - 2) % 3
+                            vblock = stage2_kb
+                            lvptr = lv0 if pvslot == 0 else lv1
+                            pvlpptr = lp0
+                            pvalphaptr = alpha0
+                            if pvpslot == 1:
+                                pvlpptr = lp1
+                                pvalphaptr = alpha1
+                            elif pvpslot == 2:
+                                pvlpptr = lp2
+                                pvalphaptr = alpha2
+                            valid_v = min(128, pv_klen - vblock * 128)
+                            pipeline_load_rows(
+                                v,
+                                pv_vbase + vblock * 128 * v_stride,
+                                v_stride,
+                                valid_v,
+                                lvptr,
                                 False,
+                                pvslot,
+                                vfree0,
+                                vfree1,
+                                vload0,
+                                vload1,
+                                ragged,
+                                tail_scratch,
+                                tail_zero,
+                                tail_loaded,
+                                tail_stored,
+                                tail_free,
+                                tail_ready,
+                                True,
+                                (outfree,),
+                                v_dim,
                             )
-                        mm_serial = mm_serial + 1
-                        with tla.vector():
-                            if pvslot == 0:
-                                _vwait(och0, tla.pipes.VECTOR)
-                            else:
-                                _vwait(och1, tla.pipes.VECTOR)
-                            pvub = tla.make_tensor(
-                                uoptr,
-                                tla.make_layout(tla.make_shape(64, 128), tla.make_stride(128, 1)),
-                            )
-                            acc_target_ptr = ua
-                            if tla.const_expr(
-                                dense
-                                and generic
-                                and indexed
-                                and vector_score_mod is not None
-                                and not ragged
-                            ):
-                                acc_target_ptr = uoptr
-                            accub = tla.make_tensor(
-                                acc_target_ptr,
-                                tla.make_layout(tla.make_shape(64, 128), tla.make_stride(128, 1)),
-                            )
-                            aub = tla.make_tensor(
-                                pvalphaptr,
-                                tla.make_layout(tla.make_shape(64), tla.make_stride(1)),
-                            )
-                            # Keep the first PV buffer owned until its only reader
-                            # (the second accumulation or singleton output) finishes.
-                            acc_source_ptr = ua
-                            if tla.const_expr(
-                                dense
-                                and generic
-                                and indexed
-                                and vector_score_mod is not None
-                                and not ragged
-                            ):
-                                acc_source_ptr = uo1 if pvslot == 0 else uo0
-                            elif pv_iter == 1:
-                                acc_source_ptr = uo1 if pvslot == 0 else uo0
-                            acc_source = tla.make_tensor(
-                                acc_source_ptr,
-                                tla.make_layout(tla.make_shape(64, 128), tla.make_stride(128, 1)),
-                            )
-                            out_pv = tla.make_tensor(
-                                uout,
-                                tla.make_layout(tla.make_shape(64, 128), tla.make_stride(128, 1)),
-                            )
-                            m_pv = tla.make_tensor(
-                                pv_um, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
-                            )
-                            l_pv = tla.make_tensor(
-                                pv_ul, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
-                            )
-                            lse_pv = tla.make_tensor(
-                                ulse_out, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
-                            )
-                            if pv_iter != 0:
-                                if stage2_last != 0:
+                            with tla.cube():
+                                if pvpslot == 0:
+                                    _cwait(pch0, tla.pipes.MTE1)
+                                elif pvpslot == 1:
+                                    _cwait(pch1, tla.pipes.MTE1)
+                                else:
+                                    _cwait(pch2, tla.pipes.MTE1)
+                            for vc_idx in tla.range_constexpr(len(v_chunks)):
+                                vc_off = v_chunk_offs[vc_idx]
+                                vc_w = v_chunks[vc_idx]
+                                cslot = vc_idx % 2
+                                loptr = lo0 if tla.const_expr(cslot == 0) else lo1
+                                with tla.cube():
+                                    pvabslot = (mm_serial + vc_idx) % 2
+                                    pvlaptr = la0 if pvabslot == 0 else la1
+                                    pvlbptr = lb0 if pvabslot == 0 else lb1
+                                    pv = _mm(
+                                        _matrix(pvlpptr, True, 128),
+                                        _matrix(lvptr + vc_off * 128, False, vc_w),
+                                        pvlaptr,
+                                        pvlbptr,
+                                        loptr,
+                                        pvabslot,
+                                        cslot,
+                                        abload0,
+                                        abload1,
+                                        abfree0,
+                                        abfree1,
+                                        ofree0,
+                                        ofree1,
+                                        odone0,
+                                        odone1,
+                                        True,
+                                        True,
+                                        vc_w,
+                                    )
+                                    if tla.const_expr(vc_idx == len(v_chunks) - 1):
+                                        if pvslot == 0:
+                                            tla.set_flag(vfree0)
+                                        else:
+                                            tla.set_flag(vfree1)
+                                        if pvpslot == 0:
+                                            _cset(pch0, tla.pipes.MTE1)
+                                        elif pvpslot == 1:
+                                            _cset(pch1, tla.pipes.MTE1)
+                                        else:
+                                            _cset(pch2, tla.pipes.MTE1)
+                                    _fix(
+                                        pv,
+                                        uo0,
+                                        cslot,
+                                        odone0,
+                                        odone1,
+                                        ofree0,
+                                        ofree1,
+                                        och0,
+                                        och0,
+                                        False,
+                                        vc_w,
+                                    )
+                                with tla.vector():
+                                    _vwait(och0, tla.pipes.VECTOR)
+                                    if stage2_last != 0 and pv_qstart < pv_qlen:
+                                        tla.wait_flag(outfree)
+                                    pvub = tla.make_tensor(
+                                        uo0,
+                                        tla.make_layout(
+                                            tla.make_shape(64, vc_w), tla.make_stride(vc_w, 1)
+                                        ),
+                                    )
+                                    acc_chunk = tla.make_tensor(
+                                        ua + vc_off * 64,
+                                        tla.make_layout(
+                                            tla.make_shape(64, vc_w), tla.make_stride(vc_w, 1)
+                                        ),
+                                    )
+                                    aub = tla.make_tensor(
+                                        pvalphaptr,
+                                        tla.make_layout(tla.make_shape(64), tla.make_stride(1)),
+                                    )
+                                    out_pv = tla.make_tensor(
+                                        uout,
+                                        tla.make_layout(
+                                            tla.make_shape(64, vc_w), tla.make_stride(vc_w, 1)
+                                        ),
+                                    )
+                                    m_pv = tla.make_tensor(
+                                        pv_um,
+                                        tla.make_layout(tla.make_shape(64), tla.make_stride(1)),
+                                    )
+                                    l_pv = tla.make_tensor(
+                                        pv_ul,
+                                        tla.make_layout(tla.make_shape(64), tla.make_stride(1)),
+                                    )
+                                    lse_pv = tla.make_tensor(
+                                        ulse_out,
+                                        tla.make_layout(tla.make_shape(64), tla.make_stride(1)),
+                                    )
+                                    with tla.vec.func(mode="simd"):
+                                        if pv_iter == 0:
+                                            if stage2_last != 0:
+                                                _accumulate_pv(
+                                                    acc_chunk,
+                                                    acc_chunk,
+                                                    pvub,
+                                                    aub,
+                                                    out_pv,
+                                                    m_pv,
+                                                    l_pv,
+                                                    lse_pv,
+                                                    dtype,
+                                                    True,
+                                                    vc_w,
+                                                    True,
+                                                    vc_idx == 0,
+                                                )
+                                            else:
+                                                _accumulate_pv(
+                                                    acc_chunk,
+                                                    acc_chunk,
+                                                    pvub,
+                                                    aub,
+                                                    out_pv,
+                                                    m_pv,
+                                                    l_pv,
+                                                    lse_pv,
+                                                    dtype,
+                                                    False,
+                                                    vc_w,
+                                                    True,
+                                                    False,
+                                                )
+                                        else:
+                                            if stage2_last != 0:
+                                                _accumulate_pv(
+                                                    acc_chunk,
+                                                    acc_chunk,
+                                                    pvub,
+                                                    aub,
+                                                    out_pv,
+                                                    m_pv,
+                                                    l_pv,
+                                                    lse_pv,
+                                                    dtype,
+                                                    True,
+                                                    vc_w,
+                                                    False,
+                                                    vc_idx == 0,
+                                                )
+                                            else:
+                                                _accumulate_pv(
+                                                    acc_chunk,
+                                                    acc_chunk,
+                                                    pvub,
+                                                    aub,
+                                                    out_pv,
+                                                    m_pv,
+                                                    l_pv,
+                                                    lse_pv,
+                                                    dtype,
+                                                    False,
+                                                    vc_w,
+                                                    False,
+                                                    False,
+                                                )
+                                    _vset(och0, tla.pipes.VECTOR)
+                                    if stage2_last != 0 and pv_qstart < pv_qlen:
+                                        tla.set_flag(outready)
+                                        tla.wait_flag(outready)
+                                        vo = tla.arch.sub_block_idx()
+                                        store_rows = min(64, max(0, pv_qlen - pv_qstart - vo * 64))
+                                        if store_rows > 0:
+                                            ogm = tla.make_tensor(
+                                                out.ptr
+                                                + pv_outbase
+                                                + vo * 64 * out_stride
+                                                + vc_off,
+                                                tla.make_layout(
+                                                    tla.make_shape(store_rows, vc_w),
+                                                    tla.make_stride(out_stride, 1),
+                                                ),
+                                            )
+                                            tla.copy(
+                                                ogm,
+                                                tla.tile_view(
+                                                    out_pv,
+                                                    tla.make_shape(store_rows, vc_w),
+                                                    tla.make_coord(0, 0),
+                                                ),
+                                            )
+                                            if tla.const_expr(vc_idx == 0):
+                                                lgm = tla.make_tensor(
+                                                    lse.ptr + pv_lbase + vo * 64,
+                                                    tla.make_layout(
+                                                        tla.make_shape(store_rows),
+                                                        tla.make_stride(1),
+                                                    ),
+                                                )
+                                                tla.copy(
+                                                    lgm,
+                                                    tla.tile_view(
+                                                        lse_pv,
+                                                        tla.make_shape(store_rows),
+                                                        tla.make_coord(0),
+                                                    ),
+                                                )
+                                        tla.set_flag(outfree)
+                            mm_serial = mm_serial + len(v_chunks)
+                        else:
+                            # EMPTY query event: emit zero output across all Dv chunks and -inf LSE.
+                            if pv_qstart < pv_qlen:
+                                with tla.vector():
                                     tla.wait_flag(outfree)
-                                with tla.vec.func(mode="simd"):
-                                    if stage2_last != 0:
-                                        _accumulate_pv(
-                                            acc_source,
-                                            accub,
-                                            pvub,
-                                            aub,
-                                            out_pv,
-                                            m_pv,
-                                            l_pv,
-                                            lse_pv,
-                                            dtype,
-                                            True,
+                                    zero_rows = 64 * max_v_chunk // 128
+                                    uout_zero = tla.make_tensor(
+                                        uout,
+                                        tla.make_layout(
+                                            tla.make_shape(zero_rows, 128),
+                                            tla.make_stride(128, 1),
+                                        ),
+                                    )
+                                    lse_empty = tla.make_tensor(
+                                        ulse_out,
+                                        tla.make_layout(tla.make_shape(64), tla.make_stride(1)),
+                                    )
+                                    with tla.vec.func(mode="simd"):
+                                        for ri in tla.range(zero_rows):
+                                            tla.tile_view(
+                                                uout_zero,
+                                                tla.make_shape(1, 128),
+                                                tla.make_coord(ri, 0),
+                                            ).store(tla.full(0.0, dtype=dtype))
+                                        lse_empty.store(tla.full(float("-inf"), dtype=tla.Float32))
+                                        tla.local_mem_bar(
+                                            tla.params.MemType.VEC_STORE,
+                                            tla.params.MemType.VEC_LOAD,
                                         )
-                                    else:
-                                        _accumulate_pv(
-                                            acc_source,
-                                            accub,
-                                            pvub,
-                                            aub,
-                                            out_pv,
-                                            m_pv,
-                                            l_pv,
-                                            lse_pv,
-                                            dtype,
-                                            False,
+                                    tla.set_flag(outready)
+                                    tla.wait_flag(outready)
+                                    vo = tla.arch.sub_block_idx()
+                                    store_rows = min(64, max(0, pv_qlen - pv_qstart - vo * 64))
+                                    if store_rows > 0:
+                                        for vc_idx in tla.range_constexpr(len(v_chunks)):
+                                            vc_off = v_chunk_offs[vc_idx]
+                                            vc_w = v_chunks[vc_idx]
+                                            out_zero_view = tla.make_tensor(
+                                                uout,
+                                                tla.make_layout(
+                                                    tla.make_shape(64, vc_w),
+                                                    tla.make_stride(vc_w, 1),
+                                                ),
+                                            )
+                                            ogm = tla.make_tensor(
+                                                out.ptr
+                                                + pv_outbase
+                                                + vo * 64 * out_stride
+                                                + vc_off,
+                                                tla.make_layout(
+                                                    tla.make_shape(store_rows, vc_w),
+                                                    tla.make_stride(out_stride, 1),
+                                                ),
+                                            )
+                                            tla.copy(
+                                                ogm,
+                                                tla.tile_view(
+                                                    out_zero_view,
+                                                    tla.make_shape(store_rows, vc_w),
+                                                    tla.make_coord(0, 0),
+                                                ),
+                                            )
+                                        lgm = tla.make_tensor(
+                                            lse.ptr + pv_lbase + vo * 64,
+                                            tla.make_layout(
+                                                tla.make_shape(store_rows), tla.make_stride(1)
+                                            ),
                                         )
+                                        tla.copy(
+                                            lgm,
+                                            tla.tile_view(
+                                                lse_empty,
+                                                tla.make_shape(store_rows),
+                                                tla.make_coord(0),
+                                            ),
+                                        )
+                                    tla.set_flag(outfree)
+                        if stage2_last != 0:
+                            pv_q_serial = pv_q_serial + 1
+                            pv_tile_index = tla.as_numeric(0)
+                        else:
+                            pv_tile_index = pv_tile_index + 1
+                    else:
+                        if stage2_kind == 1:
+                            pv_iter = pv_tile_index
+                            pvslot = (tick - 2) % 2
+                            pvpslot = (tick - 2) % 3
+                            vblock = stage2_kb
+                            lvptr = lv0 if pvslot == 0 else lv1
+                            loptr = lo0 if pvslot == 0 else lo1
+                            uoptr = uo0 if pvslot == 0 else uo1
+                            pvlpptr = lp0
+                            pvalphaptr = alpha0
+                            if pvpslot == 1:
+                                pvlpptr = lp1
+                                pvalphaptr = alpha1
+                            elif pvpslot == 2:
+                                pvlpptr = lp2
+                                pvalphaptr = alpha2
+                            valid_v = min(128, pv_klen - vblock * 128)
+                            pipeline_load_rows(
+                                v,
+                                pv_vbase + vblock * 128 * v_stride,
+                                v_stride,
+                                valid_v,
+                                lvptr,
+                                False,
+                                pvslot,
+                                vfree0,
+                                vfree1,
+                                vload0,
+                                vload1,
+                                ragged,
+                                tail_scratch,
+                                tail_zero,
+                                tail_loaded,
+                                tail_stored,
+                                tail_free,
+                                tail_ready,
+                                True,
+                                (outfree,),
+                            )
+                            with tla.cube():
+                                pvabslot = mm_serial % 2
+                                pvlaptr = la0 if pvabslot == 0 else la1
+                                pvlbptr = lb0 if pvabslot == 0 else lb1
+                                if pvpslot == 0:
+                                    _cwait(pch0, tla.pipes.MTE1)
+                                elif pvpslot == 1:
+                                    _cwait(pch1, tla.pipes.MTE1)
+                                else:
+                                    _cwait(pch2, tla.pipes.MTE1)
+                                pv = _mm(
+                                    _matrix(pvlpptr, True),
+                                    _matrix(lvptr, False),
+                                    pvlaptr,
+                                    pvlbptr,
+                                    loptr,
+                                    pvabslot,
+                                    pvslot,
+                                    abload0,
+                                    abload1,
+                                    abfree0,
+                                    abfree1,
+                                    ofree0,
+                                    ofree1,
+                                    odone0,
+                                    odone1,
+                                )
+                                if pvslot == 0:
+                                    tla.set_flag(vfree0)
+                                else:
+                                    tla.set_flag(vfree1)
+                                if pvpslot == 0:
+                                    _cset(pch0, tla.pipes.MTE1)
+                                elif pvpslot == 1:
+                                    _cset(pch1, tla.pipes.MTE1)
+                                else:
+                                    _cset(pch2, tla.pipes.MTE1)
+                                _fix(
+                                    pv,
+                                    uoptr,
+                                    pvslot,
+                                    odone0,
+                                    odone1,
+                                    ofree0,
+                                    ofree1,
+                                    och0,
+                                    och1,
+                                    False,
+                                )
+                            mm_serial = mm_serial + 1
+                            with tla.vector():
+                                if pvslot == 0:
+                                    _vwait(och0, tla.pipes.VECTOR)
+                                else:
+                                    _vwait(och1, tla.pipes.VECTOR)
+                                pvub = tla.make_tensor(
+                                    uoptr,
+                                    tla.make_layout(tla.make_shape(64, 128), tla.make_stride(128, 1)),
+                                )
+                                acc_target_ptr = ua
                                 if tla.const_expr(
                                     dense
                                     and generic
@@ -3766,180 +4062,256 @@ def flash_fwd_kernel(
                                     and vector_score_mod is not None
                                     and not ragged
                                 ):
-                                    # Keep the current PV buffer as the accumulator;
-                                    # only its previous source is free for the next FIX.
-                                    if pvslot == 0:
-                                        _vset(och1, tla.pipes.VECTOR)
-                                    else:
-                                        _vset(och0, tla.pipes.VECTOR)
+                                    acc_target_ptr = uoptr
+                                accub = tla.make_tensor(
+                                    acc_target_ptr,
+                                    tla.make_layout(tla.make_shape(64, 128), tla.make_stride(128, 1)),
+                                )
+                                aub = tla.make_tensor(
+                                    pvalphaptr,
+                                    tla.make_layout(tla.make_shape(64), tla.make_stride(1)),
+                                )
+                                # Keep the first PV buffer owned until its only reader
+                                # (the second accumulation or singleton output) finishes.
+                                acc_source_ptr = ua
+                                if tla.const_expr(
+                                    dense
+                                    and generic
+                                    and indexed
+                                    and vector_score_mod is not None
+                                    and not ragged
+                                ):
+                                    acc_source_ptr = uo1 if pvslot == 0 else uo0
+                                elif pv_iter == 1:
+                                    acc_source_ptr = uo1 if pvslot == 0 else uo0
+                                acc_source = tla.make_tensor(
+                                    acc_source_ptr,
+                                    tla.make_layout(tla.make_shape(64, 128), tla.make_stride(128, 1)),
+                                )
+                                out_pv = tla.make_tensor(
+                                    uout,
+                                    tla.make_layout(tla.make_shape(64, 128), tla.make_stride(128, 1)),
+                                )
+                                m_pv = tla.make_tensor(
+                                    pv_um, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+                                )
+                                l_pv = tla.make_tensor(
+                                    pv_ul, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+                                )
+                                lse_pv = tla.make_tensor(
+                                    ulse_out, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+                                )
+                                if pv_iter != 0:
                                     if stage2_last != 0:
+                                        tla.wait_flag(outfree)
+                                    with tla.vec.func(mode="simd"):
+                                        if stage2_last != 0:
+                                            _accumulate_pv(
+                                                acc_source,
+                                                accub,
+                                                pvub,
+                                                aub,
+                                                out_pv,
+                                                m_pv,
+                                                l_pv,
+                                                lse_pv,
+                                                dtype,
+                                                True,
+                                            )
+                                        else:
+                                            _accumulate_pv(
+                                                acc_source,
+                                                accub,
+                                                pvub,
+                                                aub,
+                                                out_pv,
+                                                m_pv,
+                                                l_pv,
+                                                lse_pv,
+                                                dtype,
+                                                False,
+                                            )
+                                    if tla.const_expr(
+                                        dense
+                                        and generic
+                                        and indexed
+                                        and vector_score_mod is not None
+                                        and not ragged
+                                    ):
+                                        # Keep the current PV buffer as the accumulator;
+                                        # only its previous source is free for the next FIX.
+                                        if pvslot == 0:
+                                            _vset(och1, tla.pipes.VECTOR)
+                                        else:
+                                            _vset(och0, tla.pipes.VECTOR)
+                                        if stage2_last != 0:
+                                            if pvslot == 0:
+                                                _vset(och0, tla.pipes.VECTOR)
+                                            else:
+                                                _vset(och1, tla.pipes.VECTOR)
+                                    else:
                                         if pvslot == 0:
                                             _vset(och0, tla.pipes.VECTOR)
+                                            if pv_iter == 1:
+                                                _vset(och1, tla.pipes.VECTOR)
                                         else:
                                             _vset(och1, tla.pipes.VECTOR)
-                                else:
-                                    if pvslot == 0:
-                                        _vset(och0, tla.pipes.VECTOR)
-                                        if pv_iter == 1:
-                                            _vset(och1, tla.pipes.VECTOR)
-                                    else:
-                                        _vset(och1, tla.pipes.VECTOR)
-                                        if pv_iter == 1:
-                                            _vset(och0, tla.pipes.VECTOR)
+                                            if pv_iter == 1:
+                                                _vset(och0, tla.pipes.VECTOR)
 
-                    else:
-                        # EMPTY is an ordered query event. It uses no Cube/P
-                        # tokens and only clears the accumulator when consumed.
-                        if pv_qstart < pv_qlen:
-                            with tla.vector():
-                                acc_empty = tla.make_tensor(
-                                    ua,
-                                    tla.make_layout(
-                                        tla.make_shape(128, 64), tla.make_stride(64, 1)
-                                    ),
-                                )
-                                with tla.vec.func(mode="simd"):
-                                    for ri in tla.range(128):
-                                        tla.tile_view(
-                                            acc_empty,
-                                            tla.make_shape(1, 64),
-                                            tla.make_coord(ri, 0),
-                                        ).store(tla.full(0.0, dtype=tla.Float32))
-                                    tla.local_mem_bar(
-                                        tla.params.MemType.VEC_STORE,
-                                        tla.params.MemType.VEC_LOAD,
+                        else:
+                            # EMPTY is an ordered query event. It uses no Cube/P
+                            # tokens and only clears the accumulator when consumed.
+                            if pv_qstart < pv_qlen:
+                                with tla.vector():
+                                    acc_empty = tla.make_tensor(
+                                        ua,
+                                        tla.make_layout(
+                                            tla.make_shape(128, 64), tla.make_stride(64, 1)
+                                        ),
                                     )
-                    if stage2_last != 0:
-                        if pv_qstart < pv_qlen:
-                            with tla.vector():
-                                # One token protects both asynchronous output DMA sources.
-                                if stage2_kind != 1 or pv_tile_index == 0:
-                                    tla.wait_flag(outfree)
-                                vo = tla.arch.sub_block_idx()
-                                final_acc_ptr = ua
-                                if stage2_kind == 1 and pv_tile_index == 0:
-                                    final_acc_ptr = uo0 if (tick - 2) % 2 == 0 else uo1
-                                acc_final = tla.make_tensor(
-                                    final_acc_ptr,
-                                    tla.make_layout(
-                                        tla.make_shape(64, 128), tla.make_stride(128, 1)
-                                    ),
-                                )
-                                out_final = tla.make_tensor(
-                                    uout,
-                                    tla.make_layout(
-                                        tla.make_shape(64, 128), tla.make_stride(128, 1)
-                                    ),
-                                )
-                                m_final = tla.make_tensor(
-                                    pv_um,
-                                    tla.make_layout(tla.make_shape(64), tla.make_stride(1)),
-                                )
-                                l_final = tla.make_tensor(
-                                    pv_ul,
-                                    tla.make_layout(tla.make_shape(64), tla.make_stride(1)),
-                                )
-                                lse_final = tla.make_tensor(
-                                    ulse_out,
-                                    tla.make_layout(tla.make_shape(64), tla.make_stride(1)),
-                                )
-                                if stage2_kind != 1 or pv_tile_index == 0:
                                     with tla.vec.func(mode="simd"):
-                                        # All 64 query-row LSEs share one SIMD operation.
-                                        final_m = m_final.load()
-                                        final_l = l_final.load()
-                                        safe_final_l = tla.where(
-                                            tla.cmp(final_l, 0.0, mode="gt"),
-                                            final_l,
-                                            tla.full(1.0, dtype=tla.Float32),
-                                        )
-                                        lse_final.store(tla.add(final_m, tla.log(safe_final_l)))
-                                        # Compute one reciprocal per query, then reuse across D lanes.
-                                        l_final.store(
-                                            tla.div(tla.full(1.0, dtype=tla.Float32), safe_final_l)
-                                        )
+                                        for ri in tla.range(128):
+                                            tla.tile_view(
+                                                acc_empty,
+                                                tla.make_shape(1, 64),
+                                                tla.make_coord(ri, 0),
+                                            ).store(tla.full(0.0, dtype=tla.Float32))
                                         tla.local_mem_bar(
                                             tla.params.MemType.VEC_STORE,
                                             tla.params.MemType.VEC_LOAD,
                                         )
-                                        half_final = tla.create_mask(
-                                            pattern=tla.mask.ALL, dtype=dtype
+                        if stage2_last != 0:
+                            if pv_qstart < pv_qlen:
+                                with tla.vector():
+                                    # One token protects both asynchronous output DMA sources.
+                                    if stage2_kind != 1 or pv_tile_index == 0:
+                                        tla.wait_flag(outfree)
+                                    vo = tla.arch.sub_block_idx()
+                                    final_acc_ptr = ua
+                                    if stage2_kind == 1 and pv_tile_index == 0:
+                                        final_acc_ptr = uo0 if (tick - 2) % 2 == 0 else uo1
+                                    acc_final = tla.make_tensor(
+                                        final_acc_ptr,
+                                        tla.make_layout(
+                                            tla.make_shape(64, 128), tla.make_stride(128, 1)
+                                        ),
+                                    )
+                                    out_final = tla.make_tensor(
+                                        uout,
+                                        tla.make_layout(
+                                            tla.make_shape(64, 128), tla.make_stride(128, 1)
+                                        ),
+                                    )
+                                    m_final = tla.make_tensor(
+                                        pv_um,
+                                        tla.make_layout(tla.make_shape(64), tla.make_stride(1)),
+                                    )
+                                    l_final = tla.make_tensor(
+                                        pv_ul,
+                                        tla.make_layout(tla.make_shape(64), tla.make_stride(1)),
+                                    )
+                                    lse_final = tla.make_tensor(
+                                        ulse_out,
+                                        tla.make_layout(tla.make_shape(64), tla.make_stride(1)),
+                                    )
+                                    if stage2_kind != 1 or pv_tile_index == 0:
+                                        with tla.vec.func(mode="simd"):
+                                            # All 64 query-row LSEs share one SIMD operation.
+                                            final_m = m_final.load()
+                                            final_l = l_final.load()
+                                            safe_final_l = tla.where(
+                                                tla.cmp(final_l, 0.0, mode="gt"),
+                                                final_l,
+                                                tla.full(1.0, dtype=tla.Float32),
+                                            )
+                                            lse_final.store(tla.add(final_m, tla.log(safe_final_l)))
+                                            # Compute one reciprocal per query, then reuse across D lanes.
+                                            l_final.store(
+                                                tla.div(tla.full(1.0, dtype=tla.Float32), safe_final_l)
+                                            )
+                                            tla.local_mem_bar(
+                                                tla.params.MemType.VEC_STORE,
+                                                tla.params.MemType.VEC_LOAD,
+                                            )
+                                            half_final = tla.create_mask(
+                                                pattern=tla.mask.ALL, dtype=dtype
+                                            )
+                                            for rf in tla.range(64):
+                                                lr_final = tla.tile_view(
+                                                    l_final, tla.make_shape(1), tla.make_coord(rf)
+                                                )
+                                                lv_final = lr_final.load(
+                                                    tla.params.NormalLoadParams(
+                                                        load_dist=tla.params.LoadDist.DIST_BRC_B32
+                                                    )
+                                                )
+                                                for cf in tla.range(2):
+                                                    aval = tla.tile_view(
+                                                        acc_final,
+                                                        tla.make_shape(1, 64),
+                                                        tla.make_coord(rf, cf),
+                                                    ).load()
+                                                    oval = tla.mul(aval, lv_final).to(
+                                                        dtype,
+                                                        tla.params.CastParams(
+                                                            sat_mode=tla.params.SatMode.NOSAT,
+                                                            round_mode=tla.params.RoundMode.CAST_ROUND,
+                                                            reg_slot=tla.params.RegSlot.ZERO,
+                                                        ),
+                                                    )
+                                                    tla.tile_view(
+                                                        out_final,
+                                                        tla.make_shape(1, 64),
+                                                        tla.make_coord(rf, cf),
+                                                    ).store(
+                                                        oval,
+                                                        tla.params.NormalStoreParams(
+                                                            store_dist=tla.params.StoreDist.DIST_PACK_B32
+                                                        ),
+                                                        mask=half_final,
+                                                    )
+                                    tla.set_flag(outready)
+                                    tla.wait_flag(outready)
+                                    if stage2_kind == 1 and pv_tile_index == 0:
+                                        if (tick - 2) % 2 == 0:
+                                            _vset(och0, tla.pipes.VECTOR)
+                                        else:
+                                            _vset(och1, tla.pipes.VECTOR)
+                                    store_rows = min(64, max(0, pv_qlen - pv_qstart - vo * 64))
+                                    if store_rows > 0:
+                                        ogm = tla.make_tensor(
+                                            out.ptr + pv_outbase + vo * 64 * out_stride,
+                                            tla.make_layout(
+                                                tla.make_shape(store_rows, 128),
+                                                tla.make_stride(q_stride, 1),
+                                            ),
                                         )
-                                        for rf in tla.range(64):
-                                            lr_final = tla.tile_view(
-                                                l_final, tla.make_shape(1), tla.make_coord(rf)
-                                            )
-                                            lv_final = lr_final.load(
-                                                tla.params.NormalLoadParams(
-                                                    load_dist=tla.params.LoadDist.DIST_BRC_B32
-                                                )
-                                            )
-                                            for cf in tla.range(2):
-                                                aval = tla.tile_view(
-                                                    acc_final,
-                                                    tla.make_shape(1, 64),
-                                                    tla.make_coord(rf, cf),
-                                                ).load()
-                                                oval = tla.mul(aval, lv_final).to(
-                                                    dtype,
-                                                    tla.params.CastParams(
-                                                        sat_mode=tla.params.SatMode.NOSAT,
-                                                        round_mode=tla.params.RoundMode.CAST_ROUND,
-                                                        reg_slot=tla.params.RegSlot.ZERO,
-                                                    ),
-                                                )
-                                                tla.tile_view(
-                                                    out_final,
-                                                    tla.make_shape(1, 64),
-                                                    tla.make_coord(rf, cf),
-                                                ).store(
-                                                    oval,
-                                                    tla.params.NormalStoreParams(
-                                                        store_dist=tla.params.StoreDist.DIST_PACK_B32
-                                                    ),
-                                                    mask=half_final,
-                                                )
-                                tla.set_flag(outready)
-                                tla.wait_flag(outready)
-                                if stage2_kind == 1 and pv_tile_index == 0:
-                                    if (tick - 2) % 2 == 0:
-                                        _vset(och0, tla.pipes.VECTOR)
-                                    else:
-                                        _vset(och1, tla.pipes.VECTOR)
-                                store_rows = min(64, max(0, pv_qlen - pv_qstart - vo * 64))
-                                if store_rows > 0:
-                                    ogm = tla.make_tensor(
-                                        out.ptr + pv_qbase + vo * 64 * q_stride,
-                                        tla.make_layout(
-                                            tla.make_shape(store_rows, 128),
-                                            tla.make_stride(q_stride, 1),
-                                        ),
-                                    )
-                                    lgm = tla.make_tensor(
-                                        lse.ptr + pv_lbase + vo * 64,
-                                        tla.make_layout(
-                                            tla.make_shape(store_rows), tla.make_stride(1)
-                                        ),
-                                    )
-                                    tla.copy(
-                                        ogm,
-                                        tla.tile_view(
-                                            out_final,
-                                            tla.make_shape(store_rows, 128),
-                                            tla.make_coord(0, 0),
-                                        ),
-                                    )
-                                    tla.copy(
-                                        lgm,
-                                        tla.tile_view(
-                                            lse_final, tla.make_shape(store_rows), tla.make_coord(0)
-                                        ),
-                                    )
-                                tla.set_flag(outfree)
-                        pv_q_serial = pv_q_serial + 1
-                        pv_tile_index = tla.as_numeric(0)
-                    else:
-                        pv_tile_index = pv_tile_index + 1
+                                        lgm = tla.make_tensor(
+                                            lse.ptr + pv_lbase + vo * 64,
+                                            tla.make_layout(
+                                                tla.make_shape(store_rows), tla.make_stride(1)
+                                            ),
+                                        )
+                                        tla.copy(
+                                            ogm,
+                                            tla.tile_view(
+                                                out_final,
+                                                tla.make_shape(store_rows, 128),
+                                                tla.make_coord(0, 0),
+                                            ),
+                                        )
+                                        tla.copy(
+                                            lgm,
+                                            tla.tile_view(
+                                                lse_final, tla.make_shape(store_rows), tla.make_coord(0)
+                                            ),
+                                        )
+                                    tla.set_flag(outfree)
+                            pv_q_serial = pv_q_serial + 1
+                            pv_tile_index = tla.as_numeric(0)
+                        else:
+                            pv_tile_index = pv_tile_index + 1
                 tick = tick + 1
             q_serial = q_serial + 1
 

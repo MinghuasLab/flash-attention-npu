@@ -6,10 +6,16 @@ with dynamic group32 scales and round-to-nearest-even for MXFP8 PV.
 """
 
 from functools import lru_cache
+from typing import NamedTuple
 
 import catlass.tla as tla
 
 from .callbacks import prepare_scores_simt
+from .common import (
+    align_up as _mx_align,
+    chunk_offsets as _mx_chunk_offsets,
+    head_dim_chunks as _mx_dim_chunks,
+)
 from .flash_fwd_arch35 import _cache_mask, _score_max_pass
 
 __all__ = ["flash_fwd_mxfp8_kernel"]
@@ -462,18 +468,20 @@ def _mx_scale64_offset(cu_k, sequence, start=0, current=0):
 
 
 @tla.jit
-def _mx_sparse_query_major(partial_count, full_count, rows, heads, l2_bytes: tla.Constexpr):
+def _mx_sparse_query_major(
+    partial_count, full_count, rows, heads, l2_bytes: tla.Constexpr, tile_bytes: tla.Constexpr = 33792
+):
     """Estimate the live all-head KV footprint from existing device counts.
 
     Capacity does not describe sparse work. Eight shared sample rows keep this
     launch decision small, uniform across cores and free of host synchronization.
-    Each 128x128 K/V tile also has two sets of group32 E8M0 scales.
+    Each 128xDqk/Dv K/V tile also has two sets of group32 E8M0 scales.
     """
     selected = tla.Int32(0)
     for sample in tla.range_constexpr(8):
         row = ((rows - 1) // 7) * sample + ((rows - 1) % 7) * sample // 7
         selected += partial_count[row] + full_count[row]
-    return selected <= 8 * (l2_bytes // (heads * 33792))
+    return selected <= 8 * (l2_bytes // (heads * tile_bytes))
 
 
 @tla.jit
@@ -1547,6 +1555,185 @@ def _mx_scalar_max(a, b):
     return a + (b - a) * tla.Int32(b > a)
 
 
+class _MxMemPlan(NamedTuple):
+    qk_chunks: tuple
+    qk_chunk_offs: tuple
+    v_chunks: tuple
+    v_chunk_offs: tuple
+    max_qk_chunk: int
+    max_v_chunk: int
+    q_resident_l0b: bool
+    q1_off: int
+    k1_off: int
+    v1_off: int
+    qs1_off: int
+    ks1_off: int
+    vs1_off: int
+    ps1_off: int
+    p1_off: int
+    l1_bytes: int
+    k0_off: int
+    v0_off: int
+    v0_slot_bytes: int
+    l0a_bytes: int
+    q0_off: int
+    p0_off: int
+    l0b_bytes: int
+    s0_off: int
+    o0_off: int
+    o0_slot_elems: int
+    l0c_bytes: int
+    sp_off: int
+    pp_off: int
+    psp_off: int
+    mp_off: int
+    lp_off: int
+    np_off: int
+    badp_off: int
+    ep_off: int
+    exact_inv_off: int
+    exact_safe_off: int
+    exact_gmax_off: int
+    ap_off: int
+    out_ub_off: int
+    mask_ub_off: int
+    aux_ub_off: int
+    label_cache_off: int
+    op_off: int
+    op_slot_elems: int
+    op_slots: int
+    ub_bytes: int
+
+
+def _mx_build_mem_plan(qk_dim, v_dim, ring, generic, aux_cache_meta, indexed=False):
+    """Declarative compile-time Ascend 950 on-chip memory planner for MXFP8."""
+    bm, bn, half = 128, 128, 64
+    # Only generic+indexed emits SIMT callbacks (which reserve 32 KiB SIMT Data Cache).
+    ub_limit = 219136 if (generic and indexed) else 252928
+    qk_chunks = _mx_dim_chunks(qk_dim)
+    v_chunks = _mx_dim_chunks(v_dim)
+    max_qk_chunk = max(qk_chunks)
+    max_v_chunk = max(v_chunks)
+    q_resident_l0b = qk_dim <= 192
+
+    # L1 (512 KiB): full Q, ping-pong K/V, ring P and all MX E8M0 scales.
+    q1_off = 0
+    k1_off = _mx_align(q1_off + qk_dim * bm, 512)
+    v1_off = _mx_align(k1_off + 2 * bn * qk_dim, 512)
+    qs1_off = _mx_align(v1_off + 2 * v_dim * bn, 512)
+    ks1_off = _mx_align(qs1_off + (qk_dim // 32) * bm, 512)
+    vs1_off = _mx_align(ks1_off + 2 * bn * (qk_dim // 32), 512)
+    ps1_off = _mx_align(vs1_off + 2 * v_dim * 4, 512)
+    p1_off = _mx_align(ps1_off + ring * bm * 4, 512)
+    l1_bytes = _mx_align(p1_off + ring * bm * bn, 512)
+    assert l1_bytes <= 512 * 1024, f"MXFP8 L1 overflow: {l1_bytes}"
+
+    # L0A (64 KiB): k0 chunk + ping-pong v0 chunks.
+    k0_off = 0
+    v0_slot_bytes = max_v_chunk * bn
+    v0_off = _mx_align(k0_off + bn * max_qk_chunk, 1024)
+    l0a_bytes = _mx_align(v0_off + 2 * v0_slot_bytes, 1024)
+    assert l0a_bytes <= 64 * 1024, f"MXFP8 L0A overflow: {l0a_bytes}"
+
+    # L0B (64 KiB): resident Q (<=192) or single-chunk Q (256) + ping-pong P.
+    q0_off = 0
+    q0_bytes = (qk_dim if q_resident_l0b else max_qk_chunk) * bm
+    p0_off = _mx_align(q0_off + q0_bytes, 1024)
+    l0b_bytes = _mx_align(p0_off + 2 * bm * bn, 1024)
+    assert l0b_bytes <= 64 * 1024, f"MXFP8 L0B overflow: {l0b_bytes}"
+
+    # L0C (256 KiB): ping-pong s0 [128, 128] + ping-pong/split o0 [max_v_chunk, 128].
+    s0_off = 0
+    o0_slot_elems = max_v_chunk * bm
+    o0_off = 131072
+    l0c_bytes = o0_off + 2 * o0_slot_elems * 4
+    assert l0c_bytes <= 256 * 1024, f"MXFP8 L0C overflow: {l0c_bytes}"
+
+    # UB (per AIV, <= 252928 B): scores, P, softmax states, full ap, chunked out/op.
+    sp_off = 0
+    pp_off = 65536
+    psp_off = 81920
+    mp_off = 82432
+    lp_off = mp_off + ring * half * 4
+    np_off = lp_off + ring * half * 4
+    badp_off = np_off + ring * half * 4
+    ep_off = _mx_align(badp_off + ring * half * 4, 512)
+    # ep holds 64 floats for LSE plus 64 floats for cached inv across Dv chunks.
+    exact_inv_off = ep_off + 512
+    exact_safe_off = exact_inv_off + 1024
+    exact_gmax_off = exact_safe_off + 256
+    ap_off = _mx_align(exact_gmax_off + 1024, 512)
+    out_ub_off = _mx_align(ap_off + v_dim * half * 4, 512)
+    out_ub_bytes = half * (max_v_chunk + 16) * 2
+    tail_off = _mx_align(out_ub_off + out_ub_bytes, 512)
+    mask_ub_off = tail_off
+    aux_ub_off = tail_off
+    if generic:
+        tail_off = _mx_align(mask_ub_off + 4608, 512)
+        label_cache_off = tail_off
+    else:
+        aux_bytes = sum(3 * 128 * (8 if meta[3] else 4) for meta in aux_cache_meta)
+        label_cache_off = _mx_align(aux_ub_off + aux_bytes, 512)
+        tail_off = _mx_align(label_cache_off + 1024, 512)
+    op_off = tail_off
+    op_slot_elems = max_v_chunk * half
+    op_slots = 2 if op_off + 2 * op_slot_elems * 4 <= ub_limit else 1
+    ub_bytes = _mx_align(op_off + op_slots * op_slot_elems * 4, 512)
+    assert (
+        ub_bytes <= ub_limit
+    ), f"MXFP8 UB overflow for Dqk={qk_dim}, Dv={v_dim}: {ub_bytes} > {ub_limit}"
+
+    return _MxMemPlan(
+        qk_chunks=qk_chunks,
+        qk_chunk_offs=_mx_chunk_offsets(qk_chunks),
+        v_chunks=v_chunks,
+        v_chunk_offs=_mx_chunk_offsets(v_chunks),
+        max_qk_chunk=max_qk_chunk,
+        max_v_chunk=max_v_chunk,
+        q_resident_l0b=q_resident_l0b,
+        q1_off=q1_off,
+        k1_off=k1_off,
+        v1_off=v1_off,
+        qs1_off=qs1_off,
+        ks1_off=ks1_off,
+        vs1_off=vs1_off,
+        ps1_off=ps1_off,
+        p1_off=p1_off,
+        l1_bytes=l1_bytes,
+        k0_off=k0_off,
+        v0_off=v0_off,
+        v0_slot_bytes=v0_slot_bytes,
+        l0a_bytes=l0a_bytes,
+        q0_off=q0_off,
+        p0_off=p0_off,
+        l0b_bytes=l0b_bytes,
+        s0_off=s0_off,
+        o0_off=o0_off,
+        o0_slot_elems=o0_slot_elems,
+        l0c_bytes=l0c_bytes,
+        sp_off=sp_off,
+        pp_off=pp_off,
+        psp_off=psp_off,
+        mp_off=mp_off,
+        lp_off=lp_off,
+        np_off=np_off,
+        badp_off=badp_off,
+        ep_off=ep_off,
+        exact_inv_off=exact_inv_off,
+        exact_safe_off=exact_safe_off,
+        exact_gmax_off=exact_gmax_off,
+        ap_off=ap_off,
+        out_ub_off=out_ub_off,
+        mask_ub_off=mask_ub_off,
+        aux_ub_off=aux_ub_off,
+        label_cache_off=label_cache_off,
+        op_off=op_off,
+        op_slot_elems=op_slot_elems,
+        op_slots=op_slots,
+        ub_bytes=ub_bytes,
+    )
+
+
 @tla.jit
 def _mx_task_geometry(
     task,
@@ -1569,6 +1756,8 @@ def _mx_task_geometry(
     dense_bounds: tla.Constexpr,
     single: tla.Constexpr,
     packed_k: tla.Constexpr,
+    qk_dim: tla.Constexpr = 128,
+    v_dim: tla.Constexpr = 128,
 ):
     b, h, qb = task // (hq * blocks), task // blocks % hq, task % blocks
     kh = h // (hq // hk)
@@ -1576,20 +1765,30 @@ def _mx_task_geometry(
     qoff, koff = tla.Int32(0), tla.Int32(0)
     qlen, klen = tla.Int32(nq), tla.Int32(nk)
     qbase = (
-        b * nq * hq * 128
-        + h * (128 if sequence_major[0] else nq * 128)
-        + qstart * (hq * 128 if sequence_major[0] else 128)
+        b * nq * hq * qk_dim
+        + h * (qk_dim if sequence_major[0] else nq * qk_dim)
+        + qstart * (hq * qk_dim if sequence_major[0] else qk_dim)
     )
-    kbase = b * nk * hk * 128 + kh * (128 if sequence_major[1] else nk * 128)
+    obase = (
+        b * nq * hq * v_dim
+        + h * (v_dim if sequence_major[0] else nq * v_dim)
+        + qstart * (hq * v_dim if sequence_major[0] else v_dim)
+    )
+    kbase = b * nk * hk * qk_dim + kh * (qk_dim if sequence_major[1] else nk * qk_dim)
+    vbase = b * nk * hk * v_dim + kh * (v_dim if sequence_major[1] else nk * v_dim)
     if tla.const_expr(varlen[0]):
         qoff = tla.Int32(0) if tla.const_expr(single) else cu_q[b]
         qlen = total_q if tla.const_expr(single) else cu_q[b + 1] - qoff
-        qbase = (qoff + qstart) * hq * 128 + h * 128
+        qbase = (qoff + qstart) * hq * qk_dim + h * qk_dim
+        obase = (qoff + qstart) * hq * v_dim + h * v_dim
     if tla.const_expr(varlen[1]):
         koff = tla.Int32(0) if tla.const_expr(single) else cu_k[b]
         klen = tla.Int32(packed_k) if tla.const_expr(single) else cu_k[b + 1] - koff
-        kbase = koff * (hk * 128 if sequence_major[1] else 128) + kh * (
-            128 if sequence_major[1] else packed_k * 128
+        kbase = koff * (hk * qk_dim if sequence_major[1] else qk_dim) + kh * (
+            qk_dim if sequence_major[1] else packed_k * qk_dim
+        )
+        vbase = koff * (hk * v_dim if sequence_major[1] else v_dim) + kh * (
+            v_dim if sequence_major[1] else packed_k * v_dim
         )
     maskrow = (b % mb * mh + h % mh) * blocks + qb
     partial = tla.Int32(0)
@@ -1626,6 +1825,8 @@ def _mx_task_geometry(
         qstart,
         qbase,
         kbase,
+        vbase,
+        obase,
         qlen,
         klen,
         qoff,
@@ -1806,11 +2007,16 @@ def flash_fwd_mxfp8_kernel(
     # Head counts remain code-generation features; lengths and task geometry
     # are always read from this launch's runtime arguments.
     q_heads, kv_heads = features.q_heads, features.kv_heads
-    dim = 128
+    qk_dim, v_dim = features.qk_dim, features.v_dim
+    qk_groups = qk_dim // 32
+    v_scale_pair_elems = v_dim * 2
+    is_default_128 = qk_dim == 128 and v_dim == 128
     hq, hk, nq, nk, mh = (q_heads, kv_heads, max_q, max_k, mask_heads)
     ring = group_size + 2
     stream_output = features.stream_output
-    paired_heads = sequence_major[0] and sequence_major[1] and hq == hk and hq % 2 == 0
+    paired_heads = (
+        is_default_128 and sequence_major[0] and sequence_major[1] and hq == hk and hq % 2 == 0
+    )
     cache_roles = _mx_aux_cache_roles(
         mask_mod, aux_tensors, aux_scalars, aux_cache_meta, any(varlen)
     )
@@ -1824,7 +2030,8 @@ def flash_fwd_mxfp8_kernel(
     # Narrow lists reclaim the unused score slots for PV/output double buffers;
     # unsupported arena/aux layouts retain the existing two-tile grouping.
     quad_scores = (
-        not generic
+        is_default_128
+        and not generic
         and not dense
         and ring == 6
         and sequence_major[0]
@@ -1842,82 +2049,150 @@ def flash_fwd_mxfp8_kernel(
     quad_scratch_offset = quad_output_offset + 18432
     quad_aux_offset = quad_scratch_offset + 5120
     score_stride = 8192
-    mask_ub_offset = 212224
     vring, bm, bn = 2, 128, 128
-    dv = dim + 32
-    load_kdim = 256 if paired_heads else dim
-    load_vdim = 256 if paired_heads else dv
     half, fp8, e8m0 = 64, tla.Float8E4M3FN, tla.Float8E8M0
-    base_l1_bytes = 93696 + ring * bm * 4 + ring * bm * bn
-    arena_l1 = tla.allocate(base_l1_bytes + 236544, tla.UInt8, tla.AddressSpace.l1, 512)
-    arena_l0a = tla.allocate(57344, tla.UInt8, tla.AddressSpace.l0a, 1024)
-    arena_l0b = tla.allocate(49152, tla.UInt8, tla.AddressSpace.l0b, 1024)
-    arena_l0c = tla.allocate(262144, tla.UInt8, tla.AddressSpace.l0c, 1024)
-    arena_ub = tla.allocate(
-        ((quad_aux_offset + quad_aux_bytes + 1024) if quad_scores else 252928)
-        if not generic
-        else 219136,
-        tla.UInt8,
-        tla.AddressSpace.ub,
-        512,
-    )
-    q1p = tla.recast_ptr(arena_l1 + 0, dtype=fp8)
-    k1p = tla.recast_ptr(arena_l1 + 16384, dtype=fp8)
-    v1p = tla.recast_ptr(arena_l1 + 49152, dtype=fp8)
-    p1p = tla.recast_ptr(arena_l1 + 93184 + ring * bm * 4, dtype=fp8)
-    qs1p = tla.recast_ptr(arena_l1 + 90112, dtype=e8m0)
-    ks1p = tla.recast_ptr(arena_l1 + 90624, dtype=e8m0)
-    vs1p = tla.recast_ptr(arena_l1 + 91648, dtype=e8m0)
-    ps1p = tla.recast_ptr(arena_l1 + 93184, dtype=e8m0)
-    if tla.const_expr(paired_heads):
-        k1p = tla.recast_ptr(arena_l1 + base_l1_bytes, dtype=fp8)
-        v1p = tla.recast_ptr(arena_l1 + base_l1_bytes + 131072, dtype=fp8)
-        ks1p = tla.recast_ptr(arena_l1 + base_l1_bytes + 229376, dtype=e8m0)
-        vs1p = tla.recast_ptr(arena_l1 + base_l1_bytes + 233472, dtype=e8m0)
-    q0p = tla.recast_ptr(arena_l0b + 0, dtype=fp8)
-    k0p = tla.recast_ptr(arena_l0a + 0, dtype=fp8)
-    p0p = tla.recast_ptr(arena_l0b + 16384, dtype=fp8)
-    v0p = tla.recast_ptr(arena_l0a + 16384, dtype=fp8)
-    s0p = tla.recast_ptr(arena_l0c + 0, dtype=tla.Float32)
-    o0p = tla.recast_ptr(arena_l0c + 131072, dtype=tla.Float32)
-    sp = tla.recast_ptr(arena_ub, dtype=tla.Float32)
-    pp_stride = 8192
-    pp = tla.recast_ptr(arena_ub + 65536, dtype=tla.UInt8)
-    psp = tla.recast_ptr(arena_ub + 81920, dtype=tla.UInt8)
-    mp = tla.recast_ptr(arena_ub + 82432, dtype=tla.Float32)
-    lp = mp + ring * half
-    np = tla.recast_ptr(arena_ub + 86528, dtype=tla.Float32)
-    badp = tla.recast_ptr(arena_ub + 90368, dtype=tla.Float32)
-    op = tla.recast_ptr(arena_ub + (92416 if generic else 100352), dtype=tla.Float32)
-    ap = tla.recast_ptr(arena_ub + (157952 if generic else 165888), dtype=tla.Float32)
-    ep = tla.recast_ptr(arena_ub + (209152 if generic else 217088), dtype=tla.Float32)
-    exact_inv = tla.recast_ptr(arena_ub + (209664 if generic else 218368), dtype=tla.Float32)
-    exact_safe = tla.recast_ptr(arena_ub + (210688 if generic else 219392), dtype=tla.Float32)
-    exact_gmax = tla.recast_ptr(arena_ub + (210944 if generic else 219648), dtype=tla.Float32)
-    label_cache = tla.recast_ptr(arena_ub + 233472, dtype=tla.Int32)
-    if tla.const_expr(quad_scores):
-        # Scores occupy [0, 131072), followed by two P buffers and scales.
-        # Four ring-sized FP32 state arrays start at 147968. The remaining
-        # space holds PV, the accumulator, padded BF16 output and scratch.
-        # Narrow lists reuse [65536, 98304) for a second PV buffer and
-        # [98304, 116992) for their second output/LSE buffer.
-        pp = tla.recast_ptr(arena_ub + 131072, dtype=tla.UInt8)
-        psp = tla.recast_ptr(arena_ub + 147456, dtype=tla.UInt8)
-        mp = tla.recast_ptr(arena_ub + 147968, dtype=tla.Float32)
+    if tla.const_expr(is_default_128):
+        qk_chunks = (128,)
+        qk_chunk_offs = (0,)
+        v_chunks = (128,)
+        v_chunk_offs = (0,)
+        max_qk_chunk = 128
+        max_v_chunk = 128
+        q_resident_l0b = True
+        dv = 128 + 32
+        load_kdim = 256 if paired_heads else 128
+        load_vdim = 256 if paired_heads else dv
+        v0_slot_bytes = bn * dv
+        o0_slot_elems = bm * bn
+        op_slot_elems = 8192
+        op_slots = 2
+        mask_ub_offset = 212224
+        aux_ub_offset = quad_aux_offset if quad_scores else 221184
+        out_ub_off = 190720
+        base_l1_bytes = 93696 + ring * bm * 4 + ring * bm * bn
+        arena_l1 = tla.allocate(base_l1_bytes + 236544, tla.UInt8, tla.AddressSpace.l1, 512)
+        arena_l0a = tla.allocate(57344, tla.UInt8, tla.AddressSpace.l0a, 1024)
+        arena_l0b = tla.allocate(49152, tla.UInt8, tla.AddressSpace.l0b, 1024)
+        arena_l0c = tla.allocate(262144, tla.UInt8, tla.AddressSpace.l0c, 1024)
+        arena_ub = tla.allocate(
+            ((quad_aux_offset + quad_aux_bytes + 1024) if quad_scores else 252928)
+            if not generic
+            else 219136,
+            tla.UInt8,
+            tla.AddressSpace.ub,
+            512,
+        )
+        q1p = tla.recast_ptr(arena_l1 + 0, dtype=fp8)
+        k1p = tla.recast_ptr(arena_l1 + 16384, dtype=fp8)
+        v1p = tla.recast_ptr(arena_l1 + 49152, dtype=fp8)
+        p1p = tla.recast_ptr(arena_l1 + 93184 + ring * bm * 4, dtype=fp8)
+        qs1p = tla.recast_ptr(arena_l1 + 90112, dtype=e8m0)
+        ks1p = tla.recast_ptr(arena_l1 + 90624, dtype=e8m0)
+        vs1p = tla.recast_ptr(arena_l1 + 91648, dtype=e8m0)
+        ps1p = tla.recast_ptr(arena_l1 + 93184, dtype=e8m0)
+        if tla.const_expr(paired_heads):
+            k1p = tla.recast_ptr(arena_l1 + base_l1_bytes, dtype=fp8)
+            v1p = tla.recast_ptr(arena_l1 + base_l1_bytes + 131072, dtype=fp8)
+            ks1p = tla.recast_ptr(arena_l1 + base_l1_bytes + 229376, dtype=e8m0)
+            vs1p = tla.recast_ptr(arena_l1 + base_l1_bytes + 233472, dtype=e8m0)
+        q0p = tla.recast_ptr(arena_l0b + 0, dtype=fp8)
+        k0p = tla.recast_ptr(arena_l0a + 0, dtype=fp8)
+        p0p = tla.recast_ptr(arena_l0b + 16384, dtype=fp8)
+        v0p = tla.recast_ptr(arena_l0a + 16384, dtype=fp8)
+        s0p = tla.recast_ptr(arena_l0c + 0, dtype=tla.Float32)
+        o0p = tla.recast_ptr(arena_l0c + 131072, dtype=tla.Float32)
+        sp = tla.recast_ptr(arena_ub, dtype=tla.Float32)
+        pp_stride = 8192
+        pp = tla.recast_ptr(arena_ub + 65536, dtype=tla.UInt8)
+        psp = tla.recast_ptr(arena_ub + 81920, dtype=tla.UInt8)
+        mp = tla.recast_ptr(arena_ub + 82432, dtype=tla.Float32)
         lp = mp + ring * half
-        np = lp + ring * half
-        badp = np + ring * half
-        op = tla.recast_ptr(arena_ub + quad_pv_offset, dtype=tla.Float32)
-        ap = op + 8192
-        ep = tla.recast_ptr(arena_ub + quad_scratch_offset, dtype=tla.Float32)
-        exact_inv = ep + 64
-        exact_gmax = exact_inv + 256
-        quad_inv2 = exact_gmax + 256
-        quad_inv3 = quad_inv2 + 256
-        exact_safe = quad_inv3 + 256
-        quad_ps2 = tla.recast_ptr(exact_safe + 64, dtype=tla.UInt8)
-        quad_ps3 = quad_ps2 + 256
-        label_cache = tla.recast_ptr(arena_ub + quad_aux_offset + quad_aux_bytes, dtype=tla.Int32)
+        np = tla.recast_ptr(arena_ub + 86528, dtype=tla.Float32)
+        badp = tla.recast_ptr(arena_ub + 90368, dtype=tla.Float32)
+        op = tla.recast_ptr(arena_ub + (92416 if generic else 100352), dtype=tla.Float32)
+        ap = tla.recast_ptr(arena_ub + (157952 if generic else 165888), dtype=tla.Float32)
+        ep = tla.recast_ptr(arena_ub + (209152 if generic else 217088), dtype=tla.Float32)
+        exact_inv = tla.recast_ptr(arena_ub + (209664 if generic else 218368), dtype=tla.Float32)
+        exact_safe = tla.recast_ptr(arena_ub + (210688 if generic else 219392), dtype=tla.Float32)
+        exact_gmax = tla.recast_ptr(arena_ub + (210944 if generic else 219648), dtype=tla.Float32)
+        label_cache = tla.recast_ptr(arena_ub + 233472, dtype=tla.Int32)
+        if tla.const_expr(quad_scores):
+            # Scores occupy [0, 131072), followed by two P buffers and scales.
+            # Four ring-sized FP32 state arrays start at 147968. The remaining
+            # space holds PV, the accumulator, padded BF16 output and scratch.
+            # Narrow lists reuse [65536, 98304) for a second PV buffer and
+            # [98304, 116992) for their second output/LSE buffer.
+            pp = tla.recast_ptr(arena_ub + 131072, dtype=tla.UInt8)
+            psp = tla.recast_ptr(arena_ub + 147456, dtype=tla.UInt8)
+            mp = tla.recast_ptr(arena_ub + 147968, dtype=tla.Float32)
+            lp = mp + ring * half
+            np = lp + ring * half
+            badp = np + ring * half
+            op = tla.recast_ptr(arena_ub + quad_pv_offset, dtype=tla.Float32)
+            ap = op + 8192
+            ep = tla.recast_ptr(arena_ub + quad_scratch_offset, dtype=tla.Float32)
+            exact_inv = ep + 64
+            exact_gmax = exact_inv + 256
+            quad_inv2 = exact_gmax + 256
+            quad_inv3 = quad_inv2 + 256
+            exact_safe = quad_inv3 + 256
+            quad_ps2 = tla.recast_ptr(exact_safe + 64, dtype=tla.UInt8)
+            quad_ps3 = quad_ps2 + 256
+            label_cache = tla.recast_ptr(
+                arena_ub + quad_aux_offset + quad_aux_bytes, dtype=tla.Int32
+            )
+    else:
+        mem_plan = _mx_build_mem_plan(qk_dim, v_dim, ring, generic, aux_cache_meta, indexed)
+        qk_chunks = mem_plan.qk_chunks
+        qk_chunk_offs = mem_plan.qk_chunk_offs
+        v_chunks = mem_plan.v_chunks
+        v_chunk_offs = mem_plan.v_chunk_offs
+        max_qk_chunk = mem_plan.max_qk_chunk
+        max_v_chunk = mem_plan.max_v_chunk
+        q_resident_l0b = mem_plan.q_resident_l0b
+        load_kdim = qk_dim
+        load_vdim = v_dim
+        v0_slot_bytes = mem_plan.v0_slot_bytes
+        o0_slot_elems = mem_plan.o0_slot_elems
+        op_slot_elems = mem_plan.op_slot_elems
+        op_slots = mem_plan.op_slots
+        mask_ub_offset = mem_plan.mask_ub_off
+        aux_ub_offset = mem_plan.aux_ub_off
+        out_ub_off = mem_plan.out_ub_off
+        arena_l1 = tla.allocate(mem_plan.l1_bytes, tla.UInt8, tla.AddressSpace.l1, 512)
+        arena_l0a = tla.allocate(mem_plan.l0a_bytes, tla.UInt8, tla.AddressSpace.l0a, 1024)
+        arena_l0b = tla.allocate(mem_plan.l0b_bytes, tla.UInt8, tla.AddressSpace.l0b, 1024)
+        arena_l0c = tla.allocate(mem_plan.l0c_bytes, tla.UInt8, tla.AddressSpace.l0c, 1024)
+        arena_ub = tla.allocate(mem_plan.ub_bytes, tla.UInt8, tla.AddressSpace.ub, 512)
+        q1p = tla.recast_ptr(arena_l1 + mem_plan.q1_off, dtype=fp8)
+        k1p = tla.recast_ptr(arena_l1 + mem_plan.k1_off, dtype=fp8)
+        v1p = tla.recast_ptr(arena_l1 + mem_plan.v1_off, dtype=fp8)
+        p1p = tla.recast_ptr(arena_l1 + mem_plan.p1_off, dtype=fp8)
+        qs1p = tla.recast_ptr(arena_l1 + mem_plan.qs1_off, dtype=e8m0)
+        ks1p = tla.recast_ptr(arena_l1 + mem_plan.ks1_off, dtype=e8m0)
+        vs1p = tla.recast_ptr(arena_l1 + mem_plan.vs1_off, dtype=e8m0)
+        ps1p = tla.recast_ptr(arena_l1 + mem_plan.ps1_off, dtype=e8m0)
+        q0p = tla.recast_ptr(arena_l0b + mem_plan.q0_off, dtype=fp8)
+        k0p = tla.recast_ptr(arena_l0a + mem_plan.k0_off, dtype=fp8)
+        p0p = tla.recast_ptr(arena_l0b + mem_plan.p0_off, dtype=fp8)
+        v0p = tla.recast_ptr(arena_l0a + mem_plan.v0_off, dtype=fp8)
+        s0p = tla.recast_ptr(arena_l0c + mem_plan.s0_off, dtype=tla.Float32)
+        o0p = tla.recast_ptr(arena_l0c + mem_plan.o0_off, dtype=tla.Float32)
+        sp = tla.recast_ptr(arena_ub + mem_plan.sp_off, dtype=tla.Float32)
+        pp_stride = 8192
+        pp = tla.recast_ptr(arena_ub + mem_plan.pp_off, dtype=tla.UInt8)
+        psp = tla.recast_ptr(arena_ub + mem_plan.psp_off, dtype=tla.UInt8)
+        mp = tla.recast_ptr(arena_ub + mem_plan.mp_off, dtype=tla.Float32)
+        lp = tla.recast_ptr(arena_ub + mem_plan.lp_off, dtype=tla.Float32)
+        np = tla.recast_ptr(arena_ub + mem_plan.np_off, dtype=tla.Float32)
+        badp = tla.recast_ptr(arena_ub + mem_plan.badp_off, dtype=tla.Float32)
+        op = tla.recast_ptr(arena_ub + mem_plan.op_off, dtype=tla.Float32)
+        ap = tla.recast_ptr(arena_ub + mem_plan.ap_off, dtype=tla.Float32)
+        ep = tla.recast_ptr(arena_ub + mem_plan.ep_off, dtype=tla.Float32)
+        exact_inv = tla.recast_ptr(arena_ub + mem_plan.exact_inv_off, dtype=tla.Float32)
+        exact_safe = tla.recast_ptr(arena_ub + mem_plan.exact_safe_off, dtype=tla.Float32)
+        exact_gmax = tla.recast_ptr(arena_ub + mem_plan.exact_gmax_off, dtype=tla.Float32)
+        label_cache = tla.recast_ptr(arena_ub + mem_plan.label_cache_off, dtype=tla.Int32)
     q1 = tla.make_tensor(q1p, tla.make_layout_with_tag((load_kdim, bm), fp8, tla.arch.nZ))
     k1 = tla.make_tensor(k1p, tla.make_layout_with_tag((bn, load_kdim), fp8, tla.arch.zN))
     v1 = tla.make_tensor(v1p, tla.make_layout_with_tag((load_vdim, bn), fp8, tla.arch.nZ))
@@ -1932,18 +2207,31 @@ def flash_fwd_mxfp8_kernel(
         vs1p, tla.make_layout_with_tag((load_vdim, bn // 32), e8m0, tla.arch.zZMxScale)
     )
     ps1 = tla.make_tensor(ps1p, tla.make_layout_with_tag((bn // 32, bm), e8m0, tla.arch.nNMxScale))
-    q0 = tla.make_tensor(q0p, tla.make_layout_with_tag((dim, bm), fp8, tla.arch.nZ))
-    k0 = tla.make_tensor(k0p, tla.make_layout_with_tag((bn, dim), fp8, tla.arch.zN))
+    q0_chunks = ()
+    for _q0_idx in tla.range_constexpr(len(qk_chunks)):
+        _q0_off = qk_chunk_offs[_q0_idx] if tla.const_expr(q_resident_l0b) else 0
+        _q0_w = qk_chunks[_q0_idx]
+        q0_chunks = q0_chunks + (
+            tla.make_tensor(
+                q0p + _q0_off * bm,
+                tla.make_layout_with_tag((_q0_w, bm), fp8, tla.arch.nZ),
+            ),
+        )
+    k0 = tla.make_tensor(k0p, tla.make_layout_with_tag((bn, max_qk_chunk), fp8, tla.arch.zN))
     p0 = tla.make_tensor(p0p, tla.make_layout_with_tag((bn, bm), fp8, tla.arch.nZ))
-    v0 = tla.make_tensor(v0p, tla.make_layout_with_tag((dim, bn), fp8, tla.arch.zN))
+    v0 = tla.make_tensor(v0p, tla.make_layout_with_tag((max_v_chunk, bn), fp8, tla.arch.zN))
     s0 = tla.make_tensor(s0p, tla.make_layout_with_tag((bn, bm), tla.Float32, tla.arch.L0Clayout))
-    o0 = tla.make_tensor(o0p, tla.make_layout_with_tag((dim, bm), tla.Float32, tla.arch.L0Clayout))
+    o0 = tla.make_tensor(
+        o0p, tla.make_layout_with_tag((max_v_chunk, bm), tla.Float32, tla.arch.L0Clayout)
+    )
     dma = tla.flag("dma", tla.pipes.MTE2, tla.pipes.MTE1)
     load = tla.flag("load", tla.pipes.MTE1, tla.pipes.CUBE)
     vdma = tla.flag("vdma", tla.pipes.MTE2, tla.pipes.MTE1)
     vload = tla.flag("vload", tla.pipes.MTE1, tla.pipes.CUBE)
     ofree = tla.flag("ofree", tla.pipes.FIX, tla.pipes.CUBE)
     ofree_second = tla.flag("exact_ofree_second", tla.pipes.FIX, tla.pipes.CUBE)
+    sfree0 = tla.flag("exact_sfree0", tla.pipes.FIX, tla.pipes.CUBE)
+    sfree1 = tla.flag("exact_sfree1", tla.pipes.FIX, tla.pipes.CUBE)
     pvfree0 = tla.cross_flag("exact_pv_free0")
     pvfree1 = tla.cross_flag("exact_pv_free1")
     pvready0 = tla.cross_flag("exact_pv_ready0")
@@ -1955,6 +2243,8 @@ def flash_fwd_mxfp8_kernel(
     kfree1 = tla.flag("kfree1", tla.pipes.CUBE, tla.pipes.MTE1)
     vfree = tla.flag("vfree", tla.pipes.CUBE, tla.pipes.MTE1)
     vfree_second = tla.flag("vfree_second", tla.pipes.CUBE, tla.pipes.MTE1)
+    p0free0 = tla.flag("p0free0", tla.pipes.CUBE, tla.pipes.MTE1)
+    p0free1 = tla.flag("p0free1", tla.pipes.CUBE, tla.pipes.MTE1)
     k1free0 = tla.flag("k1free0", tla.pipes.MTE1, tla.pipes.MTE2)
     k1free1 = tla.flag("k1free1", tla.pipes.MTE1, tla.pipes.MTE2)
     v1free0 = tla.flag("v1free0", tla.pipes.MTE1, tla.pipes.MTE2)
@@ -1966,6 +2256,7 @@ def flash_fwd_mxfp8_kernel(
     aux_ready = tla.flag("aux_ready", tla.pipes.MTE2, tla.pipes.VECTOR)
     aux_cleared = tla.flag("aux_cleared", tla.pipes.VECTOR, tla.pipes.MTE2)
     vstore = tla.flag("vstore", tla.pipes.VECTOR, tla.pipes.MTE3)
+    finish_ready = tla.flag("exact_finish_ready", tla.pipes.VECTOR, tla.pipes.MTE3)
     ppfree0 = tla.flag("ppfree0", tla.pipes.MTE3, tla.pipes.VECTOR)
     ppfree1 = tla.flag("ppfree1", tla.pipes.MTE3, tla.pipes.VECTOR)
     yfree0 = tla.flag("yfree0", tla.pipes.MTE3, tla.pipes.VECTOR)
@@ -1985,7 +2276,7 @@ def flash_fwd_mxfp8_kernel(
         preload_words = 2 if preload_wide else 1
         preload_type = tla.Int32 if preload_wide else aux_tensors[preload_i].ptr.dtype
         preload_ptr = tla.recast_ptr(
-            arena_ub + (quad_aux_offset if quad_scores else 221184) + preload_offset,
+            arena_ub + aux_ub_offset + preload_offset,
             dtype=preload_type,
         )
         preload_tiles = ()
@@ -2029,7 +2320,12 @@ def flash_fwd_mxfp8_kernel(
             if tla.const_expr(not paired_heads):
                 _mx_fill_scales(
                     tla.recast_ptr(ks1p, dtype=tla.UInt8),
-                    tla.Int32(2 * bn * (dim // 32) + vring * dv * 4),
+                    tla.Int32(2 * bn * qk_groups),
+                    tla.Int32(0),
+                )
+                _mx_fill_scales(
+                    tla.recast_ptr(vs1p, dtype=tla.UInt8),
+                    tla.Int32(vring * load_vdim * 4),
                     tla.Int32(0),
                 )
         if tla.const_expr(paired_heads):
@@ -2037,7 +2333,15 @@ def flash_fwd_mxfp8_kernel(
         _mx_fill_ready()
         tla.set_flag(ofree)
         tla.set_flag(ofree_second)
-        _mx_slot(None, (kfree0, kfree1, vfree, vfree_second, k1free0, k1free1), None, False)
+        if tla.const_expr(not is_default_128):
+            tla.set_flag(sfree0)
+            tla.set_flag(sfree1)
+        _mx_slot(
+            None,
+            (kfree0, kfree1, vfree, vfree_second, p0free0, p0free1, k1free0, k1free1),
+            None,
+            False,
+        )
         if tla.const_expr(paired_heads):
             tla.set_flag(k1free2)
             tla.set_flag(k1free3)
@@ -2047,11 +2351,13 @@ def flash_fwd_mxfp8_kernel(
     with tla.cube():
         tla.set_flag(q1free)
         tla.set_flag(qfree)
-    q_stride = hq * dim if tla.const_expr(sequence_major[0]) else dim
-    k_stride = hk * dim if tla.const_expr(sequence_major[1]) else dim
-    qs_stride = hq * 4 if tla.const_expr(sequence_major[0]) else 4
-    ks_stride = hk * 4 if tla.const_expr(sequence_major[1]) else 4
-    vs_stride = hk * 256 if tla.const_expr(sequence_major[1]) else 256
+    q_stride = hq * qk_dim if tla.const_expr(sequence_major[0]) else qk_dim
+    out_stride = hq * v_dim if tla.const_expr(sequence_major[0]) else v_dim
+    k_stride = hk * qk_dim if tla.const_expr(sequence_major[1]) else qk_dim
+    v_stride = hk * v_dim if tla.const_expr(sequence_major[1]) else v_dim
+    qs_stride = hq * qk_groups if tla.const_expr(sequence_major[0]) else qk_groups
+    ks_stride = hk * qk_groups if tla.const_expr(sequence_major[1]) else qk_groups
+    vs_stride = hk * v_scale_pair_elems if tla.const_expr(sequence_major[1]) else v_scale_pair_elems
     q_major = (
         sequence_major[0]
         and features.query_major
@@ -2065,6 +2371,7 @@ def flash_fwd_mxfp8_kernel(
             mask_batch * mask_heads * q_blocks,
             hk,
             features.schedule_l2_bytes,
+            132 * (qk_dim + v_dim),
         )
     use_quad_groups = tla.Bool(False)
     score_mask = tla.Int32(1)
@@ -2078,14 +2385,14 @@ def flash_fwd_mxfp8_kernel(
     group_scale1 = scale
     group_scale2 = scale
     paired_load = tla.Int32(1)
-    copy_kdim, copy_vdim = load_kdim, (256 if paired_heads else dim)
+    copy_kdim, copy_vdim = load_kdim, (256 if paired_heads else v_dim)
     if tla.const_expr(paired_heads and features.schedule_l2_bytes > 0 and q_major):
         # Head-major tasks cannot reuse the adjacent head's data. Keep the
         # paired L1 slots, but copy only the selected head in that schedule;
         # narrow query-major lists retain their existing two-head reuse.
         paired_load = tla.Int32(adaptive_query_major)
-        copy_kdim = dim * (1 + paired_load)
-        copy_vdim = copy_kdim
+        copy_kdim = qk_dim * (1 + paired_load)
+        copy_vdim = v_dim * (1 + paired_load)
     blocks = q_blocks
     total = batch * hq * blocks
     single_sequence = features.single_sequence
@@ -2103,8 +2410,8 @@ def flash_fwd_mxfp8_kernel(
     # Leave two free P slots while allowing QK to run ahead of online PV.
     delay = min(4, ring - 2)
     sub = tla.arch.sub_block_idx()
-    qbase, kbase, maskrow = (tla.Int32(0), tla.Int32(0), tla.Int32(0))
-    pqbase, pkbase, vb, pmaskrow = (tla.Int32(0), tla.Int32(0), tla.Int32(0), tla.Int32(0))
+    qbase, kbase, vbase, obase, maskrow = (tla.Int32(0),) * 5
+    pqbase, pkbase, pvbase, pobase, vb, pmaskrow = (tla.Int32(0),) * 6
     qpc, ppc, qcount, pcount = (tla.Int32(0), tla.Int32(0), tla.Int32(1), tla.Int32(1))
     qfirst, pfirst = tla.Int32(0), tla.Int32(0)
     plsebase, ptask = tla.Int32(0), tla.Int32(0)
@@ -2146,29 +2453,46 @@ def flash_fwd_mxfp8_kernel(
                 total_q if tla.const_expr(single_sequence) else None,
                 adaptive_query_major,
             )
-            b, h, kh, qstart, qbase, kbase, qlen, klen, qoff, koff, maskrow, qpc, qcount, qfirst = (
-                _mx_task_geometry(
-                    task,
-                    cu_q,
-                    cu_k,
-                    partial_count,
-                    full_count,
-                    nq,
-                    nk,
-                    hq,
-                    hk,
-                    blocks,
-                    mask_batch,
-                    mh,
-                    total_q,
-                    varlen,
-                    sequence_major,
-                    dense,
-                    dense_mask,
-                    features.dense_bounds,
-                    single_sequence,
-                    total_k,
-                )
+            (
+                b,
+                h,
+                kh,
+                qstart,
+                qbase,
+                kbase,
+                vbase,
+                obase,
+                qlen,
+                klen,
+                qoff,
+                koff,
+                maskrow,
+                qpc,
+                qcount,
+                qfirst,
+            ) = _mx_task_geometry(
+                task,
+                cu_q,
+                cu_k,
+                partial_count,
+                full_count,
+                nq,
+                nk,
+                hq,
+                hk,
+                blocks,
+                mask_batch,
+                mh,
+                total_q,
+                varlen,
+                sequence_major,
+                dense,
+                dense_mask,
+                features.dense_bounds,
+                single_sequence,
+                total_k,
+                qk_dim,
+                v_dim,
             )
             rows = min(128, qlen - qstart) if tla.const_expr(ragged) else 128
         if pi >= 0 and ptile == 0:
@@ -2194,6 +2518,8 @@ def flash_fwd_mxfp8_kernel(
                 pqstart,
                 pqbase,
                 pkbase,
+                pvbase,
+                pobase,
                 pqlen,
                 pklen,
                 pqoff,
@@ -2223,23 +2549,29 @@ def flash_fwd_mxfp8_kernel(
                 features.dense_bounds,
                 single_sequence,
                 total_k,
+                qk_dim,
+                v_dim,
             )
-            vb = pb * ((nk + 63) // 64) * hk * 256 + pkh * (
-                256 if tla.const_expr(sequence_major[1]) else (nk + 63) // 64 * 256
+            vb = pb * ((nk + 63) // 64) * hk * v_scale_pair_elems + pkh * (
+                v_scale_pair_elems
+                if tla.const_expr(sequence_major[1])
+                else (nk + 63) // 64 * v_scale_pair_elems
             )
             plsebase = (pb * hq + ph) * nq + pqstart
             if tla.const_expr(varlen[0]):
                 plsebase = ph * total_q + pqoff + pqstart
             if tla.const_expr(varlen[1]):
                 vb = p_scales * vs_stride + pkh * (
-                    256 if tla.const_expr(sequence_major[1]) else v_scale_capacity * 256
+                    v_scale_pair_elems
+                    if tla.const_expr(sequence_major[1])
+                    else v_scale_capacity * v_scale_pair_elems
                 )
             valid = min(64, max(0, pqlen - pqstart - sub * 64)) if tla.const_expr(ragged) else 64
         qhead = tla.Int32(0)
         reuse_q = tla.Bool(False)
         if tla.const_expr(paired_heads):
             qhead = (h & 1) * paired_load
-        pair_qbase = qbase - qhead * dim
+        pair_qbase = qbase - qhead * qk_dim
         if qordinal < task_count and qtile == 0:
             if tla.const_expr(paired_heads):
                 reuse_q = pair_qbase == qtag
@@ -2251,7 +2583,8 @@ def flash_fwd_mxfp8_kernel(
         if qordinal < task_count:
             if qtile == 0:
                 with tla.cube():
-                    tla.wait_flag(qfree)
+                    if tla.const_expr(q_resident_l0b):
+                        tla.wait_flag(qfree)
                     tla.wait_flag(q1free)
                     if not reuse_q:
                         if rows < 128:
@@ -2282,18 +2615,26 @@ def flash_fwd_mxfp8_kernel(
                         )
                         tla.set_flag(dma)
                         tla.wait_flag(dma)
-                    tla.copy(
-                        q0,
-                        tla.get_tile(q1, tla.make_coord(qhead * dim, 0), tla.make_shape(dim, bm)),
-                        scale=tla.get_tile(
-                            qs1,
-                            tla.make_coord(qhead * (dim // 32), 0),
-                            tla.make_shape(dim // 32, bm),
-                        ),
-                    )
-                    tla.set_flag(q1free)
-                    tla.set_flag(load)
-                    tla.wait_flag(load)
+                    if tla.const_expr(q_resident_l0b):
+                        for q_qc_idx in tla.range_constexpr(len(qk_chunks)):
+                            q_qc_off = qk_chunk_offs[q_qc_idx]
+                            q_qc_w = qk_chunks[q_qc_idx]
+                            tla.copy(
+                                q0_chunks[q_qc_idx],
+                                tla.get_tile(
+                                    q1,
+                                    tla.make_coord(qhead * qk_dim + q_qc_off, 0),
+                                    tla.make_shape(q_qc_w, bm),
+                                ),
+                                scale=tla.get_tile(
+                                    qs1,
+                                    tla.make_coord(qhead * qk_groups + q_qc_off // 32, 0),
+                                    tla.make_shape(q_qc_w // 32, bm),
+                                ),
+                            )
+                        tla.set_flag(q1free)
+                        tla.set_flag(load)
+                        tla.wait_flag(load)
         qcols, vcols = (tla.Int32(0), tla.Int32(0))
         qstart_k, vstart_k = (tla.Int32(0), tla.Int32(0))
         if qordinal < task_count and qtile < qcount:
@@ -2363,8 +2704,10 @@ def flash_fwd_mxfp8_kernel(
         pv_slot = ((pi - 1) // 2) % 2 if pend else (pi // 2) % 2 if pbegin else pi % 2
         if tla.const_expr(quad_scores):
             pv_slot = ((pi - pphase) // 4) % 2 if pphase >= 0 else pv_slot
-        pv_ub_slot = tla.Int32(0) if use_quad_groups else pv_slot
-        pv_ub = op + pv_ub_slot * 8192
+        pv_ub_slot = (
+            tla.Int32(0) if (use_quad_groups or tla.const_expr(op_slots == 1)) else pv_slot
+        )
+        pv_ub = op + pv_ub_slot * op_slot_elems
         if tla.const_expr(quad_scores):
             pv_ub = op if pv_ub_slot == 0 else sp + 16384
         reload_q = ()
@@ -2428,10 +2771,10 @@ def flash_fwd_mxfp8_kernel(
             vhead = (ptask // blocks % hq & 1) * paired_load
             if paired_load != 0:
                 if qordinal < task_count:
-                    address = kbase - khead * dim + qstart_k * k_stride
+                    address = kbase - khead * qk_dim + qstart_k * k_stride
                     kslot, reuse_k, ktags, knext = _mx_l1_cache(address, qcols > 0, ktags, knext)
                 if pi >= 0:
-                    address = pkbase - vhead * dim + vstart_k * k_stride
+                    address = pvbase - vhead * v_dim + vstart_k * v_stride
                     vslot, reuse_v, vtags, vnext = _mx_l1_cache(address, vcols > 0, vtags, vnext)
             else:
                 # Wide head-major lists copy one head and rarely reuse these
@@ -2458,13 +2801,13 @@ def flash_fwd_mxfp8_kernel(
                     if qcols > 0:
                         k_copy_cols = qcols
                         kgm = tla.make_tensor(
-                            k.ptr + (kbase - khead * dim + qstart_k * k_stride),
+                            k.ptr + (kbase - khead * qk_dim + qstart_k * k_stride),
                             tla.make_layout(
                                 tla.make_shape(k_copy_cols, copy_kdim), tla.make_stride(k_stride, 1)
                             ),
                         )
                         ksgm = k_scale_gm(
-                            ks.ptr + (kbase // 32 - khead * 4 + qstart_k * ks_stride),
+                            ks.ptr + (kbase // 32 - khead * qk_groups + qstart_k * ks_stride),
                             k_copy_cols,
                             ks_stride,
                             copy_kdim // 32,
@@ -2513,16 +2856,16 @@ def flash_fwd_mxfp8_kernel(
                     if vcols > 0:
                         v_copy_cols = vcols
                         long_vgm = tla.make_tensor(
-                            v.ptr + (pkbase - vhead * dim + vstart_k * k_stride),
+                            v.ptr + (pvbase - vhead * v_dim + vstart_k * v_stride),
                             tla.make_layout(
                                 tla.make_shape(copy_vdim, v_copy_cols),
-                                tla.make_stride(1, k_stride),
+                                tla.make_stride(1, v_stride),
                                 layoutTag=tla.arch.ColumnMajor,
                             ),
                         )
                         long_groups = (v_copy_cols + 63) // 64 * 2
                         long_vsgm = v_scale_gm(
-                            vs.ptr + (vb - vhead * 256 + vstart_k // 64 * vs_stride),
+                            vs.ptr + (vb - vhead * v_scale_pair_elems + vstart_k // 64 * vs_stride),
                             long_groups,
                             vs_stride,
                             copy_vdim,
@@ -2546,36 +2889,77 @@ def flash_fwd_mxfp8_kernel(
                 tla.set_flag(vdma)
             if qordinal < task_count:
                 tla.wait_flag(dma)
-                tla.wait_flag(kfree0)
-                current_k0 = tla.make_tensor_like(k0p, k0, tla.arch.zN)
                 read_k1 = tla.make_tensor_like(k1p + kslot * bn * load_kdim, k1, tla.arch.zN)
                 read_ks1 = tla.make_tensor_like(
                     ks1p + kslot * bn * (load_kdim // 32), ks1, tla.arch.zZMxScale
                 )
-                tla.copy(
-                    current_k0,
-                    tla.get_tile(read_k1, tla.make_coord(0, khead * dim), tla.make_shape(bn, dim)),
-                    scale=tla.get_tile(
-                        read_ks1, tla.make_coord(0, khead * 4), tla.make_shape(bn, 4)
-                    ),
-                )
-                _mx_slot(
-                    kslot,
-                    (k1free0, k1free1, k1free2, k1free3)[: 4 if paired_heads else 2],
-                    None,
-                    False,
-                )
-                tla.set_flag(load)
-                tla.wait_flag(load)
                 current_s0 = tla.make_tensor_like(s0p + step % 2 * bm * bn, s0, tla.arch.L0Clayout)
-                tla.mmad_mx(current_s0, current_k0, q0, init_c=True, unit_flag=3)
-                tla.set_flag(kfree0)
-                if qtile == max(1, qcount) - 1:
-                    tla.set_flag(qfree)
+                if tla.const_expr(not is_default_128):
+                    _mx_slot(step % 2, (sfree0, sfree1), None, True)
+                for kc_idx in tla.range_constexpr(len(qk_chunks)):
+                    kc_off = qk_chunk_offs[kc_idx]
+                    kc_w = qk_chunks[kc_idx]
+                    is_first_k = kc_idx == 0
+                    is_last_k = kc_idx == len(qk_chunks) - 1
+                    tla.wait_flag(kfree0)
+                    current_k0 = tla.make_tensor(
+                        k0p, tla.make_layout_with_tag((bn, kc_w), fp8, tla.arch.zN)
+                    )
+                    tla.copy(
+                        current_k0,
+                        tla.get_tile(
+                            read_k1,
+                            tla.make_coord(0, khead * qk_dim + kc_off),
+                            tla.make_shape(bn, kc_w),
+                        ),
+                        scale=tla.get_tile(
+                            read_ks1,
+                            tla.make_coord(0, khead * qk_groups + kc_off // 32),
+                            tla.make_shape(bn, kc_w // 32),
+                        ),
+                    )
+                    current_q0 = q0_chunks[kc_idx]
+                    if tla.const_expr(not q_resident_l0b):
+                        tla.wait_flag(qfree)
+                        tla.copy(
+                            current_q0,
+                            tla.get_tile(
+                                q1,
+                                tla.make_coord(qhead * qk_dim + kc_off, 0),
+                                tla.make_shape(kc_w, bm),
+                            ),
+                            scale=tla.get_tile(
+                                qs1,
+                                tla.make_coord(qhead * qk_groups + kc_off // 32, 0),
+                                tla.make_shape(kc_w // 32, bm),
+                            ),
+                        )
+                    if tla.const_expr(is_last_k):
+                        _mx_slot(
+                            kslot,
+                            (k1free0, k1free1, k1free2, k1free3)[: 4 if paired_heads else 2],
+                            None,
+                            False,
+                        )
+                        if tla.const_expr(not q_resident_l0b):
+                            if qtile == max(1, qcount) - 1:
+                                tla.set_flag(q1free)
+                    tla.set_flag(load)
+                    tla.wait_flag(load)
+                    if tla.const_expr(is_last_k):
+                        tla.mmad_mx(
+                            current_s0, current_k0, current_q0, init_c=is_first_k, unit_flag=3
+                        )
+                    else:
+                        tla.mmad_mx(current_s0, current_k0, current_q0, init_c=is_first_k)
+                    tla.set_flag(kfree0)
+                    if tla.const_expr(not q_resident_l0b):
+                        tla.set_flag(qfree)
+                if tla.const_expr(q_resident_l0b):
+                    if qtile == max(1, qcount) - 1:
+                        tla.set_flag(qfree)
             if pi >= 0:
                 tla.wait_flag(vdma)
-                _mx_slot(pi % 2, (vfree, vfree_second), None, True)
-                pv_v0 = tla.make_tensor_like(v0p + pi % 2 * bn * dv, v0, tla.arch.zN)
                 pv_p0 = tla.make_tensor_like(p0p + pi % 2 * bm * bn, p0, tla.arch.nZ)
                 read_v1 = tla.make_tensor_like(v1p + vslot * bn * load_vdim, v1, tla.arch.nZ)
                 read_vs1 = tla.make_tensor_like(
@@ -2584,40 +2968,65 @@ def flash_fwd_mxfp8_kernel(
                 read_p1 = tla.make_tensor_like(p1p + pi % ring * bm * bn, p1, tla.arch.zN)
                 chosen_ps1p = ps1p + pi % ring * 512
                 read_ps1 = tla.make_tensor_like(chosen_ps1p, ps1, tla.arch.nNMxScale)
-                tla.copy(
-                    pv_v0,
-                    tla.get_tile(read_v1, tla.make_coord(vhead * dim, 0), tla.make_shape(dim, bn)),
-                    scale=tla.get_tile(
-                        read_vs1, tla.make_coord(vhead * dim, 0), tla.make_shape(dim, bn // 32)
-                    ),
-                )
-                _mx_slot(
-                    vslot, (v1free0, v1free1, vshortfree)[: 3 if paired_heads else 2], None, False
-                )
+                _mx_slot(pi % 2, (p0free0, p0free1), None, True)
                 tla.cross_core_wait_flag(psready, tla.pipes.MTE1)
                 tla.copy(pv_p0, read_p1, scale=read_ps1)
                 tla.cross_core_set_flag(pfree, tla.pipes.MTE1)
-                tla.set_flag(vload)
-                tla.wait_flag(vload)
-                if (
-                    pphase == 0 or (pphase < 0 and not pend)
-                    if tla.const_expr(quad_scores)
-                    else not pend
-                ):
-                    _mx_slot(pv_slot, (ofree, ofree_second), None, True)
-                exact_o0 = tla.make_tensor_like(o0p + pv_slot * bm * bn, o0, tla.arch.L0Clayout)
-                # Every P tile in the group uses the same online maximum.
-                # Accumulate its PV products in FP32 L0C, then copy once.
-                if pbegin:
-                    tla.mmad_mx(
-                        exact_o0,
-                        pv_v0,
-                        pv_p0,
-                        init_c=(pphase <= 0 if tla.const_expr(quad_scores) else True),
+                for pv_vc_idx in tla.range_constexpr(len(v_chunks)):
+                    pv_vc_off = v_chunk_offs[pv_vc_idx]
+                    pv_vc_w = v_chunks[pv_vc_idx]
+                    pv_v0_slot = pv_vc_idx if tla.const_expr(len(v_chunks) > 1) else (pi % 2)
+                    pv_o0_slot = pv_vc_idx if tla.const_expr(len(v_chunks) > 1) else pv_slot
+                    _mx_slot(pv_v0_slot, (vfree, vfree_second), None, True)
+                    pv_v0 = tla.make_tensor(
+                        v0p + pv_v0_slot * v0_slot_bytes,
+                        tla.make_layout_with_tag((pv_vc_w, bn), fp8, tla.arch.zN),
                     )
-                else:
-                    tla.mmad_mx(exact_o0, pv_v0, pv_p0, init_c=not pend, unit_flag=3)
-                _mx_slot(pi % 2, (vfree, vfree_second), None, False)
+                    tla.copy(
+                        pv_v0,
+                        tla.get_tile(
+                            read_v1,
+                            tla.make_coord(vhead * v_dim + pv_vc_off, 0),
+                            tla.make_shape(pv_vc_w, bn),
+                        ),
+                        scale=tla.get_tile(
+                            read_vs1,
+                            tla.make_coord(vhead * v_dim + pv_vc_off, 0),
+                            tla.make_shape(pv_vc_w, bn // 32),
+                        ),
+                    )
+                    if tla.const_expr(pv_vc_idx == len(v_chunks) - 1):
+                        _mx_slot(
+                            vslot,
+                            (v1free0, v1free1, vshortfree)[: 3 if paired_heads else 2],
+                            None,
+                            False,
+                        )
+                    tla.set_flag(vload)
+                    tla.wait_flag(vload)
+                    if (
+                        pphase == 0 or (pphase < 0 and not pend)
+                        if tla.const_expr(quad_scores)
+                        else not pend
+                    ):
+                        _mx_slot(pv_o0_slot, (ofree, ofree_second), None, True)
+                    exact_o0 = tla.make_tensor(
+                        o0p + pv_o0_slot * o0_slot_elems,
+                        tla.make_layout_with_tag((pv_vc_w, bm), tla.Float32, tla.arch.L0Clayout),
+                    )
+                    # Every P tile in the group uses the same online maximum.
+                    # Accumulate its PV products in FP32 L0C, then copy once.
+                    if pbegin:
+                        tla.mmad_mx(
+                            exact_o0,
+                            pv_v0,
+                            pv_p0,
+                            init_c=(pphase <= 0 if tla.const_expr(quad_scores) else True),
+                        )
+                    else:
+                        tla.mmad_mx(exact_o0, pv_v0, pv_p0, init_c=not pend, unit_flag=3)
+                    _mx_slot(pv_v0_slot, (vfree, vfree_second), None, False)
+                _mx_slot(pi % 2, (p0free0, p0free1), None, False)
             if qordinal < task_count:
                 _mx_slot((step & score_mask), score_flags, tla.pipes.FIX, True)
                 exact_su = tla.make_tensor(
@@ -2626,20 +3035,36 @@ def flash_fwd_mxfp8_kernel(
                 )
                 exact_sc = tla.make_tensor_like(s0p + step % 2 * bm * bn, s0, tla.arch.L0Clayout)
                 tla.copy(exact_su, exact_sc, exact_split)
+                if tla.const_expr(not is_default_128):
+                    _mx_slot(step % 2, (sfree0, sfree1), None, False)
                 _mx_slot((step & score_mask), score_flags, tla.pipes.FIX, False)
             if pi >= 0:
                 if not pbegin:
-                    _mx_slot(pv_ub_slot, (pvfree0, pvfree1), tla.pipes.FIX, True)
-                    exact_pvu = tla.make_tensor(
-                        pv_ub,
-                        tla.make_layout(tla.make_shape(dim, bm), tla.make_stride(half, 1)),
-                    )
-                    exact_pvc = tla.make_tensor_like(
-                        o0p + pv_slot * bm * bn, o0, tla.arch.L0Clayout
-                    )
-                    tla.copy(exact_pvu, exact_pvc, exact_split)
-                    _mx_slot(pv_slot, (ofree, ofree_second), None, False)
-                    _mx_slot(pv_ub_slot, (pvready0, pvready1), tla.pipes.FIX, False)
+                    for fix_vc_idx in tla.range_constexpr(len(v_chunks)):
+                        fix_vc_w = v_chunks[fix_vc_idx]
+                        fix_o0_slot = fix_vc_idx if tla.const_expr(len(v_chunks) > 1) else pv_slot
+                        fix_ub_slot = (
+                            (fix_vc_idx if tla.const_expr(op_slots > 1) else tla.Int32(0))
+                            if tla.const_expr(len(v_chunks) > 1)
+                            else pv_ub_slot
+                        )
+                        fix_ub_ptr = (
+                            (op + fix_ub_slot * op_slot_elems)
+                            if tla.const_expr(not quad_scores)
+                            else (op if fix_ub_slot == 0 else sp + 16384)
+                        )
+                        _mx_slot(fix_ub_slot, (pvfree0, pvfree1), tla.pipes.FIX, True)
+                        exact_pvu = tla.make_tensor(
+                            fix_ub_ptr,
+                            tla.make_layout(tla.make_shape(fix_vc_w, bm), tla.make_stride(half, 1)),
+                        )
+                        exact_pvc = tla.make_tensor(
+                            o0p + fix_o0_slot * o0_slot_elems,
+                            tla.make_layout_with_tag((fix_vc_w, bm), tla.Float32, tla.arch.L0Clayout),
+                        )
+                        tla.copy(exact_pvu, exact_pvc, exact_split)
+                        _mx_slot(fix_o0_slot, (ofree, ofree_second), None, False)
+                        _mx_slot(fix_ub_slot, (pvready0, pvready1), tla.pipes.FIX, False)
         with tla.vector():
             if step == 0:
                 if tla.const_expr(len(aux_cache_meta) > 0):
@@ -2964,62 +3389,83 @@ def flash_fwd_mxfp8_kernel(
                     _mx_slot(step % 2, (ppfree0, ppfree1), None, False)
                 tla.cross_core_set_flag(psready, tla.pipes.MTE3)
             if pi >= 0 and not pbegin:
-                _mx_slot(pv_ub_slot, (pvready0, pvready1), tla.pipes.VECTOR, True)
-                if ptile == max(1, pcount) - 1:
-                    _mx_slot(
-                        0 if generic or use_quad_groups else pi % 2,
-                        (yfree0, yfree1),
-                        None,
-                        True,
+                is_first_pv = ptile == 0 or (
+                    pend and ptile == (3 if quad_scores and pphase == 3 else 1)
+                )
+                is_last_pv = ptile == max(1, pcount) - 1
+                for vec_vc_idx in tla.range_constexpr(len(v_chunks)):
+                    vec_vc_off = v_chunk_offs[vec_vc_idx]
+                    vec_vc_w = v_chunks[vec_vc_idx]
+                    vec_ub_slot = (
+                        (vec_vc_idx if tla.const_expr(op_slots > 1) else tla.Int32(0))
+                        if tla.const_expr(len(v_chunks) > 1)
+                        else pv_ub_slot
                     )
-                    exact_y = tla.recast_ptr(
-                        arena_ub
-                        + (
-                            quad_output_offset
-                            if quad_scores
-                            else 190720
-                            if generic
-                            else 198656 + pi % 2 * 35840
-                        ),
-                        dtype=tla.BFloat16,
+                    vec_ub_ptr = (
+                        (op + vec_ub_slot * op_slot_elems)
+                        if tla.const_expr(not quad_scores)
+                        else (op if vec_ub_slot == 0 else sp + 16384)
                     )
-                    exact_e = ep + (0 if generic or quad_scores else pi % 2) * 64
-                    if tla.const_expr(quad_scores):
-                        if not use_quad_groups and pi % 2 == 1:
-                            exact_y = tla.recast_ptr(arena_ub + 98304, dtype=tla.BFloat16)
-                            exact_e = tla.recast_ptr(arena_ub + 116736, dtype=tla.Float32)
-                    _mx_exact_finish(
-                        ap,
-                        pv_ub,
-                        np + pi % ring * half,
-                        ptile == 0 or (pend and ptile == (3 if quad_scores and pphase == 3 else 1)),
-                        pmp,
-                        plp,
-                        badp + pordinal % ring * half,
-                        exact_e,
-                        exact_y,
-                        out,
-                        lse,
-                        pqbase + sub * half * q_stride,
-                        plsebase + sub * half,
-                        q_stride,
-                        valid,
-                        stream_output,
-                    )
-                    _mx_slot(
-                        0 if generic or use_quad_groups else pi % 2,
-                        (yfree0, yfree1),
-                        None,
-                        False,
-                    )
-                else:
-                    _mx_exact_accumulate(
-                        ap,
-                        pv_ub,
-                        np + pi % ring * half,
-                        ptile == 0 or (pend and ptile == (3 if quad_scores and pphase == 3 else 1)),
-                    )
-                _mx_slot(pv_ub_slot, (pvfree0, pvfree1), tla.pipes.VECTOR, False)
+                    _mx_slot(vec_ub_slot, (pvready0, pvready1), tla.pipes.VECTOR, True)
+                    if is_last_pv:
+                        yslot = (
+                            0
+                            if (not tla.const_expr(is_default_128) or generic or use_quad_groups)
+                            else pi % 2
+                        )
+                        _mx_slot(yslot, (yfree0, yfree1), None, True)
+                        if tla.const_expr(is_default_128):
+                            exact_y = tla.recast_ptr(
+                                arena_ub
+                                + (
+                                    quad_output_offset
+                                    if quad_scores
+                                    else 190720
+                                    if generic
+                                    else 198656 + pi % 2 * 35840
+                                ),
+                                dtype=tla.BFloat16,
+                            )
+                            exact_e = ep + (0 if generic or quad_scores else pi % 2) * 64
+                            if tla.const_expr(quad_scores):
+                                if not use_quad_groups and pi % 2 == 1:
+                                    exact_y = tla.recast_ptr(arena_ub + 98304, dtype=tla.BFloat16)
+                                    exact_e = tla.recast_ptr(arena_ub + 116736, dtype=tla.Float32)
+                        else:
+                            exact_y = tla.recast_ptr(arena_ub + out_ub_off, dtype=tla.BFloat16)
+                            exact_e = ep
+                        _mx_exact_finish(
+                            ap + vec_vc_off * half,
+                            vec_ub_ptr,
+                            np + pi % ring * half,
+                            is_first_pv,
+                            pmp,
+                            plp,
+                            badp + pordinal % ring * half,
+                            exact_e,
+                            exact_y,
+                            out,
+                            lse,
+                            pobase + sub * half * out_stride + vec_vc_off,
+                            plsebase + sub * half,
+                            out_stride,
+                            valid,
+                            finish_ready,
+                            stream_output,
+                            vec_vc_w,
+                            vec_vc_idx == 0,
+                            len(v_chunks) > 1,
+                        )
+                        _mx_slot(yslot, (yfree0, yfree1), None, False)
+                    else:
+                        _mx_exact_accumulate(
+                            ap + vec_vc_off * half,
+                            vec_ub_ptr,
+                            np + pi % ring * half,
+                            is_first_pv,
+                            vec_vc_w,
+                        )
+                    _mx_slot(vec_ub_slot, (pvfree0, pvfree1), tla.pipes.VECTOR, False)
         if qordinal < task_count:
             qtile += 1
             if qtile == max(1, qcount):
@@ -3034,9 +3480,17 @@ def flash_fwd_mxfp8_kernel(
     with tla.cube():
         _mx_slot(None, (qfree, q1free, ofree), None, True)
         tla.wait_flag(ofree_second)
+        if tla.const_expr(not is_default_128):
+            tla.wait_flag(sfree0)
+            tla.wait_flag(sfree1)
         tla.cross_core_wait_flag(pvfree0, tla.pipes.FIX)
         tla.cross_core_wait_flag(pvfree1, tla.pipes.FIX)
-        _mx_slot(None, (kfree0, kfree1, vfree, vfree_second, k1free0, k1free1), None, True)
+        _mx_slot(
+            None,
+            (kfree0, kfree1, vfree, vfree_second, p0free0, p0free1, k1free0, k1free1),
+            None,
+            True,
+        )
         if tla.const_expr(paired_heads):
             tla.wait_flag(k1free2)
             tla.wait_flag(k1free3)
@@ -4993,13 +5447,17 @@ def _mx_quad_prepare(
 
 
 @tla.jit
-def _mx_exact_accumulate(acc, pv, alpha, first):
-    a = tla.make_tensor(acc, tla.make_layout(tla.make_shape(128, 64), tla.make_stride(64, 1)))
-    p = tla.make_tensor(pv, tla.make_layout(tla.make_shape(128, 64), tla.make_stride(64, 1)))
+def _mx_exact_accumulate(acc, pv, alpha, first, chunk_dv: tla.Constexpr = 128):
+    a = tla.make_tensor(
+        acc, tla.make_layout(tla.make_shape(chunk_dv, 64), tla.make_stride(64, 1))
+    )
+    p = tla.make_tensor(
+        pv, tla.make_layout(tla.make_shape(chunk_dv, 64), tla.make_stride(64, 1))
+    )
     at = _mx_vector_tile(alpha, 64)
     if first:
         with tla.vec.func():
-            for d in tla.range(128):
+            for d in tla.range(chunk_dv):
                 dst = tla.tile_view(a, tla.make_shape(1, 64), tla.make_coord(d, 0))
                 src = tla.tile_view(p, tla.make_shape(1, 64), tla.make_coord(d, 0))
                 dst.store(src.load())
@@ -5007,7 +5465,7 @@ def _mx_exact_accumulate(acc, pv, alpha, first):
     else:
         with tla.vec.func():
             multiplier = at.load()
-            for d in tla.range(128):
+            for d in tla.range(chunk_dv):
                 dst = tla.tile_view(a, tla.make_shape(1, 64), tla.make_coord(d, 0))
                 src = tla.tile_view(p, tla.make_shape(1, 64), tla.make_coord(d, 0))
                 dst.store(dst.load() * multiplier + src.load())
@@ -5020,27 +5478,35 @@ _MX_FINISH_SOURCE = r"""#include <cstdint>
 using namespace AscendC;using namespace AscendC::Reg;
 constexpr CastTrait mx_bf16_out0={RegLayout::ZERO,SatMode::NO_SAT,MaskMergeMode::ZEROING,RoundMode::CAST_RINT};
 constexpr CastTrait mx_bf16_out1={RegLayout::ONE,SatMode::NO_SAT,MaskMergeMode::ZEROING,RoundMode::CAST_RINT};
-template<bool FIRST>
+template<bool FIRST,int32_t DIM,bool WRITE_LSE,bool SAVE_INV>
 __simd_vf__ inline void mx_exact_finish_vf(__ubuf__ float* acc,__ubuf__ float* pv,
  __ubuf__ float* alphap,__ubuf__ float* mp,__ubuf__ float* lp,__ubuf__ float* bp,
  __ubuf__ bfloat16_t* out,__ubuf__ float* lse) {
   using OUT=bfloat16_t;
-  constexpr int32_t dim=128;
   MaskReg af=CreateMask<float,MaskPattern::ALL>();
   MaskReg ah=CreateMask<uint16_t,MaskPattern::ALL>();
   // Online normalization has denominator >= 1 on valid rows. Empty rows
   // substitute one, and the explicit invalid flag preserves NaN outputs.
-  constexpr static LnSpecificMode logarithm={MaskMergeMode::ZEROING,LnAlgo::PRECISION_1ULP_FTZ_TRUE};
-  constexpr static DivSpecificMode divide={MaskMergeMode::ZEROING,false,DivAlgo::PRECISION_1ULP_FTZ_TRUE};
   MaskReg nonempty,invalid,active;
-  RegTensor<float> den,inv,one,zero,nan,m,l,bad,alpha,previous;
-  LoadAlign(den,lp);LoadAlign(m,mp);LoadAlign(bad,bp);LoadAlign(alpha,alphap);
-  Duplicate(one,1.f);Duplicate(zero,0.f);Duplicate(nan,__builtin_nanf(""));
+  RegTensor<float> den,inv,zero,bad,alpha,previous;
+  LoadAlign(den,lp);LoadAlign(bad,bp);LoadAlign(alpha,alphap);
+  Duplicate(zero,0.f);
   Compares<float,CMPMODE::GT>(nonempty,den,0.f,af);
   Compares<float,CMPMODE::GT>(invalid,bad,0.f,af);
-  Select(den,den,one,nonempty);Div<float,&divide>(inv,one,den,af);Select(inv,nan,inv,invalid);Or(active,nonempty,invalid,af);
-  Ln<float,&logarithm>(l,den,af);Add(l,l,m,af);Select(l,nan,l,invalid);StoreAlign(lse,l,af);
-  for(uint16_t d=0;d<dim;d+=16) {
+  Or(active,nonempty,invalid,af);
+  if constexpr(WRITE_LSE) {
+    constexpr static LnSpecificMode logarithm={MaskMergeMode::ZEROING,LnAlgo::PRECISION_1ULP_FTZ_TRUE};
+    constexpr static DivSpecificMode divide={MaskMergeMode::ZEROING,false,DivAlgo::PRECISION_1ULP_FTZ_TRUE};
+    RegTensor<float> one,nan,m,l;
+    LoadAlign(m,mp);
+    Duplicate(one,1.f);Duplicate(nan,__builtin_nanf(""));
+    Select(den,den,one,nonempty);Div<float,&divide>(inv,one,den,af);Select(inv,nan,inv,invalid);
+    if constexpr(SAVE_INV) { StoreAlign(lse+64,inv,af); }
+    Ln<float,&logarithm>(l,den,af);Add(l,l,m,af);Select(l,nan,l,invalid);StoreAlign(lse,l,af);
+  } else {
+    LoadAlign(inv,lse+64);
+  }
+  for(uint16_t d=0;d<DIM;d+=16) {
     RegTensor<float> r0,r1,r2,r3,r4,r5,r6,r7,r8,r9,r10,r11,r12,r13,r14,r15;
     RegTensor<OUT> low,high;
     LoadAlign(r0,pv+(d+0)*64);
@@ -5135,20 +5601,34 @@ __simd_vf__ inline void mx_exact_finish_vf(__ubuf__ float* acc,__ubuf__ float* p
     Interleave(r2,r3,r2,r3);
     Interleave(r4,r5,r4,r5);
     Interleave(r6,r7,r6,r7);
-    StoreAlign<float,DataCopyMode::DATA_BLOCK_COPY>(reinterpret_cast<__ubuf__ float*>(out)+d/2+0*8*(dim+16)/2,r0,(dim+16)/16,af);
-    StoreAlign<float,DataCopyMode::DATA_BLOCK_COPY>(reinterpret_cast<__ubuf__ float*>(out)+d/2+1*8*(dim+16)/2,r1,(dim+16)/16,af);
-    StoreAlign<float,DataCopyMode::DATA_BLOCK_COPY>(reinterpret_cast<__ubuf__ float*>(out)+d/2+2*8*(dim+16)/2,r2,(dim+16)/16,af);
-    StoreAlign<float,DataCopyMode::DATA_BLOCK_COPY>(reinterpret_cast<__ubuf__ float*>(out)+d/2+3*8*(dim+16)/2,r3,(dim+16)/16,af);
-    StoreAlign<float,DataCopyMode::DATA_BLOCK_COPY>(reinterpret_cast<__ubuf__ float*>(out)+d/2+4*8*(dim+16)/2,r4,(dim+16)/16,af);
-    StoreAlign<float,DataCopyMode::DATA_BLOCK_COPY>(reinterpret_cast<__ubuf__ float*>(out)+d/2+5*8*(dim+16)/2,r5,(dim+16)/16,af);
-    StoreAlign<float,DataCopyMode::DATA_BLOCK_COPY>(reinterpret_cast<__ubuf__ float*>(out)+d/2+6*8*(dim+16)/2,r6,(dim+16)/16,af);
-    StoreAlign<float,DataCopyMode::DATA_BLOCK_COPY>(reinterpret_cast<__ubuf__ float*>(out)+d/2+7*8*(dim+16)/2,r7,(dim+16)/16,af);
+    StoreAlign<float,DataCopyMode::DATA_BLOCK_COPY>(reinterpret_cast<__ubuf__ float*>(out)+d/2+0*8*(DIM+16)/2,r0,(DIM+16)/16,af);
+    StoreAlign<float,DataCopyMode::DATA_BLOCK_COPY>(reinterpret_cast<__ubuf__ float*>(out)+d/2+1*8*(DIM+16)/2,r1,(DIM+16)/16,af);
+    StoreAlign<float,DataCopyMode::DATA_BLOCK_COPY>(reinterpret_cast<__ubuf__ float*>(out)+d/2+2*8*(DIM+16)/2,r2,(DIM+16)/16,af);
+    StoreAlign<float,DataCopyMode::DATA_BLOCK_COPY>(reinterpret_cast<__ubuf__ float*>(out)+d/2+3*8*(DIM+16)/2,r3,(DIM+16)/16,af);
+    StoreAlign<float,DataCopyMode::DATA_BLOCK_COPY>(reinterpret_cast<__ubuf__ float*>(out)+d/2+4*8*(DIM+16)/2,r4,(DIM+16)/16,af);
+    StoreAlign<float,DataCopyMode::DATA_BLOCK_COPY>(reinterpret_cast<__ubuf__ float*>(out)+d/2+5*8*(DIM+16)/2,r5,(DIM+16)/16,af);
+    StoreAlign<float,DataCopyMode::DATA_BLOCK_COPY>(reinterpret_cast<__ubuf__ float*>(out)+d/2+6*8*(DIM+16)/2,r6,(DIM+16)/16,af);
+    StoreAlign<float,DataCopyMode::DATA_BLOCK_COPY>(reinterpret_cast<__ubuf__ float*>(out)+d/2+7*8*(DIM+16)/2,r7,(DIM+16)/16,af);
   }
 }
 extern "C" [aicore] __attribute__((always_inline))
-void flex_mx_exact_finish(uint64_t a,uint64_t pv,uint64_t alpha,uint64_t m,uint64_t l,uint64_t b,uint64_t y,uint64_t e,int32_t first) {
- if(first) mx_exact_finish_vf<true>((__ubuf__ float*)a,(__ubuf__ float*)pv,(__ubuf__ float*)alpha,(__ubuf__ float*)m,(__ubuf__ float*)l,(__ubuf__ float*)b,(__ubuf__ bfloat16_t*)y,(__ubuf__ float*)e);
- else mx_exact_finish_vf<false>((__ubuf__ float*)a,(__ubuf__ float*)pv,(__ubuf__ float*)alpha,(__ubuf__ float*)m,(__ubuf__ float*)l,(__ubuf__ float*)b,(__ubuf__ bfloat16_t*)y,(__ubuf__ float*)e);
+void flex_mx_exact_finish(uint64_t a,uint64_t pv,uint64_t alpha,uint64_t m,uint64_t l,uint64_t b,uint64_t y,uint64_t e,int32_t first,int32_t mode) {
+ if(mode==0) {
+   if(first) mx_exact_finish_vf<true,128,true,false>((__ubuf__ float*)a,(__ubuf__ float*)pv,(__ubuf__ float*)alpha,(__ubuf__ float*)m,(__ubuf__ float*)l,(__ubuf__ float*)b,(__ubuf__ bfloat16_t*)y,(__ubuf__ float*)e);
+   else mx_exact_finish_vf<false,128,true,false>((__ubuf__ float*)a,(__ubuf__ float*)pv,(__ubuf__ float*)alpha,(__ubuf__ float*)m,(__ubuf__ float*)l,(__ubuf__ float*)b,(__ubuf__ bfloat16_t*)y,(__ubuf__ float*)e);
+ } else if(mode==1) {
+   if(first) mx_exact_finish_vf<true,64,true,false>((__ubuf__ float*)a,(__ubuf__ float*)pv,(__ubuf__ float*)alpha,(__ubuf__ float*)m,(__ubuf__ float*)l,(__ubuf__ float*)b,(__ubuf__ bfloat16_t*)y,(__ubuf__ float*)e);
+   else mx_exact_finish_vf<false,64,true,false>((__ubuf__ float*)a,(__ubuf__ float*)pv,(__ubuf__ float*)alpha,(__ubuf__ float*)m,(__ubuf__ float*)l,(__ubuf__ float*)b,(__ubuf__ bfloat16_t*)y,(__ubuf__ float*)e);
+ } else if(mode==2) {
+   if(first) mx_exact_finish_vf<true,128,true,true>((__ubuf__ float*)a,(__ubuf__ float*)pv,(__ubuf__ float*)alpha,(__ubuf__ float*)m,(__ubuf__ float*)l,(__ubuf__ float*)b,(__ubuf__ bfloat16_t*)y,(__ubuf__ float*)e);
+   else mx_exact_finish_vf<false,128,true,true>((__ubuf__ float*)a,(__ubuf__ float*)pv,(__ubuf__ float*)alpha,(__ubuf__ float*)m,(__ubuf__ float*)l,(__ubuf__ float*)b,(__ubuf__ bfloat16_t*)y,(__ubuf__ float*)e);
+ } else if(mode==3) {
+   if(first) mx_exact_finish_vf<true,128,false,false>((__ubuf__ float*)a,(__ubuf__ float*)pv,(__ubuf__ float*)alpha,(__ubuf__ float*)m,(__ubuf__ float*)l,(__ubuf__ float*)b,(__ubuf__ bfloat16_t*)y,(__ubuf__ float*)e);
+   else mx_exact_finish_vf<false,128,false,false>((__ubuf__ float*)a,(__ubuf__ float*)pv,(__ubuf__ float*)alpha,(__ubuf__ float*)m,(__ubuf__ float*)l,(__ubuf__ float*)b,(__ubuf__ bfloat16_t*)y,(__ubuf__ float*)e);
+ } else {
+   if(first) mx_exact_finish_vf<true,64,false,false>((__ubuf__ float*)a,(__ubuf__ float*)pv,(__ubuf__ float*)alpha,(__ubuf__ float*)m,(__ubuf__ float*)l,(__ubuf__ float*)b,(__ubuf__ bfloat16_t*)y,(__ubuf__ float*)e);
+   else mx_exact_finish_vf<false,64,false,false>((__ubuf__ float*)a,(__ubuf__ float*)pv,(__ubuf__ float*)alpha,(__ubuf__ float*)m,(__ubuf__ float*)l,(__ubuf__ float*)b,(__ubuf__ bfloat16_t*)y,(__ubuf__ float*)e);
+ }
 }
 """
 
@@ -5164,18 +5644,19 @@ def _mx_exact_finish_vf(
     out: tla.Pointer[tla.BFloat16, tla.AddressSpace.ub],
     lse: tla.Pointer[tla.Float32, tla.AddressSpace.ub],
     first: tla.Int32,
+    mode: tla.Int32,
 ) -> None: ...
 
 
 @tla.extern(
     name="flex_mx_stream_output",
     source=_MX_CPP_HEADER
-    + r"""extern "C" [aicore] __attribute__((always_inline)) void flex_mx_stream_output(uint64_t dst,uint64_t src,int32_t rows,int32_t pitch) {
+    + r"""extern "C" [aicore] __attribute__((always_inline)) void flex_mx_stream_output(uint64_t dst,uint64_t src,int32_t rows,int32_t pitch,int32_t chunk_dv) {
  AscendC::GlobalTensor<bfloat16_t> d;d.SetGlobalBuffer((__gm__ bfloat16_t*)dst);
  d.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
- AscendC::LocalTensor<bfloat16_t> s(AscendC::TPosition::VECCALC,uint32_t(src),64*144);
+ AscendC::LocalTensor<bfloat16_t> s(AscendC::TPosition::VECCALC,uint32_t(src),64*(chunk_dv+16));
  AscendC::DataCopyExtParams p;
- p.blockCount=rows;p.blockLen=128*sizeof(bfloat16_t);p.srcStride=1;p.dstStride=(pitch-128)*sizeof(bfloat16_t);
+ p.blockCount=rows;p.blockLen=chunk_dv*sizeof(bfloat16_t);p.srcStride=1;p.dstStride=(pitch-chunk_dv)*sizeof(bfloat16_t);
  AscendC::DataCopyPad(d,s,p);
 }
 """,
@@ -5185,6 +5666,7 @@ def _mx_stream_output(
     src: tla.Pointer[tla.BFloat16, tla.AddressSpace.ub],
     rows: tla.Int32,
     pitch: tla.Int32,
+    chunk_dv: tla.Int32,
 ) -> None: ...
 
 
@@ -5205,26 +5687,43 @@ def _mx_exact_finish(
     eoffset,
     stride,
     rows,
+    ready,
     streaming: tla.Constexpr = False,
+    chunk_dv: tla.Constexpr = 128,
+    write_lse: tla.Constexpr = True,
+    multi_chunk: tla.Constexpr = False,
 ):
-    _mx_exact_finish_vf(acc, pv, alpha, mp, lp, bad, scratch, ep, tla.Int32(first))
-    ready = tla.flag("exact_finish_ready", tla.pipes.VECTOR, tla.pipes.MTE3)
+    if tla.const_expr(write_lse and not multi_chunk and chunk_dv == 128):
+        finish_mode = 0
+    elif tla.const_expr(write_lse and not multi_chunk and chunk_dv == 64):
+        finish_mode = 1
+    elif tla.const_expr(write_lse and multi_chunk and chunk_dv == 128):
+        finish_mode = 2
+    elif tla.const_expr(not write_lse and chunk_dv == 128):
+        finish_mode = 3
+    else:
+        finish_mode = 4
+    _mx_exact_finish_vf(
+        acc, pv, alpha, mp, lp, bad, scratch, ep, tla.Int32(first), tla.Int32(finish_mode)
+    )
     tla.set_flag(ready)
     tla.wait_flag(ready)
     if rows > 0:
         output = tla.make_tensor(
-            scratch, tla.make_layout(tla.make_shape(rows, 128), tla.make_stride(144, 1))
+            scratch,
+            tla.make_layout(tla.make_shape(rows, chunk_dv), tla.make_stride(chunk_dv + 16, 1)),
         )
-        log = tla.make_tensor(ep, tla.make_layout(tla.make_shape(rows), tla.make_stride(1)))
         gm = tla.make_tensor(
             out.ptr + qoffset,
-            tla.make_layout(tla.make_shape(rows, 128), tla.make_stride(stride, 1)),
-        )
-        lg = tla.make_tensor(
-            lse.ptr + eoffset, tla.make_layout(tla.make_shape(rows), tla.make_stride(1))
+            tla.make_layout(tla.make_shape(rows, chunk_dv), tla.make_stride(stride, 1)),
         )
         if tla.const_expr(streaming):
-            _mx_stream_output(out.ptr + qoffset, scratch, rows, stride)
+            _mx_stream_output(out.ptr + qoffset, scratch, rows, stride, tla.Int32(chunk_dv))
         else:
             tla.copy(gm, output)
-        tla.copy(lg, log)
+        if tla.const_expr(write_lse):
+            log = tla.make_tensor(ep, tla.make_layout(tla.make_shape(rows), tla.make_stride(1)))
+            lg = tla.make_tensor(
+                lse.ptr + eoffset, tla.make_layout(tla.make_shape(rows), tla.make_stride(1))
+            )
+            tla.copy(lg, log)

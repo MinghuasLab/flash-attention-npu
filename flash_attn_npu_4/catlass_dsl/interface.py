@@ -1,10 +1,6 @@
 # Copyright (c) 2026, Minghua Shen.
 
-"""Public attention interface.
-
-The specialized paths launch CATLASS kernels. Extended MXFP8 dimensions use a
-Torch/NPU compatibility implementation until matching CATLASS kernels exist.
-"""
+"""Public autograd interface. No Torch math is used to compute attention."""
 
 from __future__ import annotations
 
@@ -31,223 +27,26 @@ from .block_sparsity import (
 from .utils import require_mxfp8_runtime, require_mxfp8_scales
 
 
-_MXFP8_HEAD_DIMS = (64, 128, 192, 256)
+_SUPPORTED_HEAD_DIMS = (64, 128, 192, 256)
+_MXFP8_HEAD_DIMS = _SUPPORTED_HEAD_DIMS
+
+
+def _validate_head_dims(q, k, v):
+    """Validate Q/K/V head dimensions shared by FP16/BF16 and MXFP8 paths."""
+    if k.ndim != v.ndim or k.shape[:-1] != v.shape[:-1]:
+        raise ValueError("k/v shapes must match except for the head dimension")
+    if q.shape[-1] != k.shape[-1] or any(
+        t.shape[-1] not in _SUPPORTED_HEAD_DIMS for t in (q, k, v)
+    ):
+        raise ValueError(
+            "Q/K head dimensions must match and Q/K/V dimensions must be one of 64, 128, 192, 256"
+        )
 
 
 def _mxfp8_qk_scale_shape(tensor, head_dim):
     """Return the group32 Q/K scale shape for the input's logical layout."""
     # MXFP8 stores two adjacent group32 exponents in the final dimension.
     return tensor.shape[:-1] + (head_dim // 64, 2)
-
-
-def _mxfp8_decode_e8m0(scale):
-    """Decode E8M0 bytes to FP32 scale values on the input device."""
-    raw = scale.view(torch.uint8).to(torch.float32)
-    return torch.pow(torch.tensor(2.0, device=scale.device), raw - 127.0)
-
-
-def _mxfp8_dequant_qk(tensor, scale):
-    groups = tensor.shape[-1] // 32
-    factors = _mxfp8_decode_e8m0(scale).reshape(*tensor.shape[:-1], groups)
-    factors = factors.repeat_interleave(32, dim=-1)
-    return tensor.float() * factors
-
-
-def _mxfp8_dequant_v_fixed(tensor, scale, layout):
-    """Decode V scales for one fixed BSND/BNSD batch."""
-    if layout == "BSND":
-        # [B, ceil(S/64), H, D, 2] -> [B, S, H, D]
-        groups = _mxfp8_decode_e8m0(scale)
-        groups = groups.permute(0, 1, 4, 2, 3)
-        groups = groups.reshape(tensor.shape[0], -1, tensor.shape[2], tensor.shape[3])
-        factors = groups.repeat_interleave(32, dim=1)[:, : tensor.shape[1]]
-    else:
-        # [B, H, ceil(S/64), D, 2] -> [B, H, S, D]
-        groups = _mxfp8_decode_e8m0(scale)
-        groups = groups.permute(0, 1, 2, 4, 3)
-        groups = groups.reshape(tensor.shape[0], tensor.shape[1], -1, tensor.shape[3])
-        factors = groups.repeat_interleave(32, dim=2)[:, :, : tensor.shape[2]]
-    return tensor.float() * factors
-
-
-def _mxfp8_dequant_v_packed(tensor, scale, cu_k):
-    """Decode packed V scales, restarting the 32-row groups per sequence."""
-    result = torch.empty(tensor.shape, dtype=torch.float32, device=tensor.device)
-    boundaries = cu_k.detach().cpu().tolist()
-    scale_offset = 0
-    for start, end in zip(boundaries, boundaries[1:]):
-        length = end - start
-        count = (length + 63) // 64
-        values = tensor[start:end].float()
-        if scale_offset + count > scale.shape[0]:
-            raise ValueError(
-                "packed MXFP8 V scales do not have enough capacity for all sequence segments"
-            )
-        groups = _mxfp8_decode_e8m0(scale[scale_offset : scale_offset + count])
-        # The final scale axis stores two adjacent 32-row groups.  Expand
-        # those group exponents into one factor row per token before applying
-        # them to the packed [T, H, D] values.
-        groups = groups.permute(0, 3, 1, 2).reshape(count * 2, tensor.shape[1], tensor.shape[2])
-        groups = groups.repeat_interleave(32, dim=0)
-        result[start:end] = values * groups[:length]
-        scale_offset += count
-    return result
-
-
-def _mxfp8_fallback_mask(mask, sq, sk, device):
-    """Materialize the built-in mask subset used by the compatibility path."""
-    if mask is None:
-        return None
-    from .mods import builtin_info
-
-    info = builtin_info(mask)
-    if info is None:
-        raise NotImplementedError(
-            "MXFP8 compatibility dimensions currently support built-in masks only"
-        )
-    kind, value = info[0], info[1]
-    q = torch.arange(sq, device=device, dtype=torch.int32)[:, None]
-    k = torch.arange(sk, device=device, dtype=torch.int32)[None, :]
-    if kind == "all":
-        return None
-    if kind in ("causal", "causal_bottom_right"):
-        shift = sk - sq if kind == "causal_bottom_right" else 0
-        return k <= q + shift
-    if kind == "local_window":
-        left, right = value
-        center = q + sk - sq
-        result = torch.ones((sq, sk), dtype=torch.bool, device=device)
-        if left is not None:
-            result &= center - k <= left
-        if right is not None:
-            result &= k - center <= right
-        return result
-    if kind == "window":
-        return (q >= k) & (q - k < value)
-    raise NotImplementedError(
-        f"MXFP8 compatibility path does not materialize built-in mask {kind!r}"
-    )
-
-
-def _mxfp8_fallback_attention(q, k, v, config):
-    """Functional MXFP8 fallback for dimensions outside the 128 fast path.
-
-    The 128x128 CATLASS kernel remains the performance path. This path decodes
-    MXFP8 to FP32, computes the requested built-in mask attention, and writes
-    BF16 output. It is intentionally conservative and rejects custom score or
-    mask callbacks because their device callback cannot be evaluated by Torch.
-    """
-    if config.get("score_mod") is not None or config.get("aux_tensors") or config.get("aux_scalars"):
-        raise NotImplementedError(
-            "MXFP8 compatibility path supports built-in masks without score/aux callbacks"
-        )
-    if config.get("block_sparse_tensors") is not None:
-        raise NotImplementedError(
-            "MXFP8 compatibility path does not yet materialize block-sparse metadata"
-        )
-
-    layout = config.get("layout", "BSND")
-    scales = config["mxfp8_scales"]
-    qf = _mxfp8_dequant_qk(q, scales[0])
-    kf = _mxfp8_dequant_qk(k, scales[1])
-    if k.ndim == 4:
-        vf = _mxfp8_dequant_v_fixed(v, scales[2], layout)
-    else:
-        if config.get("cu_k") is None:
-            raise ValueError("packed MXFP8 V requires cu_seqlens_k")
-        vf = _mxfp8_dequant_v_packed(v, scales[2], config["cu_k"])
-
-    v_dim = v.shape[-1]
-    scale = float(config["scale"])
-    q_heads, kv_heads = config["H"], config["KH"]
-    if q_heads % kv_heads:
-        raise ValueError("Hq must be divisible by Hkv")
-    head_map = torch.arange(q_heads, device=q.device) // (q_heads // kv_heads)
-
-    def one_sequence(q_seq, k_seq, v_seq, b):
-        # Sequence-major slices are [S, H, D].
-        if q_seq.shape[0] == 0:
-            return (
-                torch.empty((0, q_heads, v_dim), dtype=torch.bfloat16, device=q.device),
-                torch.empty((q_heads, 0), dtype=torch.float32, device=q.device),
-            )
-        if k_seq.shape[0] == 0:
-            return (
-                torch.zeros((q_seq.shape[0], q_heads, v_dim), dtype=torch.bfloat16, device=q.device),
-                torch.full(
-                    (q_heads, q_seq.shape[0]),
-                    -torch.inf,
-                    dtype=torch.float32,
-                    device=q.device,
-                ),
-            )
-        qh = q_seq.transpose(0, 1).float()
-        kh = k_seq.transpose(0, 1).index_select(0, head_map).float()
-        vh = v_seq.transpose(0, 1).index_select(0, head_map).float()
-        scores = torch.matmul(qh, kh.transpose(-1, -2)) * scale
-        mask = _mxfp8_fallback_mask(config.get("mask_mod"), q_seq.shape[0], k_seq.shape[0], q.device)
-        if mask is not None:
-            scores = scores.masked_fill(~mask, float("-inf"))
-        lse = torch.logsumexp(scores, dim=-1)
-        probs = torch.softmax(scores, dim=-1)
-        if mask is not None:
-            # Rows outside a bottom-right causal window can be fully masked.
-            # Torch softmax returns NaNs for an all -inf row, while the FA
-            # contract defines that row as zero output with -inf LSE.
-            visible = mask.any(dim=-1).unsqueeze(0).unsqueeze(-1)
-            probs = torch.where(visible, probs, torch.zeros_like(probs))
-        output = torch.matmul(probs, vh).transpose(0, 1).to(torch.bfloat16)
-        return output, lse
-
-    # Q and KV can independently use fixed BSND/BNSD or packed TND storage.
-    # Normalize each fixed side to sequence-major slices, then restore Q's
-    # original layout for the returned output.
-    q_packed = q.ndim == 3
-    k_packed = k.ndim == 3
-    cu_q = config.get("cu_q")
-    cu_k = config.get("cu_k")
-    q_bounds = cu_q.detach().cpu().tolist() if q_packed and cu_q is not None else None
-    k_bounds = cu_k.detach().cpu().tolist() if k_packed and cu_k is not None else None
-    if q_packed and q_bounds is None:
-        raise ValueError("packed MXFP8 Q requires cu_seqlens_q")
-    if k_packed and k_bounds is None:
-        raise ValueError("packed MXFP8 K/V requires cu_seqlens_k")
-
-    def fixed_sequence(tensor, batch):
-        return tensor[batch] if layout == "BSND" else tensor[batch].transpose(0, 1)
-
-    outputs, lses = [], []
-    for batch in range(config["B"]):
-        if q_packed:
-            q0, q1 = q_bounds[batch], q_bounds[batch + 1]
-            q_seq = qf[q0:q1]
-        else:
-            q_seq = fixed_sequence(qf, batch)
-        if k_packed:
-            k0, k1 = k_bounds[batch], k_bounds[batch + 1]
-            k_seq, v_seq = kf[k0:k1], vf[k0:k1]
-        else:
-            k_seq, v_seq = fixed_sequence(kf, batch), fixed_sequence(vf, batch)
-        qo, lo = one_sequence(q_seq, k_seq, v_seq, batch)
-        if not q_packed and layout == "BNSD":
-            qo = qo.transpose(0, 1).contiguous()
-        outputs.append(qo)
-        lses.append(lo)
-    if q_packed:
-        output = torch.cat(outputs, dim=0) if outputs else torch.empty_like(q, dtype=torch.bfloat16)
-        lse = (
-            torch.cat(lses, dim=1)
-            if lses
-            else torch.empty((q_heads, 0), dtype=torch.float32, device=q.device)
-        )
-    else:
-        output = torch.stack(outputs) if outputs else torch.empty_like(q, dtype=torch.bfloat16)
-        lse = (
-            torch.stack(lses)
-            if lses
-            else torch.empty((0, q_heads, config["Sq"]), dtype=torch.float32, device=q.device)
-        )
-    return output, lse
 
 
 class SchedulerMetadataTensorsTorch(NamedTuple):
@@ -283,12 +82,7 @@ def _resolve_mxfp8_scales(q, k, v, scales, *, layout="BSND", canonical=False):
         raise ValueError("MXFP8 inputs require BSND, BNSD or packed TND layout")
     # K and V use the same sequence/head layout.  Q may have a different
     # sequence length and head count for causal attention and GQA.
-    if k.ndim != v.ndim or k.shape[:-1] != v.shape[:-1]:
-        raise ValueError("MXFP8 K/V shapes must match except for the head dimension")
-    if q.shape[-1] != k.shape[-1] or any(t.shape[-1] not in _MXFP8_HEAD_DIMS for t in (q, k, v)):
-        raise ValueError(
-            "MXFP8 Q/K head dimensions must match and Q/K/V dimensions must be one of 64, 128, 192, 256"
-        )
+    _validate_head_dims(q, k, v)
     for t in scales:
         if t.dtype not in (torch.uint8, torch.float8_e8m0fnu):
             raise ValueError("MXFP8 dequant scales must be uint8 or float8_e8m0fnu")
@@ -365,12 +159,7 @@ def _validate(
         for t in (q, k, v)
     ):
         raise ValueError("q/k/v must be contiguous BSND, BNSD or TND with matching dtype/device")
-    if mxfp8_scales is None:
-        if k.shape != v.shape or any(t.shape[-1] != 128 for t in (q, k, v)):
-            raise ValueError("k/v shapes must match and all head dimensions must be 128")
-    else:
-        if q.shape[-1] != k.shape[-1]:
-            raise ValueError("MXFP8 Q/K head dimensions must match")
+    _validate_head_dims(q, k, v)
 
     def side(t, cu, maximum):
         if t.ndim == 4:
@@ -403,7 +192,8 @@ def _validate(
             "nonnegative batch size, positive heads and Hq divisible by Hkv are required"
         )
     _check_maximum_lengths(Sq, Sk)
-    if max(q.numel(), k.numel(), B * H * ((Sq + 127) // 128)) >= 2**31:
+    out_numel = (q.numel() // q.shape[-1]) * v.shape[-1] if q.shape[-1] else 0
+    if max(q.numel(), k.numel(), v.numel(), out_numel, B * H * ((Sq + 127) // 128)) >= 2**31:
         raise ValueError("v1 uses int32 device offsets; inputs exceed the supported range")
     for t in aux_tensors:
         if (
@@ -457,16 +247,7 @@ def _forward(q, k, v, config):
         output.zero_()
         lse.fill_(-torch.inf)
     else:
-        # CATLASS currently has a specialized D=128 MXFP8 kernel.  Keep that
-        # path unchanged and use a functional decode/attention path for the
-        # additional head dimensions and unequal QK/V dimensions in the first
-        # implementation.
-        if config.get("mxfp8_scales") is not None and (
-            q.shape[-1] != 128 or v.shape[-1] != 128
-        ):
-            output, lse = _mxfp8_fallback_attention(q, k, v, config)
-        else:
-            launch_attention(q, k, v, output, lse, config)
+        launch_attention(q, k, v, output, lse, config)
     return output, lse
 
 
@@ -485,6 +266,8 @@ def _backward(q, k, v, out, lse, config, dout, dlse):
 
     if config.get("mxfp8_scales") is not None:
         raise NotImplementedError("MXFP8 supports inference forward only")
+    if q.shape[-1] != 128 or v.shape[-1] != 128:
+        raise NotImplementedError("FP16/BF16 backward currently supports head_dim=128 only")
     if not config.get("return_lse", False):
         dlse = None
     if q.numel() == 0 or k.numel() == 0 or (dout is None and dlse is None):
@@ -671,6 +454,8 @@ def _prepare_config(
         if left is not None or right is not None:
             mask = builtin.local_window(left, right)
     callback_mode(score, mask, grad if training else None)
+    if training and mxfp8_scales is None and (q.shape[-1] != 128 or v.shape[-1] != 128):
+        raise NotImplementedError("FP16/BF16 backward currently supports head_dim=128 only")
     config = _validate(
         q,
         k,
@@ -733,7 +518,9 @@ def _flash(q, k, v, *, input_requires_grad=None, autograd_func=None, **options):
         autograd_func = (
             FlashAttnVarlenFunc if cu_q is not None or cu_k is not None else FlashAttnFunc
         )
-    if config["mxfp8_scales"] is not None:
+    if config["mxfp8_scales"] is not None or (
+        not training and (q.shape[-1] != 128 or v.shape[-1] != 128)
+    ):
         out, lse = _forward(q, k, v, config)
     else:
         out, lse = autograd_func.apply(q, k, v, config, *aux)
@@ -771,20 +558,20 @@ def flash_attn_func(
 ):
     """Compute fixed-length BSND attention with optional MXFP8 scales.
 
-    With ``scales=None``, Q/K/V use the FP16/BF16 path. For inference-only
-    MXFP8, pass prequantized E4M3FN Q/K/V and
+    With ``scales=None``, Q/K/V use the FP16/BF16 path. Both FP16/BF16 forward
+    and MXFP8 forward support head dimensions 64, 128, 192, and 256 with Q/K
+    sharing ``Dqk`` and V independently selecting ``Dv`` (FP16/BF16 backward
+    currently supports ``Dqk = Dv = 128`` only). For inference-only MXFP8, pass
+    prequantized E4M3FN Q/K/V and
     ``scales=BlockScales(q=..., k=..., v=...)`` containing E8M0 tensors
-    (uint8 or float8_e8m0fnu) on the same Ascend 950 device. Q and K use the
-    same head dimension, while V may use a different one. Supported head
-    dimensions are 64, 128, 192, and 256. Q/K scale shapes end in
-    ``(ceil(Dqk / 64), 2)``. V scales have shape
+    (uint8 or float8_e8m0fnu) on the same Ascend 950 device. Q/K scale shapes
+    end in ``(ceil(Dqk / 64), 2)``. V scales have shape
     ``(B, ceil(Sk/64), Hkv, Dv, 2)`` for BSND or ``(capacity, Hkv, Dv, 2)``
     for TND. Capacity covers the sum of ``ceil(segment_length / 64)`` with
-    groups restarted per segment. Inputs and scales must not require
-    gradients. Output is BF16 with final dimension ``Dv`` and optional LSE is
-    FP32. D=128 with Dv=128 uses the CATLASS MXFP8 kernel. Other supported
-    dimensions currently use a functional compatibility path with built-in
-    masks.
+    groups restarted per segment. MXFP8 inputs and scales must not require
+    gradients. Output has final dimension ``Dv`` (matching ``q`` dtype for
+    FP16/BF16, BF16 for MXFP8) and optional LSE is FP32. All supported
+    dimensions use native CATLASS kernels.
 
     Parameters
     ----------
@@ -1096,9 +883,7 @@ def flash_attn_varlen_func(
     for TND. Capacity covers the sum of ``ceil(segment_length / 64)`` with
     groups restarted per segment. Inputs and scales must not require
     gradients. Output is BF16 with final dimension ``Dv`` and optional LSE is
-    FP32. D=128 with Dv=128 uses the CATLASS MXFP8 kernel. Other supported
-    dimensions currently use a functional compatibility path with built-in
-    masks.
+    FP32. All supported dimensions use the native CATLASS MXFP8 kernel.
 
     Parameters
     ----------

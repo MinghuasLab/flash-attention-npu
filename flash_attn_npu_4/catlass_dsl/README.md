@@ -164,10 +164,9 @@ All three scales are required and Q/K/V must already be
 `torch.float8_e4m3fn`; this API does not quantize floating-point inputs. MXFP8
 supports Q/K dimensions 64, 128, 192, and 256, with an independently selected
 V dimension from the same set. Q/K/V and scale tensors must not require
-gradients. The 128/128 case uses the CATLASS MXFP8 kernel. Other supported
-dimensions currently use a functional FP32 compatibility path with built-in
-masks, so they prioritize correctness over the performance of the specialized
-kernel.
+gradients. All supported dimensions (including unequal `Dqk`/`Dv`) execute
+natively on the CATLASS MXFP8 kernel with full score/mask callback, softcap,
+sparse-block, and `torch.compile` support.
 
 Scales contain E8M0 bytes, exposed as `torch.uint8` or
 `torch.float8_e8m0fnu`. Byte `e` represents `2**(e-127)`, so byte 127 is scale
@@ -200,13 +199,9 @@ assert out.dtype == torch.bfloat16
 assert lse.dtype == torch.float32
 ```
 
-The 128/128 CATLASS path supports its existing score and mask callbacks,
+All supported MXFP8 dimension combinations support score and mask callbacks,
 GQA/MQA, causal and window masks, softcap, sparse blocks, and
-`torch.compile` forward inference. The compatibility path supports dense
-attention with built-in all-visible, causal, local-window, and sliding-window
-masks. It currently rejects custom score callbacks, auxiliary callback inputs,
-and block-sparse metadata. Its MXFP8 values are decoded to FP32 before the
-Torch/NPU matmul and softmax operations.
+`torch.compile` forward inference.
 
 Output is BF16. Fully masked rows produce zero output and
 `-inf` LSE. MXFP8 backward and the separate

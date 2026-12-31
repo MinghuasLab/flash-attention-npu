@@ -49,11 +49,11 @@ def decode_scale(scale):
 
 def quantize_qk(values):
     q8, scale = quantize_group32(values)
-    return q8, scale.reshape(*values.shape[:-1], 2, 2)
+    return q8, scale.reshape(*values.shape[:-1], values.shape[-1] // 64, 2)
 
 
 def quantize_v(sequence):
-    """Quantize one [S,H,128] sequence; V scale groups restart at S=0."""
+    """Quantize one [S,H,Dv] sequence; V scale groups restart at S=0."""
     length, heads, dim = sequence.shape
     extent = (length + 63) // 64
     padded = torch.zeros((extent * 64, heads, dim), dtype=torch.float32)
@@ -69,6 +69,8 @@ def make_case(
     k_lengths=(23, 23),
     q_heads=4,
     kv_heads=2,
+    qk_dim=128,
+    v_dim=128,
     q_packed=False,
     k_packed=False,
     layout="BSND",
@@ -85,17 +87,17 @@ def make_case(
         raise ValueError("fixed KV requires uniform lengths")
     rng = torch.Generator().manual_seed(seed)
 
-    def random_values(length, heads):
-        data = torch.randn((length, heads, 128), generator=rng) * 0.2
+    def random_values(length, heads, dim):
+        data = torch.randn((length, heads, dim), generator=rng) * 0.2
         # Unequal adjacent group scales expose accidental per-head scaling.
-        powers = torch.randint(-2, 3, (length, heads, 4), generator=rng)
+        powers = torch.randint(-2, 3, (length, heads, dim // 32), generator=rng)
         return torch.ldexp(data, powers.repeat_interleave(32, -1))
 
     q_parts, k_parts, v_parts, qs_parts, ks_parts, vs_parts = [], [], [], [], [], []
     for qn, kn in zip(q_lengths, k_lengths):
-        q, qs = quantize_qk(random_values(qn, q_heads))
-        k, ks = quantize_qk(random_values(kn, kv_heads))
-        v, vs = quantize_v(random_values(kn, kv_heads))
+        q, qs = quantize_qk(random_values(qn, q_heads, qk_dim))
+        k, ks = quantize_qk(random_values(kn, kv_heads, qk_dim))
+        v, vs = quantize_v(random_values(kn, kv_heads, v_dim))
         for parts, value in zip(
             (q_parts, k_parts, v_parts, qs_parts, ks_parts, vs_parts), (q, k, v, qs, ks, vs)
         ):
@@ -113,16 +115,16 @@ def make_case(
             result = result.transpose(1, 2).contiguous()
         return result
 
-    q = combine(q_parts, q_packed, (q_heads, 128), torch.float8_e4m3fn)
-    k = combine(k_parts, k_packed, (kv_heads, 128), torch.float8_e4m3fn)
-    v = combine(v_parts, k_packed, (kv_heads, 128), torch.float8_e4m3fn)
-    qs = combine(qs_parts, q_packed, (q_heads, 2, 2), torch.uint8)
-    ks = combine(ks_parts, k_packed, (kv_heads, 2, 2), torch.uint8)
-    vs = combine(vs_parts, k_packed, (kv_heads, 128, 2), torch.uint8)
+    q = combine(q_parts, q_packed, (q_heads, qk_dim), torch.float8_e4m3fn)
+    k = combine(k_parts, k_packed, (kv_heads, qk_dim), torch.float8_e4m3fn)
+    v = combine(v_parts, k_packed, (kv_heads, v_dim), torch.float8_e4m3fn)
+    qs = combine(qs_parts, q_packed, (q_heads, qk_dim // 64, 2), torch.uint8)
+    ks = combine(ks_parts, k_packed, (kv_heads, qk_dim // 64, 2), torch.uint8)
+    vs = combine(vs_parts, k_packed, (kv_heads, v_dim, 2), torch.uint8)
     if k_packed and v_scale_capacity is not None:
         if v_scale_capacity < vs.shape[0]:
             raise ValueError("requested V scale capacity is too small")
-        capacity = torch.full((v_scale_capacity, kv_heads, 128, 2), 255, dtype=torch.uint8)
+        capacity = torch.full((v_scale_capacity, kv_heads, v_dim, 2), 255, dtype=torch.uint8)
         capacity[: vs.shape[0]] = vs
         vs = capacity  # Poison unused capacity; it must never be read.
     kwargs = dict(zip(SCALE_NAMES, (qs, ks, vs)))
@@ -223,7 +225,9 @@ def _reference(
     normalization. LSE stays an independent, unquantized score reference.
     """
     original_q = case["qkv"][0]
-    result = torch.full(original_q.shape, float("nan"), dtype=torch.float32)
+    original_v = case["qkv"][2]
+    qk_dim, v_dim = original_q.shape[-1], original_v.shape[-1]
+    result = torch.full((*original_q.shape[:-1], v_dim), float("nan"), dtype=torch.float32)
     hq = (
         original_q.shape[-2]
         if original_q.ndim == 3 or case["layout"] == "BSND"
@@ -235,7 +239,7 @@ def _reference(
         else (original_q.shape[0], hq, original_q.shape[1 if case["layout"] == "BSND" else 2])
     )
     lse = torch.full(lshape, float("nan"), dtype=torch.float32)
-    scale = 128**-0.5 if scale is None else scale
+    scale = qk_dim**-0.5 if scale is None else scale
     qoff = koff = 0
     for b, (q, k, v) in enumerate(decode_sequences(case)):
         qn, kn, kh = q.shape[0], k.shape[0], k.shape[1]
@@ -253,7 +257,7 @@ def _reference(
                 m = torch.full((len(rows),), -torch.inf)
                 denominator = torch.zeros(len(rows))
                 quantized_denominator = torch.zeros(len(rows))
-                accum = torch.zeros((len(rows), 128))
+                accum = torch.zeros((len(rows), v_dim))
                 blocks = [
                     (kb, mask_mod is None and not causal and window_size == (None, None))
                     for kb in range((kn + 127) // 128)

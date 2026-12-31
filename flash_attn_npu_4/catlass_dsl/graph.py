@@ -204,13 +204,16 @@ def _attention_fwd_fake(
     return_lse,
     training,
 ):
+    if training and (q.shape[-1] != 128 or v.shape[-1] != 128):
+        raise NotImplementedError("FP16/BF16 backward currently supports head_dim=128 only")
     if q.ndim == 3:
         shape = (q.shape[1], q.shape[0])
     else:
         shape = (q.shape[0], q.shape[2], q.shape[1]) if layout == "BSND" else q.shape[:-1]
+    out_shape = q.shape[:-1] + (v.shape[-1],)
     # Real launches canonicalize inputs and always allocate contiguous results.
     return (
-        torch.empty(q.shape, dtype=q.dtype, device=q.device),
+        torch.empty(out_shape, dtype=q.dtype, device=q.device),
         torch.empty(shape, dtype=torch.float32, device=q.device),
     )
 
@@ -241,11 +244,7 @@ def _attention_fwd_mxfp8_fake(*args):
         )
     _resolve_mxfp8_scales(*args[:3], args[-3:], layout=args[17])
     out, lse = _attention_fwd_fake(*args[:-3])
-    # MXFP8 supports a value head dimension different from Q/K.  The fake
-    # implementation must expose the same symbolic output shape as eager
-    # execution so Dynamo/AOTAutograd can trace that case.
-    out_shape = args[0].shape[:-1] + (args[2].shape[-1],)
-    return torch.empty(out_shape, dtype=torch.bfloat16, device=out.device), lse
+    return torch.empty(out.shape, dtype=torch.bfloat16, device=out.device), lse
 
 
 @torch.library.custom_op(

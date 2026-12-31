@@ -399,18 +399,30 @@ def test_cpu_attention_requires_npu():
     "kind,message",
     [
         ("dtype", "float16 or bfloat16"),
-        ("head_dim", "dimensions must be 128"),
+        ("head_dim", "must be one of 64, 128, 192, 256"),
+        ("qk_dim_mismatch", "Q/K head dimensions must match"),
         ("head_count", "divisible"),
         ("kv_shape", "k/v shapes must match"),
     ],
 )
 def test_invalid_inputs(cpu_launch, kind, message):
-    shape = (1, 7, 3 if kind == "head_count" else 4, 64 if kind == "head_dim" else 128)
+    q_dim = 96 if kind == "head_dim" else 192 if kind == "qk_dim_mismatch" else 128
+    kv_dim = 96 if kind == "head_dim" else 128
+    shape = (1, 7, 3 if kind == "head_count" else 4, q_dim)
     dtype = torch.float32 if kind == "dtype" else torch.float16
     q = torch.empty(shape, dtype=dtype)
-    k = torch.empty((1, 9, 2, shape[-1]), dtype=dtype)
+    k = torch.empty((1, 9, 2, kv_dim), dtype=dtype)
     v = k[:, :8].contiguous() if kind == "kv_shape" else k
     with pytest.raises(ValueError, match=message):
+        flash_attn_func(q, k, v)
+
+
+@pytest.mark.parametrize("dqk,dv", [(64, 64), (192, 128), (128, 256)])
+def test_extended_dim_fp16_backward_rejected(cpu_launch, dqk, dv):
+    q = torch.empty((1, 7, 4, dqk), dtype=torch.float16, requires_grad=True)
+    k = torch.empty((1, 9, 2, dqk), dtype=torch.float16)
+    v = torch.empty((1, 9, 2, dv), dtype=torch.float16)
+    with pytest.raises(NotImplementedError, match="head_dim=128 only"):
         flash_attn_func(q, k, v)
 
 
