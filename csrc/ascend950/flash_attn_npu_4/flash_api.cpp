@@ -104,6 +104,10 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     kv_lengths = kv_lengths.contiguous();
     FAMetadataArgs args{};
     args.quantMode = quantMode;
+    args.layout = static_cast<uint32_t>(is_varlen_q ? FwdLayout::TND : FwdLayout::BSND);
+    uint64_t l2Bytes = 0U;
+    platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreMemSize(platform_ascendc::CoreMemType::L2, l2Bytes);
+    args.l2Bytes = l2Bytes;
     args.cuSeqlensQAddr = is_varlen_q ? reinterpret_cast<uint64_t>(cu_seqlens_q->data_ptr()) : 0;
     args.seqlensQAddr = seqused_q.has_value() ? reinterpret_cast<uint64_t>(seqused_q->data_ptr()) : 0;
     args.hasSequsedQ = seqused_q.has_value() ? 1u : 0u;

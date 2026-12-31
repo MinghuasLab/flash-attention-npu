@@ -442,6 +442,13 @@ class FAIKernel950 {
                 taskBegin = static_cast<uint32_t>(fdBaseTaskStart);
                 taskEnd = static_cast<uint32_t>(fdBaseTaskEnd);
             }
+        } else if (IsDN && (qFormat == Format::BSND || qFormat == Format::TND) &&
+                   kvcacheType == CacheMode::normalCache && taskOrderMode_ == fa950_task::TASK_ORDER_CONTIGUOUS &&
+                   uniformTasks != 0U && tailSplitFlag_ == 0U) {
+            // Equal per-core ranges over the uniform task list; batch lookup resolves each range's first (batch, task).
+            taskBegin = static_cast<uint64_t>(totalTaskNum_) * coreIdx / coreNum;
+            taskEnd = static_cast<uint64_t>(totalTaskNum_) * (coreIdx + 1U) / coreNum;
+            taskStep = 1U;
         } else if (coreIdx < faiTilingData->coreStartNum) {
             const __gm__ CoreStartInfo& cs = faiTilingData->coreStarts[coreIdx];
             curBatch = cs.startBatch;
@@ -554,31 +561,56 @@ class FAIKernel950 {
                     kvSeqlen = GetKvSeqLen(curBatch, gActualKvseqlen, gSeqUsedKv);
                     cachedBatch = curBatch;
                 }
-                // NO_MASK always walks S-major, so fold it to a constant there: a
-                // runtime mode kept the tile index map from being specialised.
-                constexpr bool kNoMask = maskCategory == MaskCategory::NO_MASK;
-                const uint32_t orderMode = kNoMask ? fa950_task::TASK_ORDER_S_MAJOR : taskOrderMode_;
-                task = fa950_task::Decode(taskShape, taskIdx - preTotalTaskNum, groupSize, kvHeads_, orderMode);
+                const uint32_t orderMode = taskOrderMode_;
+                task = fa950_task::Decode(taskShape, taskIdx - preTotalTaskNum, groupSize, kvHeads_, orderMode, coreNum,
+                                          curBatch);
             }
             const uint32_t qSTileIdx = task.qTileIndex;
             const uint32_t qNStartIdx = task.firstHead + headOffset;
             const uint32_t kvHeadIdx = qNStartIdx / groupSize;
 
-            const uint32_t qNBlockSize = IsDN ? AscendC::Std::min(task.heads, groupSize) : task.heads;
-            const bool lastUnit = headOffset + qNBlockSize == task.heads;
             int64_t gmOffsetQ = 0;
             int64_t gmOffsetK = 0;
             int64_t gmOffsetV = 0;
             int64_t gmOffsetO = 0;
             int64_t qSOffset = qSTileIdx * qBaseTile_;
-            uint32_t qSBlockSize = AscendC::Std::min(qBaseTile_, static_cast<uint32_t>(qSeqlen - qSOffset));
+            const uint32_t qSBlockSize = AscendC::Std::min(qBaseTile_, static_cast<uint32_t>(qSeqlen - qSOffset));
+            const uint32_t headsRemaining = task.heads - headOffset;
+            // DN fuseTask: merge several whole KV-head groups into one pipeline
+            // unit to fill the 32-row FixPipe width. Paged caches keep the legacy
+            // single-KV-head unit because fused segments need dense per-head strides.
+            uint32_t qNBlockSize = task.heads;
+            uint32_t dnSegHeads = 0U;
+            if constexpr (IsDN) {
+                if constexpr (kvcacheType == CacheMode::normalCache) {
+                    dnSegHeads = AscendC::Std::min(headsRemaining, groupSize);
+                    const uint32_t rowBudget = 64U / AscendC::Std::max(1U, qSBlockSize);
+                    const uint32_t segCap = AscendC::Std::max(1U, rowBudget / dnSegHeads);
+                    const uint32_t segWant = AscendC::Std::max(1U, (32U + dnSegHeads - 1U) / dnSegHeads);
+                    constexpr bool kDnFuseOn = true;
+                    const uint32_t segs = kDnFuseOn ? AscendC::Std::min(segCap, segWant) : 1U;
+                    // Never cut a KV-head group in half: leave a sub-group tail to
+                    // the next pipeline unit (which then runs one segment).
+                    const uint32_t wholeGroups = headsRemaining / dnSegHeads;
+                    const uint32_t usableGroups = AscendC::Std::min(segs, wholeGroups);
+                    qNBlockSize = usableGroups * dnSegHeads;
+                } else {
+                    qNBlockSize = AscendC::Std::min(headsRemaining, groupSize);
+                }
+            }
+            const bool lastUnit = headOffset + qNBlockSize == task.heads;
             // Tasks owning several KV heads run one serial segment per KV head.
             // All segments share the single Q tile loaded for the task; only the
             // P rows and the O/LSE rows differ, so the epilogue still runs once
             // per KV tile over every merged row.
             uint32_t segmentCount = 1U;
             uint32_t segmentHeads = qNBlockSize;
-            if constexpr (!IsDN) {
+            if constexpr (IsDN) {
+                if (dnSegHeads != 0U && qNBlockSize > dnSegHeads) {
+                    segmentCount = qNBlockSize / dnSegHeads;
+                    segmentHeads = dnSegHeads;
+                }
+            } else {
                 if (qNBlockSize > groupSize) {
                     segmentCount = qNBlockSize / groupSize;
                     segmentHeads = qNBlockSize / segmentCount;
@@ -872,7 +904,20 @@ class FAIKernel950 {
 #ifdef __DAV_CUBE__
                     uint64_t prefixSumL0AStages = l0AStagesIssued;
                     uint64_t prefixSumL0BStages = l0BStagesIssued;
-                    if constexpr (IsDN) {
+                    if constexpr (IsDN && kvcacheType == CacheMode::normalCache) {
+                        if (segmentCount > 1U) {
+                            blockMmadQK.template operator()<true>(
+                                gmKTensorTlaDN, ubSTensorTlaDN, gBlockTable[blockBOffset], actualBlockShapeQK,
+                                blockSize_, kvSTileIdx, pipelineTileSeq, 0, kvHeads_, kvNumTokens, kvBaseTile_, 0, 0, 0,
+                                qSBlockSize, segmentHeads, qkReadyFlag, prefixSumL0AStages, prefixSumL0BStages, qSlot,
+                                segmentCount, segmentRows, kHeadStrideL1, qkL0ATotalStages_, qkL0BTotalStages_);
+                        } else {
+                            blockMmadQK(gmKTensorTlaDN, ubSTensorTlaDN, gBlockTable[blockBOffset], actualBlockShapeQK,
+                                        blockSize_, kvSTileIdx, pipelineTileSeq, 0, kvHeads_, kvNumTokens, kvBaseTile_,
+                                        0, 0, 0, qSBlockSize, qNBlockSize, qkReadyFlag, prefixSumL0AStages,
+                                        prefixSumL0BStages, qSlot);
+                        }
+                    } else if constexpr (IsDN) {
                         blockMmadQK(gmKTensorTlaDN, ubSTensorTlaDN, gBlockTable[blockBOffset], actualBlockShapeQK,
                                     blockSize_, kvSTileIdx, pipelineTileSeq, 0, kvHeads_, kvNumTokens, kvBaseTile_, 0,
                                     0, 0, qSBlockSize, qNBlockSize, qkReadyFlag, prefixSumL0AStages, prefixSumL0BStages,
@@ -919,7 +964,12 @@ class FAIKernel950 {
                         const uint32_t kvSStartIdx = kvSTileIdx * kvBaseTile_;
                         const uint32_t kvSEndIdx = kvSStartIdx + kvSTileSizeAct;
                         if (qTileCenterStart < static_cast<int32_t>(kvSEndIdx - 1)) {
-                            if (d512) {
+                            if constexpr (IsDN) {
+                                epilogueOnlineSoftmax.RunCausalDn(l1PTensorTla, actualBlockShapeQK,
+                                                                  (kvSTileRelIdx == 0), ubSBufId, l1PBufId, qkReadyFlag,
+                                                                  softmaxReadyFlag, qSBlockSize, qNBlockSize,
+                                                                  qTileCenterStart, kvSStartIdx);
+                            } else if (d512) {
                                 epilogueOnlineSoftmax.template RunPositionalD512<false>(
                                     l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId, l1PBufId,
                                     qkReadyFlag, softmaxReadyFlag, qTileCenterStart, kvSStartIdx, qSBlockSize,
@@ -932,8 +982,15 @@ class FAIKernel950 {
                             }
 
                         } else {
-                            epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
-                                                  l1PBufId, qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize);
+                            if constexpr (IsDN) {
+                                epilogueOnlineSoftmax.RunNonCausalDn(
+                                    l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId, l1PBufId,
+                                    qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize);
+                            } else {
+                                epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
+                                                      l1PBufId, qkReadyFlag, softmaxReadyFlag, qSBlockSize,
+                                                      qNBlockSize);
+                            }
                         }
                     } else if constexpr (maskCategory == MaskCategory::MASK_SWA) {
                         int64_t kvSStartIdxI = static_cast<int64_t>(kvSTileIdx) * kvBaseTile_;
@@ -981,8 +1038,9 @@ class FAIKernel950 {
                         }
                     } else {
                         if constexpr (IsDN) {
-                            epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
-                                                  l1PBufId, qkReadyFlag, softmaxReadyFlag, 1, qSBlockSize, qNBlockSize);
+                            epilogueOnlineSoftmax.RunNonCausalDn(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0),
+                                                                 ubSBufId, l1PBufId, qkReadyFlag, softmaxReadyFlag,
+                                                                 qSBlockSize, qNBlockSize);
                         } else {
                             epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
                                                   l1PBufId, qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize);
@@ -1012,7 +1070,26 @@ class FAIKernel950 {
                     Arch::CrossCoreFlag pvReadyFlag(pvReadyFlagId);
                     auto gmVLayoutTlaNow = tla::MakeLayout<ElementV, LayoutV>(pvTask.kShapeRow, pvTask.vShapeCol);
                     auto gmVTensorTlaNow = tla::MakeTensor(gV[pvTask.gmOffsetV], gmVLayoutTlaNow, Arch::PositionGM{});
-                    if (pvTask.segmentCount == 1U) {
+                    if constexpr (IsDN && kvcacheType == CacheMode::normalCache) {
+                        if (pvTask.segmentCount > 1U) {
+                            blockMmadPV.template operator()<false, true>(
+                                gmVTensorTlaNow, ubOTmpTensorTla, gBlockTable[pvTask.blockBOffset], actualBlockShapePV,
+                                blockSize_, pvTile.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_, pvTask.kvNumTokens,
+                                kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag, l0AStagesIssued, l0BStagesIssued,
+                                d512, 0U, 0U, pvTask.rowNum, true, true, 0U, pvTask.segmentCount, pvTask.segmentRows,
+                                pvTask.vHeadStride, pvL0ATotalStages_, pvL0BTotalStages_);
+                            l0AStagesIssued += pvL0ATotalStages_ * pvTask.segmentCount;
+                            l0BStagesIssued += pvL0BTotalStages_ * pvTask.segmentCount;
+                        } else {
+                            blockMmadPV.template operator()<false>(
+                                gmVTensorTlaNow, ubOTmpTensorTla, gBlockTable[pvTask.blockBOffset], actualBlockShapePV,
+                                blockSize_, pvTile.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_, pvTask.kvNumTokens,
+                                kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag, l0AStagesIssued, l0BStagesIssued,
+                                d512);
+                            l0AStagesIssued += pvL0ATotalStages_;
+                            l0BStagesIssued += pvL0BTotalStages_;
+                        }
+                    } else if (pvTask.segmentCount == 1U) {
                         blockMmadPV.template operator()<false>(
                             gmVTensorTlaNow, ubOTmpTensorTla, gBlockTable[pvTask.blockBOffset], actualBlockShapePV,
                             blockSize_, pvTile.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_, pvTask.kvNumTokens,
@@ -1329,7 +1406,7 @@ class FAIKernel950 {
 };
 
 template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMode kvcacheType, PageShape kvcacheShape,
-          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap>
+          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap, uint32_t ColBlocks>
 __aicore__ inline void RunFAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o,
                                   GM_ADDR lse, GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ,
                                   GM_ADDR seqUsedKv, GM_ADDR workspace, GM_ADDR tiling, GM_ADDR runtimeTiling,
@@ -1387,7 +1464,7 @@ __aicore__ inline void RunFAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask,
     using BlockMmadPV = Gemm::Block::BlockMmadTla<DispatchPolicyPV, L1TileShapePV, L0TileShapePV, ElementP, ElementV,
                                                   ElementOTmp, void, TileCopyPV>;
     // rescale O
-    using DispatchPolicyRescaleO = Epilogue::EpilogueFARescaleO;
+    using DispatchPolicyRescaleO = Epilogue::EpilogueFARescaleOBlk<ColBlocks>;
     using TileCopyRescaleO = Epilogue::Tile::TileCopyRescaleO<ArchTag, ElementO, LayoutO, LayoutOTmp>;
     using EpilogueRescaleO = Epilogue::Block::BlockEpilogue<DispatchPolicyRescaleO, ElementO, ElementOTmp, ElementS,
                                                             ElementV, TileCopyRescaleO, Arch::PositionL0C>;
@@ -1401,7 +1478,7 @@ __aicore__ inline void RunFAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask,
 }
 
 template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMode kvcacheType, PageShape kvcacheShape,
-          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap>
+          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap, uint32_t ColBlocks>
 __aicore__ inline void RunFAInferDn(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o,
                                     GM_ADDR lse, GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ,
                                     GM_ADDR seqUsedKv, GM_ADDR workspace, GM_ADDR tiling, GM_ADDR runtimeTiling,
@@ -1452,7 +1529,7 @@ __aicore__ inline void RunFAInferDn(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mas
     using BlockMmadPV = Gemm::Block::BlockMmadTla<DispatchPolicyPV, L1TileShapePV, L0TileShapePV, ElementP, ElementV,
                                                   ElementOTmp, void, TileCopyPV>;
     // rescale O
-    using DispatchPolicyRescaleO = Epilogue::EpilogueFARescaleO;
+    using DispatchPolicyRescaleO = Epilogue::EpilogueFARescaleOBlk<ColBlocks>;
     using TileCopyRescaleO = Epilogue::Tile::TileCopyRescaleO<ArchTag, ElementO, LayoutO, LayoutOTmp>;
     using EpilogueRescaleO = Epilogue::Block::BlockEpilogue<DispatchPolicyRescaleO, ElementO, ElementOTmp, ElementS,
                                                             ElementV, TileCopyRescaleO, Arch::PositionL0C>;
@@ -1466,19 +1543,19 @@ __aicore__ inline void RunFAInferDn(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mas
 }
 
 template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMode kvcacheType, PageShape kvcacheShape,
-          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap>
+          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap, uint32_t ColBlocks>
 CATLASS_GLOBAL void FAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse,
                             GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv,
                             GM_ADDR workspace, GM_ADDR tiling, GM_ADDR runtimeTiling, int64_t kvSeqlenAllocated,
                             FwdStorageParams storage)
 {
     RunFAInfer<InDtype, SMDtype, qFormat, kvFormat, kvcacheType, kvcacheShape, maskCategory, cacheLayout, LseMode,
-               HasSoftcap>(q, k, v, mask, blockTables, o, lse, actualQseqlen, actualKvseqlen, seqUsedQ, seqUsedKv,
-                           workspace, tiling, runtimeTiling, kvSeqlenAllocated, storage);
+               HasSoftcap, ColBlocks>(q, k, v, mask, blockTables, o, lse, actualQseqlen, actualKvseqlen, seqUsedQ,
+                                      seqUsedKv, workspace, tiling, runtimeTiling, kvSeqlenAllocated, storage);
 }
 
 template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMode kvcacheType, PageShape kvcacheShape,
-          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap>
+          MaskCategory maskCategory, CacheLayout cacheLayout, bool LseMode, bool HasSoftcap, uint32_t ColBlocks>
 CATLASS_GLOBAL void FAInferDn(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o,
                               GM_ADDR lse, GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ,
                               GM_ADDR seqUsedKv, GM_ADDR workspace, GM_ADDR tiling, GM_ADDR runtimeTiling,
@@ -1490,11 +1567,11 @@ CATLASS_GLOBAL void FAInferDn(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_
     __gm__ FAInferRuntimeData* runtimeData = reinterpret_cast<__gm__ FAInferRuntimeData*>(runtimeTiling);
     if (tilingData->flashDecodeFlag != 0U && runtimeData->allowFlashDecode != 0U) {
         RunFAInfer<InDtype, SMDtype, qFormat, kvFormat, kvcacheType, kvcacheShape, maskCategory, cacheLayout, LseMode,
-                   HasSoftcap>(q, k, v, mask, blockTables, o, lse, actualQseqlen, actualKvseqlen, seqUsedQ, seqUsedKv,
-                               workspace, tiling, runtimeTiling, kvSeqlenAllocated, storage);
+                   HasSoftcap, ColBlocks>(q, k, v, mask, blockTables, o, lse, actualQseqlen, actualKvseqlen, seqUsedQ,
+                                          seqUsedKv, workspace, tiling, runtimeTiling, kvSeqlenAllocated, storage);
         return;
     }
     RunFAInferDn<InDtype, SMDtype, qFormat, kvFormat, kvcacheType, kvcacheShape, maskCategory, cacheLayout, LseMode,
-                 HasSoftcap>(q, k, v, mask, blockTables, o, lse, actualQseqlen, actualKvseqlen, seqUsedQ, seqUsedKv,
-                             workspace, tiling, runtimeTiling, kvSeqlenAllocated, storage);
+                 HasSoftcap, ColBlocks>(q, k, v, mask, blockTables, o, lse, actualQseqlen, actualKvseqlen, seqUsedQ,
+                                        seqUsedKv, workspace, tiling, runtimeTiling, kvSeqlenAllocated, storage);
 }

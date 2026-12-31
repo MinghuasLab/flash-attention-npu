@@ -426,11 +426,11 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
         AscendC::PipeBarrier<PIPE_V>();
     }
 
-    template <class TensorP>
-    __aicore__ inline void operator()(TensorP& l1PTensorTla, GemmCoord actualBlockShape, uint32_t isFirstKvSTile,
-                                      uint32_t ubSBufId, uint32_t l1PBufId, Arch::CrossCoreFlag qkReadyFlag,
-                                      Arch::CrossCoreFlag softmaxReadyFlag, bool enableDn, uint32_t qSBlockSize,
-                                      uint32_t qNBlockSize)
+    template <bool IsCausal, class TensorP>
+    __aicore__ inline void RunDn(TensorP& l1PTensorTla, GemmCoord actualBlockShape, uint32_t isFirstKvSTile,
+                                 uint32_t ubSBufId, uint32_t l1PBufId, Arch::CrossCoreFlag qkReadyFlag,
+                                 Arch::CrossCoreFlag softmaxReadyFlag, uint32_t qSBlockSize, uint32_t qNBlockSize,
+                                 int32_t qTileCenterStart, uint32_t kvSStartIdx)
     {
         uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
         uint32_t subBlockNum = AscendC::GetSubBlockNum();
@@ -474,13 +474,31 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
         // Full KV tiles need no runtime partition division or tail dispatch.
         if (m == 128U) {
             if (isFirstKvSTile) {
-                ComputeScaleAndMaxDn<ElementInput, ElementOutput, false, MAligendTileNum::Four>(
+                ComputeScaleAndMaxDn<ElementInput, ElementOutput, false, MAligendTileNum::Four, IsCausal>(
                     sAddr, lastMaxAddr, lastMaxStartAddr, pAddr, lastSumAddr, 128, 128, tailN, 32, scaleValue,
-                    softcapValue, 64, 65, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr, trackRescale);
+                    softcapValue, 64, 65, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr, trackRescale,
+                    qTileCenterStart, kvSStartIdx, rowStart, qSBlockSize);
             } else {
-                ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::Four>(
+                ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::Four, IsCausal>(
                     sAddr, nowMaxAddr, lastMaxAddr, pAddr, nowSumAddr, 128, 128, tailN, 32, scaleValue, softcapValue,
-                    64, 65, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr, trackRescale);
+                    64, 65, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr, trackRescale,
+                    qTileCenterStart, kvSStartIdx, rowStart, qSBlockSize);
+            }
+        } else if constexpr (IsCausal) {
+            // Causal path: always use the single-loop Four instantiation. The
+            // q-position clamp masks padding rows (kvIdx > valid tail), so the
+            // whole mRound range is covered by the first loop.
+            const uint32_t mFirstTile = mRound / 4;
+            if (isFirstKvSTile) {
+                ComputeScaleAndMaxDn<ElementInput, ElementOutput, false, MAligendTileNum::Four, true>(
+                    sAddr, lastMaxAddr, lastMaxStartAddr, pAddr, lastSumAddr, mRound, m, tailN, mFirstTile, scaleValue,
+                    softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr,
+                    trackRescale, qTileCenterStart, kvSStartIdx, rowStart, qSBlockSize);
+            } else {
+                ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::Four, true>(
+                    sAddr, nowMaxAddr, lastMaxAddr, pAddr, nowSumAddr, mRound, m, tailN, mFirstTile, scaleValue,
+                    softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr,
+                    trackRescale, qTileCenterStart, kvSStartIdx, rowStart, qSBlockSize);
             }
         } else {
             uint32_t mAligendTile = mRound / 4;
@@ -491,57 +509,57 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
             }
             if (isFirstKvSTile) {
                 if (mAligned16TileNum == 0) {
-                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, false, MAligendTileNum::Zero>(
+                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, false, MAligendTileNum::Zero, IsCausal>(
                         sAddr, lastMaxAddr, lastMaxStartAddr, pAddr, lastSumAddr, mRound, m, tailN, mFirstTile,
                         scaleValue, softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold,
-                        expSkipUbAddr, trackRescale);
+                        expSkipUbAddr, trackRescale, qTileCenterStart, kvSStartIdx, rowStart, qSBlockSize);
                 } else if (mAligned16TileNum == 1) {
-                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, false, MAligendTileNum::One>(
+                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, false, MAligendTileNum::One, IsCausal>(
                         sAddr, lastMaxAddr, lastMaxStartAddr, pAddr, lastSumAddr, mRound, m, tailN, mFirstTile,
                         scaleValue, softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold,
-                        expSkipUbAddr, trackRescale);
+                        expSkipUbAddr, trackRescale, qTileCenterStart, kvSStartIdx, rowStart, qSBlockSize);
                 } else if (mAligned16TileNum == 2) {
-                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, false, MAligendTileNum::Two>(
+                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, false, MAligendTileNum::Two, IsCausal>(
                         sAddr, lastMaxAddr, lastMaxStartAddr, pAddr, lastSumAddr, mRound, m, tailN, mFirstTile,
                         scaleValue, softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold,
-                        expSkipUbAddr, trackRescale);
+                        expSkipUbAddr, trackRescale, qTileCenterStart, kvSStartIdx, rowStart, qSBlockSize);
                 } else if (mAligned16TileNum == 3) {
-                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, false, MAligendTileNum::Three>(
+                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, false, MAligendTileNum::Three, IsCausal>(
                         sAddr, lastMaxAddr, lastMaxStartAddr, pAddr, lastSumAddr, mRound, m, tailN, mFirstTile,
                         scaleValue, softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold,
-                        expSkipUbAddr, trackRescale);
+                        expSkipUbAddr, trackRescale, qTileCenterStart, kvSStartIdx, rowStart, qSBlockSize);
                 } else {
-                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, false, MAligendTileNum::Four>(
+                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, false, MAligendTileNum::Four, IsCausal>(
                         sAddr, lastMaxAddr, lastMaxStartAddr, pAddr, lastSumAddr, mRound, m, tailN, mFirstTile,
                         scaleValue, softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold,
-                        expSkipUbAddr, trackRescale);
+                        expSkipUbAddr, trackRescale, qTileCenterStart, kvSStartIdx, rowStart, qSBlockSize);
                 }
             } else {
                 if (mAligned16TileNum == 0) {
-                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::Zero>(
+                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::Zero, IsCausal>(
                         sAddr, nowMaxAddr, lastMaxAddr, pAddr, nowSumAddr, mRound, m, tailN, mFirstTile, scaleValue,
                         softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr,
-                        trackRescale);
+                        trackRescale, qTileCenterStart, kvSStartIdx, rowStart, qSBlockSize);
                 } else if (mAligned16TileNum == 1) {
-                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::One>(
+                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::One, IsCausal>(
                         sAddr, nowMaxAddr, lastMaxAddr, pAddr, nowSumAddr, mRound, m, tailN, mFirstTile, scaleValue,
                         softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr,
-                        trackRescale);
+                        trackRescale, qTileCenterStart, kvSStartIdx, rowStart, qSBlockSize);
                 } else if (mAligned16TileNum == 2) {
-                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::Two>(
+                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::Two, IsCausal>(
                         sAddr, nowMaxAddr, lastMaxAddr, pAddr, nowSumAddr, mRound, m, tailN, mFirstTile, scaleValue,
                         softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr,
-                        trackRescale);
+                        trackRescale, qTileCenterStart, kvSStartIdx, rowStart, qSBlockSize);
                 } else if (mAligned16TileNum == 3) {
-                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::Three>(
+                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::Three, IsCausal>(
                         sAddr, nowMaxAddr, lastMaxAddr, pAddr, nowSumAddr, mRound, m, tailN, mFirstTile, scaleValue,
                         softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr,
-                        trackRescale);
+                        trackRescale, qTileCenterStart, kvSStartIdx, rowStart, qSBlockSize);
                 } else {
-                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::Four>(
+                    ComputeScaleAndMaxDn<ElementInput, ElementOutput, true, MAligendTileNum::Four, IsCausal>(
                         sAddr, nowMaxAddr, lastMaxAddr, pAddr, nowSumAddr, mRound, m, tailN, mFirstTile, scaleValue,
                         softcapValue, 64, blockStride, nRound, expMaxUbAddr, lastSumAddr, dnThreshold, expSkipUbAddr,
-                        trackRescale);
+                        trackRescale, qTileCenterStart, kvSStartIdx, rowStart, qSBlockSize);
                 }
             }
         }
@@ -568,6 +586,26 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubSBufId + 2);
         // crossCoreSync after PIPE_MTE1 move
         SetCrossCoreSync<4, PIPE_MTE3>(softmaxReadyFlag);
+    }
+
+    template <class TensorP>
+    __aicore__ inline void RunNonCausalDn(TensorP& l1PTensorTla, GemmCoord actualBlockShape, uint32_t isFirstKvSTile,
+                                          uint32_t ubSBufId, uint32_t l1PBufId, Arch::CrossCoreFlag qkReadyFlag,
+                                          Arch::CrossCoreFlag softmaxReadyFlag, uint32_t qSBlockSize,
+                                          uint32_t qNBlockSize)
+    {
+        RunDn<false>(l1PTensorTla, actualBlockShape, isFirstKvSTile, ubSBufId, l1PBufId, qkReadyFlag, softmaxReadyFlag,
+                     qSBlockSize, qNBlockSize, 0, 0);
+    }
+
+    template <class TensorP>
+    __aicore__ inline void RunCausalDn(TensorP& l1PTensorTla, GemmCoord actualBlockShape, uint32_t isFirstKvSTile,
+                                       uint32_t ubSBufId, uint32_t l1PBufId, Arch::CrossCoreFlag qkReadyFlag,
+                                       Arch::CrossCoreFlag softmaxReadyFlag, uint32_t qSBlockSize, uint32_t qNBlockSize,
+                                       int32_t qTileCenterStart, uint32_t kvSStartIdx)
+    {
+        RunDn<true>(l1PTensorTla, actualBlockShape, isFirstKvSTile, ubSBufId, l1PBufId, qkReadyFlag, softmaxReadyFlag,
+                    qSBlockSize, qNBlockSize, qTileCenterStart, kvSStartIdx);
     }
 
     // Standard-width causal/SWA path: generate visibility from Q/K positions
@@ -1501,13 +1539,33 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
                                                                                   expSumUreg, 0);
     }
 
-    template <typename ElementS, typename ElementP, bool isUpdate, MAligendTileNum mTileNum>
+    template <bool HAS_SOFTCAP>
+    __simd_callee__ static inline void
+    ApplyCausalScaleMaskDn(AscendC::Reg::RegTensor<float>& srcVreg, AscendC::Reg::RegTensor<int32_t>& qPosVreg,
+                           AscendC::Reg::RegTensor<float>& minMaskVreg, AscendC::Reg::MaskReg& pregFull,
+                           AscendC::Reg::MaskReg& pregTailN, float dScale, float dSoftcap,
+                           AscendC::Reg::RegTensor<float>& softcapVreg, int32_t kvIdx)
+    {
+        using namespace AscendC::MicroAPI;
+        MaskReg pregCompare;
+        Muls(srcVreg, srcVreg, dScale, pregTailN);
+        if constexpr (HAS_SOFTCAP) {
+            ApplySoftcap(srcVreg, softcapVreg, pregTailN, dSoftcap);
+        }
+        Compares<int32_t, AscendC::CMPMODE::GE>(pregCompare, qPosVreg, kvIdx, pregFull);
+        Select(srcVreg, srcVreg, minMaskVreg, pregCompare);
+        Select(srcVreg, srcVreg, minMaskVreg, pregTailN);
+    }
+
+    template <typename ElementS, typename ElementP, bool isUpdate, MAligendTileNum mTileNum, bool IsCausal = false>
     __simd_vf__ static inline void
     ComputeScaleAndMaxDn(__ubuf__ ElementS* srcUb, __ubuf__ ElementS* newMaxUb, __ubuf__ ElementS* LastMaxUbStart,
                          __ubuf__ ElementP* expUb, __ubuf__ ElementS* expSumUb, uint16_t mRound, uint16_t m,
                          uint32_t tailN, uint32_t mFirstTile, ElementInput dScale, ElementInput dSoftcap,
                          uint16_t S2BaseSize, uint32_t blockStride, uint32_t repeatStride, __ubuf__ float* expMaxUb,
-                         __ubuf__ ElementS* lastExpSumUb, float rescaleThreshold, __ubuf__ float* skipUb, bool trackMin)
+                         __ubuf__ ElementS* lastExpSumUb, float rescaleThreshold, __ubuf__ float* skipUb, bool trackMin,
+                         int32_t qTileCenterStart = 0, uint32_t kvSStartIdx = 0, uint32_t rowStart = 0,
+                         uint32_t qSBlockSize = 1)
     {
         using namespace AscendC::MicroAPI;
         RegTensor<float> src0Vreg;
@@ -1543,6 +1601,8 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
         RegTensor<float> sum3Vreg;
         RegTensor<float> lastExpSumVreg;
         RegTensor<float> softcapVreg;
+        RegTensor<int32_t> qPosVreg;
+        RegTensor<float> minMaskVreg;
 
         RegTensor<half> vreg_x_exp_even_f16;
         RegTensor<half> vreg_x_exp_odd_f16;
@@ -1594,26 +1654,50 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
         Duplicate(max1Vreg, MIN_VALUE);
         Duplicate(max2Vreg, MIN_VALUE);
         Duplicate(max3Vreg, MIN_VALUE);
-        for (uint16_t i = 0; i < m / 4; i++) {
-            LoadAlign(src0Vreg, srcUb0 + i * S2BaseSize * 4);
-            LoadAlign(src1Vreg, srcUb1 + i * S2BaseSize * 4);
-            LoadAlign(src2Vreg, srcUb2 + i * S2BaseSize * 4);
-            LoadAlign(src3Vreg, srcUb3 + i * S2BaseSize * 4);
-            Max(max0Vreg, max0Vreg, src0Vreg, pregTailN);
-            Max(max1Vreg, max1Vreg, src1Vreg, pregTailN);
-            Max(max2Vreg, max2Vreg, src2Vreg, pregTailN);
-            Max(max3Vreg, max3Vreg, src3Vreg, pregTailN);
-        }
-        Max(max0Vreg, max0Vreg, max2Vreg, pregTailN);
-        Max(max1Vreg, max1Vreg, max3Vreg, pregTailN);
-        Max(max0Vreg, max0Vreg, max1Vreg, pregTailN);
-        for (uint16_t i = 0; i < m % 4; i++) {
-            LoadAlign(src4Vreg, srcUb4 + i * S2BaseSize);
-            Max(max0Vreg, max0Vreg, src4Vreg, pregTailN);
-        }
-        Muls(max0Vreg, max0Vreg, dScale, pregTailN);
-        if constexpr (HAS_SOFTCAP_) {
-            ApplySoftcap(max0Vreg, softcapVreg, pregTailN, dSoftcap);
+        if constexpr (IsCausal) {
+            // Lane = Q row, scalar KV index. Build per-lane q positions once,
+            // then scale/softcap/causal-mask each valid KV row in-register.
+            RegTensor<int32_t> divisorVreg;
+            RegTensor<int32_t> quotientVreg;
+            RegTensor<int32_t> productVreg;
+            RegTensor<int32_t> kvEndVreg;
+            Duplicate(minMaskVreg, MIN_VALUE);
+            Duplicate(divisorVreg, static_cast<int32_t>(qSBlockSize));
+            Arange(qPosVreg, static_cast<int32_t>(rowStart));
+            Div(quotientVreg, qPosVreg, divisorVreg, pregFull);
+            Mul(productVreg, quotientVreg, divisorVreg, pregFull);
+            Sub(qPosVreg, qPosVreg, productVreg, pregFull);
+            Adds(qPosVreg, qPosVreg, qTileCenterStart, pregFull);
+            Duplicate(kvEndVreg, static_cast<int32_t>(kvSStartIdx + static_cast<uint32_t>(m) - 1U));
+            Min(qPosVreg, qPosVreg, kvEndVreg, pregFull);
+            for (uint16_t r = 0; r < m; r++) {
+                LoadAlign(src0Vreg, srcUb + r * S2BaseSize);
+                ApplyCausalScaleMaskDn<HAS_SOFTCAP_>(src0Vreg, qPosVreg, minMaskVreg, pregFull, pregTailN, dScale,
+                                                     dSoftcap, softcapVreg, static_cast<int32_t>(kvSStartIdx + r));
+                Max(max0Vreg, max0Vreg, src0Vreg, pregTailN);
+            }
+        } else {
+            for (uint16_t i = 0; i < m / 4; i++) {
+                LoadAlign(src0Vreg, srcUb0 + i * S2BaseSize * 4);
+                LoadAlign(src1Vreg, srcUb1 + i * S2BaseSize * 4);
+                LoadAlign(src2Vreg, srcUb2 + i * S2BaseSize * 4);
+                LoadAlign(src3Vreg, srcUb3 + i * S2BaseSize * 4);
+                Max(max0Vreg, max0Vreg, src0Vreg, pregTailN);
+                Max(max1Vreg, max1Vreg, src1Vreg, pregTailN);
+                Max(max2Vreg, max2Vreg, src2Vreg, pregTailN);
+                Max(max3Vreg, max3Vreg, src3Vreg, pregTailN);
+            }
+            Max(max0Vreg, max0Vreg, max2Vreg, pregTailN);
+            Max(max1Vreg, max1Vreg, max3Vreg, pregTailN);
+            Max(max0Vreg, max0Vreg, max1Vreg, pregTailN);
+            for (uint16_t i = 0; i < m % 4; i++) {
+                LoadAlign(src4Vreg, srcUb4 + i * S2BaseSize);
+                Max(max0Vreg, max0Vreg, src4Vreg, pregTailN);
+            }
+            Muls(max0Vreg, max0Vreg, dScale, pregTailN);
+            if constexpr (HAS_SOFTCAP_) {
+                ApplySoftcap(max0Vreg, softcapVreg, pregTailN, dSoftcap);
+            }
         }
 
         if constexpr (isUpdate) {
@@ -1646,16 +1730,31 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
             LoadAlign(src2Fp32Vreg, srcUb + mRound * S2BaseSize / 2 + i * S2BaseSize);
             LoadAlign(src3Fp32Vreg, srcUb + mRound * S2BaseSize / 2 + mRound * S2BaseSize / 4 + i * S2BaseSize);
 
-            Muls(src0Fp32Vreg, src0Fp32Vreg, dScale, pregTailN);
-            Muls(src1Fp32Vreg, src1Fp32Vreg, dScale, pregTailN);
-            Muls(src2Fp32Vreg, src2Fp32Vreg, dScale, pregTailN);
-            Muls(src3Fp32Vreg, src3Fp32Vreg, dScale, pregTailN);
+            if constexpr (IsCausal) {
+                uint16_t tileQuarter = mRound / 4;
+                ApplyCausalScaleMaskDn<HAS_SOFTCAP_>(src0Fp32Vreg, qPosVreg, minMaskVreg, pregFull, pregTailN, dScale,
+                                                     dSoftcap, softcapVreg, static_cast<int32_t>(kvSStartIdx + i));
+                ApplyCausalScaleMaskDn<HAS_SOFTCAP_>(src1Fp32Vreg, qPosVreg, minMaskVreg, pregFull, pregTailN, dScale,
+                                                     dSoftcap, softcapVreg,
+                                                     static_cast<int32_t>(kvSStartIdx + tileQuarter + i));
+                ApplyCausalScaleMaskDn<HAS_SOFTCAP_>(src2Fp32Vreg, qPosVreg, minMaskVreg, pregFull, pregTailN, dScale,
+                                                     dSoftcap, softcapVreg,
+                                                     static_cast<int32_t>(kvSStartIdx + mRound / 2 + i));
+                ApplyCausalScaleMaskDn<HAS_SOFTCAP_>(src3Fp32Vreg, qPosVreg, minMaskVreg, pregFull, pregTailN, dScale,
+                                                     dSoftcap, softcapVreg,
+                                                     static_cast<int32_t>(kvSStartIdx + mRound / 2 + tileQuarter + i));
+            } else {
+                Muls(src0Fp32Vreg, src0Fp32Vreg, dScale, pregTailN);
+                Muls(src1Fp32Vreg, src1Fp32Vreg, dScale, pregTailN);
+                Muls(src2Fp32Vreg, src2Fp32Vreg, dScale, pregTailN);
+                Muls(src3Fp32Vreg, src3Fp32Vreg, dScale, pregTailN);
 
-            if constexpr (HAS_SOFTCAP_) {
-                ApplySoftcap(src0Fp32Vreg, softcapVreg, pregTailN, dSoftcap);
-                ApplySoftcap(src1Fp32Vreg, softcapVreg, pregTailN, dSoftcap);
-                ApplySoftcap(src2Fp32Vreg, softcapVreg, pregTailN, dSoftcap);
-                ApplySoftcap(src3Fp32Vreg, softcapVreg, pregTailN, dSoftcap);
+                if constexpr (HAS_SOFTCAP_) {
+                    ApplySoftcap(src0Fp32Vreg, softcapVreg, pregTailN, dSoftcap);
+                    ApplySoftcap(src1Fp32Vreg, softcapVreg, pregTailN, dSoftcap);
+                    ApplySoftcap(src2Fp32Vreg, softcapVreg, pregTailN, dSoftcap);
+                    ApplySoftcap(src3Fp32Vreg, softcapVreg, pregTailN, dSoftcap);
+                }
             }
 
             FusedExpSub(exp0Fp32Vreg, src0Fp32Vreg, max0Vreg, pregTailN);

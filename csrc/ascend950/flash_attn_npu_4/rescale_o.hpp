@@ -26,16 +26,32 @@
 #include "tla/tensor.hpp"
 #include "tla/layout.hpp"
 
+namespace Catlass::Epilogue {
+// rescaleO policy with the column-block count baked in at launch time
+// (host derives it from head_size_v) so the O epilogue dispatches on a
+// compile-time constant instead of the 4-way runtime branch.
+template <uint32_t COL_BLOCKS_>
+struct EpilogueFARescaleOBlk {
+    using ArchTag = Arch::Ascend950;
+    static constexpr uint32_t COL_BLOCKS = COL_BLOCKS_;
+};
+} // namespace Catlass::Epilogue
+
 namespace Catlass::Epilogue::Block {
 
-template <class ElementO_, class ElementOTmp_, class ElementS_, class ElementKV_, class TileCopy_,
+// Shared implementation of the rescaleO epilogue. ColBlocks_ is the number of
+// O columns covered per vector pass (64/128/192/256), fixed per kernel
+// instantiation so the colBlock dispatch below collapses to a single body.
+template <class DispatchPolicy_, uint32_t ColBlocks_, class ElementO_, class ElementOTmp_, class ElementS_,
+          class ElementKV_, class TileCopy_,
           class OTmpSrcPos_ // the src TPosition of pv res, viable configurations: GM/L0C
           >
-class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, ElementKV_, TileCopy_, OTmpSrcPos_> {
+class FARescaleOBlockImpl {
   public:
-    using DispatchPolicy = EpilogueFARescaleO;
+    using DispatchPolicy = DispatchPolicy_;
     using ElementKV = ElementKV_;
     using ArchTag = typename DispatchPolicy::ArchTag;
+    static constexpr uint32_t COL_BLOCKS = ColBlocks_;
     using ElementO = ElementO_;
     using ElementOTmp = ElementOTmp_;
     using SMDtype = ElementS_;
@@ -57,7 +73,7 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
     // min(dm) of that tile, written by the online softmax that produces dm.
     static constexpr uint32_t SKIP_UB_SLOT_ELEM_NUM = 8;
 
-    __aicore__ inline BlockEpilogue(Arch::Resource<ArchTag>& resource, bool enableRescaleSkip_ = false)
+    __aicore__ inline FARescaleOBlockImpl(Arch::Resource<ArchTag>& resource, bool enableRescaleSkip_ = false)
     {
         enableRescaleSkip = enableRescaleSkip_;
         constexpr uint32_t LO_UB_TENSOR_OFFSET = 4 * UB_UINT8_BLOCK_SIZE;
@@ -98,7 +114,7 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         return colAligned64 < planCols ? colAligned64 : planCols;
     }
 
-    __aicore__ inline BlockEpilogue(Arch::Resource<ArchTag>& resource, const UBufTileHelper& ub)
+    __aicore__ inline FARescaleOBlockImpl(Arch::Resource<ArchTag>& resource, const UBufTileHelper& ub)
     {
         for (uint32_t i = 0; i < UB_OTMP_BUF_STAGES; ++i) {
             loUbTensor[i] =
@@ -132,7 +148,8 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
     }
 
     template <class Resource>
-    __aicore__ inline BlockEpilogue(Resource& resource, const fa950_plan::UbPlan& ub, bool enableRescaleSkip_ = false)
+    __aicore__ inline FARescaleOBlockImpl(Resource& resource, const fa950_plan::UbPlan& ub,
+                                          bool enableRescaleSkip_ = false)
     {
         enableRescaleSkip = enableRescaleSkip_;
         // The three per-tile skip slots follow the extra task statistics in
@@ -160,10 +177,8 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
             glSlotByteOff_[i] = off + 2U * fa950_stats::STATS_SLOT_BYTES;
         }
         SetStatsSlot(0U);
-        if (ub.lseBytes != 0U) {
-            lseOutUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(ub.lse);
-            hasLseScratch_ = true;
-        }
+        lseOutUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(ub.lseBytes != 0U ? ub.lse : ub.mask),
+        hasLseScratch_ = true;
     }
 
     template <uint32_t MODE, pipe_t PIPE>
@@ -254,7 +269,7 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
     }
 
     template <uint32_t ColBlocks, bool HeadDimAligned64, class TensorDst>
-    __aicore__ inline void
+    __aicore__ __attribute__((noinline)) void
     SubCoreCompute(TensorDst& gOTensorTlaTile, uint32_t colStride, uint32_t curTileMod, uint32_t ubOTmpBufId,
                    bool isFirstKvSTile, bool isLastKvSTile, Arch::CrossCoreFlag pvReadyFlag, uint32_t zeroRowCount,
                    uint32_t tailCols, bool skipOutput = false, uint32_t rowOffsetCurSubCore = 0,
@@ -1139,10 +1154,13 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
                                        tla::MakeShape(rowNumCurSubCore, colNumCurSubCore));
         uint32_t ubOTmpBufId = gatheredKvSTileIdx % otmpStages_;
         uint32_t vlElemNum = AscendC::GetVecLen() / sizeof(ElementOTmp);
-        const uint32_t colBlocks =
-            colNumCurSubCore <= vlElemNum
-                ? 64U
-                : (colNumCurSubCore <= 2U * vlElemNum ? 128U : (colNumCurSubCore <= 3U * vlElemNum ? 192U : 256U));
+        // ColBlocks is a launch-time constant (host derives it from
+        // head_size_v with this same 64-element ladder), so the colBlock
+        // dispatch that used to be a 4-way runtime branch is resolved at
+        // compile time and only one SubCoreCompute body survives per kernel.
+        constexpr uint32_t colBlocks = COL_BLOCKS;
+        static_assert(colBlocks == 64U || colBlocks == 128U || colBlocks == 192U || colBlocks == 256U,
+                      "rescaleO ColBlocks must be 64/128/192/256");
         bool headdimAligned64 = (colStrideCurSubCore == colBlocks);
         if (d512Mode) {
             SubCoreComputeD512(gOTensorTlaTile, rowNumCurSubCore, colNumCurSubCore, colStrideCurSubCore, curTileMod,
@@ -1150,62 +1168,22 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
                                rowOffsetCurSubCore, qSBlockSize, delStartRow, delEndRow, qSeqlen, qSTileStart,
                                gPartialO, gPartialLse, writePartial, partialId, fdRowCapacity, fdLseSubStride, checkDm);
         } else if (rowNumCurSubCore > 0) {
-            if (colNumCurSubCore <= vlElemNum) {
-                if (headdimAligned64) {
-                    SubCoreCompute<64, true>(gOTensorTlaTile, colStrideCurSubCore, curTileMod, ubOTmpBufId,
-                                             isFirstKvSTile, isLastKvSTile, pvReadyFlag, zeroRowCount, colNumCurSubCore,
-                                             qNBlockSize > 1U, rowOffsetCurSubCore, qSBlockSize, delStartRow, delEndRow,
-                                             qSeqlen, qSTileStart, gPartialO, gPartialLse, writePartial, partialId,
-                                             fdRowCapacity, fdLseSubStride, checkDm);
-                } else {
-                    SubCoreCompute<64, false>(gOTensorTlaTile, colStrideCurSubCore, curTileMod, ubOTmpBufId,
-                                              isFirstKvSTile, isLastKvSTile, pvReadyFlag, zeroRowCount,
-                                              colNumCurSubCore, qNBlockSize > 1U, rowOffsetCurSubCore, qSBlockSize,
-                                              delStartRow, delEndRow, qSeqlen, qSTileStart, gPartialO, gPartialLse,
-                                              writePartial, partialId, fdRowCapacity, fdLseSubStride, checkDm);
-                }
-            } else if (colNumCurSubCore <= 2 * vlElemNum) {
-                if (headdimAligned64) {
-                    SubCoreCompute<128, true>(
-                        gOTensorTlaTile, colStrideCurSubCore, curTileMod, ubOTmpBufId, isFirstKvSTile, isLastKvSTile,
-                        pvReadyFlag, zeroRowCount, colNumCurSubCore - vlElemNum, qNBlockSize > 1U, rowOffsetCurSubCore,
-                        qSBlockSize, delStartRow, delEndRow, qSeqlen, qSTileStart, gPartialO, gPartialLse, writePartial,
-                        partialId, fdRowCapacity, fdLseSubStride, checkDm);
-                } else {
-                    SubCoreCompute<128, false>(
-                        gOTensorTlaTile, colStrideCurSubCore, curTileMod, ubOTmpBufId, isFirstKvSTile, isLastKvSTile,
-                        pvReadyFlag, zeroRowCount, colNumCurSubCore - vlElemNum, qNBlockSize > 1U, rowOffsetCurSubCore,
-                        qSBlockSize, delStartRow, delEndRow, qSeqlen, qSTileStart, gPartialO, gPartialLse, writePartial,
-                        partialId, fdRowCapacity, fdLseSubStride, checkDm);
-                }
-            } else if (colNumCurSubCore <= 3 * vlElemNum) {
-                if (headdimAligned64) {
-                    SubCoreCompute<192, true>(
-                        gOTensorTlaTile, colStrideCurSubCore, curTileMod, ubOTmpBufId, isFirstKvSTile, isLastKvSTile,
-                        pvReadyFlag, zeroRowCount, colNumCurSubCore - 2 * vlElemNum, qNBlockSize > 1U,
-                        rowOffsetCurSubCore, qSBlockSize, delStartRow, delEndRow, qSeqlen, qSTileStart, gPartialO,
-                        gPartialLse, writePartial, partialId, fdRowCapacity, fdLseSubStride, checkDm);
-                } else {
-                    SubCoreCompute<192, false>(
-                        gOTensorTlaTile, colStrideCurSubCore, curTileMod, ubOTmpBufId, isFirstKvSTile, isLastKvSTile,
-                        pvReadyFlag, zeroRowCount, colNumCurSubCore - 2 * vlElemNum, qNBlockSize > 1U,
-                        rowOffsetCurSubCore, qSBlockSize, delStartRow, delEndRow, qSeqlen, qSTileStart, gPartialO,
-                        gPartialLse, writePartial, partialId, fdRowCapacity, fdLseSubStride, checkDm);
-                }
+            constexpr uint32_t tailColsBase = (colBlocks / 64U - 1U);
+            uint32_t tailCols = colNumCurSubCore > tailColsBase * vlElemNum
+                                    ? colNumCurSubCore - tailColsBase * vlElemNum
+                                    : colNumCurSubCore;
+            if (headdimAligned64) {
+                SubCoreCompute<colBlocks, true>(gOTensorTlaTile, colStrideCurSubCore, curTileMod, ubOTmpBufId,
+                                                isFirstKvSTile, isLastKvSTile, pvReadyFlag, zeroRowCount, tailCols,
+                                                qNBlockSize > 1U, rowOffsetCurSubCore, qSBlockSize, delStartRow,
+                                                delEndRow, qSeqlen, qSTileStart, gPartialO, gPartialLse, writePartial,
+                                                partialId, fdRowCapacity, fdLseSubStride, checkDm);
             } else {
-                if (headdimAligned64) {
-                    SubCoreCompute<256, true>(
-                        gOTensorTlaTile, colStrideCurSubCore, curTileMod, ubOTmpBufId, isFirstKvSTile, isLastKvSTile,
-                        pvReadyFlag, zeroRowCount, colNumCurSubCore - 3 * vlElemNum, qNBlockSize > 1U,
-                        rowOffsetCurSubCore, qSBlockSize, delStartRow, delEndRow, qSeqlen, qSTileStart, gPartialO,
-                        gPartialLse, writePartial, partialId, fdRowCapacity, fdLseSubStride, checkDm);
-                } else {
-                    SubCoreCompute<256, false>(
-                        gOTensorTlaTile, colStrideCurSubCore, curTileMod, ubOTmpBufId, isFirstKvSTile, isLastKvSTile,
-                        pvReadyFlag, zeroRowCount, colNumCurSubCore - 3 * vlElemNum, qNBlockSize > 1U,
-                        rowOffsetCurSubCore, qSBlockSize, delStartRow, delEndRow, qSeqlen, qSTileStart, gPartialO,
-                        gPartialLse, writePartial, partialId, fdRowCapacity, fdLseSubStride, checkDm);
-                }
+                SubCoreCompute<colBlocks, false>(gOTensorTlaTile, colStrideCurSubCore, curTileMod, ubOTmpBufId,
+                                                 isFirstKvSTile, isLastKvSTile, pvReadyFlag, zeroRowCount, tailCols,
+                                                 qNBlockSize > 1U, rowOffsetCurSubCore, qSBlockSize, delStartRow,
+                                                 delEndRow, qSeqlen, qSTileStart, gPartialO, gPartialLse, writePartial,
+                                                 partialId, fdRowCapacity, fdLseSubStride, checkDm);
             }
         } else {
             Arch::CrossCoreWaitFlag<4, PIPE_V>(pvReadyFlag);
@@ -1442,5 +1420,30 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
 
     CopyUbToGmO copyUbToGmO;
 };
+// Legacy (head-size-agnostic) policy keeps the 64-column instantiation.
+template <class ElementO_, class ElementOTmp_, class ElementS_, class ElementKV_, class TileCopy_, class OTmpSrcPos_>
+class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, ElementKV_, TileCopy_, OTmpSrcPos_>
+    : public FARescaleOBlockImpl<EpilogueFARescaleO, 64U, ElementO_, ElementOTmp_, ElementS_, ElementKV_, TileCopy_,
+                                 OTmpSrcPos_> {
+  public:
+    using Base = FARescaleOBlockImpl<EpilogueFARescaleO, 64U, ElementO_, ElementOTmp_, ElementS_, ElementKV_, TileCopy_,
+                                     OTmpSrcPos_>;
+    using Base::Base;
+};
+
+// Launch-selected column-block policy (npu_4 forward): one kernel instance per
+// ColBlocks value, chosen from head_size_v on the host.
+template <uint32_t ColBlocks_, class ElementO_, class ElementOTmp_, class ElementS_, class ElementKV_, class TileCopy_,
+          class OTmpSrcPos_>
+class BlockEpilogue<EpilogueFARescaleOBlk<ColBlocks_>, ElementO_, ElementOTmp_, ElementS_, ElementKV_, TileCopy_,
+                    OTmpSrcPos_>
+    : public FARescaleOBlockImpl<EpilogueFARescaleOBlk<ColBlocks_>, ColBlocks_, ElementO_, ElementOTmp_, ElementS_,
+                                 ElementKV_, TileCopy_, OTmpSrcPos_> {
+  public:
+    using Base = FARescaleOBlockImpl<EpilogueFARescaleOBlk<ColBlocks_>, ColBlocks_, ElementO_, ElementOTmp_, ElementS_,
+                                     ElementKV_, TileCopy_, OTmpSrcPos_>;
+    using Base::Base;
+};
+
 } // namespace Catlass::Epilogue::Block
 #endif // EPILOGUE_BLOCK_BLOCK_EPILOGUE_FLASH_ATTENTION_RESCALE_O_HPP_T

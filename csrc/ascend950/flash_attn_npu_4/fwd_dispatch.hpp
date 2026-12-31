@@ -41,6 +41,9 @@ struct FwdLaunchArgs {
     FAInferRuntimeData fp8_runtime{};
     FwdStorageParams storage{};
     bool kv_bnbd = false;
+    // rescaleO column-block count derived from head_size_v; must match the
+    // ladder in FWD_COLBLOCKS_SWITCH / rescale_o.hpp (64/128/192/256).
+    uint32_t col_blocks = 64;
 };
 
 // Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs

@@ -70,18 +70,30 @@ struct Shape {
     uint32_t tailRows, tailHeadTile, tailHeadTasks, totalTasks;
 };
 
+// Task walk order flags shared by host tiling, AICPU metadata and the AICore loop.
+//   bit0 S_MAJOR: S-major order (head inner), head-major otherwise
+//   bit1 SNAKE:   causal walk from the heaviest Q tile down, with odd waves reversed
+//   bit2 CONTIGUOUS: dense unmasked prefill, per-core contiguous task ranges with heads fastest inside a range
 constexpr uint32_t TASK_ORDER_S_MAJOR = 1U;
-constexpr uint32_t TASK_ORDER_ALT_S = 2U;
-constexpr uint64_t TASK_ORDER_MIN_KV_BYTES = 192ULL << 20;
+constexpr uint32_t TASK_ORDER_SNAKE = 2U;
+constexpr uint32_t TASK_ORDER_CONTIGUOUS = 4U;
+constexpr uint64_t TASK_ORDER_HEAD_MAJOR_MAX_KV_BYTES = 4ULL << 20;
+constexpr uint32_t TASK_ORDER_HEAD_MAJOR_MIN_Q_OVER_KV = 4U;
 
-FA950_TASK_INLINE uint32_t TaskOrderMode(uint32_t maskType, uint32_t kvHeads, uint32_t maxKvSeqlen,
+FA950_TASK_INLINE uint32_t TaskOrderMode(uint32_t maskType, uint32_t maxQSeqlen, uint32_t maxKvSeqlen,
                                          uint32_t embeddingSize)
 {
-    const bool wide = 4ULL * kvHeads * maxKvSeqlen * embeddingSize >= TASK_ORDER_MIN_KV_BYTES;
-    if (maskType == 0U) {
-        return TASK_ORDER_S_MAJOR;
+    if (maskType > 1U) {
+        return 0U;
     }
-    return maskType == 1U && wide ? TASK_ORDER_S_MAJOR | TASK_ORDER_ALT_S : 0U;
+    const uint64_t kvBytesPerHead = 4ULL * maxKvSeqlen * embeddingSize;
+    const bool headMajor =
+        kvBytesPerHead <= TASK_ORDER_HEAD_MAJOR_MAX_KV_BYTES &&
+        static_cast<uint64_t>(maxQSeqlen) > static_cast<uint64_t>(TASK_ORDER_HEAD_MAJOR_MIN_Q_OVER_KV) * maxKvSeqlen;
+    if (headMajor) {
+        return 0U;
+    }
+    return TASK_ORDER_S_MAJOR | (maskType == 1U ? TASK_ORDER_SNAKE : 0U);
 }
 
 FA950_TASK_INLINE uint32_t HeadTasks(uint32_t heads, uint32_t group, uint32_t tile)
@@ -156,16 +168,36 @@ FA950_TASK_INLINE Shape FdShape(uint32_t q, uint32_t heads, uint32_t kvHeads, ui
 }
 
 FA950_TASK_INLINE Task Decode(const Shape& s, uint32_t index, uint32_t q, uint32_t heads, uint32_t kvHeads,
-                              uint32_t qTile, uint32_t orderMode = 0U)
+                              uint32_t qTile, uint32_t orderMode = 0U, uint32_t cores = 0U, uint32_t batchIndex = 0U)
 {
     const uint32_t group = heads / kvHeads;
     const bool tail = index >= s.fullTasks;
     const uint32_t tile = tail ? s.tailHeadTile : s.fullHeadTile;
-    const bool qFirst = (orderMode & TASK_ORDER_S_MAJOR) != 0U && s.fullBlocks > 1U;
-    const uint32_t headTask = tail ? index - s.fullTasks : (qFirst ? index / s.fullBlocks : index % s.fullHeadTasks);
-    uint32_t qBlock = tail ? s.fullBlocks : (qFirst ? index % s.fullBlocks : index / s.fullHeadTasks);
-    if (!tail && (orderMode & TASK_ORDER_ALT_S) != 0U && (headTask & 1U) != 0U) {
-        qBlock = s.fullBlocks - 1U - qBlock;
+    uint32_t headTask = 0U;
+    uint32_t qBlock = 0U;
+    if (tail) {
+        headTask = index - s.fullTasks;
+        qBlock = s.fullBlocks;
+    } else if ((orderMode & TASK_ORDER_SNAKE) != 0U && cores > 1U && s.fullBlocks > 1U) {
+        // Causal tasks cost one extra KV tile per Q-tile step, so walk Q tiles from the
+        // heaviest down and reverse the lane order on odd waves. Every core gets one task
+        // per wave (index % cores), so pairing a light wave with a heavy one evens the
+        // per-core total; waves that straddle the task count are left in order.
+        uint32_t p = index;
+        const uint32_t wave = p / cores;
+        if ((wave + 1U) * cores <= s.fullTasks) {
+            const uint32_t lane = p - wave * cores;
+            p = wave * cores + ((wave & 1U) != 0U ? (cores - 1U - lane) : lane);
+        }
+        // fullTasks < cores: alternate Q-tile direction per batch so adjacent batches balance load.
+        const uint32_t qStep = p / s.fullHeadTasks;
+        const bool reverse = s.fullTasks < cores ? (batchIndex & 1U) != 0U : true;
+        qBlock = reverse ? s.fullBlocks - 1U - qStep : qStep;
+        headTask = p % s.fullHeadTasks;
+    } else {
+        const bool qFirst = (orderMode & TASK_ORDER_S_MAJOR) != 0U && s.fullBlocks > 1U;
+        headTask = qFirst ? index / s.fullBlocks : index % s.fullHeadTasks;
+        qBlock = qFirst ? index % s.fullBlocks : index / s.fullHeadTasks;
     }
     Task t{};
     t.qStart = qBlock * qTile;
