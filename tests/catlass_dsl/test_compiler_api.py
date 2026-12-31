@@ -42,6 +42,48 @@ def test_private_launch_contract():
     assert inspect.signature(_flash_attn_fwd).parameters["return_lse"].default is False
 
 
+@pytest.mark.skipif(
+    not (hasattr(tla.arch, "atomic_add") and hasattr(tla.arch, "sub_exp")),
+    reason="requires CATLASS SIMT atomics and ExpSub",
+)
+@pytest.mark.parametrize("layout", ["BSND", "BNSD"])
+def test_grouped_concentrated_backward(device, layout, monkeypatch):
+    # Exercise all columns (including odd lanes of packed BF16 pairs), a
+    # partial Q tile, and distinct local and global dK head offsets.
+    monkeypatch.setattr(interface, "_backward_kv_group", lambda config: 2)
+    rows = torch.arange(193)
+    heads = torch.arange(4)
+    columns = (rows[:, None] + 7 * heads) % 128
+    keys = (rows[:, None] + 23 * heads) % 128 + 128
+    q = torch.zeros(1, 193, 4, 128, dtype=torch.bfloat16)
+    k = torch.zeros(1, 256, 4, 128, dtype=torch.bfloat16)
+    q[0, rows[:, None], heads, columns] = 32
+    k[0, keys, heads, columns] = 4.25
+    v = torch.zeros_like(k)
+    v[:, 128:, :, 0] = 1
+    dout = torch.zeros_like(q)
+    dout[..., 0] = 1
+    cpu = [t.requires_grad_() for t in (q, k, v)]
+
+    def native(t):
+        value = t.detach().to(device)
+        if layout == "BNSD":
+            return value.transpose(1, 2).contiguous().transpose(1, 2)
+        return value
+
+    inputs = [native(t) for t in cpu]
+    out, lse, *_ = _flash_attn_fwd(*inputs, return_lse=True)
+    actual = _flash_attn_bwd(*inputs, out, native(dout), lse)
+    expected, _ = oracle(cpu)
+    grads = torch.autograd.grad(expected, cpu, dout)
+    for got, wanted in zip(actual, grads):
+        check(got, wanted)
+    # Per-row gradients are below the usual absolute floor.
+    for got, wanted, idx in zip(actual[:2], grads[:2], (rows[:, None], keys)):
+        index = (0, idx, heads, columns)
+        torch.testing.assert_close(got.cpu()[index], wanted[index], atol=0, rtol=2**-6)
+
+
 @pytest.mark.parametrize("layout", ["BSND", "BNSD"])
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("loss", ["out", "lse", "both"])

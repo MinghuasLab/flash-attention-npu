@@ -57,6 +57,7 @@ def prepare_pds_simt(
     aux,
     scalars,
     info,
+    fully_visible: tla.Constexpr,
 ):
     # Each element consumes its raw score/dP before replacing them with P/dS.
     # The following SIMD stage packs these buffers to the existing NZ L1 slots.
@@ -68,10 +69,13 @@ def prepare_pds_simt(
             qr = i % 64
             qi = qstart + qr
             ki = kstart + kr
-            visible = qi < info[0] and ki < info[1]
-            if visible:
-                if not full:
-                    visible = mask_mod(tla.Float32(0.0), b, h, qi, ki, aux, scalars, info, True)
+            # Dense, unmasked, aligned tiles have no tail or mask to test.
+            visible = tla.Bool(True)
+            if tla.const_expr(not fully_visible):
+                visible = qi < info[0] and ki < info[1]
+                if visible:
+                    if not full:
+                        visible = mask_mod(tla.Float32(0.0), b, h, qi, ki, aux, scalars, info, True)
             p = tla.Float32(0.0)
             ds = tla.Float32(0.0)
             if visible:

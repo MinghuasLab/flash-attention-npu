@@ -6,7 +6,7 @@ import catlass.tla as tla
 import pytest
 import torch
 from .score_mod_definitions import get_score_pair, make_score_aux
-from .test_utils import DTYPES, run
+from .test_utils import DTYPES, check_attention, make_inputs, run
 
 from flash_attn_npu_4.catlass_dsl import flash_attn_func
 from flash_attn_npu_4.catlass_dsl.mods import Mod
@@ -21,6 +21,16 @@ pytestmark = pytest.mark.npu
 def test_score_mod_forward_backward(device, dtype, name):
     score, backward = get_score_pair(name)
     run(device, dtype, score=score, bwd=backward, aux=make_score_aux(name))
+
+
+@pytest.mark.parametrize("sk", [256, 257])
+def test_simt_alibi_full_and_partial_tiles(device, sk):
+    score, backward = get_score_pair("alibi")
+    cpu, inputs, *_ = make_inputs(device, torch.bfloat16, sq=256, sk=sk)
+    out, lse = flash_attn_func(
+        *inputs, score_mod=score.simt, score_mod_bwd=backward.simt, return_lse=True
+    )
+    check_attention(cpu, inputs, out, lse, score_mod=score)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)

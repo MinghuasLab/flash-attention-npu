@@ -2,6 +2,7 @@
 
 """Bounded FP32 workspace for long fixed-layout attention."""
 
+import catlass.tla as tla
 import pytest
 import torch
 
@@ -27,6 +28,35 @@ def test_workspace_policy(length):
     ):
         options = dict(config, **change)
         assert interface._backward_kv_group(options) == options["KH"]
+
+
+@pytest.mark.skipif(
+    not (
+        hasattr(tla.arch, "atomic_add")
+        and hasattr(tla.arch, "sub_exp")
+        and all(hasattr(tla, name) for name in ("scatter", "pack", "RegPart"))
+    ),
+    reason="requires CATLASS SIMT atomics, ExpSub and vector scatter",
+)
+def test_dense_single_group_workspace(device, monkeypatch):
+    # Switch descriptor layouts with the same dtype and callbacks. Check that
+    # the cached kernels bind the correct layout and reuse the full buffers.
+    bindings = []
+    original = runtime._launch
+
+    def record(executor, args, **kwargs):
+        if len(args) > 27 and isinstance(args[-2], tuple):
+            bindings.append((len(args[-2]), args[7].numel(), args[8].numel()))
+        return original(executor, args, **kwargs)
+
+    monkeypatch.setattr(runtime, "_launch", record)
+    expected = []
+    for length, fields in ((512, 3), (1024, 5), (512, 3)):
+        cpu, inputs, *_ = make_inputs(device, torch.bfloat16, heads=4, kh=2, sq=length, sk=length)
+        out, lse = interface.flash_attn_func(*inputs, return_lse=True)
+        check_attention(cpu, inputs, out, lse)
+        expected.append((fields, inputs[1].numel(), inputs[2].numel()))
+    assert bindings == expected
 
 
 @pytest.mark.parametrize("layout", ["BNSD", "BSND"])
