@@ -8,7 +8,8 @@
 // ✅ return_softmax_lse
 // ✅ SWA / window_size (host normalize + MASK_SWA dispatch)
 // ✅ num_splits (FlashDecode for paged KV + TND)
-// ❌ pack_gqa, min_seqlen_k, gather_kv_indices, learnable_sink
+// ✅ learnable_sink (FP16/BF16 QKV, [num_heads] FP32/BF16/FP16 sink)
+// ❌ pack_gqa, min_seqlen_k, gather_kv_indices
 // ✅ softcap (tanh, folded into the online-softmax epilogue)
 
 #include <algorithm>
@@ -100,7 +101,6 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
     // ============================================================
     TORCH_CHECK(!min_seqlen_k_.has_value(), "950 backend (v4) does not support min_seqlen_k");
     TORCH_CHECK(!gather_kv_indices_.has_value(), "950 backend (v4) does not support gather_kv_indices");
-    TORCH_CHECK(!learnable_sink_.has_value(), "950 backend (v4) does not support learnable_sink");
     TORCH_CHECK(num_splits >= 0 && num_splits <= static_cast<int64_t>(blockDim),
                 "950 backend (v4) requires num_splits in [0, ", blockDim, "]");
     TORCH_CHECK(!pack_gqa_.has_value() || !pack_gqa_.value(), "950 backend (v4) does not support pack_gqa");
@@ -262,6 +262,22 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
 
     TORCH_CHECK(quantMode == 0 || (head_size_q == 128 && head_size_v == 128),
                 "950 V4 FP8 requires Q/K/V head dimensions of 128");
+    const bool has_sink = learnable_sink_.has_value();
+    at::Tensor sink_fp32;
+    uint8_t* sinkDev = nullptr;
+    if (has_sink) {
+        const at::Tensor& sink = learnable_sink_.value();
+        TORCH_CHECK(quantMode == 0, "950 backend (v4) learnable_sink does not support FP8 inputs");
+        TORCH_CHECK(sink.device() == q.device(), "learnable_sink must be on the same device as query");
+        TORCH_CHECK(sink.scalar_type() == at::kFloat || sink.scalar_type() == at::kBFloat16 ||
+                        sink.scalar_type() == at::kHalf,
+                    "learnable_sink must have dtype float32, bfloat16, or float16");
+        TORCH_CHECK(sink.dim() == 1 && sink.size(0) == static_cast<int64_t>(num_heads),
+                    "learnable_sink must be a rank-1 tensor with num_heads (", num_heads, ") elements");
+        TORCH_CHECK(sink.is_contiguous(), "learnable_sink must be contiguous");
+        sink_fp32 = sink.scalar_type() == at::kFloat ? sink : sink.to(at::kFloat).contiguous();
+        sinkDev = static_cast<uint8_t*>(sink_fp32.data_ptr());
+    }
     uint8_t* qDescale = nullptr;
     uint8_t* kDescale = nullptr;
     uint8_t* vDescale = nullptr;
@@ -573,16 +589,24 @@ std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::o
                          static_cast<uint64_t>(layout_enum == FwdLayout::TND ? q.size(0) : batch_size * seqlen_q)};
     fwdArgs.kv_bnbd = paged_KV && quantMode == 0 && k.stride(1) == head_size_q &&
                       k.stride(2) == static_cast<int64_t>(page_block_size) * head_size_q;
+    fwdArgs.sink_device = sinkDev;
     fa_profile::RunAiCore(
         "ascendc_fa_infer", fwdArgs.stream, fwdArgs.block_dim,
         {quantMode == 1 ? "950/FA4/FAInferDnQuant" : "950/FA4/FAInfer",
          FA_DFX_IN({"q", q}, {"k", k}, {"v", v}, {"page_table", page_table}, {"cu_seqlens_q", cu_seqlens_q},
                    {"cu_seqlens_k", cu_seqlens_k}, {"seqused_q", seqused_q_}, {"seqused_k", seqused_k_},
-                   {"scheduler_metadata", scheduler_metadata_}, {"scales.q", q_descale_, "q_descale"},
-                   {"scales.k", k_descale_, "k_descale"}, {"scales.v", v_descale_, "v_descale"}),
+                   {"scheduler_metadata", scheduler_metadata_}, {"learnable_sink", learnable_sink_},
+                   {"scales.q", q_descale_, "q_descale"}, {"scales.k", k_descale_, "k_descale"},
+                   {"scales.v", v_descale_, "v_descale"}),
          FA_DFX_OUT(out, return_lse ? &softmaxlse : nullptr),
          fa_profile::ConcatAttrs(forward_attrs, FA_DFX_ATTRS({"return_lse", return_lse}))},
-        [fwdArgs] { launch_fwd(fwdArgs); });
+        [fwdArgs, sink_fp32] {
+            (void)sink_fp32;
+            launch_fwd(fwdArgs);
+        });
+    if (has_sink) {
+        c10_npu::NPUCachingAllocator::recordStream(sink_fp32.storage().data_ptr(), c10_npu::getCurrentNPUStream());
+    }
 
     return {out, softmaxlse};
 }

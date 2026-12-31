@@ -878,6 +878,216 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
     // BN2S2 deterministic schedule (opst arch35 column-private accumulation).
     // ------------------------------------------------------------------
     if (tiling.detSchedule == static_cast<uint32_t>(DetSchedule::BN2S2)) {
+        // Dedicated uniform packed D=256 MHA BF16/FP16 TND deterministic schedules
+        // (contiguous-column two-sided SWA band and paired/self-folded causal for arbitrary S >= 256).
+        if (optimizeGqaColumns && info.layout == Layout::TND && !info.hasUsedLengths && info.softcapValue == 0.0f &&
+            info.fixpipeDkScaleExact && info.actualSeqQ && info.actualSeqKv && tiling.groupSize == 1 &&
+            info.qkHeadDim == 256 && info.vHeadDim == 256 && tiling.qTile == 128 && tiling.kvTile == 128 &&
+            info.qSeqlen == info.kvSeqlen && info.qSeqlen >= 256 && info.totalQ == info.batch * info.qSeqlen &&
+            info.totalKv == info.batch * info.kvSeqlen && info.aicNum > 0 && info.aicNum < TND_SWIZZLE_PREFIX_NUM) {
+            bool uniformWideTnd = true;
+            for (uint32_t b = 0; uniformWideTnd && b < info.batch; ++b) {
+                uniformWideTnd = (static_cast<uint64_t>(info.actualSeqQ[b]) == info.qSeqlen &&
+                                  static_cast<uint64_t>(info.actualSeqKv[b]) == info.kvSeqlen);
+            }
+            const uint64_t m = CeilDivU64(info.qSeqlen, 128ULL);
+            const uint64_t totalHeads = info.batch * info.kvHeadNum;
+
+            // 1) Contiguous-column band/SWA schedule (supports arbitrary S >= 256, L >= 0, R >= 0
+            //    with WL + WR in [1, 6]): 8-tile L2-hot per-core dQ ring, inline 2KB UB delta ring,
+            //    double-buffered L2 dK_1 + contiguous L2-staged dV/dK_0, and spread inline dQ cast.
+            if (uniformWideTnd && info.maskType == MaskType::BAND && tiling.s1Token >= 0 &&
+                tiling.s1Token < std::numeric_limits<int32_t>::max() && tiling.s2Token >= 0 &&
+                tiling.s2Token < std::numeric_limits<int32_t>::max()) {
+                const uint64_t WL = (static_cast<uint64_t>(tiling.s1Token) + 127ULL) / 128ULL;
+                const uint64_t WR = (static_cast<uint64_t>(tiling.s2Token) + 127ULL) / 128ULL;
+                const uint64_t W = WL + WR;
+                if (W >= 1 && W <= 6 && W < m && info.ubSize >= 252928ULL) {
+                    const uint64_t totalCols = totalHeads * m;
+                    const uint32_t maxK = static_cast<uint32_t>(std::min<uint64_t>(info.aicNum, totalCols));
+                    const uint32_t minK = static_cast<uint32_t>(std::min<uint64_t>(
+                        maxK, std::max<uint64_t>(totalHeads, static_cast<uint64_t>(info.aicNum) / 2ULL)));
+                    uint32_t chosenK = 0U;
+                    bool chosenAnySplit = false;
+                    uint64_t chosenCuts[TND_SWIZZLE_PREFIX_NUM] = {};
+                    for (uint32_t k = maxK; k >= minK && k > 0U; --k) {
+                        bool validPartition = true;
+                        bool hasAnySplit = false;
+                        uint64_t cuts[TND_SWIZZLE_PREFIX_NUM] = {};
+                        for (uint32_t c = 0; c <= k; ++c) {
+                            cuts[c] = (static_cast<uint64_t>(c) * totalCols) / k;
+                        }
+                        for (uint32_t c = 0; validPartition && c < k; ++c) {
+                            const uint64_t cBegin = cuts[c];
+                            const uint64_t cEnd = cuts[c + 1];
+                            if (cBegin >= cEnd) {
+                                validPartition = false;
+                                break;
+                            }
+                            const bool hasLeft = (cBegin % m) != 0;
+                            const bool hasRight = (cEnd % m) != 0;
+                            hasAnySplit |= (hasLeft || hasRight);
+                            const uint64_t hFirst = cBegin / m;
+                            const uint64_t hLast = (cEnd - 1) / m;
+                            if (hFirst == hLast) {
+                                const uint64_t span = cEnd - cBegin;
+                                if (hasLeft && hasRight) {
+                                    validPartition &= (span >= 2 * W);
+                                } else if (hasLeft || hasRight) {
+                                    validPartition &= (span >= W);
+                                }
+                            } else {
+                                if (hasLeft) {
+                                    validPartition &= ((hFirst + 1) * m - cBegin >= W);
+                                }
+                                if (hasRight) {
+                                    validPartition &= (cEnd - hLast * m >= W);
+                                }
+                            }
+                            if (hasRight) {
+                                validPartition &= (m - (cEnd % m) >= W);
+                            }
+                        }
+                        if (validPartition) {
+                            chosenK = k;
+                            chosenAnySplit = hasAnySplit;
+                            for (uint32_t c = 0; c <= k; ++c) {
+                                chosenCuts[c] = cuts[c];
+                            }
+                            break;
+                        }
+                    }
+                    if (chosenK > 0U) {
+                        for (uint32_t c = 0; c <= chosenK; ++c) {
+                            tiling.tndCausalP1[c] = static_cast<int64_t>(chosenCuts[c]);
+                        }
+                        tiling.detKind = fag_det_host::KIND_BAND_COLUMN;
+                        tiling.detColumnRounds = static_cast<uint32_t>(W);
+                        tiling.detDenseFirst = chosenAnySplit ? 1U : 0U;
+                        tiling.detBufNum = 1;
+                        tiling.detPrivDkv = 1;
+                        tiling.wideDvResident = 1;
+                        tiling.usedCoreNum = chosenK;
+                        tiling.detMaxRound = 1;
+                        tiling.detCastChunkRows = 16;
+                        tiling.dqPostAbsorb = 0;
+                        tiling.continuousBlockNum = 1;
+                        tiling.dqVecNum = 0;
+                        tiling.dkVecNum = 0;
+                        tiling.dvVecNum = 0;
+
+                        const uint64_t ringSize =
+                            static_cast<uint64_t>(chosenK) * 8ULL * tiling.qTile * dAlign * FP32_BYTES;
+                        const uint64_t boundSize =
+                            chosenAnySplit ? static_cast<uint64_t>(chosenK) * W * tiling.qTile * dAlign * FP32_BYTES
+                                           : 0ULL;
+                        // 2 double-buffers x 128x128 FP32 per core for dK_1 (4MB in L2)
+                        const uint64_t dkPrivSize =
+                            static_cast<uint64_t>(chosenK) * 2ULL * tiling.kvTile * 128ULL * FP32_BYTES;
+                        // 2 double-buffers x (128x256 dV + 128x128 dK_0) per core (6MB in L2)
+                        const uint64_t dvPrivSize =
+                            static_cast<uint64_t>(chosenK) * 2ULL * tiling.kvTile * (256ULL + 128ULL) * 2ULL;
+
+                        tiling.dqOffset = MULTI_CORE_SYNC_BYTES;
+                        tiling.dqDetOffset = tiling.dqOffset + RoundUpU64(ringSize, GM_ALIGNMENT);
+                        tiling.deltaOffset = tiling.dqDetOffset + RoundUpU64(boundSize, GM_ALIGNMENT);
+                        tiling.dkPrivOffset = tiling.deltaOffset;
+                        tiling.dvPrivOffset = tiling.dkPrivOffset + RoundUpU64(dkPrivSize, GM_ALIGNMENT);
+                        tiling.workspaceSize = tiling.dvPrivOffset + RoundUpU64(dvPrivSize, GM_ALIGNMENT);
+                        tiling.dkOffset = 0;
+                        tiling.dvOffset = 0;
+                        tiling.dkDetOffset = 0;
+                        tiling.dvDetOffset = 0;
+                        return 0;
+                    }
+                }
+            }
+
+            // 2) Generalized paired/self-folded causal schedule for any S >= 256 and any B*H >= 1:
+            //    folds head pairs (2u, 2u+1) (and self-folds the trailing odd head when B*H is odd)
+            //    into uniform (m+1)-tile columns, with direct BF16/FP16 dV/dK_0, V1-V2 direct
+            //    L0C->UB dK_1 accumulation, and inline dQ cast + pair delta.
+            const bool preferShortPackedHeads = (info.qSeqlen == 512 && totalHeads >= 4ULL * info.aicNum);
+            if (uniformWideTnd && info.maskType == MaskType::CAUSAL && !preferShortPackedHeads && m >= 2 &&
+                totalHeads >= 1 && info.ubSize >= 252928ULL) {
+                const bool hasOddHead = (totalHeads & 1ULL) != 0ULL;
+                const uint64_t totalSlots = (totalHeads + 1ULL) / 2ULL;
+                const uint32_t maxCores = static_cast<uint32_t>(info.aicNum);
+                constexpr uint64_t MAX_L2_PAIR_DQ_BYTES = 64ULL * 1024ULL * 1024ULL;
+                const uint64_t onePairDqBytes = 2ULL * m * tiling.qTile * dAlign * FP32_BYTES;
+                const uint64_t maxColsNeed = (totalHeads == 1ULL) ? ((m + 1ULL) / 2ULL) : m;
+
+                uint32_t bestG = 0U;
+                uint32_t bestGroupCols = 0U;
+                uint32_t bestDbl = 1U;
+                uint64_t bestWaveSteps = std::numeric_limits<uint64_t>::max();
+                uint32_t bestTotalCores = 0U;
+
+                const uint32_t maxG = static_cast<uint32_t>(std::min<uint64_t>(maxCores, totalSlots));
+                for (uint32_t g = 1U; g <= maxG; ++g) {
+                    if (totalSlots % g != 0ULL) {
+                        continue;
+                    }
+                    const uint32_t maxColsPerGroup = maxCores / g;
+                    if (maxColsPerGroup < 1U || (totalHeads >= 2ULL && maxColsPerGroup < 2U)) {
+                        continue;
+                    }
+                    if (g > 1U && static_cast<uint64_t>(g) * onePairDqBytes > MAX_L2_PAIR_DQ_BYTES) {
+                        continue;
+                    }
+                    const uint32_t groupCols = static_cast<uint32_t>(std::min<uint64_t>(maxColsNeed, maxColsPerGroup));
+                    const uint64_t waves = (maxColsNeed + groupCols - 1ULL) / groupCols;
+                    const uint64_t waveSteps = (totalSlots / g) * waves;
+                    const uint32_t totalCores = g * groupCols;
+                    const uint32_t dbl = (!hasOddHead && waves == 1ULL && m == groupCols && m >= 10ULL &&
+                                          static_cast<uint64_t>(g) * 2ULL * onePairDqBytes <= MAX_L2_PAIR_DQ_BYTES)
+                                             ? 2U
+                                             : 1U;
+                    const bool better =
+                        (bestG == 0U) || (waveSteps < bestWaveSteps) || (waveSteps == bestWaveSteps && dbl > bestDbl) ||
+                        (waveSteps == bestWaveSteps && dbl == bestDbl && totalCores > bestTotalCores) ||
+                        (waveSteps == bestWaveSteps && dbl == bestDbl && totalCores == bestTotalCores && g < bestG);
+                    if (better) {
+                        bestG = g;
+                        bestGroupCols = groupCols;
+                        bestDbl = dbl;
+                        bestWaveSteps = waveSteps;
+                        bestTotalCores = totalCores;
+                    }
+                }
+                if (bestG > 0U) {
+                    tiling.detKind = fag_det_host::KIND_WIDE_PAIR_CAUSAL;
+                    tiling.detColumnRounds = static_cast<uint32_t>(m);
+                    tiling.detDenseFirst = bestG;
+                    tiling.detBufNum = bestDbl;
+                    tiling.detPrivDkv = 1;
+                    tiling.wideDvResident = 1;
+                    tiling.usedCoreNum = bestTotalCores;
+                    tiling.detMaxRound = 1;
+                    tiling.detCastChunkRows = 16;
+                    tiling.dqPostAbsorb = 0;
+                    tiling.continuousBlockNum = 1;
+                    tiling.dqVecNum = 0;
+                    tiling.dkVecNum = 0;
+                    tiling.dvVecNum = 0;
+
+                    const uint64_t dqPairSize = static_cast<uint64_t>(bestG) * bestDbl * onePairDqBytes;
+                    const uint64_t deltaWsSize = tiling.totalQ * tiling.qHeadNum * 8ULL;
+
+                    tiling.dqOffset = MULTI_CORE_SYNC_BYTES;
+                    tiling.deltaOffset = tiling.dqOffset + RoundUpU64(dqPairSize, GM_ALIGNMENT);
+                    tiling.dkPrivOffset = 0;
+                    tiling.dvPrivOffset = 0;
+                    tiling.workspaceSize = tiling.deltaOffset + RoundUpU64(deltaWsSize, GM_ALIGNMENT);
+                    tiling.dqDetOffset = 0;
+                    tiling.dkOffset = 0;
+                    tiling.dvOffset = 0;
+                    tiling.dkDetOffset = 0;
+                    tiling.dvDetOffset = 0;
+                    return 0;
+                }
+            }
+        }
         // A mildly ragged square batch can share a padded column grid. The
         // decoder drops absent tiles before forming addresses or publishing a cast.
         const bool wideMha = tiling.groupSize == 1 && info.qkHeadDim == 256 && info.vHeadDim == 256;

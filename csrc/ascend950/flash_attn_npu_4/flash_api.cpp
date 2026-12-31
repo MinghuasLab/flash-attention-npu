@@ -341,6 +341,22 @@ std::vector<at::Tensor> mha_combine(at::Tensor out_partial, at::Tensor lse_parti
     return {out, lse_out};
 }
 
+static std::vector<at::Tensor>
+mha_bwd_no_sink(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor out, at::Tensor softmax_lse,
+                std::optional<at::Tensor> dq_, std::optional<at::Tensor> dk_, std::optional<at::Tensor> dv_,
+                std::optional<at::Tensor> cu_seqlens_q_, std::optional<at::Tensor> cu_seqlens_k_,
+                std::optional<at::Tensor> seqused_q_, std::optional<at::Tensor> seqused_k_,
+                std::optional<int64_t> max_seqlen_q_, std::optional<int64_t> max_seqlen_k_,
+                std::optional<double> softmax_scale_, bool is_causal, int64_t window_size_left,
+                int64_t window_size_right, double softcap, bool deterministic, int64_t sm_margin, int64_t layout,
+                FagTndUpload* upload)
+{
+    return mha_bwd(std::move(dout), std::move(q), std::move(k), std::move(v), std::move(out), std::move(softmax_lse),
+                   std::move(dq_), std::move(dk_), std::move(dv_), std::move(cu_seqlens_q_), std::move(cu_seqlens_k_),
+                   std::move(seqused_q_), std::move(seqused_k_), max_seqlen_q_, max_seqlen_k_, softmax_scale_,
+                   is_causal, window_size_left, window_size_right, softcap, deterministic, sm_margin, layout, upload);
+}
+
 PYBIND11_MODULE(flash_attn_npu_4_950, m)
 {
     fa_profile::RegisterProfilingCallback();
@@ -353,7 +369,7 @@ PYBIND11_MODULE(flash_attn_npu_4_950, m)
           py::arg("pack_gqa"), py::arg("learnable_sink"), py::arg("return_lse"), py::arg("scheduler_metadata"),
           py::arg("layout"), py::arg("q_descale"), py::arg("k_descale"), py::arg("v_descale"),
           py::arg("build_scheduler_metadata") = false);
-    m.def("_bwd_cross", fag_cross::Bind<FagTndUpload>(&mha_bwd));
+    m.def("_bwd_cross", fag_cross::Bind<FagTndUpload>(&mha_bwd_no_sink));
     m.def("_bwd_dense", &mha_bwd_dense);
     m.def("_bwd_dense_replay",
           [](const at::Tensor& dout, const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
@@ -383,7 +399,7 @@ PYBIND11_MODULE(flash_attn_npu_4_950, m)
           py::arg("cu_seqlens_k"), py::arg("seqused_q"), py::arg("seqused_k"), py::arg("max_seqlen_q"),
           py::arg("max_seqlen_k"), py::arg("softmax_scale"), py::arg("causal"), py::arg("window_size_left"),
           py::arg("window_size_right"), py::arg("softcap"), py::arg("deterministic"), py::arg("sm_margin"),
-          py::arg("layout"), py::arg("upload") = nullptr);
+          py::arg("layout"), py::arg("upload") = nullptr, py::arg("sink") = py::none(), py::arg("dsink") = py::none());
     m.def("get_scheduler_metadata", &get_scheduler_metadata, "Precompute scheduler metadata", py::arg("batch_size"),
           py::arg("max_seqlen_q"), py::arg("max_seqlen_k"), py::arg("num_heads_q"), py::arg("num_heads_kv"),
           py::arg("headdim"), py::arg("headdim_v"), py::arg("cache_seqlens"), py::arg("cu_seqlens_q"),

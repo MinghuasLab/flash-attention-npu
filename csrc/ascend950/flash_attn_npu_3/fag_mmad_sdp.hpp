@@ -209,7 +209,7 @@ struct BlockMmadTla<MmadAscend950FagSdP<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FL
     template <class TensorA, class TensorB, class TensorC, class TensorV>
     CATLASS_DEVICE void ComputeS(TensorA& tensorA, TensorB& tensorB, TensorC& tensorC, GemmCoord const& actualShape,
                                  bool loadK, uint32_t taskPing, bool prefetchV, TensorV& tensorV, uint32_t vSkvActual,
-                                 uint32_t vDActual, bool loadQ = true)
+                                 uint32_t vDActual, bool loadQ = true, bool ktPrefetched = false)
     {
         uint32_t sqActual = actualShape.m();
         uint32_t skvActual = actualShape.n();
@@ -237,7 +237,7 @@ struct BlockMmadTla<MmadAscend950FagSdP<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FL
             CopyGmToL1A(rowqBuf, tensorA, sqActual, dActual, sqRound, dRound, qEvent);
 #endif
         }
-        if (loadK) {
+        if (loadK && !ktPrefetched) {
             CopyGmToL1BT(l1KT, tensorB, dActual, skvActual, dRound, skvRound, L1_EVENT_KT);
         }
         if (prefetchV) {
@@ -264,7 +264,7 @@ struct BlockMmadTla<MmadAscend950FagSdP<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FL
      */
     template <class TensorA, class TensorB, class TensorC>
     CATLASS_DEVICE void ComputeDP(TensorA& tensorA, TensorB& tensorB, TensorC& tensorC, GemmCoord const& actualShape,
-                                  bool loadV, bool waitV, uint32_t taskPing, bool loadDY = true)
+                                  bool loadV, bool waitV, uint32_t taskPing, bool loadDY = true, bool useSlot1 = false)
     {
         uint32_t sqActual = actualShape.m();
         uint32_t skvActual = actualShape.n();
@@ -279,7 +279,7 @@ struct BlockMmadTla<MmadAscend950FagSdP<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FL
 #ifndef FAG_COLUMN_SCHEDULE_KERNEL
         uint32_t slotC = l0CListId;
 #else
-        uint32_t slotC = reserveSecondC ? 0 : l0CListId;
+        uint32_t slotC = reserveSecondC ? (useSlot1 ? 1U : 0U) : l0CListId;
         auto rowdyBuf = l1Dy[useOwnedRows ? 0U : dyBuf][ownedRowOffset];
         if (ownedRowHit) {
             PublishResidentRow(dyEvent);
@@ -330,6 +330,24 @@ struct BlockMmadTla<MmadAscend950FagSdP<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FL
         const uint32_t dyBuf = DyBufOf(taskPing);
         const uint32_t dyEvent = DySlotOf(taskPing);
         CopyGmToL1A(l1Dy[dyBuf], tensorA, sqActual, dActual, sqRound, dRound, dyEvent);
+    }
+
+    /** Prefetch K^T into resident l1KT after prior owner released L1_EVENT_KT. */
+    template <class TensorB>
+    CATLASS_DEVICE void PrefetchKT(TensorB& tensorB, uint32_t skvActual, uint32_t dActual)
+    {
+        uint32_t skvRound = RoundUp<L1BAlignHelper::N_ALIGNED>(skvActual);
+        uint32_t dRound = RoundUp<L1AAlignHelper::K_ALIGNED>(dActual);
+        CopyGmToL1BT(l1KT, tensorB, dActual, skvActual, dRound, skvRound, L1_EVENT_KT);
+    }
+
+    /** Prefetch V^T into resident l1VT after prior owner released L1_EVENT_VT. */
+    template <class TensorV>
+    CATLASS_DEVICE void PrefetchVT(TensorV& tensorV, uint32_t skvActual, uint32_t dActual)
+    {
+        uint32_t skvRound = RoundUp<L1BAlignHelper::N_ALIGNED>(skvActual);
+        uint32_t dRound = RoundUp<L1AAlignHelper::K_ALIGNED>(dActual);
+        CopyGmToL1BT(l1VT, tensorV, dActual, skvActual, dRound, skvRound, L1_EVENT_VT);
     }
 
     CATLASS_DEVICE

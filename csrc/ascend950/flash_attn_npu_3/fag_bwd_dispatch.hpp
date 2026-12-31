@@ -32,6 +32,9 @@ void LaunchPlanned(const LaunchArgs& args, bool causalPlan);
 template <typename DType>
 void LaunchMla(const LaunchArgs& args);
 
+template <typename DType>
+void LaunchWideDetTnd(const LaunchArgs& args);
+
 template <typename DType, bool Deterministic>
 void LaunchForLayout(const LaunchArgs& args, bool isMla, bool singleVec)
 {

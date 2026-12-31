@@ -125,6 +125,15 @@ def bwd_mla_kernel(dtype_key: str) -> Kernel:
     return Kernel(dtype_key, "mla", f"bwd_dispatch_{dtype_key}_mla.cpp", content)
 
 
+def bwd_wide_det_kernel() -> Kernel:
+    content = (
+        PRELUDE
+        + "// v3/v4 (950) dedicated D=256 uniform packed BF16 TND deterministic dispatch.\n\n"
+        '#include "fag_bwd_wide_det_dispatch.hpp"\n'
+    )
+    return Kernel("bf16", "tnd", "bwd_dispatch_wide_det_bf16_tnd.cpp", content)
+
+
 def get_all_kernels() -> List[Kernel]:
     bwd_dtypes = ("fp16", "bf16")
     return (
@@ -145,6 +154,7 @@ def get_all_kernels() -> List[Kernel]:
         ]
         + [bwd_dense_kernel(dtype) for dtype in bwd_dtypes]
         + [bwd_mla_kernel(dtype) for dtype in bwd_dtypes]
+        + [bwd_wide_det_kernel()]
         + [bwd_planned_kernel(dtype) for dtype in bwd_dtypes]
     )
 

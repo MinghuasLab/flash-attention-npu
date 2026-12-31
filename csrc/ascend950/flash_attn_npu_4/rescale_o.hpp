@@ -131,10 +131,108 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         glByteOff_ = glSlotByteOff_[slot];
     }
 
+    __aicore__ inline void SetTaskSink(uint32_t qNStartIdx, uint32_t qNBlockSize, bool applySink)
+    {
+        qNStartIdx_ = qNStartIdx;
+        qNBlockSize_ = qNBlockSize;
+        applySink_ = hasSink_ && applySink;
+    }
+
+    // Fold per-head learnable_sink into the task's final FP32 row statistics
+    // once at epilogue finalize time (matching FA4 finalize-time sink):
+    //   mNew = max(m, s),  lNew = l * exp(m - mNew) + exp(s - mNew)
+    //   glDiv = l + exp(s - m)  (stored in LM scratch for O = GO / glDiv)
+    // Online softmax tiles stay identical to the no-sink path so P keeps its
+    // full [0, 1] dynamic range in BF16/FP16 with no subnormal loss.
+    __simd_vf__ static inline void ApplySinkVF(__ubuf__ float* gmUb, __ubuf__ float* glUb, __ubuf__ float* lmUb,
+                                               uint32_t rowCount)
+    {
+        using namespace AscendC::MicroAPI;
+        RegTensor<float> mReg, lReg, sReg;
+        RegTensor<float> mNew, corr, expSink, lNew;
+        RegTensor<float> diff, diffClamped, expDiff, glDiv;
+        RegTensor<float> oneReg, infReg;
+        uint32_t remaining = rowCount;
+        MaskReg mask =
+            rowCount == RESCALE_ROW_MAX_ELEM_NUM ? CreateMask<float, MaskPattern::ALL>() : UpdateMask<float>(remaining);
+        LoadAlign<float, LoadDist::DIST_NORM>(mReg, gmUb);
+        LoadAlign<float, LoadDist::DIST_NORM>(lReg, glUb);
+        LoadAlign<float, LoadDist::DIST_NORM>(sReg, lmUb);
+
+        Duplicate(oneReg, 1.0f);
+        Duplicate(infReg, std::numeric_limits<float>::infinity());
+
+        MaskReg emptyMask;
+        Compares<float, AscendC::CMPMODE::LE>(emptyMask, mReg, -1.0e37f, mask);
+
+        Max(mNew, mReg, sReg, mask);
+        ExpSub(corr, mReg, mNew, mask);
+        ExpSub(expSink, sReg, mNew, mask);
+        Mul(lNew, lReg, corr, mask);
+        Add(lNew, lNew, expSink, mask);
+        Select(mNew, sReg, mNew, emptyMask);
+        Select(lNew, oneReg, lNew, emptyMask);
+
+        Sub(diff, sReg, mReg, mask);
+        MaskReg hugeMask;
+        Compares<float, AscendC::CMPMODE::GT>(hugeMask, diff, 87.0f, mask);
+        Mins(diffClamped, diff, 87.0f, mask);
+        Exp(expDiff, diffClamped, mask);
+        Add(glDiv, lReg, expDiff, mask);
+        Select(glDiv, infReg, glDiv, hugeMask);
+        Select(glDiv, infReg, glDiv, emptyMask);
+
+        StoreAlign<float, StoreDist::DIST_NORM_B32>(gmUb, mNew, mask);
+        StoreAlign<float, StoreDist::DIST_NORM_B32>(glUb, lNew, mask);
+        StoreAlign<float, StoreDist::DIST_NORM_B32>(lmUb, glDiv, mask);
+    }
+
+    __aicore__ inline void ApplySinkAtFinalize(uint32_t rowStart, uint32_t rowCount, uint32_t qSBlockSize)
+    {
+        auto lmSlot = lmUbTensor32[lmByteOff_ / sizeof(float)];
+        if (qNBlockSize_ == 1U) {
+            float sinkVal = gSink_.GetValue(qNStartIdx_);
+            AscendC::Duplicate(lmSlot, sinkVal, RESCALE_ROW_MAX_ELEM_NUM);
+            AscendC::PipeBarrier<PIPE_V>();
+        } else {
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            uint32_t groupRow = rowStart;
+            uint32_t ubIdx = 0U;
+            uint32_t remaining = rowCount;
+            while (remaining > 0U) {
+                uint32_t headOff = groupRow / qSBlockSize;
+                uint32_t localS = groupRow % qSBlockSize;
+                uint32_t count = qSBlockSize - localS;
+                count = count < remaining ? count : remaining;
+                float sinkVal = gSink_.GetValue(qNStartIdx_ + headOff);
+                for (uint32_t r = 0U; r < count; ++r) {
+                    lmSlot.SetValue(ubIdx + r, sinkVal);
+                }
+                groupRow += count;
+                ubIdx += count;
+                remaining -= count;
+            }
+            for (uint32_t r = rowCount; r < RESCALE_ROW_MAX_ELEM_NUM; ++r) {
+                lmSlot.SetValue(r, 0.0f);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        ApplySinkVF((__ubuf__ float*)GmAddr(), (__ubuf__ float*)GlAddr(), (__ubuf__ float*)LmAddr(), rowCount);
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+
     template <class Resource>
-    __aicore__ inline BlockEpilogue(Resource& resource, const fa950_plan::UbPlan& ub, bool enableRescaleSkip_ = false)
+    __aicore__ inline BlockEpilogue(Resource& resource, const fa950_plan::UbPlan& ub, bool enableRescaleSkip_ = false,
+                                    GM_ADDR sink = nullptr)
     {
         enableRescaleSkip = enableRescaleSkip_;
+        if (sink != nullptr) {
+            gSink_.SetGlobalBuffer((__gm__ float*)sink);
+            hasSink_ = true;
+        }
         // The three per-tile skip slots follow the extra task statistics in
         // the UB tail, at the same offset used by online softmax.
         skipUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(
@@ -300,12 +398,19 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
                 skip = !FULL_QUANT_FP8 && !isFirstKvSTile && enableRescaleSkip && rowNumCurSubCore >= 64U &&
                        DmAllOne(curTileMod);
             }
+            __ubuf__ ElementOTmp* glDivUb = glUb;
+            if constexpr (!FULL_QUANT_FP8) {
+                if (applySink_) {
+                    ApplySinkAtFinalize(rowOffsetCurSubCore, rowNumCurSubCore, qSBlockSize);
+                    glDivUb = (__ubuf__ ElementOTmp*)LmAddr();
+                }
+            }
             if (castFinalOutput) {
-                FinalizeOutput<ColBlocks, HeadDimAligned64, true>(goUb, previousGoUb, loUb, dmUb, glUb,
+                FinalizeOutput<ColBlocks, HeadDimAligned64, true>(goUb, previousGoUb, loUb, dmUb, glDivUb,
                                                                   rowNumCurSubCore, colNumCurSubCore, colStride,
                                                                   tailCols, isFirstKvSTile, skip);
             } else {
-                FinalizeOutput<ColBlocks, HeadDimAligned64, false>(goUb, previousGoUb, loUb, dmUb, glUb,
+                FinalizeOutput<ColBlocks, HeadDimAligned64, false>(goUb, previousGoUb, loUb, dmUb, glDivUb,
                                                                    rowNumCurSubCore, colNumCurSubCore, colStride,
                                                                    tailCols, isFirstKvSTile, skip);
             }
@@ -534,9 +639,16 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
             return;
         }
         // All 512 columns hold their final FP32 accumulator now: normalize
-        // once with the task's final GL, then reuse the established cast,
-        // masked-row zeroing and output paths on the complete GO block.
-        NormalizeD512<ElementOTmp>(goUb, glUb, rowNumCurSubCore, colStride);
+        // once with the task's final GL (or sink-adjusted divisor), then reuse
+        // the established cast, masked-row zeroing and output paths.
+        __ubuf__ ElementOTmp* glDivUb = glUb;
+        if constexpr (!FULL_QUANT_FP8) {
+            if (applySink_) {
+                ApplySinkAtFinalize(rowOffsetCurSubCore, rowNumCurSubCore, qSBlockSize);
+                glDivUb = (__ubuf__ ElementOTmp*)LmAddr();
+            }
+        }
+        NormalizeD512<ElementOTmp>(goUb, glDivUb, rowNumCurSubCore, colStride);
         AscendC::PipeBarrier<PIPE_V>();
         if (zeroRowCount > 0U) {
             AscendC::Duplicate(goUbTensor32, static_cast<ElementOTmp>(0), zeroRowCount * colStride);
@@ -680,8 +792,10 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         if (rowCount == 0U) {
             return;
         }
-        if (hasLseScratch_ && qNBlockSize == 1U && fullyMaskedRowsPerHead == 0U &&
-            (qSeqlen == 0U || (delStartRow == 0 && delEndRow == static_cast<int32_t>(qSeqlen)))) {
+        const bool noMaskedInfOverride =
+            hasSink_ || (fullyMaskedRowsPerHead == 0U &&
+                         (qSeqlen == 0U || (delStartRow == 0 && delEndRow == static_cast<int32_t>(qSeqlen))));
+        if (hasLseScratch_ && qNBlockSize == 1U && noMaskedInfOverride) {
             // The dedicated 256-byte scratch keeps LSE independent of the
             // preceding O DMA: no wait for MTE3_V(4) and no GO aliasing.
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
@@ -696,8 +810,7 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
         AscendC::PipeBarrier<PIPE_V>();
-        if (qNBlockSize == 1U && fullyMaskedRowsPerHead == 0U &&
-            (qSeqlen == 0U || (delStartRow == 0 && delEndRow == static_cast<int32_t>(qSeqlen)))) {
+        if (qNBlockSize == 1U && noMaskedInfOverride) {
             // A single head's LSE rows are contiguous in GM. Use the output
             // scratch protected by MTE3_V(4), not LM, which the next softmax
             // may overwrite before this DMA completes.
@@ -719,7 +832,7 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
                       lmUbTensor32[lmByteOff_ / sizeof(float)].template ReinterpretCast<uint32_t>(),
                       CeilDiv(rowCount, FLOAT_BLOCK_SIZE), AscendC::BrcbRepeatParams(1, 8));
         AscendC::PipeBarrier<PIPE_V>();
-        if (fullyMaskedRowsPerHead != 0U) {
+        if (!hasSink_ && fullyMaskedRowsPerHead != 0U) {
             if (qNBlockSize == 1U) {
                 uint32_t firstLocalS = rowStart % qSBlockSize;
                 if (firstLocalS < fullyMaskedRowsPerHead) {
@@ -748,7 +861,9 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
                 }
             }
         }
-        InvalidSwaLseRows(rowStart, rowCount, qSBlockSize, delStartRow, delEndRow, qSeqlen, qSTileStart);
+        if (!hasSink_) {
+            InvalidSwaLseRows(rowStart, rowCount, qSBlockSize, delStartRow, delEndRow, qSeqlen, qSTileStart);
+        }
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
@@ -1405,6 +1520,11 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
     bool enableRescaleSkip{false};
     float vDequantScale_ = 1.0f;
     bool hasLseScratch_ = false;
+    bool hasSink_ = false;
+    bool applySink_ = false;
+    uint32_t qNStartIdx_ = 0U;
+    uint32_t qNBlockSize_ = 1U;
+    AscendC::GlobalTensor<float> gSink_;
     // OTmp slot of the retained first PV, or -1 when nothing is held.
     int32_t heldFirstBuf_ = -1;
     AscendC::LocalTensor<ElementOTmp> loUbTensor[UB_OTMP_BUF_STAGES];

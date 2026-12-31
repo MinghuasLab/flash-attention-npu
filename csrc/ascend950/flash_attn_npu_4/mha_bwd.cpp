@@ -24,6 +24,7 @@
 #include "device_triu_mask.h"
 // Reuse Ascend950 v3 FAG kernels in place (same pattern as 910 v2 → v3).
 #include "../flash_attn_npu_3/fag_bwd_dispatch.hpp"
+#include "fag_bwd_sink.hpp"
 #include "../flash_attn_npu_3/fag_dkv_cast_host.hpp"
 #include "../flash_attn_npu_3/fag_tiling.cpp"
 #include "../flash_attn_npu_3/fag_mla_tiling.hpp"
@@ -59,15 +60,18 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
                                 std::optional<at::Tensor> seqused_k_, std::optional<int64_t> max_seqlen_q_,
                                 std::optional<int64_t> max_seqlen_k_, std::optional<double> softmax_scale_,
                                 bool is_causal, int64_t window_size_left, int64_t window_size_right, double softcap,
-                                bool deterministic, int64_t sm_margin, int64_t layout, FagTndUpload* upload)
+                                bool deterministic, int64_t sm_margin, int64_t layout, FagTndUpload* upload = nullptr,
+                                std::optional<at::Tensor> sink_ = std::nullopt,
+                                std::optional<at::Tensor> dsink_ = std::nullopt)
 {
     const c10::OptionalDeviceGuard device_guard(device_of(q));
     const auto current_stream = c10_npu::getCurrentNPUStream();
     const bool is_varlen = cu_seqlens_q_.has_value();
-    if (upload && upload->plan.key && upload->device.defined() && is_varlen && !dq_ && !dk_ && !dv_ && cu_seqlens_q_ &&
-        cu_seqlens_k_ && !seqused_q_ && !seqused_k_ && !is_causal && !deterministic && softcap == 0.0 &&
-        window_size_left == -1 && window_size_right == -1 && upload->stream == current_stream.unwrap() &&
-        cu_seqlens_q_->device().is_cpu() && cu_seqlens_k_->device().is_cpu() && max_seqlen_q_ && max_seqlen_k_) {
+    if (upload && upload->plan.key && upload->device.defined() && is_varlen && !dq_ && !dk_ && !dv_ && !sink_ &&
+        !dsink_ && cu_seqlens_q_ && cu_seqlens_k_ && !seqused_q_ && !seqused_k_ && !is_causal && !deterministic &&
+        softcap == 0.0 && window_size_left == -1 && window_size_right == -1 &&
+        upload->stream == current_stream.unwrap() && cu_seqlens_q_->device().is_cpu() &&
+        cu_seqlens_k_->device().is_cpu() && max_seqlen_q_ && max_seqlen_k_) {
         const auto* cq = cu_seqlens_q_->const_data_ptr<int32_t>();
         const auto* ck = cu_seqlens_k_->const_data_ptr<int32_t>();
         const auto& ends = upload->plan.key->ends;
@@ -154,6 +158,20 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
                 "Ascend950 v4 bwd: deterministic with head dimension > 256 is not supported yet");
     TORCH_CHECK(dout.size(-1) == v_head_dim && out.size(-1) == v_head_dim,
                 "Ascend950 v4 bwd: dout/out head dimension must match v");
+    TORCH_CHECK(!dsink_.has_value() || sink_.has_value(), "mha_bwd: dsink requires sink");
+    if (sink_.has_value()) {
+        const auto validSink = [&](const at::Tensor& tensor) {
+            return tensor.dim() == 1 && tensor.size(0) == num_heads && tensor.device() == q.device() &&
+                   (tensor.scalar_type() == at::kFloat || tensor.scalar_type() == at::kBFloat16 ||
+                    tensor.scalar_type() == at::kHalf);
+        };
+        TORCH_CHECK(
+            validSink(*sink_),
+            "mha_bwd: sink must be a 1D float32/bfloat16/float16 tensor of length num_heads on the query device");
+        TORCH_CHECK(!dsink_.has_value() || (validSink(*dsink_) && dsink_->is_contiguous() &&
+                                            dsink_->scalar_type() == sink_->scalar_type()),
+                    "mha_bwd: dsink must be contiguous, match sink dtype/shape, and lie on the query device");
+    }
 
     at::Tensor dq = dq_.has_value() ? dq_.value() : at::empty(q.sizes(), q.options());
     at::Tensor dk = dk_.has_value() ? dk_.value() : at::empty(k.sizes(), k.options());
@@ -597,6 +615,62 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
                               std::move(profile), [launch, workspace, tiling_device] { launch(); });
     } else {
         fa_profile::LaunchAiCore(stream, launch_cores, profile, launch);
+    }
+
+    if (dsink_.has_value()) {
+        at::Tensor lse_contig = softmax_lse.contiguous();
+        if (is_varlen) {
+            TORCH_CHECK(lse_contig.dim() == 2 && lse_contig.size(0) == num_heads && lse_contig.size(1) == q.size(0) &&
+                            lse_contig.scalar_type() == at::kFloat && lse_contig.device() == q.device(),
+                        "mha_bwd: TND LSE must be float32 [Hq, total_q] on q device");
+        } else {
+            TORCH_CHECK(lse_contig.dim() == 3 && lse_contig.size(0) == batch_size && lse_contig.size(1) == num_heads &&
+                            lse_contig.size(2) == q_seqlen && lse_contig.scalar_type() == at::kFloat &&
+                            lse_contig.device() == q.device(),
+                        "mha_bwd: LSE must be float32 [B, Hq, Sq] on q device");
+        }
+        at::Tensor sink_f32 =
+            sink_->scalar_type() == at::kFloat ? sink_->contiguous() : sink_->to(at::kFloat).contiguous();
+        at::Tensor dsink_f32 =
+            dsink_->scalar_type() == at::kFloat ? *dsink_ : at::empty({num_heads}, q.options().dtype(at::kFloat));
+        at::Tensor sink_partial = at::empty({num_heads, static_cast<int64_t>(aiv_num)}, q.options().dtype(at::kFloat));
+        const auto sink_stream = current_stream.stream(true);
+        fag_bwd::FagSinkLaunchArgs sink_args{};
+        sink_args.stream = sink_stream;
+        sink_args.blockDim = aic_num;
+        sink_args.aivNum = aiv_num;
+        sink_args.dout = ptr(dout);
+        sink_args.out = ptr(out);
+        sink_args.softmaxLse = ptr(lse_contig);
+        sink_args.sink = ptr(sink_f32);
+        sink_args.dsink = ptr(dsink_f32);
+        sink_args.partial = ptr(sink_partial);
+        sink_args.cuSeqlensQ = is_varlen ? ptr(cu_q_device) : nullptr;
+        sink_args.sequsedQ = seq_used_q;
+        sink_args.batch = static_cast<uint64_t>(batch_size);
+        sink_args.qSeqlen = static_cast<uint64_t>(q_seqlen);
+        sink_args.totalQ = static_cast<uint64_t>(is_varlen ? q.size(0) : batch_size * q_seqlen);
+        sink_args.qHeadNum = static_cast<uint64_t>(num_heads);
+        sink_args.vHeadDim = static_cast<uint64_t>(v_head_dim);
+        sink_args.doutBatchStride = is_varlen ? 0U : static_cast<uint64_t>(dout.stride(0));
+        sink_args.doutSeqStride = static_cast<uint64_t>(dout.stride(is_varlen ? 0 : 1));
+        sink_args.doutHeadStride = static_cast<uint64_t>(dout.stride(is_varlen ? 1 : 2));
+        sink_args.outBatchStride = is_varlen ? 0U : static_cast<uint64_t>(out.stride(0));
+        sink_args.outSeqStride = static_cast<uint64_t>(out.stride(is_varlen ? 0 : 1));
+        sink_args.outHeadStride = static_cast<uint64_t>(out.stride(is_varlen ? 1 : 2));
+        sink_args.isTnd = is_varlen ? 1U : 0U;
+        sink_args.isBf16 = is_bf16 ? 1U : 0U;
+        fa_profile::LaunchAiCore(
+            sink_stream, aic_num,
+            {FA_DFX_IN(dout, out, lse_contig, sink_f32, cu_q_device, seqused_q_), FA_DFX_OUT(dsink_f32)},
+            [&] { fag_bwd::launch_fag_sink_grad_950(sink_args); });
+        c10_npu::NPUCachingAllocator::recordStream(lse_contig.storage().data_ptr(), current_stream);
+        c10_npu::NPUCachingAllocator::recordStream(sink_f32.storage().data_ptr(), current_stream);
+        c10_npu::NPUCachingAllocator::recordStream(dsink_f32.storage().data_ptr(), current_stream);
+        c10_npu::NPUCachingAllocator::recordStream(sink_partial.storage().data_ptr(), current_stream);
+        if (dsink_->scalar_type() != at::kFloat) {
+            dsink_->copy_(dsink_f32);
+        }
     }
 
     if (upload) {

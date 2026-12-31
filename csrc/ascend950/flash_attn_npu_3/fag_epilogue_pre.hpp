@@ -41,6 +41,7 @@ class FagPre {
         const bool causalPlan = tiling_->detKind == fag_det::KIND_BALANCED_COLUMN &&
                                 tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::CAUSAL);
         const bool grouped = tiling_->detDenseFirst || causalPlan || tiling_->detKind == fag_det::KIND_GQA_CAUSAL ||
+                             fag_det::IsWideDetTnd(tiling_->detKind) ||
 #endif
                              tiling_->detKind == fag_det::KIND_PADDED_COLUMN ||
                              (tiling_->layout != static_cast<uint32_t>(FAGTiling950::Layout::TND) &&

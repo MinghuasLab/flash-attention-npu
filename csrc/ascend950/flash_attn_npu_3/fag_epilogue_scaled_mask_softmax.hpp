@@ -60,7 +60,8 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
 #ifndef FAG_COLUMN_SCHEDULE_KERNEL
                                    uint64_t s1RealSize, uint32_t subBlockIdx)
 #else
-                                   uint64_t s1RealSize, uint32_t subBlockIdx, bool rowsPrefetched = false)
+                                   uint64_t s1RealSize, uint32_t subBlockIdx, bool rowsPrefetched = false,
+                                   bool skipUnmasked = false)
 #endif
     {
         // Intermediate row stride is always 128 elements. s2Extend is the
@@ -71,6 +72,9 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
         // ubPTensor: [128 / C0, s1RealSize + 1, C0]
         // l1PTensor: [128 / C0, AlignUp(block.s1Extend, 16), C0]
 
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        bool needMask = IS_ATTEN_MASK;
+#endif
         // 1. Copy in attenMask
         if constexpr (IS_ATTEN_MASK) {
             if (tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::CAUSAL)) {
@@ -101,6 +105,11 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
                         AscendC::DataCopyPad(attenMaskUbTensor, attenMaskGm.data()[maskGmOffset], maskCopyParams,
                                              maskPadParams);
                     }
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+                } else if (skipUnmasked) {
+                    // The whole slice is below the diagonal. The unmasked VF ignores the previous tile's mask.
+                    needMask = false;
+#endif
                 } else {
                     // This AIV slice lies completely below the causal diagonal.
                     // Clear the reusable ping/pong mask slot so a previous masked
@@ -109,8 +118,13 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
                                        static_cast<uint32_t>(s1RealSize) * S2_ROW_STRIDE);
                 }
             } else if (tiling_->maskType == static_cast<uint32_t>(FAGTiling950::MaskType::BAND)) {
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+                ProcessBandMask(block, attenMaskGm, attenMaskUbTensor, ubPTensor, mte2ToVEvent, vToMte2Event,
+                                mte3ToVEvent, s1RealSize, subBlockIdx, skipUnmasked, needMask);
+#else
                 ProcessBandMask(block, attenMaskGm, attenMaskUbTensor, ubPTensor, mte2ToVEvent, vToMte2Event,
                                 mte3ToVEvent, s1RealSize, subBlockIdx);
+#endif
             }
         }
 
@@ -129,7 +143,7 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
             const auto lseGmOffset = softmaxLseGm.layout()(softmaxLseGm.coord());
             AscendC::DataCopyPad(lseUbTensor, softmaxLseGm.data()[lseGmOffset], copyParams, padParams);
         }
-        if (!rowsPrefetched || IS_ATTEN_MASK) {
+        if (!rowsPrefetched || needMask) {
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
         }
@@ -145,12 +159,22 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
         }
 
         // 3. scale + optional softcap + mask + exp(S-LSE) + Cast + Nd2Nz
-        MulsMaskSimpleSoftmax<IS_ATTEN_MASK, IS_SOFTCAP>(
-            reinterpret_cast<__ubuf__ ElementP*>(ubPTensor.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ ElementS*>(ubMm1Tensor.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint8_t*>(attenMaskUbTensor.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(lseUbTensor.GetPhyAddr()), static_cast<uint16_t>(s1RealSize),
-            block.s2Extend, scaleValue, softcapValue);
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        if (IS_ATTEN_MASK && !needMask) {
+            MulsMaskSimpleSoftmax<false, IS_SOFTCAP>(
+                reinterpret_cast<__ubuf__ ElementP*>(ubPTensor.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ ElementS*>(ubMm1Tensor.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint8_t*>(attenMaskUbTensor.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float*>(lseUbTensor.GetPhyAddr()), static_cast<uint16_t>(s1RealSize),
+                block.s2Extend, scaleValue, softcapValue);
+        } else
+#endif
+            MulsMaskSimpleSoftmax<IS_ATTEN_MASK, IS_SOFTCAP>(
+                reinterpret_cast<__ubuf__ ElementP*>(ubPTensor.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ ElementS*>(ubMm1Tensor.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint8_t*>(attenMaskUbTensor.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float*>(lseUbTensor.GetPhyAddr()), static_cast<uint16_t>(s1RealSize),
+                block.s2Extend, scaleValue, softcapValue);
         if constexpr (IS_SOFTCAP) {
             AscendC::PipeBarrier<PIPE_V>();
         }
@@ -323,7 +347,12 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
     template <class TensorMaskGm, class TensorMaskUb, class TensorPUb>
     CATLASS_DEVICE void ProcessBandMask(FAGBlockInfo const& block, TensorMaskGm const& maskGm, TensorMaskUb maskUb,
                                         TensorPUb preMaskUb, event_t mte2ToVEvent, event_t vToMte2Event,
+#ifndef FAG_COLUMN_SCHEDULE_KERNEL
                                         event_t mte3ToVEvent, uint32_t rows, uint32_t subBlockIdx)
+#else
+                                        event_t mte3ToVEvent, uint32_t rows, uint32_t subBlockIdx, bool skipUnmasked,
+                                        bool& needMask)
+#endif
     {
         const int64_t causalDelta =
             static_cast<int64_t>(block.s1Start) + static_cast<int64_t>(subBlockIdx) * block.firstHalfRealS1 +
@@ -331,23 +360,38 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
         const int64_t nextDelta = causalDelta + tiling_->s2Token;
         const int64_t preDelta = causalDelta - tiling_->s1Token - 1;
         const bool applyNext = tiling_->s2Token != INT32_MAX && nextDelta < block.s2Extend;
-        const bool applyPre = tiling_->s1Token != INT32_MAX && preDelta + 1 + rows > 0;
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+        const int64_t prePad = skipUnmasked ? 0 : 1;
+#else
+        constexpr int64_t prePad = 1;
+#endif
+        const bool applyPre = tiling_->s1Token != INT32_MAX && preDelta + prePad + static_cast<int64_t>(rows) > 0;
+        if (!applyNext && !applyPre) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent);
+#ifdef FAG_COLUMN_SCHEDULE_KERNEL
+            if (skipUnmasked) {
+                needMask = false;
+                return;
+            }
+#endif
+            AscendC::Duplicate(maskUb, static_cast<uint8_t>(0), rows * S2_ROW_STRIDE);
+            return;
+        }
         if (applyNext) {
             CopyBandMask(maskGm, maskUb, nextDelta, rows, block.s2Extend);
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent);
+        if (!applyPre) {
+            return;
+        }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(vToMte2Event);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(vToMte2Event);
-        if (applyPre) {
-            auto pre = preMaskUb.template ReinterpretCast<uint8_t>();
-            CopyBandMask(maskGm, pre, preDelta, rows, block.s2Extend);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
-            MergeBandMasks(reinterpret_cast<__ubuf__ uint8_t*>(maskUb.GetPhyAddr()),
-                           reinterpret_cast<__ubuf__ uint8_t*>(pre.GetPhyAddr()), rows * S2_ROW_STRIDE, applyNext);
-        } else if (!applyNext) {
-            AscendC::Duplicate(maskUb, static_cast<uint8_t>(0), rows * S2_ROW_STRIDE);
-        }
+        auto pre = preMaskUb.template ReinterpretCast<uint8_t>();
+        CopyBandMask(maskGm, pre, preDelta, rows, block.s2Extend);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
+        MergeBandMasks(reinterpret_cast<__ubuf__ uint8_t*>(maskUb.GetPhyAddr()),
+                       reinterpret_cast<__ubuf__ uint8_t*>(pre.GetPhyAddr()), rows * S2_ROW_STRIDE, applyNext);
     }
 
     template <class TensorMaskGm, class TensorMaskUb>

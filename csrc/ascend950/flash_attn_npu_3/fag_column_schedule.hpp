@@ -5,12 +5,19 @@
 
 namespace fag_det {
 using fag_det_host::KIND_BALANCED_COLUMN;
+using fag_det_host::KIND_BAND_COLUMN;
 using fag_det_host::KIND_GQA_CAUSAL;
 using fag_det_host::KIND_HEAD_CAUSAL;
 using fag_det_host::KIND_HEAD_DENSE;
 using fag_det_host::KIND_PADDED_COLUMN;
 using fag_det_host::KIND_RAGGED_COLUMN;
 using fag_det_host::KIND_SHORT_PAIR;
+using fag_det_host::KIND_WIDE_PAIR_CAUSAL;
+
+CATLASS_DEVICE bool IsWideDetTnd(uint32_t kind)
+{
+    return kind == KIND_BAND_COLUMN || kind == KIND_WIDE_PAIR_CAUSAL;
+}
 using fag_det_host::KIND_TND_GQA_COLUMN;
 
 FAG_DET_AICORE bool OwnsHead(uint32_t kind)
