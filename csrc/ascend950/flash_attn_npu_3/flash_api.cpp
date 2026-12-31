@@ -7,7 +7,9 @@
 
 #include "../../profiling/fa_profiled_command.hpp"
 #include "mha_fwd.cpp"
+#ifdef FLASHATTENTION_ENABLE_CUSTOM_MASK
 #include "../../custom_mask/ascend950/tree_host.hpp"
+#endif
 #include "mha_bwd.cpp"
 #include "fa_metadata_args.h"
 #include "combine_dispatch.hpp"
@@ -338,8 +340,10 @@ PYBIND11_MODULE(flash_attn_npu_3_950, m)
     fa_profile::RegisterProfilingCallback();
     m.doc() = "FlashAttention v3 — Ascend 950 backend";
     m.def("fwd", &mha_fwd, "Forward pass, with KV-cache (Ascend 950)");
+#ifdef FLASHATTENTION_ENABLE_CUSTOM_MASK
     // Deprecated and no longer maintained.
     m.def("tree_fwd", &fa3_mask::TreeForward950, "Custom-mask forward");
+#endif
     m.def("get_scheduler_metadata", &get_scheduler_metadata, "Precompute scheduler metadata (tiling) on AICPU",
           py::arg("batch_size"), py::arg("max_seqlen_q"), py::arg("num_heads_q"), py::arg("num_heads_kv"),
           py::arg("headdim"), py::arg("headdim_v"), py::arg("cache_seqlens"), py::arg("seqlens_q"),

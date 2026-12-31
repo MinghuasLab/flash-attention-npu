@@ -335,7 +335,12 @@ def _flash_attn_forward(
             k_new,
             v_new,
         )
-        native_fwd = flash_attn_npu_3.tree_fwd
+        native_fwd = getattr(flash_attn_npu_3, "tree_fwd", None)
+        if native_fwd is None:
+            raise RuntimeError(
+                "FA3 custom mask is not available in this build. "
+                "Rebuild from source with FLASH_ATTN_ENABLE_CUSTOM_MASK=TRUE."
+            )
         mask_args = (attn_mask, attn_mask_packed_keep)
     else:
         native_fwd = flash_attn_npu_3.fwd
