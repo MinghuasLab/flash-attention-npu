@@ -443,6 +443,135 @@ class _AttentionPlan:
         )
 
 
+def _decode_num_splits(B, KH, m_blocks, total_kv_blocks, core_count):
+    """Select Split-KV factor minimizing wave quantization tail and core underutilization."""
+    base_tasks = B * KH * m_blocks
+    if total_kv_blocks < 8 or base_tasks <= 0:
+        return 1
+    max_splits = min(16, total_kv_blocks // 4)
+    best_s = 1
+    best_cost = float("inf")
+    for s in range(1, max_splits + 1):
+        tasks = base_tasks * s
+        waves = (tasks + core_count - 1) // core_count
+        # Exact average block work per wave under balanced split bounds
+        work = waves * (total_kv_blocks / s)
+        # Account for Split-KV combine kernel + extra task prologue/epilogue overhead
+        overhead = 0.0 if s == 1 else (0.03 * total_kv_blocks + 0.5 * waves)
+        cost = work + overhead
+        if cost < best_cost:
+            best_cost = cost
+            best_s = s
+    return best_s
+
+
+def _try_launch_decode(q, k, v, out, lse, config):
+    """Route eligible small-Sq dense/window forward calls to the dedicated Decode kernel."""
+    if config["block_sparse_tensors"] is not None:
+        return False
+    if config["cu_q"] is not None or config["cu_k"] is not None:
+        return False
+    B, H, KH, Sq, Sk = (config[n] for n in ("B", "H", "KH", "Sq", "Sk"))
+    if Sq <= 0 or Sq > 16 or Sk <= 0:
+        return False
+    from .builtin import all_visible, identity
+    from .mods import builtin_info, callback_mode
+
+    program = config["score_mod"] or identity
+    mask_program = config.get("mask_mod") or all_visible
+    if config["score_mod"] is not None and program is not identity:
+        return False
+    implicit_window = ()
+    if mask_program is not all_visible:
+        mode = callback_mode(program, mask_program)
+        if mode == "simt":
+            return False
+        known_mask = builtin_info(mask_program)
+        if known_mask is None:
+            return False
+        if known_mask[0] == "local_window" and all(x is None or x >= 0 for x in known_mask[1]):
+            implicit_window = (*(-1 if x is None else x for x in known_mask[1]), True)
+        elif known_mask[0] in ("causal", "causal_bottom_right"):
+            implicit_window = (-1, 0, known_mask[0] == "causal_bottom_right")
+        elif known_mask[0] == "window":
+            implicit_window = (known_mask[1] - 1, 0, False)
+        else:
+            return False
+
+    from .kernels.flash_decode_arch35 import (
+        flash_decode_combine_kernel,
+        flash_decode_kernel,
+    )
+
+    tla = _tla()
+    qk_dim, v_dim = q.shape[-1], v.shape[-1]
+    seq_major = config.get("layout", "BNSD") == "BSND"
+    g = H // KH
+    m_total = g * Sq
+    bm = 32 if m_total > 16 else 16
+    bn = 256 if max(qk_dim, v_dim) <= 128 else 128
+    m_blocks = (m_total + bm - 1) // bm
+    total_kv_blocks = (Sk + bn - 1) // bn
+    cube_cores = _cores(q.device, mixed=True)
+    num_splits = _decode_num_splits(B, KH, m_blocks, total_kv_blocks, cube_cores)
+    split_kv = num_splits > 1
+
+    if split_kv:
+        o_part = torch.empty((B, num_splits, H, Sq, v_dim), dtype=torch.float32, device=q.device)
+        lse_part = torch.empty((B, num_splits, H, Sq), dtype=torch.float32, device=q.device)
+        dec_out, dec_lse = o_part, lse_part
+    else:
+        dec_out, dec_lse = out, lse
+
+    static = (seq_major, seq_major, qk_dim, v_dim, bm, bn, split_kv, implicit_window)
+    runtime_args = (
+        _buffer(q),
+        _buffer(k),
+        _buffer(v),
+        _buffer(dec_out),
+        _buffer(dec_lse),
+        tla.Int32(B),
+        tla.Int32(H),
+        tla.Int32(KH),
+        tla.Int32(Sq),
+        tla.Int32(Sk),
+        tla.Int32(num_splits),
+        tla.Float32(config["scale"]),
+    )
+    key = ("decode_fwd", q.device, str(q.dtype), "3510", static)
+    executor = _compile(key, flash_decode_kernel, (*runtime_args, *static))
+    total_tasks = B * KH * m_blocks * num_splits
+    _launch(
+        executor,
+        runtime_args,
+        block_num=max(1, min(total_tasks, cube_cores)),
+        device=q.device,
+    )
+
+    if split_kv:
+        comb_static = (v_dim, seq_major)
+        comb_args = (
+            _buffer(o_part),
+            _buffer(lse_part),
+            _buffer(out),
+            _buffer(lse),
+            tla.Int32(B),
+            tla.Int32(H),
+            tla.Int32(Sq),
+            tla.Int32(num_splits),
+        )
+        comb_key = ("decode_comb", q.device, str(out.dtype), "3510", comb_static)
+        comb_exec = _compile(comb_key, flash_decode_combine_kernel, (*comb_args, *comb_static))
+        vec_cores = _cores(q.device, mixed=False)
+        _launch(
+            comb_exec,
+            comb_args,
+            block_num=max(1, min(B * H * Sq, vec_cores)),
+            device=q.device,
+        )
+    return True
+
+
 @_on_tensor_device
 def launch_attention(
     q,
@@ -467,6 +596,8 @@ def launch_attention(
     if q.numel() == 0 and dout is None:
         return
     backward = dout is not None
+    if not backward and _try_launch_decode(q, k, v, out, lse, config):
+        return
     sparse = (config.get("block_sparse_tensors_bwd") if backward else None) or config[
         "block_sparse_tensors"
     ]
@@ -962,6 +1093,123 @@ def _make_mxfp8_plan(q, k, v, out, lse, config):
     return replace(plan, executor=executor, pack_kv=pack_kv)
 
 
+def _try_launch_decode_mxfp8(q, k, v, scales, out, lse, config):
+    """Route eligible small-Sq MXFP8 forward calls to the dedicated MXFP8 Decode kernel."""
+    if config["block_sparse_tensors"] is not None:
+        return False
+    if config["cu_q"] is not None or config["cu_k"] is not None:
+        return False
+    B, H, KH, Sq, Sk = (config[n] for n in ("B", "H", "KH", "Sq", "Sk"))
+    if Sq <= 0 or Sq > 16 or Sk < 256 or (Sk % 256) != 0:
+        return False
+    from .builtin import all_visible, identity
+    from .mods import builtin_info, callback_mode
+
+    program = config["score_mod"] or identity
+    mask_program = config.get("mask_mod") or all_visible
+    if config["score_mod"] is not None and program is not identity:
+        return False
+    implicit_window = ()
+    if mask_program is not all_visible:
+        mode = callback_mode(program, mask_program)
+        if mode == "simt":
+            return False
+        known_mask = builtin_info(mask_program)
+        if known_mask is None:
+            return False
+        if known_mask[0] == "local_window" and all(x is None or x >= 0 for x in known_mask[1]):
+            implicit_window = (*(-1 if x is None else x for x in known_mask[1]), True)
+        elif known_mask[0] in ("causal", "causal_bottom_right"):
+            implicit_window = (-1, 0, known_mask[0] == "causal_bottom_right")
+        elif known_mask[0] == "window":
+            implicit_window = (known_mask[1] - 1, 0, False)
+        else:
+            return False
+
+    from .kernels.flash_decode_arch35 import flash_decode_combine_kernel
+    from .kernels.flash_decode_mxfp8_arch35 import flash_decode_mxfp8_kernel
+
+    tla = _tla()
+    qk_dim, v_dim = q.shape[-1], v.shape[-1]
+    seq_major = config.get("layout", "BNSD") == "BSND"
+    g = H // KH
+    m_total = g * Sq
+    bm = 32
+    bn = 256
+    m_blocks = (m_total + bm - 1) // bm
+    total_kv_blocks = Sk // bn
+    cube_cores = _cores(q.device, mixed=True)
+    num_splits = _decode_num_splits(B, KH, m_blocks, total_kv_blocks, cube_cores)
+    split_kv = num_splits > 1
+
+    if split_kv:
+        o_part = torch.empty((B, num_splits, H, Sq, v_dim), dtype=torch.float32, device=q.device)
+        lse_part = torch.empty((B, num_splits, H, Sq), dtype=torch.float32, device=q.device)
+        dec_out, dec_lse = o_part, lse_part
+    else:
+        dec_out, dec_lse = out, lse
+
+    static = (seq_major, seq_major, qk_dim, v_dim, split_kv, implicit_window)
+    runtime_args = (
+        _buffer(q),
+        _buffer(k),
+        _buffer(v),
+        _buffer(scales[0]),
+        _buffer(scales[1]),
+        _buffer(scales[2]),
+        _buffer(dec_out),
+        _buffer(dec_lse),
+        tla.Int32(B),
+        tla.Int32(H),
+        tla.Int32(KH),
+        tla.Int32(Sq),
+        tla.Int32(Sk),
+        tla.Int32(num_splits),
+        tla.Float32(config["scale"]),
+    )
+    key = (
+        "decode_mxfp8",
+        q.device,
+        str(q.dtype),
+        str(out.dtype),
+        "3510",
+        static,
+        tuple(str(t.dtype) for t in scales),
+    )
+    executor = _compile(key, flash_decode_mxfp8_kernel, (*runtime_args, *static))
+    total_tasks = B * KH * m_blocks * num_splits
+    _launch(
+        executor,
+        runtime_args,
+        block_num=max(1, min(total_tasks, cube_cores)),
+        device=q.device,
+        fp8=True,
+    )
+
+    if split_kv:
+        comb_static = (v_dim, seq_major)
+        comb_args = (
+            _buffer(o_part),
+            _buffer(lse_part),
+            _buffer(out),
+            _buffer(lse),
+            tla.Int32(B),
+            tla.Int32(H),
+            tla.Int32(Sq),
+            tla.Int32(num_splits),
+        )
+        comb_key = ("decode_comb", q.device, str(out.dtype), "3510", comb_static)
+        comb_exec = _compile(comb_key, flash_decode_combine_kernel, (*comb_args, *comb_static))
+        vec_cores = _cores(q.device, mixed=False)
+        _launch(
+            comb_exec,
+            comb_args,
+            block_num=max(1, min(B * H * Sq, vec_cores)),
+            device=q.device,
+        )
+    return True
+
+
 def launch_mxfp8(q, k, v, out, lse, config):
     from .interface import _resolve_mxfp8_scales
     from .utils import require_mxfp8_runtime
@@ -977,6 +1225,8 @@ def launch_mxfp8(q, k, v, out, lse, config):
     if any(t.requires_grad for t in config["aux_tensors"]):
         raise NotImplementedError("MXFP8 auxiliary inputs must not require gradients")
     if q.numel() == 0:
+        return
+    if _try_launch_decode_mxfp8(q, k, v, scales, out, lse, config):
         return
     sparse = config["block_sparse_tensors"]
     plan = _make_mxfp8_plan(q, k, v, out, lse, config)
