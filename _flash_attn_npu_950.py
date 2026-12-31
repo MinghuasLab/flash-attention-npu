@@ -1,16 +1,23 @@
 # Copyright (c) 2026, Minghua Shen.
-"""Forward-owned packed sequence metadata for Ascend 950 FA3/FA4 backward."""
+"""Shared Ascend 950 FA3/FA4 backward helpers.
+
+This is a top-level module, not a new operator package. FA3 and FA4 both import
+it for eager native-backward gates, packed sequence-prefix snapshots, and
+autograd replay. Cases that fail the gates fall back to the existing custom-op
+path.
+"""
+
+import threading
 
 import torch
 from torch.utils import _python_dispatch
 
 
-def _can_snapshot(q):
-    # Do not capture a one-time host value in a replayable graph.
+def _plain_eager(t):
     capturing = getattr(torch.npu, "is_current_stream_capturing", None)
     return (
         capturing is not None
-        and q.device.index == torch.npu.current_device()
+        and t.device.index == torch.npu.current_device()
         and not capturing()
         and not getattr(_python_dispatch, "is_in_torch_dispatch_mode", lambda: True)()
         and torch.overrides._get_current_function_mode() is None
@@ -19,22 +26,39 @@ def _can_snapshot(q):
     )
 
 
-def can_run_cross_backward(q, k, v, out, dout, lse, cq, ck):
-    """Check the tensors actually unpacked by autograd, including saved-tensor hooks."""
+def can_run_eager_backward(*tensors):
+    required = [t for t in tensors if t is not None]
     return (
-        all(type(t) is torch.Tensor for t in (q, k, v, out, dout, lse, cq, ck))
+        required
+        and all(type(t) is torch.Tensor for t in required)
         and not torch.is_grad_enabled()
         and not torch.compiler.is_compiling()
         and not torch.jit.is_tracing()
         and not torch.jit.is_scripting()
-        and _can_snapshot(q)
+        and _plain_eager(required[0])
     )
+
+
+def _eager_gate(dout):
+    return (
+        type(dout) is torch.Tensor
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and _plain_eager(dout)
+    )
+
+
+def _autograd_gate(dout, ready=False):
+    del ready
+    return _eager_gate(dout)
+
+
+def _replay_gate(dout):
+    return _eager_gate(dout)
 
 
 class _PrefixCopy:
     def __init__(self, cu_q, cu_k):
-        # Both copies precede the forward kernel on its stream. Retain only
-        # private host storage, never a device pointer or a cross-call cache.
         host = torch.empty((2, cu_q.numel()), dtype=torch.int32, device="cpu", pin_memory=True)
         self.q, self.k = host.unbind()
         self.q.copy_(cu_q, non_blocking=True)
@@ -43,7 +67,6 @@ class _PrefixCopy:
         self.ready.record()
 
     def lengths(self):
-        # A retained graph may run backward repeatedly or from different threads.
         ready = self.ready
         if ready is not None:
             ready.synchronize()
@@ -69,7 +92,6 @@ def prepare_prefix(
     deterministic,
     upload_factory=None,
 ):
-    """Keep sequence metadata private to a single cross-attention graph."""
     if (
         torch.compiler.is_compiling()
         or torch.jit.is_tracing()
@@ -98,11 +120,91 @@ def prepare_prefix(
         or not (cu_q.device == cu_k.device == q.device)
         or not cu_q.is_contiguous()
         or not cu_k.is_contiguous()
-        or not _can_snapshot(q)
+        or not _plain_eager(q)
         or not backend._fag_fits_core_budget(cu_q.numel() - 1, k.shape[1], k.shape[0], True)
     ):
         return None
-    # V3 can retain the prefix from its first native backward read. This
-    # avoids a second pair of copies and an event on every training forward.
-    # V4 overlaps the copies with forward and waits only for that event.
     return upload_factory() if upload_factory is not None else _PrefixCopy(cu_q, cu_k)
+
+
+def try_dense_backward(ctx, backend, dout, q, k, v, out, lse, slot, tail):
+    if not getattr(ctx, "dense_eager", False):
+        return None
+    ready = getattr(ctx, "dense_ready", False)
+    replay = getattr(ctx, "dense_replay", None)
+    if (
+        ready
+        and replay is not None
+        and ctx.dense_thread == threading.get_ident()
+        and _replay_gate(dout)
+    ):
+        grads = replay(dout, q, k, v, out, lse, ctx.softmax_scale, ctx.dense_upload)
+        if grads is not None:
+            return grads + tail
+    if not _autograd_gate(dout, ready):
+        return None
+    upload = slot()
+    grads = backend._bwd_dense(dout, q, k, v, out, lse, ctx.softmax_scale, upload)
+    if grads is None:
+        return None
+    ctx.dense_ready, ctx.dense_upload, ctx.dense_thread = True, upload, threading.get_ident()
+    return grads + tail
+
+
+def try_cross_backward(
+    ctx, backend, dout, q, k, v, out, lse, cq, ck, upload, tail, check_thread=False
+):
+    if ctx.prefix_copy is None or getattr(ctx, "sm_margin", 0) != 0:
+        return None
+    ready = getattr(ctx, "cross_ready", False)
+    replay = getattr(ctx, "cross_replay", None) or getattr(backend, "_bwd_cross_replay", None)
+    ctx.cross_replay = replay
+    thread_ok = not check_thread or ctx.cross_thread == threading.get_ident()
+    if ready and replay is not None and thread_ok and _replay_gate(dout):
+        prefix_q = getattr(ctx, "cross_cq", None)
+        prefix_k = getattr(ctx, "cross_ck", None)
+        if prefix_q is not None and prefix_k is not None:
+            grads = replay(
+                dout,
+                q,
+                k,
+                v,
+                out,
+                lse,
+                prefix_q,
+                prefix_k,
+                ctx.max_seqlen_q,
+                ctx.max_seqlen_k,
+                ctx.softmax_scale,
+                upload,
+            )
+            if grads is not None:
+                return grads + tail
+    if not _autograd_gate(dout, ready):
+        return None
+    if cq is None or ck is None:
+        cq, ck = ctx.prefix_copy.lengths()
+        ctx.cross_cq, ctx.cross_ck = cq, ck
+    grads = backend._bwd_cross(
+        dout,
+        q,
+        k,
+        v,
+        out,
+        lse,
+        cq,
+        ck,
+        ctx.max_seqlen_q,
+        ctx.max_seqlen_k,
+        ctx.softmax_scale,
+        upload,
+    )
+    if grads is None:
+        return None
+    ctx.cross_ready = True
+    if getattr(ctx, "cross_cq", None) is None or getattr(ctx, "cross_ck", None) is None:
+        ctx.cross_cq = cq.detach().to(device="cpu", dtype=torch.int32).contiguous()
+        ctx.cross_ck = ck.detach().to(device="cpu", dtype=torch.int32).contiguous()
+    if check_thread:
+        ctx.cross_upload, ctx.cross_thread = upload, threading.get_ident()
+    return grads + tail

@@ -3049,6 +3049,7 @@ def test_v3_mla_flash_attn_with_kvcache(case):
 
 @pytest.mark.skipif("Ascend950" not in torch_npu.npu.get_device_name(), reason="Ascend950 only")
 class TestCrossPrefix950(CrossPrefix950Mixin):
+    dense = staticmethod(flash_attn_func)
     varlen = staticmethod(flash_attn_varlen_func)
     fusion = staticmethod(torch_npu.npu_fusion_attention)
 

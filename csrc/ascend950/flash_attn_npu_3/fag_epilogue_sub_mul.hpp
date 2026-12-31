@@ -62,6 +62,13 @@ class BlockEpilogue<EpilogueAscend950FAGSubMul<INPUT_LAYOUT_, IS_SOFTCAP_>, Elem
     {
         (void)resource;
         tiling_ = reinterpret_cast<const __gm__ TilingData*>(tiling);
+#ifdef FAG_DENSE_BSND_KERNEL
+        kvTile_ = tiling_->kvTile;
+        groupSize_ = tiling_->groupSize;
+        totalQ_ = tiling_->totalQ;
+        qHeadNum_ = tiling_->qHeadNum;
+        qSeqlen_ = tiling_->qSeqlen;
+#endif
         deltaWorkspaceGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(workspace + tiling_->deltaOffset));
     }
 
@@ -88,22 +95,42 @@ class BlockEpilogue<EpilogueAscend950FAGSubMul<INPUT_LAYOUT_, IS_SOFTCAP_>, Elem
     {
         using namespace AscendC::MicroAPI;
         constexpr uint32_t c0 = 32U / sizeof(ElementDS);
+#ifdef FAG_DENSE_BSND_KERNEL
+        const uint32_t l1RowWidth = kvTile_;
+#else
         const uint32_t l1RowWidth = tiling_->kvTile;
+#endif
 
         const uint32_t m = subBlockIdx == 0 ? block.firstHalfRealS1 : block.s1Extend - block.firstHalfRealS1;
         const uint32_t rowOffset = subBlockIdx * block.firstHalfRealS1;
         const uint64_t qBase = static_cast<uint64_t>(block.totalS1Start) + rowOffset;
         const uint64_t head =
+#ifdef FAG_DENSE_BSND_KERNEL
+            static_cast<uint64_t>(block.n2Idx) * groupSize_ + block.groupIdx;
+#else
             static_cast<uint64_t>(block.n2Idx) * static_cast<uint64_t>(tiling_->groupSize) + block.groupIdx;
+#endif
 
         // Delta is BNS for dense inputs and N,T for packed inputs, for every storage layout.
-        const uint64_t deltaOffset =
-            INPUT_LAYOUT == FAGTiling950::Layout::TND
-                ? head * tiling_->totalQ + qBase
-                : (static_cast<uint64_t>(block.batchIdx) * tiling_->qHeadNum + head) * tiling_->qSeqlen +
-                      block.s1Start + rowOffset;
+        const uint64_t deltaOffset = INPUT_LAYOUT == FAGTiling950::Layout::TND
+#ifdef FAG_DENSE_BSND_KERNEL
+                                         ? head * totalQ_ + qBase
+#else
+                                         ? head * tiling_->totalQ + qBase
+#endif
+#ifdef FAG_DENSE_BSND_KERNEL
+                                         : (static_cast<uint64_t>(block.batchIdx) * qHeadNum_ + head) * qSeqlen_ +
+#else
+                                         : (static_cast<uint64_t>(block.batchIdx) * tiling_->qHeadNum + head) *
+                                                   tiling_->qSeqlen +
+#endif
+                                               block.s1Start + rowOffset;
 #ifndef FAG_COLUMN_SCHEDULE_KERNEL
+#ifdef FAG_DENSE_BSND_KERNEL
+        constexpr bool packedDelta = false;
+#else
         const bool packedDelta = tiling_->dkCastInUb != 0;
+#endif
         AscendC::DataCopyExtParams deltaCopyParams{static_cast<uint16_t>(packedDelta ? 1U : m),
                                                    static_cast<uint32_t>((packedDelta ? m : 1U) * sizeof(float)), 0, 0,
                                                    0};
@@ -219,6 +246,13 @@ class BlockEpilogue<EpilogueAscend950FAGSubMul<INPUT_LAYOUT_, IS_SOFTCAP_>, Elem
     }
 
     const __gm__ TilingData* tiling_ = nullptr;
+#ifdef FAG_DENSE_BSND_KERNEL
+    uint64_t groupSize_ = 0;
+    uint64_t totalQ_ = 0;
+    uint64_t qHeadNum_ = 0;
+    uint64_t qSeqlen_ = 0;
+    uint32_t kvTile_ = 0;
+#endif
     AscendC::GlobalTensor<float> deltaWorkspaceGm_;
 };
 

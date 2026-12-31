@@ -283,6 +283,30 @@ class FlashAttentionScoreGrad950Partial {
     }
 
     CATLASS_DEVICE
+    void CountShape(uint64_t& totalTasks, uint64_t& totalColumns)
+    {
+        totalTasks = 0;
+        totalColumns = 0;
+        for (uint32_t batchIdx = 0; batchIdx < batchNum_; ++batchIdx) {
+            uint64_t qBatchStart = 0;
+            uint64_t kvBatchStart = 0;
+            uint32_t s1Length = 0;
+            uint32_t s2Length = 0;
+            GetBatchShape(batchIdx, qBatchStart, kvBatchStart, s1Length, s2Length);
+            const uint32_t s2BlockNum = static_cast<uint32_t>(CeilDiv(s2Length, kvBlockSize_));
+            totalColumns += static_cast<uint64_t>(kvHeadNum_) * s2BlockNum;
+            for (uint32_t n2Idx = 0; n2Idx < kvHeadNum_; ++n2Idx) {
+                for (uint32_t s2BlockIdx = 0; s2BlockIdx < s2BlockNum; ++s2BlockIdx) {
+                    uint32_t firstValidS1 = 0;
+                    uint32_t validS1Num = 0;
+                    GetValidS1BlockRange(s1Length, s2Length, s2BlockIdx, firstValidS1, validS1Num);
+                    totalTasks += static_cast<uint64_t>(groupNum_) * validS1Num;
+                }
+            }
+        }
+    }
+
+    CATLASS_DEVICE
     void RunTasks(uint32_t coreIdx, uint32_t subBlockIdx)
     {
         if (coreIdx >= coreNum_ || coreNum_ == 0 || qBlockSize_ == 0 || kvBlockSize_ == 0) {
@@ -298,10 +322,21 @@ class FlashAttentionScoreGrad950Partial {
         SetVecEvents();
 #endif
         // Partial reloads K/V and atomically adds wide dK/dV on every task.
+        // When KV columns exceed the core count, column ownership leaves a
+        // remainder of columns on the first cores. Contiguous task ranges
+        // keep that remainder off the critical path. At or below the core
+        // count, keep column ownership so one core accumulates each dK/dV tile.
+        uint64_t totalTasks = 0;
+        uint64_t totalColumns = 0;
+        CountShape(totalTasks, totalColumns);
+        const bool balanceTasks = totalColumns > coreNum_;
+        const uint64_t beginTask = balanceTasks ? (totalTasks * coreIdx / coreNum_) : 0;
+        const uint64_t endTask = balanceTasks ? (totalTasks * (coreIdx + 1U) / coreNum_) : totalTasks;
         const uint32_t columns = tiling_->splitQColumns;
         const uint32_t owner = columns ? coreIdx % columns : coreIdx;
         uint64_t taskId = 0;
         uint64_t kvGroupId = 0;
+        uint64_t globalTask = 0;
         bool hasPrev = false;
 
         for (uint32_t batchIdx = 0; batchIdx < batchNum_; ++batchIdx) {
@@ -314,14 +349,14 @@ class FlashAttentionScoreGrad950Partial {
 
             for (uint32_t n2Idx = 0; n2Idx < kvHeadNum_; ++n2Idx) {
                 for (uint32_t s2BlockIdx = 0; s2BlockIdx < s2BlockNum; ++s2BlockIdx, ++kvGroupId) {
-                    if ((kvGroupId % coreNum_) != owner) {
+                    if (!balanceTasks && (kvGroupId % coreNum_) != owner) {
                         continue;
                     }
 
                     uint32_t firstValidS1 = 0;
                     uint32_t validS1Num = 0;
                     GetValidS1BlockRange(s1Length, s2Length, s2BlockIdx, firstValidS1, validS1Num);
-                    if (columns) {
+                    if (!balanceTasks && columns) {
                         SplitQueryRows(coreIdx, coreNum_, columns, firstValidS1, validS1Num);
                     }
                     const uint32_t tasksInGroup = groupNum_ * validS1Num;
@@ -331,7 +366,10 @@ class FlashAttentionScoreGrad950Partial {
 
                     uint32_t taskInGroup = 0;
                     for (uint32_t groupIdx = 0; groupIdx < groupNum_; ++groupIdx) {
-                        for (uint32_t s1Ord = 0; s1Ord < validS1Num; ++s1Ord, ++taskInGroup) {
+                        for (uint32_t s1Ord = 0; s1Ord < validS1Num; ++s1Ord, ++taskInGroup, ++globalTask) {
+                            if (balanceTasks && (globalTask < beginTask || globalTask >= endTask)) {
+                                continue;
+                            }
                             FAGBlockInfo block{};
                             const uint32_t s1BlockIdx = firstValidS1 + s1Ord;
                             FillBlockInfoFrom(batchIdx, n2Idx, groupIdx, s1BlockIdx, s2BlockIdx, qBatchStart,

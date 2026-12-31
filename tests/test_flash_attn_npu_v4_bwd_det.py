@@ -509,6 +509,7 @@ def test_fa_bwd_det_varlen(
         for name, layouts, lengths, hq, hkv, dim, causal, dtype in [
             ("head-dense", ("bsnd", "tnd"), (512,) * 7, 16, 16, 128, False, torch.bfloat16),
             ("head-causal", ("bsnd", "tnd"), (512,) * 7, 16, 16, 128, True, torch.bfloat16),
+            ("causal-tail", ("bsnd",), (4104,), 8, 8, 128, True, torch.bfloat16),
             ("gqa-fold", ("bsnd", "tnd"), (256,) * 2, 32, 16, 128, True, torch.bfloat16),
             ("gqa-columns", ("bsnd", "tnd-max-kv"), (1024,) * 7, 2, 1, 128, False, torch.bfloat16),
             ("balanced", ("bsnd",), (256,), 2, 1, 128, True, torch.bfloat16),

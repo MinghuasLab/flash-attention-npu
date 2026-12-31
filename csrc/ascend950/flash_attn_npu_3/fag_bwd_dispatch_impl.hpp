@@ -56,6 +56,14 @@ void LaunchGeneric(const LaunchArgs& a, bool singleVec)
             return LaunchDetColumns<DType, L>(a);
         }
     }
+    if constexpr (!Deterministic && (L == Layout::BSND || L == Layout::TND)) {
+        if (a.denseHalfDim == 64) {
+            return LaunchDense<DType, L, 128>(a);
+        }
+        if (a.denseHalfDim == 128) {
+            return LaunchDense<DType, L, 256>(a);
+        }
+    }
     // Only HEAD_OWNED above can use one vector in deterministic mode.
     auto launch = [&](auto single) {
         detail::WithBool(a.isCausal, [&](auto masked) {

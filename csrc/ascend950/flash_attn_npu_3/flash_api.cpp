@@ -333,6 +333,54 @@ mha_bwd_allocating_tnd(const at::Tensor& dout, const at::Tensor& q, const at::Te
                 window_left, window_right, softcap, deterministic, sm_margin, 0, reuse, /*includeSoftmaxD=*/false);
     return std::tuple{std::move(grads[0]), std::move(grads[1]), std::move(grads[2])};
 }
+
+std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>>
+mha_bwd_dense(const at::Tensor& dout, const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+              const at::Tensor& out, const at::Tensor& lse, std::optional<double> scale, FagUpload& upload)
+{
+    if (!fag_cross::DenseOperandsOk(dout, q, k, v, out, lse)) {
+        return std::nullopt;
+    }
+    if (auto hit = fag_cross::TryReplayDense(upload.densePlan, upload.denseStream, upload.denseDevice, upload.workspace,
+                                             dout, q, k, v, out, lse, scale)) {
+        ++upload.hits;
+        return hit;
+    }
+    const auto dense_key = fag_cross::MakeDenseKey(q, k, v, out, dout, lse, scale);
+    const uint64_t hits_before = upload.hits;
+    const uint64_t uploads_before = upload.uploads;
+    auto grads = mha_bwd<false>(dout, q, k, v, out, lse, {}, {}, {}, {}, {}, {}, {}, {}, {}, scale, false, -1, -1, 0.,
+                                false, 0, 1, nullptr, /*includeSoftmaxD=*/false, &upload);
+    if (dense_key && (upload.hits > hits_before || upload.uploads > uploads_before)) {
+        const auto& entry = upload.entries[upload.recent];
+        if (entry.stream == c10_npu::getCurrentNPUStream().unwrap()) {
+            fag_cross::PublishDensePlan(upload, dense_key, entry.host, entry.device);
+        }
+    }
+    return std::tuple{std::move(grads[0]), std::move(grads[1]), std::move(grads[2])};
+}
+
+std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>>
+mha_bwd_allocating(const at::Tensor& dout, const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+                   const at::Tensor& out, const at::Tensor& lse, const std::optional<at::Tensor>& cu_q,
+                   const std::optional<at::Tensor>& cu_k, const std::optional<at::Tensor>& used_q,
+                   const std::optional<at::Tensor>& used_k, std::optional<int64_t> max_q, std::optional<int64_t> max_k,
+                   std::optional<double> scale, bool causal, int64_t window_left, int64_t window_right, double softcap,
+                   bool deterministic, int64_t sm_margin, int64_t layout, FagAicpuReuse* reuse)
+{
+    const bool varlen = cu_q.has_value();
+    const int64_t rank = varlen ? 3 : 4;
+    if (q.device().type() != at::kPrivateUse1 || q.dim() != rank || k.dim() != rank || v.dim() != rank ||
+        dout.dim() != rank || out.dim() != rank || q.stride(-1) != 1 || k.stride(-1) != 1 || v.stride(-1) != 1 ||
+        out.stride(-1) != 1 || dout.stride(-1) != 1 || !lse.is_contiguous() || (varlen && !cu_k.has_value()) ||
+        (varlen && (!max_q.has_value() || !max_k.has_value()))) {
+        return std::nullopt;
+    }
+    auto grads = mha_bwd(dout, q, k, v, out, lse, {}, {}, {}, cu_q, cu_k, used_q, used_k, max_q, max_k, scale, causal,
+                         window_left, window_right, softcap, deterministic, sm_margin, layout, reuse,
+                         /*includeSoftmaxD=*/false);
+    return std::tuple{std::move(grads[0]), std::move(grads[1]), std::move(grads[2])};
+}
 } // namespace
 
 PYBIND11_MODULE(flash_attn_npu_3_950, m)
@@ -373,7 +421,29 @@ PYBIND11_MODULE(flash_attn_npu_3_950, m)
     m.attr("_fag_optional_softmax_d") = true;
     m.def("_bwd_async_tnd", &fag_async_tnd);
     m.def("_bwd_allocating_tnd", &mha_bwd_allocating_tnd);
+    m.def("_bwd_allocating", &mha_bwd_allocating, py::arg("dout"), py::arg("q"), py::arg("k"), py::arg("v"),
+          py::arg("out"), py::arg("lse"), py::arg("cu_seqlens_q"), py::arg("cu_seqlens_k"), py::arg("seqused_q"),
+          py::arg("seqused_k"), py::arg("max_seqlen_q"), py::arg("max_seqlen_k"), py::arg("softmax_scale"),
+          py::arg("causal"), py::arg("window_size_left"), py::arg("window_size_right"), py::arg("softcap"),
+          py::arg("deterministic"), py::arg("sm_margin"), py::arg("layout"), py::arg("reuse") = py::none());
     m.def("_bwd_cross", fag_cross::Bind<FagUpload>(&mha_bwd<false>, nullptr, false));
+    m.def("_bwd_dense", &mha_bwd_dense);
+    m.def("_bwd_dense_replay",
+          [](const at::Tensor& dout, const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+             const at::Tensor& out, const at::Tensor& lse, std::optional<double> scale, FagUpload& upload) {
+              return fag_cross::TryReplayDense(upload.densePlan, upload.denseStream, upload.denseDevice,
+                                               upload.workspace, dout, q, k, v, out, lse, scale);
+          });
+    m.def("_bwd_cross_replay",
+          [](const at::Tensor& dout, const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+             const at::Tensor& out, const at::Tensor& lse, const at::Tensor& cq, const at::Tensor& ck, int64_t maxQ,
+             int64_t maxK, std::optional<double> scale, FagUpload& upload) {
+              if (!cq.device().is_cpu() || !ck.device().is_cpu()) {
+                  return std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>>{};
+              }
+              return fag_cross::TryReplayTnd(upload.crossPlan, upload.crossStream, upload.crossDevice, upload.workspace,
+                                             dout, q, k, v, out, lse, maxQ, maxK, scale, cq, ck);
+          });
     m.def("_fag_fits_core_budget", &fag_cross::FitsCoreBudget);
     m.def("bwd", &mha_bwd<false>, "Backward pass (Ascend 950)", py::arg("dout"), py::arg("q"), py::arg("k"),
           py::arg("v"), py::arg("out"), py::arg("softmax_lse"), py::arg("dq"), py::arg("dk"), py::arg("dv"),

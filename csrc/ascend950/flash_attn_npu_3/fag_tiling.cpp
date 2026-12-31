@@ -244,7 +244,7 @@ bool PlanDenseGrouped(const FAGInfo& info, FAGTilingData& t)
                                                         (info.qSeqlen % 128 != 0 || info.layout == Layout::BSND))) ||
         info.qkHeadDim != 128 || info.vHeadDim != 128 || info.qSeqlen != info.kvSeqlen || info.qSeqlen < 1024 ||
         t.qTile != 128 || t.kvTile != 128 || t.usedCoreNum > LEGACY_VARLEN_CORES || info.batch == 0 ||
-        info.batch > LEGACY_VARLEN_HEADS / 2 || t.usedCoreNum != 32) {
+        info.batch > LEGACY_VARLEN_HEADS / 2 || t.usedCoreNum != LEGACY_VARLEN_CORES) {
         return false;
     }
     const uint64_t cols = CeilDivU64(info.qSeqlen, t.kvTile);
@@ -839,10 +839,14 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
             compact = supportsCompactKv && tiling.kvTile == DEFAULT_KV_TILE && tiles >= 4 && compactTiles == tiles &&
                       tail > 0 && tail <= tiling.kvTile / 4;
         }
-        if (!info.deterministic && info.maskType == MaskType::NO_MASK && info.qSeqlen >= 2 * info.kvSeqlen &&
-            info.qSeqlen >= 1024 && info.qkHeadDim == info.vHeadDim && columns <= tiling.usedCoreNum / 2 &&
-            !singleVec && !earlyDkv && !tiling.wideDvDirect && !tiling.dkCastInUb && !tiling.wideDvResident &&
-            !tiling.wideHeadOwn && !tiling.legacyVarlenSchedule && !tiling.columnPlanKind) {
+        // D512 already atomically adds dK/dV on every task, so Q-row split can
+        // occupy idle cores whenever KV columns leave cores unused.
+        const bool d512Split = tiling.d512Partial != 0 && columns < tiling.usedCoreNum && info.qSeqlen >= 1024;
+        if (!info.deterministic && info.maskType == MaskType::NO_MASK &&
+            (info.qSeqlen >= 2 * info.kvSeqlen || d512Split) && info.qSeqlen >= 1024 &&
+            info.qkHeadDim == info.vHeadDim && (columns <= tiling.usedCoreNum / 2 || d512Split) && !singleVec &&
+            !earlyDkv && !tiling.wideDvDirect && !tiling.dkCastInUb && !tiling.wideDvResident && !tiling.wideHeadOwn &&
+            !tiling.legacyVarlenSchedule && !tiling.columnPlanKind) {
             tiling.splitQColumns = static_cast<uint32_t>(columns);
             if (compact) {
                 tiling.kvTile = compactKv;
@@ -941,7 +945,8 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
         const bool shortDenseCohorts = shortUniformMha && info.maskType == MaskType::NO_MASK && d128 &&
                                        info.aicNum == 28 && heads == 32 && info.kvHeadNum <= 16;
         const bool uniformWideDense =
-            fullPacked && wideMha && uniformTnd && info.maskType == MaskType::NO_MASK && info.aicNum <= 32 &&
+            fullPacked && wideMha && uniformTnd && info.maskType == MaskType::NO_MASK &&
+            info.aicNum <= LEGACY_VARLEN_CORES &&
             (info.qSeqlen == 4096 || (shortUniformMha && heads < 4ULL * info.aicNum) ||
              (info.qSeqlen == 1024 && heads == 32 && info.aicNum == 28 && info.kvHeadNum <= 16));
         const bool shortMlaGqa = fullPacked && info.qkHeadDim == 192 && info.vHeadDim == 128 && info.qSeqlen == 256 &&
@@ -1152,7 +1157,10 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
             info.maskType != MaskType::BAND && info.qkHeadDim <= 256 && info.vHeadDim <= 256) {
             sel.kind = causal ? fag_det_host::KIND_HEAD_CAUSAL : fag_det_host::KIND_HEAD_DENSE;
         }
-        const bool foldMha = info.layout == Layout::BSND && causal && squareGqa && g == 1 && bh % 2 == 0 && m >= 2 &&
+        // BNSD uses the same packed [B,S,N,D] task coordinates as BSND; the
+        // generic kernel already reads BNSD inputs through tensor strides.
+        const bool foldMha = (info.layout == Layout::BSND || info.layout == Layout::BNSD) && causal && squareGqa &&
+                             g == 1 && bh % 2 == 0 && m >= 2 &&
                              ((m >= 32 && bh >= 4 * k && info.qkHeadDim == 256 && info.vHeadDim == 256) ||
                               (bh < 4 * k && info.qkHeadDim == 128 && info.vHeadDim == 128) ||
                               (bh >= k && bh < 4 * k && m <= 32 && !info.hasUsedLengths && info.qkHeadDim == 256 &&

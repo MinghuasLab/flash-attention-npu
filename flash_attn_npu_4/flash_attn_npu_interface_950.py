@@ -8,7 +8,12 @@ import torch
 
 from .catlass_dsl import utils as _catlass_utils
 
-from _flash_attn_npu_950 import can_run_cross_backward, prepare_prefix
+from _flash_attn_npu_950 import (
+    can_run_eager_backward,
+    prepare_prefix,
+    try_cross_backward,
+    try_dense_backward,
+)
 
 # isort: off
 import flash_attn_npu_4_950
@@ -43,6 +48,8 @@ else:
 _LAYOUT_TND = 0
 _LAYOUT_BSND = 1
 _LAYOUT_BNSD = 2
+_HAS_DENSE_BWD = hasattr(flash_attn_npu_4_950, "_bwd_dense")
+_HAS_ALLOCATING_BWD = hasattr(flash_attn_npu_4_950, "_bwd_allocating")
 
 
 def _backward_head_dims(qk_dim, v_dim):
@@ -484,6 +491,8 @@ def _flash_attn_backward_op_fake(
     softmax_lse: torch.Tensor,
     cu_seqlens_q: Optional[torch.Tensor],
     cu_seqlens_k: Optional[torch.Tensor],
+    seqused_q: Optional[torch.Tensor],
+    seqused_k: Optional[torch.Tensor],
     max_seqlen_q: Optional[int],
     max_seqlen_k: Optional[int],
     dq: torch.Tensor,
@@ -497,6 +506,7 @@ def _flash_attn_backward_op_fake(
     deterministic: bool,
 ) -> torch.Tensor:
     """Metadata-only fake for V4 A2 backward_op. Returns softmax_d; mutates dq/dk/dv."""
+    del seqused_q, seqused_k
     is_varlen_q = cu_seqlens_q is not None
     if is_varlen_q:
         batch_size = cu_seqlens_q.shape[0] - 1
@@ -513,6 +523,13 @@ def _flash_attn_backward_op_fake(
 
 
 _tnd_uploads = threading.local()
+
+
+def _upload_slot():
+    upload = getattr(_tnd_uploads, "slot", None)
+    if upload is None:
+        upload = _tnd_uploads.slot = flash_attn_npu_4_950._FagTndUpload()
+    return upload
 
 
 def _flash_attn_backward(
@@ -568,15 +585,39 @@ def _flash_attn_backward(
 
     # Keep logical BSND/TND shapes, including views backed by BNSD storage.
     # Layout detection and strided input addressing are handled by the backend.
+    seqused_q_c = _full_contiguous(seqused_q) if seqused_q is not None else None
+    seqused_k_c = _full_contiguous(seqused_k) if seqused_k is not None else None
+
+    if dq is None and dk is None and dv is None:
+        native = _try_eager_bwd_allocating(
+            q,
+            k,
+            v,
+            out,
+            dout,
+            lse,
+            softmax_scale,
+            causal,
+            softcap,
+            window_size_left,
+            window_size_right,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            seqused_q_c,
+            seqused_k_c,
+            max_seqlen_q,
+            max_seqlen_k,
+            deterministic,
+        )
+        if native is not None:
+            return native
+
     if dq is None:
         dq = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     if dk is None:
         dk = torch.empty(k.shape, dtype=k.dtype, device=k.device)
     if dv is None:
         dv = torch.empty(v.shape, dtype=v.dtype, device=v.device)
-
-    seqused_q_c = _full_contiguous(seqused_q) if seqused_q is not None else None
-    seqused_k_c = _full_contiguous(seqused_k) if seqused_k is not None else None
 
     qk_head_dim, v_head_dim = q.shape[-1], v.shape[-1]
     qk_bucket, v_bucket = _backward_head_dims(qk_head_dim, v_head_dim)
@@ -631,6 +672,93 @@ def _flash_attn_backward(
         dk.copy_(dk_kernel[..., :qk_head_dim])
         dv.copy_(dv_kernel[..., :v_head_dim])
 
+    return dq, dk, dv
+
+
+def _try_eager_bwd_allocating(
+    q,
+    k,
+    v,
+    out,
+    dout,
+    lse,
+    softmax_scale,
+    causal,
+    softcap,
+    window_size_left,
+    window_size_right,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    seqused_q,
+    seqused_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    deterministic,
+):
+    if not _HAS_ALLOCATING_BWD or not can_run_eager_backward(
+        q, k, v, out, dout, lse, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k
+    ):
+        return None
+
+    qk_head_dim, v_head_dim = q.shape[-1], v.shape[-1]
+    qk_bucket, v_bucket = _backward_head_dims(qk_head_dim, v_head_dim)
+    if (qk_bucket, v_bucket) == (192, 128) and deterministic and cu_seqlens_q is None:
+        raise ValueError("flash_attn_npu_v4 950 MLA backward with deterministic=True requires TND")
+    pad_heads = (qk_bucket, v_bucket) != (qk_head_dim, v_head_dim)
+    if pad_heads:
+        if softmax_scale is None:
+            softmax_scale = qk_head_dim ** (-0.5)
+        q_kernel, k_kernel = [
+            torch.nn.functional.pad(x, (0, qk_bucket - qk_head_dim))
+            if qk_bucket != qk_head_dim
+            else x
+            for x in (q, k)
+        ]
+        v_kernel, out_kernel, dout_kernel = [
+            torch.nn.functional.pad(x, (0, v_bucket - v_head_dim)) if v_bucket != v_head_dim else x
+            for x in (v, out, dout)
+        ]
+    else:
+        q_kernel, k_kernel, v_kernel, out_kernel, dout_kernel = q, k, v, out, dout
+
+    if cu_seqlens_q is not None:
+        layout = _LAYOUT_TND
+    else:
+        layout = _detect_layout(q_kernel, k_kernel, v_kernel, None, cu_seqlens_k)[0]
+    dout_kernel, q_kernel, k_kernel, v_kernel, out_kernel = [
+        x.contiguous() if x.stride(-1) != 1 else x
+        for x in (dout_kernel, q_kernel, k_kernel, v_kernel, out_kernel)
+    ]
+    lse = lse.contiguous()
+    grads = flash_attn_npu_4_950._bwd_allocating(
+        dout_kernel,
+        q_kernel,
+        k_kernel,
+        v_kernel,
+        out_kernel,
+        lse,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        seqused_q,
+        seqused_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        softmax_scale,
+        causal,
+        _window_to_npu(window_size_left),
+        _window_to_npu(window_size_right),
+        softcap,
+        deterministic,
+        layout,
+        _upload_slot(),
+    )
+    if grads is None:
+        return None
+    dq, dk, dv = grads
+    if pad_heads:
+        dq = dq[..., :qk_head_dim].contiguous()
+        dk = dk[..., :qk_head_dim].contiguous()
+        dv = dv[..., :v_head_dim].contiguous()
     return dq, dk, dv
 
 
@@ -720,6 +848,7 @@ class FlashAttnFunc(torch.autograd.Function):
         )
 
         ctx.save_for_backward(q, k, v, out, softmax_lse)
+        ctx.layout = layout
         ctx.softmax_scale = softmax_scale
         ctx.causal = causal
         ctx.window_size = window_size
@@ -736,6 +865,36 @@ class FlashAttnFunc(torch.autograd.Function):
         ctx.block_sparse_tensors = block_sparse_tensors
         ctx.aux_tensors = aux_tensors
         ctx.aux_scalars = aux_scalars
+        ctx.dense_eager = (
+            layout == _LAYOUT_BSND
+            and _HAS_DENSE_BWD
+            and not causal
+            and not deterministic
+            and not softcap
+            and window_size[0] in (-1, None)
+            and window_size[1] in (-1, None)
+            and not pack_gqa
+            and qv is None
+            and gather_kv_indices is None
+            and learnable_sink is None
+            and mask_mod is None
+            and score_mod is None
+            and score_mod_bwd is None
+            and aux_tensors is None
+            and aux_scalars is None
+            and block_sparse_tensors is None
+            and q.shape[-1] == k.shape[-1] == v.shape[-1]
+            and (
+                (q.shape[-1] in (128, 256) and q.shape[1] >= 256)
+                or (q.shape[-1] == 512 and q.shape[1] >= 1024)
+            )
+            and q.dtype in (torch.float16, torch.bfloat16)
+        )
+        ctx.dense_ready = False
+        ctx.dense_tail = (None,) * (len(ctx.needs_input_grad) - 3) if ctx.dense_eager else ()
+        ctx.dense_thread = 0
+        ctx.dense_upload = None
+        ctx.dense_replay = getattr(flash_attn_npu_4_950, "_bwd_dense_replay", None)
 
         if return_lse:
             return out, softmax_lse
@@ -744,6 +903,15 @@ class FlashAttnFunc(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dout, *args):
         q, k, v, out, softmax_lse = ctx.saved_tensors
+        # Forward stores packed BNSD operands; restore the caller BSND views so
+        # backward layout detection and gradient shapes match the inputs.
+        if ctx.layout == _LAYOUT_BNSD:
+            q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        grads = try_dense_backward(
+            ctx, flash_attn_npu_4_950, dout, q, k, v, out, softmax_lse, _upload_slot, ctx.dense_tail
+        )
+        if grads is not None:
+            return grads
         win_l, win_r = ctx.window_size
         if win_l is not None and win_l < 0:
             win_l = None
@@ -862,6 +1030,13 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         seqused_k = _maybe_contiguous(seqused_k)
 
         ctx.prefix_copy = None
+        ctx.cross_ready = False
+        ctx.cross_tail = (None,) * (len(ctx.needs_input_grad) - 3)
+        ctx.cross_thread = 0
+        ctx.cross_upload = None
+        ctx.cross_cq = None
+        ctx.cross_ck = None
+        ctx.cross_replay = getattr(flash_attn_npu_4_950, "_bwd_cross_replay", None)
         if (
             hasattr(flash_attn_npu_4_950, "_fag_fits_core_budget")
             and hasattr(flash_attn_npu_4_950, "_bwd_cross")
@@ -984,16 +1159,12 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             ctx.saved_tensors
         )
         # Unpack saved_tensors first to retain autograd's in-place mutation checks.
-        if ctx.prefix_copy is not None and can_run_cross_backward(
-            q, k, v, out, dout, softmax_lse, cu_seqlens_q, cu_seqlens_k
-        ):
-            # Keep device prefixes for the ordinary fallback. Wait for the
-            # private forward copy only when entering the native TND path.
-            cq, ck = ctx.prefix_copy.lengths()
-            upload = getattr(_tnd_uploads, "slot", None)
-            if upload is None:
-                upload = _tnd_uploads.slot = flash_attn_npu_4_950._FagTndUpload()
-            grads = flash_attn_npu_4_950._bwd_cross(
+        if ctx.prefix_copy is not None:
+            cq = ctx.cross_cq if ctx.cross_ready else None
+            ck = ctx.cross_ck if ctx.cross_ready else None
+            grads = try_cross_backward(
+                ctx,
+                flash_attn_npu_4_950,
                 dout,
                 q,
                 k,
@@ -1002,13 +1173,12 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 softmax_lse,
                 cq,
                 ck,
-                ctx.max_seqlen_q,
-                ctx.max_seqlen_k,
-                ctx.softmax_scale,
-                upload,
+                ctx.cross_upload if ctx.cross_ready else _upload_slot(),
+                ctx.cross_tail,
+                True,
             )
             if grads is not None:
-                return grads + (None,) * (len(ctx.needs_input_grad) - 3)
+                return grads
         win_l, win_r = ctx.window_size
         if win_l is not None and win_l < 0:
             win_l = None

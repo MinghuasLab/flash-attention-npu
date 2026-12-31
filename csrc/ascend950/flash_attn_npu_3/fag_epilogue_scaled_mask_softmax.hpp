@@ -45,6 +45,9 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
     void Init(Arch::Resource<ArchTag>& resource, GM_ADDR tiling)
     {
         tiling_ = reinterpret_cast<const __gm__ TilingData*>(tiling);
+#ifdef FAG_DENSE_BSND_KERNEL
+        kvTile_ = tiling_->kvTile;
+#endif
     }
 
     template <class TensorAttenMaskGm, class TensorAttenMaskUb, class TensorSoftmaxLseGm, class TensorLseUb,
@@ -132,7 +135,11 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
         }
 #endif
 
+#ifdef FAG_DENSE_BSND_KERNEL
+        if (true) {
+#else
         if (tiling_->maskType != static_cast<uint32_t>(FAGTiling950::MaskType::BAND)) {
+#endif
             // band mask will reuse PUb
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(mte3ToVEvent);
         }
@@ -156,7 +163,11 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
         const uint32_t l1Offset = subBlockIdx == 0 ? 0 : block.firstHalfRealS1 * NZ_C0_SIZE;
         AscendC::DataCopyParams pCopyParams;
         // UB keeps the original 128-wide layout; L1 receives only kvTile columns.
+#ifdef FAG_DENSE_BSND_KERNEL
+        pCopyParams.blockCount = kvTile_ / NZ_C0_SIZE;
+#else
         pCopyParams.blockCount = tiling_->kvTile / NZ_C0_SIZE;
+#endif
         pCopyParams.blockLen = static_cast<uint16_t>(s1RealSize);
         pCopyParams.srcStride = 1;
         pCopyParams.dstStride = static_cast<uint16_t>(l1M - s1RealSize);
@@ -385,6 +396,9 @@ class BlockEpilogue<EpilogueAscend950FAGScaledMaskSoftmax<INPUT_LAYOUT_, IS_ATTE
     static constexpr float MASKED_VALUE = -3.0e38f;
     static constexpr uint32_t NZ_C0_SIZE = 32U / sizeof(ElementP);
     const __gm__ TilingData* tiling_ = nullptr;
+#ifdef FAG_DENSE_BSND_KERNEL
+    uint32_t kvTile_ = 0;
+#endif
 };
 
 } // namespace Catlass::Epilogue::Block

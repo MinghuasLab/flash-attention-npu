@@ -45,6 +45,11 @@ struct FagTndUpload {
     at::Tensor host;
     at::Tensor device;
     fag_cross::Plan plan;
+    std::optional<c10::Stream> denseStream;
+    at::Tensor denseHost;
+    at::Tensor denseDevice;
+    fag_cross::DensePlan densePlan;
+    at::Tensor workspace;
 };
 
 std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor out,
@@ -59,6 +64,22 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
     const c10::OptionalDeviceGuard device_guard(device_of(q));
     const auto current_stream = c10_npu::getCurrentNPUStream();
     const bool is_varlen = cu_seqlens_q_.has_value();
+    if (upload && upload->plan.key && upload->device.defined() && is_varlen && !dq_ && !dk_ && !dv_ && cu_seqlens_q_ &&
+        cu_seqlens_k_ && !seqused_q_ && !seqused_k_ && !is_causal && !deterministic && softcap == 0.0 &&
+        window_size_left == -1 && window_size_right == -1 && upload->stream == current_stream.unwrap() &&
+        cu_seqlens_q_->device().is_cpu() && cu_seqlens_k_->device().is_cpu() && max_seqlen_q_ && max_seqlen_k_) {
+        const auto* cq = cu_seqlens_q_->const_data_ptr<int32_t>();
+        const auto* ck = cu_seqlens_k_->const_data_ptr<int32_t>();
+        const auto& ends = upload->plan.key->ends;
+        if (cq[1] == ends[0] && ck[1] == ends[1] && cq[cu_seqlens_q_->numel() - 1] == ends[2] &&
+            ck[cu_seqlens_k_->numel() - 1] == ends[3]) {
+            if (auto hit = fag_cross::TryReplayTnd(upload->plan, upload->stream, upload->device, upload->workspace,
+                                                   dout, q, k, v, out, softmax_lse, *max_seqlen_q_, *max_seqlen_k_,
+                                                   softmax_scale_, *cu_seqlens_q_, *cu_seqlens_k_)) {
+                return {std::get<0>(*hit), std::get<1>(*hit), std::get<2>(*hit)};
+            }
+        }
+    }
     TORCH_CHECK(layout >= 0 && layout <= 2, "mha_bwd: invalid layout");
     const bool is_bnsd = layout == 2;
     TORCH_CHECK(layout != 0 || is_varlen, "mha_bwd: TND requires cu_seqlens_q/k");
@@ -235,7 +256,7 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
     std::optional<fag_cross::Key> cross_key;
     bool reusable = false;
     int32_t prefixSnapshot[2][3]; // Q and KV, each with the leading zero and at most two ends.
-    constexpr int64_t prefixStride = 32;
+    constexpr int64_t prefixStride = FAGTiling950::TND_PREFIX_STRIDE;
     const int32_t* used_q = nullptr;
     const int32_t* used_kv = nullptr;
     if (is_varlen) {
@@ -302,15 +323,13 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
                         kv_lengths[batch_size] == static_cast<int64_t>(fag_info.totalKv),
                     "Ascend950 v4 bwd: final cu_seqlens values must match packed tensor lengths");
         if (upload && hostPrefix) {
-            aclmdlRICaptureStatus capture{};
-            aclmdlRI model{};
-            reusable = aclmdlRICaptureGetInfo(current_stream.stream(false), &capture, &model) == ACL_SUCCESS &&
-                       capture == ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+            reusable = fag_cross::CaptureIdle(current_stream.stream(false));
             if (reusable && !dq_ && !dk_ && !dv_) {
                 cross_key = fag_cross::MakeKey(fag_info, q_lengths, kv_lengths, q, k, v, out, dout, softmax_lse);
                 if (cross_key && upload->plan.key == cross_key && upload->stream == current_stream.unwrap()) {
-                    upload->plan.Launch(current_stream.stream(false), upload->device, prefixStride, dout, q, k, v, out,
-                                        softmax_lse, dq, dk, dv);
+                    upload->plan.Launch(current_stream.stream(false), upload->device, dout, q, k, v, out, softmax_lse,
+                                        dq, dk, dv, upload->workspace);
+                    c10_npu::NPUCachingAllocator::recordStream(upload->workspace.storage().data_ptr(), current_stream);
                     return {dq, dk, dv};
                 }
             }
@@ -345,6 +364,15 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
             // KV lengths: Q lengths also opt into unrelated column schedules.
             fag_info.actualSeqKv = actual_seq_kv.data();
         }
+    }
+
+    const bool denseUpload = upload && !is_varlen && !is_bnsd && !is_mla && !deterministic && !has_attn_mask &&
+                             !has_softcap && !dq_ && !dk_ && !dv_;
+    if (denseUpload) {
+        aclmdlRICaptureStatus capture{};
+        aclmdlRI model{};
+        reusable = aclmdlRICaptureGetInfo(current_stream.stream(false), &capture, &model) == ACL_SUCCESS &&
+                   capture == ACL_MODEL_RI_CAPTURE_STATUS_NONE;
     }
 
     // Deterministic shapes must map to the BN2S2 schedule; reject here so the
@@ -400,6 +428,8 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
                                      dv, is_varlen ? &*cu_seqlens_q_ : nullptr, is_varlen ? &*cu_seqlens_k_ : nullptr);
     fag_tiling_data.inputStrides = {tensor_strides(q),    tensor_strides(k),   tensor_strides(v),
                                     tensor_strides(dout), tensor_strides(out), 1};
+    FAGTiling950::PlanDenseBackward(fag_tiling_data, fag_info, is_varlen ? actual_seq_q.data() : nullptr,
+                                    is_varlen ? actual_seq_kv.data() : nullptr);
     // The old in-loop VecDTM deterministic fallback was replaced by the cube
     // BN2S2 schedule.  Any deterministic shape the tiler cannot map to BN2S2
     // must fail loudly instead of silently running a non-deterministic loop.
@@ -421,8 +451,9 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
         upload->host.nbytes() == static_cast<size_t>(uploadBytes)) {
         const auto* prev = upload->host.const_data_ptr<uint8_t>();
         if (std::memcmp(prev, data, bytes) == 0 &&
-            std::memcmp(prev + prefixOffset, prefixSnapshot[0] + 1, prefixBytes) == 0 &&
-            std::memcmp(prev + prefixOffset + prefixStride, prefixSnapshot[1] + 1, prefixBytes) == 0) {
+            (!hostPrefix ||
+             (std::memcmp(prev + prefixOffset, prefixSnapshot[0] + 1, prefixBytes) == 0 &&
+              std::memcmp(prev + prefixOffset + prefixStride, prefixSnapshot[1] + 1, prefixBytes) == 0))) {
             tiling_device = upload->device;
         }
     }
@@ -438,8 +469,10 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
         tiling_device = host.to(q.device(), at::kByte, /*non_blocking=*/true);
         if (reusable) {
             c10_npu::NPUCachingAllocator::recordStream(tiling_device.storage().data_ptr(), current_stream);
-            *upload = {current_stream.unwrap(), host, tiling_device,
-                       fag_cross::Plan::ForUpload(cross_key, fag_tiling_data)};
+            upload->stream = current_stream.unwrap();
+            upload->host = host;
+            upload->device = tiling_device;
+            upload->plan = fag_cross::Plan::ForUpload(cross_key, fag_tiling_data);
         }
     }
 
@@ -531,6 +564,9 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
         launch_args.mlaEnableDenseOpt = mla_tiling_data.plan.enableDenseOpt != 0;
         launch_args.mlaEnableTilePost = mla_tiling_data.plan.enableTilePost != 0;
     }
+    if (!deterministic) {
+        launch_args.denseHalfDim = FAGTiling950::DenseHalfDim(fag_tiling_data);
+    }
     if (deterministic) {
         FAGTiling950::ConfigureDetColumns(launch_args, fag_tiling_data, launch_single_vec, q);
     }
@@ -557,18 +593,61 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
         }
     };
     if (queued) {
-        fa_profile::RunAiCore("ascendc_fag_tnd", stream, launch_cores, std::move(profile),
-                              [launch, workspace, tiling_device] { launch(); });
+        fa_profile::RunAiCore(denseUpload ? "ascendc_fag_bsnd" : "ascendc_fag_tnd", stream, launch_cores,
+                              std::move(profile), [launch, workspace, tiling_device] { launch(); });
     } else {
         fa_profile::LaunchAiCore(stream, launch_cores, profile, launch);
     }
 
-    if (upload && hostPrefix) {
-        // The allocating autograd path consumes only these three gradients.
+    if (upload) {
+        // Native allocating/dense/cross bindings consume only these three gradients.
         return {dq, dk, dv};
     }
     at::Tensor softmax_d = is_varlen ? at::empty({num_heads, q.size(0)}, q.options().dtype(at::kFloat))
                                      : at::empty({batch_size, num_heads, q_seqlen}, q.options().dtype(at::kFloat));
 
     return {dq, dk, dv, softmax_d};
+}
+
+// Fresh dense gradients for the eager autograd path. Unsupported operands fall back.
+std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>>
+mha_bwd_dense(const at::Tensor& dout, const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+              const at::Tensor& out, const at::Tensor& lse, std::optional<double> scale, FagTndUpload& upload)
+{
+    if (!fag_cross::DenseOperandsOk(dout, q, k, v, out, lse)) {
+        return std::nullopt;
+    }
+    if (auto hit = fag_cross::TryReplayDense(upload.densePlan, upload.denseStream, upload.denseDevice, upload.workspace,
+                                             dout, q, k, v, out, lse, scale)) {
+        return hit;
+    }
+    const auto dense_key = fag_cross::MakeDenseKey(q, k, v, out, dout, lse, scale);
+    auto g = mha_bwd(dout, q, k, v, out, lse, {}, {}, {}, {}, {}, {}, {}, {}, {}, scale, false, -1, -1, 0., false, 0, 1,
+                     &upload);
+    if (dense_key && upload.stream == c10_npu::getCurrentNPUStream().unwrap()) {
+        fag_cross::PublishDensePlan(upload, dense_key, upload.host, upload.device);
+    }
+    return std::tuple{std::move(g[0]), std::move(g[1]), std::move(g[2])};
+}
+
+// Fresh gradients for the eager full-option path. Unsupported operands fall back.
+std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>>
+mha_bwd_allocating(const at::Tensor& dout, const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+                   const at::Tensor& out, const at::Tensor& lse, const std::optional<at::Tensor>& cu_q,
+                   const std::optional<at::Tensor>& cu_k, const std::optional<at::Tensor>& seqused_q,
+                   const std::optional<at::Tensor>& seqused_k, std::optional<int64_t> max_q,
+                   std::optional<int64_t> max_k, std::optional<double> scale, bool causal, int64_t window_left,
+                   int64_t window_right, double softcap, bool deterministic, int64_t layout, FagTndUpload* upload)
+{
+    const bool varlen = cu_q.has_value();
+    const int64_t rank = varlen ? 3 : 4;
+    if (q.device().type() != at::kPrivateUse1 || q.dim() != rank || k.dim() != rank || v.dim() != rank ||
+        dout.dim() != rank || out.dim() != rank || q.stride(-1) != 1 || k.stride(-1) != 1 || v.stride(-1) != 1 ||
+        out.stride(-1) != 1 || dout.stride(-1) != 1 || !lse.is_contiguous() || (varlen && !cu_k.has_value()) ||
+        (varlen && (!max_q.has_value() || !max_k.has_value()))) {
+        return std::nullopt;
+    }
+    auto g = mha_bwd(dout, q, k, v, out, lse, {}, {}, {}, cu_q, cu_k, seqused_q, seqused_k, max_q, max_k, scale, causal,
+                     window_left, window_right, softcap, deterministic, 0, layout, upload);
+    return std::tuple{std::move(g[0]), std::move(g[1]), std::move(g[2])};
 }

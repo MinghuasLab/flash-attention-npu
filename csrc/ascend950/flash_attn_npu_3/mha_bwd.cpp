@@ -258,6 +258,18 @@ struct FagUpload {
     size_t next = 0;
     uint64_t hits = 0;
     uint64_t uploads = 0;
+    std::optional<c10::Stream> denseStream;
+    at::Tensor denseHost;
+    at::Tensor denseDevice;
+    fag_cross::DensePlan densePlan;
+    at::Tensor workspace;
+    std::optional<c10::Stream> crossStream;
+    at::Tensor crossDevice;
+    fag_cross::Plan crossPlan;
+    int64_t crossQv = -1;
+    int64_t crossKv = -1;
+    const void* crossQp = nullptr;
+    const void* crossKp = nullptr;
 };
 
 template <bool asyncGeneric = false>
@@ -308,6 +320,21 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
                 "Ascend950 v3 bwd: q/k/v/out/dout must use the same layout rank");
     TORCH_CHECK(!is_varlen || (max_seqlen_q_.has_value() && max_seqlen_k_.has_value()),
                 "Ascend950 v3 bwd: max sequence lengths are required for TND");
+
+    // Graph-local TND replay skips the full host plan after the first validated upload.
+    if (last && last->graphOwned && is_varlen && last->crossPlan.key && last->crossDevice.defined() && !dq_ && !dk_ &&
+        !dv_ && !includeSoftmaxD && cu_seqlens_q_ && cu_seqlens_k_ && !seqused_q_ && !seqused_k_ && !is_causal &&
+        !deterministic && softcap == 0.0 && window_size_left == -1 && window_size_right == -1 && sm_margin == 0 &&
+        last->crossStream == current_stream.unwrap() && cu_seqlens_q_->_version() == last->crossQv &&
+        cu_seqlens_k_->_version() == last->crossKv && cu_seqlens_q_->const_data_ptr() == last->crossQp &&
+        cu_seqlens_k_->const_data_ptr() == last->crossKp) {
+        if (auto hit = fag_cross::TryReplayTnd(last->crossPlan, last->crossStream, last->crossDevice, last->workspace,
+                                               dout, q, k, v, out, softmax_lse, max_seqlen_q_.value(),
+                                               max_seqlen_k_.value(), softmax_scale_, *cu_seqlens_q_, *cu_seqlens_k_)) {
+            ++last->hits;
+            return {std::get<0>(*hit), std::get<1>(*hit), std::get<2>(*hit)};
+        }
+    }
 
     const auto q_sizes = q.sizes();
     const auto k_sizes = k.sizes();
@@ -378,7 +405,7 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
     bool track_prefix = false, eligible_device = false;
     int64_t qv = 0, kv = 0;
     int32_t prefix_snapshot[6]{};
-    constexpr int64_t prefix_stride = 32;
+    constexpr int64_t prefix_stride = FAGTiling950::TND_PREFIX_STRIDE;
     aclError copy_status = ACL_SUCCESS;
     if (is_varlen) {
         const at::Tensor& cu_q_tensor = cu_seqlens_q_.value();
@@ -793,8 +820,9 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
                 const auto& entry = last->entries[last->recent];
                 if (cross_key && entry.plan.key == cross_key && entry.stream == current_stream.unwrap()) {
                     ++last->hits;
-                    entry.plan.Launch(current_stream.stream(false), entry.device, prefix_stride, dout, q, k, v, out,
-                                      softmax_lse, dq, dk, dv);
+                    entry.plan.Launch(current_stream.stream(false), entry.device, dout, q, k, v, out, softmax_lse, dq,
+                                      dk, dv, last->workspace);
+                    c10_npu::NPUCachingAllocator::recordStream(last->workspace.storage().data_ptr(), current_stream);
                     return {dq, dk, dv};
                 }
             }
@@ -925,6 +953,8 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
                                          dk, dv, is_varlen ? &*cu_seqlens_q_ : nullptr,
                                          is_varlen ? &*cu_seqlens_k_ : nullptr);
         fag_tiling_data.inputStrides = make_input_strides();
+        FAGTiling950::PlanDenseBackward(fag_tiling_data, fag_info, is_varlen ? actual_seq_q.data() : nullptr,
+                                        is_varlen ? actual_seq_kv.data() : nullptr);
         // Deterministic backward requires the BN2S2 schedule.
         if (deterministic) {
             TORCH_CHECK(FAGTiling950::HeadOwned(fag_tiling_data) ||
@@ -937,6 +967,7 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
     // Bounded per-thread immutable uploads. Never reuse across streams or during graph capture.
     // Compare the complete validated plan, including strides, scale and CPU prefix data.
     bool remember = false;
+    bool dense_queued = false;
     at::Tensor tiling_cpu;
     bool raw_tiling_copy = false;
     if (host_tiling) {
@@ -952,11 +983,16 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
         const int64_t upload_bytes = host_prefix ? prefix_offset + 2 * prefix_stride : bytes;
         aclmdlRICaptureStatus capture{};
         aclmdlRI model{};
+        // Native dense BSND reuses the validated tiling upload on every call,
+        // including square D512 shapes that are outside the long-query gate.
+        const bool dense_native = last != nullptr && !is_varlen && !is_bnsd && !is_mla && !deterministic &&
+                                  !seqused_q_ && !seqused_k_ && !has_softcap && !dq_ && !dk_ && !dv_;
         const bool eligible =
-            (eligible_device || host_prefix || (!is_varlen && !is_bnsd)) && !deterministic && !seqused_q_ &&
-            !seqused_k_ && !has_softcap &&
-            (longQuery || (qk_head_dim == 128 && v_head_dim == 128 && num_heads == 8 && q_seqlen <= 2056) ||
-             (is_mla && num_heads == 96 && num_heads_kv == 1 && batch_size == 1 && kv_seqlen <= 384));
+            dense_native ||
+            ((eligible_device || host_prefix || (!is_varlen && !is_bnsd)) && !deterministic && !seqused_q_ &&
+             !seqused_k_ && !has_softcap &&
+             (longQuery || (qk_head_dim == 128 && v_head_dim == 128 && num_heads == 8 && q_seqlen <= 2056) ||
+              (is_mla && num_heads == 96 && num_heads_kv == 1 && batch_size == 1 && kv_seqlen <= 384)));
         const bool reusable = last != nullptr && eligible &&
                               aclmdlRICaptureGetInfo(current_stream.stream(false), &capture, &model) == ACL_SUCCESS &&
                               capture == ACL_MODEL_RI_CAPTURE_STATUS_NONE;
@@ -979,6 +1015,7 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
                 tiling_device = entry.device;
                 last->recent = idx;
                 ++last->hits;
+                dense_queued = dense_native;
                 break;
             }
         }
@@ -1099,7 +1136,8 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
 
     // Queue the packed TND kernel behind earlier PyTorch work. Direct ACL
     // copies and the generic launch still require flushing that queue first.
-    const bool queued = host_prefix && longQuery && last && (!track_prefix || last->graphOwned) && !raw_tiling_copy;
+    const bool queued =
+        (host_prefix && longQuery && last && (!track_prefix || last->graphOwned) && !raw_tiling_copy) || dense_queued;
     const auto stream = current_stream.stream(!queued);
     if (raw_tiling_copy) {
         const size_t bytes = tiling_cpu.nbytes();
@@ -1118,6 +1156,15 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
         last->recent = last->next;
         last->next = (last->next + 1) % FagUpload::capacity;
         ++last->uploads;
+        if (last->graphOwned && last->entries[last->recent].plan.key && cu_seqlens_q_ && cu_seqlens_k_) {
+            last->crossStream = current_stream.unwrap();
+            last->crossDevice = tiling_device;
+            last->crossPlan = last->entries[last->recent].plan;
+            last->crossQv = cu_seqlens_q_->_version();
+            last->crossKv = cu_seqlens_k_->_version();
+            last->crossQp = cu_seqlens_q_->const_data_ptr();
+            last->crossKp = cu_seqlens_k_->const_data_ptr();
+        }
     }
 
     // The deterministic BN2S2 tiling trims idle cores for small shapes
@@ -1140,6 +1187,9 @@ mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ou
     if (is_mla) {
         launch_args.mlaEnableDenseOpt = mla_tiling_data.plan.enableDenseOpt != 0;
         launch_args.mlaEnableTilePost = mla_tiling_data.plan.enableTilePost != 0;
+    }
+    if (host_tiling && !deterministic) {
+        launch_args.denseHalfDim = FAGTiling950::DenseHalfDim(*host_tiling);
     }
     if (deterministic && host_tiling) {
         FAGTiling950::ConfigureDetColumns(launch_args, *host_tiling, launch_single_vec, q);

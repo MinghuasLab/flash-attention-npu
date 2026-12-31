@@ -469,7 +469,7 @@ class CrossPrefix950Mixin:
             assert snapshot is not None
             if hasattr(snapshot, "prefix_reads"):
                 assert snapshot.prefix_reads == 1
-                assert snapshot.prefix_hits == 1
+                assert out.grad_fn.cross_ready
             else:
                 assert snapshot.ready is None
                 assert snapshot.k.tolist() == [0, middle, *ak[1:]]
@@ -523,6 +523,33 @@ class CrossPrefix950Mixin:
         for gradients, reference in jobs:
             for got, target in zip(gradients, reference):
                 assert float((got.float() - target.float()).norm() / target.float().norm()) < 0.002
+
+    def test_replay_keeps_packed_boundaries(self):
+        """A later graph with the same totals must not rewrite an earlier replay."""
+        torch.manual_seed(627)
+        aq, totals = (1537, 1602), 358
+        graphs = []
+        for middle in (261, 199):
+            inp = tuple(self._tensor(n, 1, 128, torch.float16) for n in (aq[-1], totals, totals))
+            out = self._forward(inp, self._prefix(aq), self._prefix((middle, totals)), aq[0], 261)
+            graphs.append((inp, out, torch.randn_like(out), (middle, totals)))
+        first_inp, first_out, first_dy, first_ak = graphs[0]
+        torch.autograd.grad(first_out, first_inp, first_dy, retain_graph=True)
+        second_inp, second_out, second_dy, second_ak = graphs[1]
+        torch.autograd.grad(second_out, second_inp, second_dy)
+        replayed = torch.autograd.grad(first_out, first_inp, first_dy)
+        ref = self.fusion(
+            *first_inp,
+            1,
+            "TND",
+            scale=128**-0.5,
+            keep_prob=1.0,
+            actual_seq_qlen=aq,
+            actual_seq_kvlen=first_ak,
+        )[0]
+        expected = torch.autograd.grad(ref, first_inp, first_dy)
+        for got, target in zip(replayed, expected):
+            assert float((got.float() - target.float()).norm() / target.float().norm()) < 0.002
 
     def test_three_segments_fallback(self):
         torch.manual_seed(627)
@@ -591,3 +618,69 @@ class CrossPrefix950Mixin:
             assert all(
                 len({pair[0][idx].data_ptr() for pair in jobs}) == len(jobs) for idx in range(3)
             )
+
+    @pytest.mark.parametrize("dim", [128, 256])
+    @pytest.mark.parametrize(
+        "batch, sq, sk, hq, hk, dtype",
+        [
+            pytest.param(1, 2049, 261, 4, 1, torch.bfloat16, id="compact-kv"),
+            pytest.param(1, 1537, 1155, 8, 1, torch.float16, id="uneven-columns"),
+            pytest.param(2, 385, 641, 4, 1, torch.bfloat16, id="short-batched"),
+            pytest.param(1, 513, 2049, 4, 2, torch.float16, id="dense-columns"),
+            pytest.param(1, 1024, 1024, 4, 4, torch.bfloat16, id="whole-columns"),
+            pytest.param(1, 61, 1023, 8, 8, torch.float16, id="short-query"),
+        ],
+    )
+    def test_dense_balanced_backward(self, dim, batch, sq, sk, hq, hk, dtype):
+        """Check dense BSND gradients for balanced splits and the wide-head pipeline."""
+        torch.manual_seed(627)
+        inp = tuple(
+            torch.randn(batch, n, h, dim, device="npu", dtype=dtype, requires_grad=True)
+            for n, h in ((sq, hq), (sk, hk), (sk, hk))
+        )
+        dy = torch.randn_like(inp[0])
+        buf = torch.randn(batch, sq * 2, hq, dim, device="npu", dtype=dtype)
+        for scale in (dim**-0.5, 0.5 * dim**-0.5):
+            out = self.dense(*inp, softmax_scale=scale)
+            out = out[0] if isinstance(out, tuple) else out
+            ref = self.fusion(*inp, hq, "BSND", scale=scale, keep_prob=1.0)[0]
+            jobs = []
+            for grad in (dy, dy, buf[:, ::2], dy):
+                got = torch.autograd.grad(out, inp, grad, retain_graph=True)
+                expected = torch.autograd.grad(ref, inp, grad.contiguous(), retain_graph=True)
+                jobs.append((got, expected))
+            for grads, expected in jobs:
+                for g, t in zip(grads, expected):
+                    assert float((g.float() - t.float()).norm() / t.float().norm()) < 0.002
+
+    @pytest.mark.parametrize("dim", [128, 256])
+    @pytest.mark.parametrize(
+        "aq, ak, hq, hk",
+        [
+            pytest.param((700, 1100, 1500), (300, 900, 1400), 4, 1, id="ragged-split"),
+            pytest.param((1024, 2048), (1024, 2048), 2, 2, id="whole-columns"),
+        ],
+    )
+    def test_dense_varlen_backward(self, dim, aq, ak, hq, hk):
+        """Check packed gradients on the fixed-dimension kernel."""
+        torch.manual_seed(627)
+        dtype = torch.bfloat16
+        inp = (
+            self._tensor(aq[-1], hq, dim, dtype),
+            *[self._tensor(ak[-1], hk, dim, dtype) for _ in range(2)],
+        )
+        sq = max(b - a for a, b in zip((0, *aq), aq))
+        sk = max(b - a for a, b in zip((0, *ak), ak))
+        out = self._forward(inp, self._prefix(aq), self._prefix(ak), sq, sk)
+        ref = self.fusion(
+            *inp,
+            hq,
+            "TND",
+            scale=dim**-0.5,
+            keep_prob=1.0,
+            actual_seq_qlen=aq,
+            actual_seq_kvlen=ak,
+        )[0]
+        dy = torch.randn_like(inp[0])
+        for g, t in zip(torch.autograd.grad(out, inp, dy), torch.autograd.grad(ref, inp, dy)):
+            assert float((g.float() - t.float()).norm() / t.float().norm()) < 0.002
