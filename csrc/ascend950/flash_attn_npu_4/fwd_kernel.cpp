@@ -118,7 +118,9 @@ class FAIKernel950 {
         int32_t delEndRow;
         uint32_t qSeqlen;
         uint32_t qSTileStart;
+        uint32_t qNStartIdx;
         bool writePartial;
+        bool applySink;
 #endif
     };
 
@@ -322,8 +324,12 @@ class FAIKernel950 {
         const bool useRescaleThreshold = trackRescale && !d512;
         EpilogueOnlineSoftmax epilogueOnlineSoftmax(resource, ubPlan, scaleValue_, softcapValue_, useRescaleThreshold,
                                                     trackRescale);
-        EpilogueRescaleO epilogueRescaleO(resource, ubPlan, trackRescale);
+        EpilogueRescaleO epilogueRescaleO(resource, ubPlan, trackRescale, params.sink);
         Epilogue::Block::InitOutputs950<ArchTag, ElementO> initOutputs(resource, ubPlan);
+        AscendC::GlobalTensor<float> gSink;
+        if (params.sink != nullptr) {
+            gSink.SetGlobalBuffer((__gm__ float*)params.sink);
+        }
 #endif
 
         int64_t strideQ = 0;
@@ -830,7 +836,11 @@ class FAIKernel950 {
                 pvTask.delEndRow = delEndRow;
                 pvTask.qSeqlen = static_cast<uint32_t>(qSeqlen);
                 pvTask.qSTileStart = static_cast<uint32_t>(qSTileStart);
+                pvTask.qNStartIdx = qNStartIdx;
                 pvTask.writePartial = writePartial;
+                // When a task is split across cores (FlashDecode or tail-split),
+                // apply sink only on the first split so combine counts exp(sink) once.
+                pvTask.applySink = params.sink != nullptr && (!writePartial || kvSplitStart == kvStart);
 #endif
             }
             // Only the last task flushes the delayed PV queue
@@ -1045,6 +1055,7 @@ class FAIKernel950 {
                     uint32_t curTileMod = pipelineTileSeqNow % (PRE_LAUNCH + 1);
                     // Read the statistics slot of the task that owns this tile.
                     epilogueRescaleO.SetStatsSlot(pvTask.statsSlot);
+                    epilogueRescaleO.SetTaskSink(pvTask.qNStartIdx, pvTask.qNBlockSize, pvTask.applySink);
                     uint32_t fmRowsPerHead = pvTask.fullyMaskedRowsPerHead;
                     int32_t swaDelStartRow = 0;
                     int32_t swaDelEndRow = 0;
@@ -1081,7 +1092,8 @@ class FAIKernel950 {
 #ifdef __DAV_VEC__
                 initOutputs.template operator()<LseMode>(gO[gmOffsetO], gLse[lseOffset], qSBlockSize, qNBlockSize,
                                                          lseHeadStride, embedV_, static_cast<uint32_t>(strideO),
-                                                         static_cast<uint32_t>(oHeadStride));
+                                                         static_cast<uint32_t>(oHeadStride), params.sink != nullptr,
+                                                         gSink, qNStartIdx);
 #endif
             }
             // Only tasks that issued softmax work consume a statistics slot.
@@ -1333,7 +1345,7 @@ template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMo
 __aicore__ inline void RunFAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o,
                                   GM_ADDR lse, GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ,
                                   GM_ADDR seqUsedKv, GM_ADDR workspace, GM_ADDR tiling, GM_ADDR runtimeTiling,
-                                  int64_t kvSeqlenAllocated, FwdStorageParams storage)
+                                  int64_t kvSeqlenAllocated, FwdStorageParams storage, GM_ADDR sink = nullptr)
 {
     using ArchTag = Arch::Ascend950;
     using ElementQ = InDtype;
@@ -1396,6 +1408,7 @@ __aicore__ inline void RunFAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask,
                                 kvcacheType, kvcacheShape, maskCategory, cacheLayout, false, LseMode>;
     FAIKernelParams params{q,         k, v,   mask,      blockTables, actualQseqlen, actualKvseqlen,    seqUsedQ,
                            seqUsedKv, o, lse, workspace, tiling,      runtimeTiling, kvSeqlenAllocated, storage};
+    params.sink = sink;
     Kernel faInfer;
     faInfer(params);
 }
@@ -1405,7 +1418,7 @@ template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMo
 __aicore__ inline void RunFAInferDn(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o,
                                     GM_ADDR lse, GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ,
                                     GM_ADDR seqUsedKv, GM_ADDR workspace, GM_ADDR tiling, GM_ADDR runtimeTiling,
-                                    int64_t kvSeqlenAllocated, FwdStorageParams storage)
+                                    int64_t kvSeqlenAllocated, FwdStorageParams storage, GM_ADDR sink = nullptr)
 {
     using ArchTag = Arch::Ascend950;
     using ElementQ = InDtype;
@@ -1461,6 +1474,7 @@ __aicore__ inline void RunFAInferDn(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mas
                                 kvcacheType, kvcacheShape, maskCategory, cacheLayout, true, LseMode>;
     FAIKernelParams params{q,         k, v,   mask,      blockTables, actualQseqlen, actualKvseqlen,    seqUsedQ,
                            seqUsedKv, o, lse, workspace, tiling,      runtimeTiling, kvSeqlenAllocated, storage};
+    params.sink = sink;
     Kernel faInfer;
     faInfer(params);
 }
@@ -1470,11 +1484,11 @@ template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMo
 CATLASS_GLOBAL void FAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse,
                             GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv,
                             GM_ADDR workspace, GM_ADDR tiling, GM_ADDR runtimeTiling, int64_t kvSeqlenAllocated,
-                            FwdStorageParams storage)
+                            FwdStorageParams storage, GM_ADDR sink)
 {
     RunFAInfer<InDtype, SMDtype, qFormat, kvFormat, kvcacheType, kvcacheShape, maskCategory, cacheLayout, LseMode,
                HasSoftcap>(q, k, v, mask, blockTables, o, lse, actualQseqlen, actualKvseqlen, seqUsedQ, seqUsedKv,
-                           workspace, tiling, runtimeTiling, kvSeqlenAllocated, storage);
+                           workspace, tiling, runtimeTiling, kvSeqlenAllocated, storage, sink);
 }
 
 template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMode kvcacheType, PageShape kvcacheShape,
@@ -1482,7 +1496,7 @@ template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMo
 CATLASS_GLOBAL void FAInferDn(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o,
                               GM_ADDR lse, GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ,
                               GM_ADDR seqUsedKv, GM_ADDR workspace, GM_ADDR tiling, GM_ADDR runtimeTiling,
-                              int64_t kvSeqlenAllocated, FwdStorageParams storage)
+                              int64_t kvSeqlenAllocated, FwdStorageParams storage, GM_ADDR sink)
 {
     // Same gate as the kernel body: a split schedule is only usable when the
     // host reserved the partial workspace for this launch.
@@ -1491,10 +1505,10 @@ CATLASS_GLOBAL void FAInferDn(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_
     if (tilingData->flashDecodeFlag != 0U && runtimeData->allowFlashDecode != 0U) {
         RunFAInfer<InDtype, SMDtype, qFormat, kvFormat, kvcacheType, kvcacheShape, maskCategory, cacheLayout, LseMode,
                    HasSoftcap>(q, k, v, mask, blockTables, o, lse, actualQseqlen, actualKvseqlen, seqUsedQ, seqUsedKv,
-                               workspace, tiling, runtimeTiling, kvSeqlenAllocated, storage);
+                               workspace, tiling, runtimeTiling, kvSeqlenAllocated, storage, sink);
         return;
     }
     RunFAInferDn<InDtype, SMDtype, qFormat, kvFormat, kvcacheType, kvcacheShape, maskCategory, cacheLayout, LseMode,
                  HasSoftcap>(q, k, v, mask, blockTables, o, lse, actualQseqlen, actualKvseqlen, seqUsedQ, seqUsedKv,
-                             workspace, tiling, runtimeTiling, kvSeqlenAllocated, storage);
+                             workspace, tiling, runtimeTiling, kvSeqlenAllocated, storage, sink);
 }

@@ -41,6 +41,7 @@ struct FwdLaunchArgs {
     FAInferRuntimeData fp8_runtime{};
     FwdStorageParams storage{};
     bool kv_bnbd = false;
+    uint8_t* sink_device = nullptr; // FP32 [num_heads]; nullptr when absent
 };
 
 // Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs

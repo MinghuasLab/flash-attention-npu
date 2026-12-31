@@ -277,6 +277,202 @@ struct BlockMmadTla<MmadAscend950FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
                                       enAtomicDq, initDk, flushDk, false, 1.0f);
     }
 
+#ifdef FAG_WIDE_DET_TND_KERNEL
+    /**
+     * Fused D=256 (128x128 tile) dV + dQ + dK pipeline for deterministic wide TND.
+     * - dV (0:128 in SLOT_DK=2, 128:256 in SLOT_DV=3) stays L0C-resident and Fixpipes
+     *   directly to BF16 dvDirect at flushCol.
+     * - dK_0 (0:128 in SLOT_DQ_PING=1) stays L0C-resident and Fixpipes directly with
+     *   PER_TENSOR scaleDk0 to BF16 dk0Direct at flushCol.
+     * - dK_1 (128:256) supports BOTH:
+     *     (a) dk1ToUb==true:  direct L0C -> AIV UB (CopyL0CToUBTla SPLIT_M) for Causal.
+     *     (b) dk1ToUb==false: L2-hot private dk1Priv GM slot for SWA.
+     * - Always uses resident l1KT (ZERO HBM K reload even on colEnd!).
+     */
+    template <class TensorDq, class TensorDk0Direct, class TensorDk1Priv, class TensorDk1Ub, class TensorDvDirect,
+              class BlockSdP, class TensorKNext, class TensorVNext>
+    CATLASS_DEVICE void
+    ComputeWideDvDqDk(AscendC::LocalTensor<ElementA> pNz, AscendC::LocalTensor<ElementA> dsNz, TensorDq& dq,
+                      TensorDk0Direct& dk0Direct, TensorDk1Priv& dk1Priv, TensorDk1Ub& dk1Ub, TensorDvDirect& dvDirect,
+                      uint32_t sqActual, uint32_t skvActual, uint32_t nextSkvActual, uint32_t taskPing, bool initCol,
+                      bool flushCol, bool enAtomicDq, bool enAtomicDk1, bool dk1ToUb, bool waitDk1UbFree,
+                      bool colEndPrefetchNext, bool fixBarrierBefore, float scaleDk0, uint16_t waitV1Flag,
+                      uint16_t retV1Flag, uint16_t waitV2Flag, uint16_t retV2Flag, uint16_t waitV5Flag,
+                      uint16_t setV5Flag, uint16_t v0v1Offset, bool returnL1, bool waitRoundFence,
+                      uint16_t roundFenceFlag, bool setRoundFence, uint16_t setRoundFlag, BlockSdP& mm12,
+                      TensorKNext& kNext, TensorVNext& vNext)
+    {
+        constexpr uint32_t M = 128U;
+        constexpr uint32_t D = 256U;
+        constexpr uint8_t kUfCont = 0b10;
+        constexpr uint8_t kUfLast = 0b11;
+        constexpr uint8_t kSyncMode = 4;
+        constexpr uint8_t kDetMode = 0;
+        const uint32_t sqRound = RoundUp<L1AAlignHelper::M_ALIGNED>(sqActual);
+        const uint32_t skvRound = RoundUp<L1BAlignHelper::N_ALIGNED>(skvActual);
+        const uint32_t qBuf = QBufOf(taskPing);
+        const uint32_t dyBuf = DyBufOf(taskPing);
+        const uint32_t qEvent = QSlotOf(taskPing);
+        const uint32_t dyEvent = DySlotOf(taskPing);
+        const uint8_t ufCol = flushCol ? kUfLast : kUfCont;
+
+        auto dq0 = GetTile(dq, tla::MakeCoord(0u, 0u), tla::MakeShape(sqActual, M));
+        auto dq1 = GetTile(dq, tla::MakeCoord(0u, M), tla::MakeShape(sqActual, M));
+        auto dv0 = GetTile(dvDirect, tla::MakeCoord(0u, 0u), tla::MakeShape(skvActual, M));
+        auto dv1 = GetTile(dvDirect, tla::MakeCoord(0u, M), tla::MakeShape(skvActual, M));
+
+        if (!colEndPrefetchNext) {
+            // 1) Wait V1 (P ready) and V2 (dS ready) + optional round fence / Fixpipe barrier.
+            AscendC::CrossCoreWaitFlag<kSyncMode, PIPE_MTE1>(waitV1Flag);
+            AscendC::CrossCoreWaitFlag<kSyncMode, PIPE_MTE1>(waitV1Flag + v0v1Offset);
+            AscendC::CrossCoreWaitFlag<kSyncMode, PIPE_MTE1>(waitV2Flag);
+            AscendC::CrossCoreWaitFlag<kSyncMode, PIPE_MTE1>(waitV2Flag + v0v1Offset);
+            if (waitRoundFence) {
+                AscendC::CrossCoreWaitFlag<kDetMode, PIPE_FIX>(roundFenceFlag);
+            } else if (fixBarrierBefore) {
+                AscendC::PipeBarrier<PIPE_FIX>();
+            }
+
+            // 2) dQ_0 (Slot 0) -> Fixpipe GM.
+            GemmRow(dsNz, l1KT, l0CTensorList[SLOT_DQ], sqRound, M, skvRound, sqActual, M, skvActual, true, kUfLast,
+                    SLOT_DQ, 0, false, false, false, 0u, D);
+            FixpipeTla(dq0, l0CTensorList[SLOT_DQ], sqActual, M, sqRound, enAtomicDq, SLOT_DQ);
+
+            // 3) dV_0 (Slot 2) — hides dQ_0 GM Fixpipe!
+            GemmColA(pNz, l1Dy[dyBuf], l0CTensorList[SLOT_DK], skvRound, M, sqRound, skvActual, M, sqActual, initCol,
+                     ufCol, SLOT_DK, dyEvent, false, false, 0u, D);
+            if (flushCol) {
+                FixpipeTla(dv0, l0CTensorList[SLOT_DK], skvActual, M, skvRound, false, SLOT_DK);
+            }
+
+            // 4) dQ_1 (Slot 0) -> Fixpipe GM + EARLY round fence (3 MMADs / ~1us earlier!).
+            GemmRow(dsNz, l1KT, l0CTensorList[SLOT_DQ], sqRound, M, skvRound, sqActual, M, skvActual, true, kUfLast,
+                    SLOT_DQ, 0, false, false, false, M, D);
+            FixpipeTla(dq1, l0CTensorList[SLOT_DQ], sqActual, M, sqRound, enAtomicDq, SLOT_DQ);
+            if (setRoundFence) {
+                AscendC::CrossCoreSetFlag<kDetMode, PIPE_FIX>(setRoundFlag);
+            }
+
+            // 5) dK_0 (Slot 1) — hides dQ_1 GM Fixpipe; direct BF16/FP16 store at flushCol.
+            GemmColA(dsNz, l1Q[qBuf], l0CTensorList[SLOT_DQ_PING], skvRound, M, sqRound, skvActual, M, sqActual,
+                     initCol, ufCol, SLOT_DQ_PING, qEvent, false, false, 0u, D);
+            if (flushCol) {
+                FixpipeTla(dk0Direct, l0CTensorList[SLOT_DQ_PING], skvActual, M, skvRound, false, SLOT_DQ_PING,
+                           scaleDk0);
+            }
+
+            // 6) dK_1 (Slot 0) — releases l1Q and dS, Fixpipes either to AIV UB or L2 dk1Priv.
+            GemmColA(dsNz, l1Q[qBuf], l0CTensorList[SLOT_DQ], skvRound, M, sqRound, skvActual, M, sqActual, true,
+                     kUfLast, SLOT_DQ, qEvent, false, true, M, D);
+            if (dk1ToUb) {
+                if (waitDk1UbFree) {
+                    AscendC::CrossCoreWaitFlag<kSyncMode, PIPE_FIX>(waitV5Flag);
+                    AscendC::CrossCoreWaitFlag<kSyncMode, PIPE_FIX>(waitV5Flag + v0v1Offset);
+                }
+                auto accLayout = tla::MakeLayoutL0C(skvRound, M);
+                auto acc = tla::MakeTensor(l0CTensorList[SLOT_DQ], accLayout, Arch::PositionL0C{});
+                using CopyUb = Gemm::Tile::CopyL0CToUBTla<ArchTag, decltype(acc), TensorDk1Ub,
+                                                          Gemm::Tile::CopyL0CToUBMode::SPLIT_M,
+                                                          Gemm::Tile::ScaleGranularity::NO_QUANT, false>;
+                CopyUb copyUb;
+                copyUb(dk1Ub, acc, 0b11);
+                AscendC::CrossCoreSetFlag<kSyncMode, PIPE_FIX>(setV5Flag);
+                AscendC::CrossCoreSetFlag<kSyncMode, PIPE_FIX>(setV5Flag + v0v1Offset);
+            } else {
+                FixpipeTla(dk1Priv, l0CTensorList[SLOT_DQ], skvActual, M, skvRound, enAtomicDk1, SLOT_DQ);
+            }
+            if (returnL1) {
+                AscendC::CrossCoreSetFlag<kSyncMode, PIPE_MTE1>(retV2Flag);
+                AscendC::CrossCoreSetFlag<kSyncMode, PIPE_MTE1>(retV2Flag + v0v1Offset);
+            }
+
+            // 7) dV_1 (Slot 3) — hides dK_1 Fixpipe before next C2: dP (Slot 0)! Releases l1Dy and P.
+            GemmColA(pNz, l1Dy[dyBuf], l0CTensorList[SLOT_DV], skvRound, M, sqRound, skvActual, M, sqActual, initCol,
+                     ufCol, SLOT_DV, dyEvent, false, true, M, D);
+            if (flushCol) {
+                FixpipeTla(dv1, l0CTensorList[SLOT_DV], skvActual, M, skvRound, false, SLOT_DV);
+            }
+            if (returnL1) {
+                AscendC::CrossCoreSetFlag<kSyncMode, PIPE_MTE1>(retV1Flag);
+                AscendC::CrossCoreSetFlag<kSyncMode, PIPE_MTE1>(retV1Flag + v0v1Offset);
+            }
+        } else {
+            // colEnd running BEFORE C1(next):
+            //  - l1VT is ALREADY idle from C2(colEnd) -> PrefetchVT(vNext) IMMEDIATELY (+5 MMADs lead time)!
+            //  - dV_0 + dV_1 run BEFORE wait V2 (hiding 100% of V2 latency)!
+            //  - dQ_0 -> dK_0 -> dQ_1 keeps l1KT resident, releases l1KT & signals setRoundFlag EARLY!
+            //  - PrefetchKT(kNext) runs immediately after dQ_1, hidden behind dK_1!
+            mm12.ReleaseResidentVT();
+            mm12.PrefetchVT(vNext, nextSkvActual, D);
+            if (fixBarrierBefore && !waitRoundFence) {
+                AscendC::PipeBarrier<PIPE_FIX>();
+            }
+            AscendC::CrossCoreWaitFlag<kSyncMode, PIPE_MTE1>(waitV1Flag);
+            AscendC::CrossCoreWaitFlag<kSyncMode, PIPE_MTE1>(waitV1Flag + v0v1Offset);
+            GemmColA(pNz, l1Dy[dyBuf], l0CTensorList[SLOT_DK], skvRound, M, sqRound, skvActual, M, sqActual, initCol,
+                     ufCol, SLOT_DK, dyEvent, false, false, 0u, D);
+            FixpipeTla(dv0, l0CTensorList[SLOT_DK], skvActual, M, skvRound, false, SLOT_DK);
+            GemmColA(pNz, l1Dy[dyBuf], l0CTensorList[SLOT_DV], skvRound, M, sqRound, skvActual, M, sqActual, initCol,
+                     ufCol, SLOT_DV, dyEvent, false, true, M, D);
+            FixpipeTla(dv1, l0CTensorList[SLOT_DV], skvActual, M, skvRound, false, SLOT_DV);
+            if (returnL1) {
+                AscendC::CrossCoreSetFlag<kSyncMode, PIPE_MTE1>(retV1Flag);
+                AscendC::CrossCoreSetFlag<kSyncMode, PIPE_MTE1>(retV1Flag + v0v1Offset);
+            }
+
+            AscendC::CrossCoreWaitFlag<kSyncMode, PIPE_MTE1>(waitV2Flag);
+            AscendC::CrossCoreWaitFlag<kSyncMode, PIPE_MTE1>(waitV2Flag + v0v1Offset);
+            if (waitRoundFence) {
+                AscendC::CrossCoreWaitFlag<kDetMode, PIPE_FIX>(roundFenceFlag);
+            }
+
+            // dQ_0 (Slot 0, resident l1KT) -> dK_0 (Slot 1, hides dQ_0 Fixpipe!).
+            GemmRow(dsNz, l1KT, l0CTensorList[SLOT_DQ], sqRound, M, skvRound, sqActual, M, skvActual, true, kUfLast,
+                    SLOT_DQ, 0, false, false, false, 0u, D);
+            FixpipeTla(dq0, l0CTensorList[SLOT_DQ], sqActual, M, sqRound, enAtomicDq, SLOT_DQ);
+            GemmColA(dsNz, l1Q[qBuf], l0CTensorList[SLOT_DQ_PING], skvRound, M, sqRound, skvActual, M, sqActual,
+                     initCol, ufCol, SLOT_DQ_PING, qEvent, false, false, 0u, D);
+            FixpipeTla(dk0Direct, l0CTensorList[SLOT_DQ_PING], skvActual, M, skvRound, false, SLOT_DQ_PING, scaleDk0);
+
+            // dQ_1 (Slot 0, resident l1KT, releases L1_EVENT_KT=0 immediately after copyL1ToL0B!).
+            GemmRow(dsNz, l1KT, l0CTensorList[SLOT_DQ], sqRound, M, skvRound, sqActual, M, skvActual, true, kUfLast,
+                    SLOT_DQ, 0, false, true, false, M, D);
+            FixpipeTla(dq1, l0CTensorList[SLOT_DQ], sqActual, M, sqRound, enAtomicDq, SLOT_DQ);
+            if (setRoundFence) {
+                AscendC::CrossCoreSetFlag<kDetMode, PIPE_FIX>(setRoundFlag);
+            }
+
+            // Immediately prefetch next column's K^T (for C1(next)); V^T was already prefetched at top!
+            mm12.PrefetchKT(kNext, nextSkvActual, D);
+
+            // dK_1 on Slot 1 (just freed by dK_0 flush!) — hides dQ_1 Fixpipe and keeps Slot 0 free for C1(next)!
+            GemmColA(dsNz, l1Q[qBuf], l0CTensorList[SLOT_DQ_PING], skvRound, M, sqRound, skvActual, M, sqActual, true,
+                     kUfLast, SLOT_DQ_PING, qEvent, false, true, M, D);
+            if (dk1ToUb) {
+                if (waitDk1UbFree) {
+                    AscendC::CrossCoreWaitFlag<kSyncMode, PIPE_FIX>(waitV5Flag);
+                    AscendC::CrossCoreWaitFlag<kSyncMode, PIPE_FIX>(waitV5Flag + v0v1Offset);
+                }
+                auto accLayout = tla::MakeLayoutL0C(skvRound, M);
+                auto acc = tla::MakeTensor(l0CTensorList[SLOT_DQ_PING], accLayout, Arch::PositionL0C{});
+                using CopyUb = Gemm::Tile::CopyL0CToUBTla<ArchTag, decltype(acc), TensorDk1Ub,
+                                                          Gemm::Tile::CopyL0CToUBMode::SPLIT_M,
+                                                          Gemm::Tile::ScaleGranularity::NO_QUANT, false>;
+                CopyUb copyUb;
+                copyUb(dk1Ub, acc, 0b11);
+                AscendC::CrossCoreSetFlag<kSyncMode, PIPE_FIX>(setV5Flag);
+                AscendC::CrossCoreSetFlag<kSyncMode, PIPE_FIX>(setV5Flag + v0v1Offset);
+            } else {
+                FixpipeTla(dk1Priv, l0CTensorList[SLOT_DQ_PING], skvActual, M, skvRound, enAtomicDk1, SLOT_DQ_PING);
+            }
+            if (returnL1) {
+                AscendC::CrossCoreSetFlag<kSyncMode, PIPE_MTE1>(retV2Flag);
+                AscendC::CrossCoreSetFlag<kSyncMode, PIPE_MTE1>(retV2Flag + v0v1Offset);
+            }
+        }
+    }
+#endif /* FAG_WIDE_DET_TND_KERNEL */
+
   protected:
     template <bool DkToUb = false, class TensorDq, class TensorDk>
     CATLASS_DEVICE void ComputeDqDkSmallHeadDim(AscendC::LocalTensor<ElementA> dsNz, TensorDq& dq, TensorDk& dk,

@@ -72,6 +72,8 @@ struct FAIKernelParams {
     // BSND / TND, whose layout is the compile-time Format template parameter.
     int64_t kvSeqlenAllocated;
     FwdStorageParams storage{};
+    // Optional FP32 [num_heads] learnable attention sink; nullptr disables it.
+    GM_ADDR sink = nullptr;
 
     // Methods
     __aicore__ inline FAIKernelParams() {}

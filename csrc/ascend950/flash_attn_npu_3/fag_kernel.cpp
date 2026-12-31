@@ -172,8 +172,7 @@ class FlashAttentionScoreGrad950 {
 #endif
 
 #ifdef FAG_COLUMN_SCHEDULE_KERNEL
-        if constexpr (HeadDim != 0)
-            ownedDqGm_.SetGlobalBuffer((__gm__ DataType*)params.dq);
+        ownedDqGm_.SetGlobalBuffer((__gm__ DataType*)params.dq);
 #endif /* FAG_COLUMN_SCHEDULE_KERNEL */
         dqWorkspaceGm_.SetGlobalBuffer((__gm__ float*)(params.workspace + tiling_->dqOffset));
         dkWorkspaceGm_.SetGlobalBuffer((__gm__ float*)(params.workspace + tiling_->dkOffset));
@@ -193,6 +192,16 @@ class FlashAttentionScoreGrad950 {
             dvDetWorkspaceGm_.SetGlobalBuffer((__gm__ float*)(params.workspace + tiling_->dvDetOffset));
             dkPrivGm_.SetGlobalBuffer((__gm__ float*)(params.workspace + tiling_->dkPrivOffset));
             dvPrivGm_.SetGlobalBuffer((__gm__ float*)(params.workspace + tiling_->dvPrivOffset));
+#ifdef FAG_WIDE_DET_TND_KERNEL
+            wideDeltaGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.workspace + tiling_->deltaOffset));
+            if (tiling_->detKind == fag_det::KIND_BAND_COLUMN) {
+                dvPrivBf16Gm_.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ DataType*>(params.workspace + tiling_->dvPrivOffset));
+                dk0PrivBf16Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ DataType*>(
+                    params.workspace + tiling_->dvPrivOffset +
+                    static_cast<uint64_t>(tiling_->usedCoreNum) * 2ULL * 128ULL * 256ULL * sizeof(DataType)));
+            }
+#endif
         }
         if constexpr (IS_DTM) {
             // BN2S2 cast outputs / TND length pointers (unused by the
@@ -407,6 +416,42 @@ class FlashAttentionScoreGrad950 {
             inlineDkUb_ = resource.ubBuf.template GetBufferByByte<float>(dkUbOffset);
             inlineDkOutUb_ = resource.ubBuf.template GetBufferByByte<DataType>(dkUbOffset + 64U * 128U * sizeof(float));
         }
+#ifdef FAG_WIDE_DET_TND_KERNEL
+        if (WideUsesUbDk1()) {
+            // Compact single-buffered P/dS/mask/scalar UB layout frees 64KB for V1-V2 idle-window
+            // direct L0C->UB dK_1 accumulation for Causal (4K & 32K).
+            // - castInUb_ (16KB) reuses idle post-V2 ubPTensor[0] (read by PIPE_V only).
+            // - castOutUb_ (8KB) & wideColdDeltaUb_ (8KB) intentionally share tail UB
+            //   [240640, 248832) across disjoint time windows (never live simultaneously),
+            //   keeping attenMaskUbTensor[0] unaliased and avoiding HBM MTE3 drain stalls.
+            ubMm1ResTensor[0] = resource.ubBuf.template GetBufferByByte<float>(0U);
+            ubMm1ResTensor[1] = resource.ubBuf.template GetBufferByByte<float>(32768U);
+            ubMm2ResTensor[0] = resource.ubBuf.template GetBufferByByte<float>(65536U);
+            ubMm2ResTensor[1] = resource.ubBuf.template GetBufferByByte<float>(98304U);
+            ubPTensor[0] = ubPTensor[1] = resource.ubBuf.template GetBufferByByte<DataType>(131072U);
+            ubDSTensor[0] = ubDSTensor[1] = resource.ubBuf.template GetBufferByByte<DataType>(147712U);
+            attenMaskUbTensor[0] = attenMaskUbTensor[1] = resource.ubBuf.template GetBufferByByte<uint8_t>(164352U);
+            lseUbTensor[0] = lseUbTensor[1] = resource.ubBuf.template GetBufferByByte<float>(172544U);
+            deltaUbTensor[0] = deltaUbTensor[1] = resource.ubBuf.template GetBufferByByte<float>(172800U);
+            wideDeltaUb_ = resource.ubBuf.template GetBufferByByte<float>(173056U);
+            wideDk1RecvUb_ = resource.ubBuf.template GetBufferByByte<float>(175104U);
+            wideDk1AccumUb_ = resource.ubBuf.template GetBufferByByte<float>(207872U);
+            wideColdDeltaUb_ = resource.ubBuf.template GetBufferByByte<float>(240640U);
+            castInUb_ = resource.ubBuf.template GetBufferByByte<float>(131072U);
+            castOutUb_ = resource.ubBuf.template GetBufferByByte<DataType>(240640U);
+            castChunkRows_ = 16U;
+        } else {
+            // SWA (KIND_BAND_COLUMN): full double-buffered P/dS/mask/scalar pipeline + disjoint
+            // 16-row castInUb_ (16KB), castOutUb_ (8KB), and 8x64-float wideDeltaUb_ (2KB).
+            const uint32_t wideBase = TASK_PINGPONG * pingPongHalfBytes;
+            castInUb_ = resource.ubBuf.template GetBufferByByte<float>(wideBase);
+            castOutUb_ = resource.ubBuf.template GetBufferByByte<DataType>(wideBase + 16U * 256U * sizeof(float));
+            wideDeltaUb_ = resource.ubBuf.template GetBufferByByte<float>(
+                wideBase + 16U * 256U * (sizeof(float) + sizeof(DataType)));
+            wideColdDeltaUb_ = castInUb_;
+            castChunkRows_ = 16U;
+        }
+#endif
 #ifndef FAG_DENSE_BSND_KERNEL
         if (batchNum_ != 0 && qBlockSize_ != 0 && kvBlockSize_ != 0) {
             LoadDecoderBatch();
@@ -462,12 +507,25 @@ class FlashAttentionScoreGrad950 {
         if constexpr (PairGroups != 4)
 #endif
             epiloguePre_(vectorBlockIdx, vectorCoreNum, vWaitMte3Ping);
+#ifdef FAG_WIDE_DET_TND_KERNEL
+        if (!WideUsesInlineDelta())
+            epilogueSoftmaxGradFront_(vectorBlockIdx, vectorCoreNum, mte3WaitMte2Ping, mte3WaitMte2Pong, vWaitMte2Ping,
+                                      vWaitMte2Pong, vWaitMte3Ping, vWaitMte3Pong);
+#else
 #ifdef FAG_COLUMN_SCHEDULE_KERNEL
         if (!UseOwnedDelta())
 #endif
             epilogueSoftmaxGradFront_(vectorBlockIdx, vectorCoreNum, mte3WaitMte2Ping, mte3WaitMte2Pong, vWaitMte2Ping,
                                       vWaitMte2Pong, vWaitMte3Ping, vWaitMte3Pong);
 #endif
+#endif /* __DAV_VEC__ */
+#ifdef FAG_WIDE_DET_TND_KERNEL
+        if (!WideUsesInlineDelta()) {
+            AscendC::SyncAll<false>();
+        }
+        RunTasksWideDetTnd(coreIdx, subBlockIdx);
+        return;
+#else
 #ifdef FAG_COLUMN_SCHEDULE_KERNEL
         if constexpr (PairGroups == 4 && !SINGLE_VEC && !IS_ATTEN_MASK)
             AscendC::SyncAll<true>();
@@ -500,6 +558,7 @@ class FlashAttentionScoreGrad950 {
         epiloguePost_(vectorBlockIdx, vectorCoreNum, mte3WaitMte2Ping, mte3WaitMte2Pong, vWaitMte2Ping, vWaitMte2Pong,
                       vWaitMte3Ping, vWaitMte3Pong);
 #endif
+#endif /* FAG_WIDE_DET_TND_KERNEL */
     }
 
   private:
@@ -537,6 +596,9 @@ class FlashAttentionScoreGrad950 {
             castMte3ToMte2_ = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_MTE2>());
             castMte2ToV_ = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE2_V>());
             castVToMte3_ = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE3>());
+#ifdef FAG_WIDE_DET_TND_KERNEL
+            castMte2ToMte3_ = static_cast<event_t>(GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE2_MTE3>());
+#endif
 #ifdef FAG_DENSE_BSND_KERNEL
         } else if (false) {
 #else
@@ -1288,6 +1350,8 @@ class FlashAttentionScoreGrad950 {
         }
         return true;
     }
+
+#include "fag_wide_det_kernel.hpp"
 
     // ------------------------------------------------------------------
     // BN2S2 deterministic loop: one scheduled task per cube core per round.
@@ -2768,7 +2832,8 @@ class FlashAttentionScoreGrad950 {
 #ifndef FAG_COLUMN_SCHEDULE_KERNEL
     void ProcessC1Stage(FAGBlockInfo const& block, BlockMmadSdP& mm12, bool loadQ = true)
 #else
-    void ProcessC1Stage(FAGBlockInfo const& block, BlockMmadSdP& mm12, bool loadQ = true, bool dpIssued = false)
+    void ProcessC1Stage(FAGBlockInfo const& block, BlockMmadSdP& mm12, bool loadQ = true, bool dpIssued = false,
+                        bool ktPrefetched = false)
 #endif
     {
         const uint32_t ubSlot = static_cast<uint32_t>(block.taskId % TASK_PINGPONG);
@@ -2797,7 +2862,7 @@ class FlashAttentionScoreGrad950 {
 #ifndef FAG_COLUMN_SCHEDULE_KERNEL
                       block.loadKv, v, block.s2Extend, vHeadDim_, loadQ);
 #else
-                      block.loadKv && !dpIssued, v, block.s2Extend, vHeadDim_, loadQ);
+                      block.loadKv && !dpIssued && !ktPrefetched, v, block.s2Extend, vHeadDim_, loadQ, ktPrefetched);
 #endif
         AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(flagId);
         if constexpr (!SINGLE_VEC) {
@@ -2809,7 +2874,8 @@ class FlashAttentionScoreGrad950 {
 #ifndef FAG_COLUMN_SCHEDULE_KERNEL
     void ProcessC2Stage(FAGBlockInfo const& block, BlockMmadSdP& mm12, bool loadDY = true)
 #else
-    void ProcessC2Stage(FAGBlockInfo const& block, BlockMmadSdP& mm12, bool loadDY = true, bool dpFirst = false)
+    void ProcessC2Stage(FAGBlockInfo const& block, BlockMmadSdP& mm12, bool loadDY = true, bool dpFirst = false,
+                        bool useSlot1 = false)
 #endif
     {
         const uint32_t ubSlot = static_cast<uint32_t>(block.taskId % TASK_PINGPONG);
@@ -2835,7 +2901,7 @@ class FlashAttentionScoreGrad950 {
 #ifndef FAG_COLUMN_SCHEDULE_KERNEL
                        /*loadV=*/false, /*waitV=*/block.loadKv, qdyPing, loadDY);
 #else
-                       /*loadV=*/dpFirst && block.loadKv, /*waitV=*/block.loadKv, qdyPing, loadDY);
+                       /*loadV=*/dpFirst && block.loadKv, /*waitV=*/block.loadKv, qdyPing, loadDY, useSlot1);
 #endif
         AscendC::CrossCoreSetFlag<CROSS_CORE_SYNC_MODE, PIPE_FIX>(flagId);
         if constexpr (!SINGLE_VEC) {
@@ -3762,7 +3828,7 @@ class FlashAttentionScoreGrad950 {
                                        softcapInputScale_, softcapValue_, subBlockRealS1, subBlockIdx);
 #else
                                        softcapInputScale_, softcapValue_, subBlockRealS1, subBlockIdx,
-                                       PREFETCH_COLUMN_ROWS);
+                                       PREFETCH_COLUMN_ROWS, fag_det::IsWideDetTnd(detKind_));
 #endif
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(vToMte2Event);
         }
@@ -3882,6 +3948,11 @@ class FlashAttentionScoreGrad950 {
     AscendC::GlobalTensor<float> dvDetWorkspaceGm_;
     AscendC::GlobalTensor<float> dkPrivGm_;
     AscendC::GlobalTensor<float> dvPrivGm_;
+#ifdef FAG_WIDE_DET_TND_KERNEL
+    AscendC::GlobalTensor<float> wideDeltaGm_;
+    AscendC::GlobalTensor<DataType> dk0PrivBf16Gm_;
+    AscendC::GlobalTensor<DataType> dvPrivBf16Gm_;
+#endif
     AscendC::GlobalTensor<DataType> dkGm_;
     AscendC::GlobalTensor<DataType> dvGm_;
 
@@ -3984,6 +4055,13 @@ class FlashAttentionScoreGrad950 {
     event_t castVToMte3_{static_cast<event_t>(0)};
     AscendC::LocalTensor<float> castInUb_;
     AscendC::LocalTensor<DataType> castOutUb_;
+#ifdef FAG_WIDE_DET_TND_KERNEL
+    event_t castMte2ToMte3_{static_cast<event_t>(0)};
+    AscendC::LocalTensor<float> wideDeltaUb_;
+    AscendC::LocalTensor<float> wideDk1RecvUb_;
+    AscendC::LocalTensor<float> wideDk1AccumUb_;
+    AscendC::LocalTensor<float> wideColdDeltaUb_;
+#endif
 
     uint32_t batchNum_ = 0;
     uint32_t qSeqlen_ = 0;

@@ -97,6 +97,7 @@ inline bool UseDetColumns(const FAGTilingData& t)
         (t.detKind == fag_det_host::KIND_DENSE_INDEX || t.detKind == fag_det_host::KIND_DENSE_SWIZZLE);
     return longDenseWide || t.detHeadDkToUb || t.detKind == fag_det_host::KIND_SHORT_PAIR ||
            t.detKind == fag_det_host::KIND_BALANCED_COLUMN || t.detKind == fag_det_host::KIND_RAGGED_COLUMN ||
+           fag_det_host::IsWideDetTnd(t.detKind) ||
            (t.detKind == fag_det_host::KIND_GQA_CAUSAL && (t.groupSize == 1 || t.qkHeadDim == 256)) ||
            (t.wideDvResident && t.qSeqlen <= 512);
 }
@@ -146,13 +147,15 @@ inline bool CanStoreDetColumns(const FAGTilingData& tiling, const at::Tensor& k,
         (tiling.detKind == fag_det_host::KIND_DENSE_INDEX || tiling.detKind == fag_det_host::KIND_DENSE_SWIZZLE);
     const bool wide =
         (owned || denseColumn || tiling.detKind == fag_det_host::KIND_GQA_CAUSAL ||
-         tiling.detKind == fag_det_host::KIND_RAGGED_COLUMN || tiling.detKind == fag_det_host::KIND_BALANCED_COLUMN) &&
+         tiling.detKind == fag_det_host::KIND_RAGGED_COLUMN || tiling.detKind == fag_det_host::KIND_BALANCED_COLUMN ||
+         fag_det_host::IsWideDetTnd(tiling.detKind)) &&
         tiling.qkHeadDim == 256 && tiling.vHeadDim == 256;
     // The wide resident kernel casts its final dV tile to either 16-bit output type.
     const bool storeType = k.scalar_type() == at::kBFloat16 || (k.scalar_type() == at::kHalf && tiling.wideDvResident);
-    if ((!small && !wide) || !tiling.detPrivDkv || tiling.detBufNum != 1 || !storeType || dk.dtype() != k.dtype() ||
-        dv.dtype() != v.dtype() || dk.sizes() != k.sizes() || dv.sizes() != v.sizes() || !dk.is_contiguous() ||
-        !dv.is_contiguous() || dk.is_alias_of(dv)) {
+    if ((!small && !wide) || !tiling.detPrivDkv ||
+        (tiling.detBufNum != 1 && tiling.detKind != fag_det_host::KIND_WIDE_PAIR_CAUSAL) || !storeType ||
+        dk.dtype() != k.dtype() || dv.dtype() != v.dtype() || dk.sizes() != k.sizes() || dv.sizes() != v.sizes() ||
+        !dk.is_contiguous() || !dv.is_contiguous() || dk.is_alias_of(dv)) {
         return false;
     }
     if ((cuQ && (dk.is_alias_of(*cuQ) || dv.is_alias_of(*cuQ))) ||
@@ -350,7 +353,9 @@ inline int64_t GetBackwardTiling(const FAGInfo& info, FAGTilingData& t, bool dir
             }
         }
     }
-    const auto status = GetFAGTilingParam(info, t, direct);
+    const bool wideDetColumns = info.deterministic && info.layout == Layout::TND &&
+                                info.detSchedule == static_cast<uint32_t>(DetSchedule::BN2S2);
+    const auto status = GetFAGTilingParam(info, t, direct, wideDetColumns);
     if (status == 0 && info.deterministic && info.qkHeadDim == 192 && info.vHeadDim == 128) {
         // The generic BN2S2 kernel handles independent QK and V dimensions.
         // Head-owned MLA returned above. Check the fallback before dispatch.
@@ -455,10 +460,12 @@ inline void ConfigureDetStores(FAGTilingData& t, const FAGInfo& info, bool softc
          (info.maskType == MaskType::CAUSAL && info.qSeqlen == 512 && t.detKind == fag_det_host::KIND_HEAD_CAUSAL));
     if (info.layout != Layout::BSND && !uniformHead && !IsUniformWideDenseTnd(t) &&
         t.detKind != fag_det_host::KIND_GQA_CAUSAL && t.detKind != fag_det_host::KIND_BALANCED_COLUMN &&
-        t.detKind != fag_det_host::KIND_RAGGED_COLUMN && t.detKind != fag_det_host::KIND_PADDED_COLUMN)
+        t.detKind != fag_det_host::KIND_RAGGED_COLUMN && t.detKind != fag_det_host::KIND_PADDED_COLUMN &&
+        !fag_det_host::IsWideDetTnd(t.detKind))
         return;
     t.wideDvDirect = CanStoreDetColumns(t, k, v, dk, dv, {&q, &k, &v, &out, &dout, &dq, &lse}, cuQ, cuKv);
-    t.earlyDkvCast = t.wideDvDirect && info.qkHeadDim == 128 && info.fixpipeDkScaleExact;
+    t.earlyDkvCast =
+        t.wideDvDirect && info.fixpipeDkScaleExact && (info.qkHeadDim == 128 || fag_det_host::IsWideDetTnd(t.detKind));
     t.detHeadDkToUb = CanReuseHeadDpForDk(info, t);
     if (!softcap && (t.groupSize == 4 || t.detDenseFirst == 2) && t.detKind == fag_det_host::KIND_BALANCED_COLUMN &&
         CanCastDetDkInUb(t))
@@ -481,8 +488,10 @@ inline void ConfigureDetColumns(FagD512PartialLaunchArgs& args, const FAGTilingD
         return;
     }
     const bool bf16 = q.scalar_type() == at::kBFloat16;
+    const bool fp16 = q.scalar_type() == at::kHalf;
     const bool full = bf16 && !singleVec && !args.isSoftcap;
     const bool uniform = full && !args.seqUsedQ && !args.seqUsedKv;
+    const bool wideDetUniform = (bf16 || fp16) && !singleVec && !args.isSoftcap && !args.seqUsedQ && !args.seqUsedKv;
     args.groupedDkInUb = full && t.dkCastInUb && (t.groupSize == 4 || t.detDenseFirst == 2) &&
                          t.detKind == fag_det_host::KIND_BALANCED_COLUMN;
     args.groupedHeadCount = t.groupSize;
@@ -492,7 +501,10 @@ inline void ConfigureDetColumns(FagD512PartialLaunchArgs& args, const FAGTilingD
                 "FAG950 short-pair tiling requires TND layout");
     args.shortFoldGqa = uniform && UseShortFoldGqa(t);
     args.fixedDetDim = uniform ? OwnedHeadDimension(t) : 0;
-    args.useDetColumns = args.fixedDetDim || UseDetColumns(t);
+    args.wideDetTnd = wideDetUniform && fag_det_host::IsWideDetTnd(t.detKind) && t.wideDvDirect && t.earlyDkvCast;
+    TORCH_CHECK(!fag_det_host::IsWideDetTnd(t.detKind) || args.wideDetTnd,
+                "FAG950 wide deterministic TND tiling requires direct BF16/FP16 dK/dV outputs");
+    args.useDetColumns = args.wideDetTnd || args.fixedDetDim || UseDetColumns(t);
 }
 
 } // namespace FAGTiling950
