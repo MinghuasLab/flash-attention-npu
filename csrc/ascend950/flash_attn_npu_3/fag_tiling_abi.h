@@ -10,6 +10,7 @@ namespace FAGTiling950 {
 constexpr uint64_t GM_ALIGNMENT = 512;
 constexpr uint64_t MULTI_CORE_SYNC_BYTES = 64 * 1024;
 constexpr uint32_t SOFTMAX_REDUCE_FLOATS = 8;
+constexpr uint32_t DEFAULT_KV_TILE = 128;
 constexpr uint32_t DEFAULT_CONTINUOUS_BLOCK_NUM = 2;
 // TND BN2S2 round prefix table capacity (max batches + 1), matching opst
 // TND_SWIZZLE_PREFIX_NUM.
@@ -100,6 +101,8 @@ struct FAGTilingData {
     // Column ownership by [core, packed batch/KV head]. Each set bit is a KV column.
     uint32_t legacyVarlenSchedule = 0;
     uint32_t legacyVarlenColumns[LEGACY_VARLEN_CORES][LEGACY_VARLEN_HEADS] = {};
+    // Upper bound on KV columns when splitting Q rows. Uses the alignment gap before inputStrides.
+    uint32_t splitQColumns = 0;
     FagInputStrides inputStrides{};
     uint32_t layout = 0;
     uint32_t maskType = 0;

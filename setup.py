@@ -1130,6 +1130,7 @@ print(
 setup(
     name=PACKAGE_NAME,
     version=get_package_version(),
+    py_modules=["_flash_attn_npu_950"],
     packages=find_packages(
         exclude=(
             "build",

@@ -17,6 +17,18 @@
 #include "kernel_operator.h"
 #endif
 
+// Cores c, c + columns, ... own disjoint row intervals of KV column c.
+// Divide the actual row count so ragged batches and an incomplete wave are safe.
+CATLASS_DEVICE
+inline void SplitQueryRows(uint32_t core, uint32_t cores, uint32_t columns, uint32_t& first, uint32_t& count)
+{
+    const uint32_t lane = core / columns;
+    const uint32_t lanes = 1U + (cores - 1U - core % columns) / columns;
+    const uint32_t begin = count * lane / lanes;
+    first += begin;
+    count = count * (lane + 1U) / lanes - begin;
+}
+
 struct FAGBlockInfo {
     uint64_t blockId = 0;
     uint64_t taskId = 0;
