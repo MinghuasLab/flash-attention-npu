@@ -1850,6 +1850,26 @@ mha_bwd(const at::Tensor& dout,                   // batch_size x seqlen_q x num
         const float softcap, const bool deterministic, std::optional<at::Generator> gen_,
         std::optional<at::Tensor>& rng_state)
 {
+    // The kernel reinterprets q/k/v/out/dout with q's dtype, so an fp32 or mixed-dtype
+    // call would silently read the wrong element width instead of being rejected.
+    // Validate before any allocation or tiling work.
+    const auto dtype = q.scalar_type();
+    TORCH_CHECK(dtype == at::kHalf || dtype == at::kBFloat16,
+                "mha_bwd: dtype not supported, only FP16 and BF16 are supported");
+    TORCH_CHECK(k.scalar_type() == dtype && v.scalar_type() == dtype && dout.scalar_type() == dtype &&
+                    out.scalar_type() == dtype,
+                "mha_bwd: q/k/v/out/dout must have the same dtype");
+    TORCH_CHECK(softmax_lse.scalar_type() == at::kFloat, "mha_bwd: softmax_lse must be float32");
+    if (dq_.has_value()) {
+        TORCH_CHECK(dq_.value().scalar_type() == dtype, "mha_bwd: dq must have the same dtype as q");
+    }
+    if (dk_.has_value()) {
+        TORCH_CHECK(dk_.value().scalar_type() == dtype, "mha_bwd: dk must have the same dtype as k");
+    }
+    if (dv_.has_value()) {
+        TORCH_CHECK(dv_.value().scalar_type() == dtype, "mha_bwd: dv must have the same dtype as v");
+    }
+
     at::Tensor dq, dk, dv;
     if (dq_.has_value()) {
         dq = dq_.value();
