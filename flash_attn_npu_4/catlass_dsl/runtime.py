@@ -513,6 +513,7 @@ def _attention_specialization(
     uniform_layout,
     mha,
     aligned,
+    can_stabilize,
 ):
     """Only code-generation choices. Never retain a launch tensor or executor."""
     from .builtin import identity, identity_bwd, all_visible, pipeline_adapter
@@ -524,6 +525,7 @@ def _attention_specialization(
     backward_program = score_mod_bwd or identity_bwd
     # Never classify user code as identity, even if its forward is equivalent.
     identity_score = score_mod is None or (program is identity and backward_program is identity_bwd)
+    stabilize = can_stabilize and identity_score
     mode = callback_mode(*(program, mask_program, backward_program)[: 3 if backward else 2])
     indexed = mode == "simt"
     from .auxiliary import bind_aux
@@ -593,6 +595,11 @@ def _attention_specialization(
         else "simd",
         varlen=varlen,
     )
+    # An indexed mask alone only needs SIMT for the visibility predicates.
+    # Keep its scalar adapter and let SIMD produce P, dS and the row sum in
+    # one pass, just as for partial sparse blocks.
+    if stabilize and dense_mask and indexed:
+        generic = False
     static = (
         varlen,
         dense,
@@ -616,7 +623,7 @@ def _attention_specialization(
         # Preserve unsigned storage metadata across the signed auxiliary ABI.
         temporal_aux = bool(specs) and all(spec[2] for spec in specs)
         static += (vector_score, temporal_aux)
-    return kernel, static
+    return kernel, static, stabilize
 
 
 @lru_cache(maxsize=128)
@@ -663,7 +670,16 @@ def _make_attention_plan(
     uniform_layout = (not varlen[0] or q.shape[0] == B * Sq) and (
         not varlen[1] or k.shape[0] == B * Sk
     )
-    kernel, static = _attention_specialization(
+    # Only the softmax derivative of an output-only loss sums to zero.
+    # Older CATLASS builds lack SIMT atomics for the deferred dK update.
+    can_stabilize = (
+        backward
+        and q.dtype == torch.bfloat16
+        and dlse is None
+        and hasattr(tla.arch, "atomic_add")
+        and hasattr(tla.arch, "sub_exp")
+    )
+    kernel, static, stabilize = _attention_specialization(
         config["score_mod"],
         config.get("mask_mod"),
         config["score_mod_bwd"],
@@ -675,6 +691,7 @@ def _make_attention_plan(
         uniform_layout,
         H == KH,
         Sq % 128 == 0 and Sk % 128 == 0,
+        can_stabilize,
     )
     core_count = _cores(q.device)
     integers, tokens, workspace = _geometry(
@@ -690,16 +707,68 @@ def _make_attention_plan(
         dk_acc.numel() if backward and dk is not None and dv is not None else None,
     )
     grouped = backward and dk is not None and dk_acc is not None and dk_acc.numel() < dk.numel()
+    kv_group = dk_acc.shape[1] if grouped else 0
+    tasks = B * H * ((Sq + 127) // 128)
+    if backward:
+        # Two 128-key tiles fit in UB. Longer dense sequences can still
+        # restore peaks in the final prefix tile without an extra GM write.
+        scatter = (
+            stabilize
+            and hasattr(tla, "scatter")
+            and hasattr(tla, "pack")
+            and hasattr(tla, "RegPart")
+        )
+        retain_ds = scatter and Sk <= 256
+        scatter_prefix = (
+            scatter
+            and not retain_ds
+            and dense
+            and config.get("mask_mod") is None
+            and not any(varlen)
+        )
+        static += (stabilize, retain_ds, scatter_prefix)
+        # For long BSND inputs, use the existing flat FP32 buffers as one
+        # head-major group. This keeps dK/dV updates contiguous in one launch.
+        # Aligned sequences keep every 32-row writeback within a single head.
+        if (
+            scatter_prefix
+            and workspace is not None
+            and not grouped
+            and sequence_major[1]
+            and Sq >= 1024
+            and Sk >= 1024
+            and Sq % 128 == 0
+            and Sk % 128 == 0
+        ):
+            kv_group = KH
+        if stabilize and dk is not None:
+            # With few tiles per head or only a few waves, use the smallest
+            # worker count that preserves the number of uniform dense waves.
+            if (
+                dense
+                and config.get("mask_mod") is None
+                and Sq % 128 == 0
+                and not any(varlen)
+                and Sq == Sk
+                and core_count < tasks
+                and (tasks <= 3 * core_count or Sq // 128 * 2 < core_count)
+            ):
+                waves = (tasks + core_count - 1) // core_count
+                core_count = (tasks + waves - 1) // waves
+            # Extra workers only pay for themselves with large KV workspaces
+            # and too few query tiles to distribute the clear and conversion.
+            if Sk > 256 and Sq != Sk:
+                tasks = max(tasks, (dk_acc.numel() + 8191) // 8192)
     plan = _AttentionPlan(
         executor=None,
         integers=integers,
         total_tokens=tokens,
         workspace_size=workspace,
-        kv_group=dk_acc.shape[1] if grouped else 0,
+        kv_group=kv_group,
         scale_type=tla.Float32,
         dummy=_sentinel(q.device),
         backward=backward,
-        block_num=max(1, min(B * H * ((Sq + 127) // 128), core_count)),
+        block_num=max(1, min(tasks, core_count)),
     )
     key = (
         "bwd" if backward else "fwd",
@@ -712,7 +781,7 @@ def _make_attention_plan(
         _aux_key(config["aux_tensors"]),
         tuple(type(x).__name__ for x in config["aux_scalars"]),
         plan.workspace_size is not None,
-        grouped,
+        bool(kv_group),
         dlse is not None,
     )
 
@@ -727,7 +796,7 @@ def _make_attention_plan(
         return _compile_kernel(kernel, compile_args, _index_shapes(sparse))
 
     executor = compile_cache.get_or_compile(key, compile_kernel)
-    if plan.kv_group:
+    if grouped:
         executor = _kv_group_executor(executor, KH, plan.kv_group)
     return replace(plan, executor=executor)
 

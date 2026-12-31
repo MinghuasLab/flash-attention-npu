@@ -97,16 +97,17 @@ def l1_matrix(ptr, transpose: tla.Constexpr):
 
 
 @tla.jit
-def store_output(mem, base, stride, rows, acc_ptr, out_ptr, scale, stored):
-    vi = tla.arch.sub_block_idx()
-    dtype = mem.ptr.dtype
-    acc = tla.make_tensor(acc_ptr, tla.make_layout(tla.make_shape(8192), tla.make_stride(1)))
-    out = tla.make_tensor(out_ptr, tla.make_layout(tla.make_shape(8192), tla.make_stride(1)))
+def _cast_output(acc, out, scale, correction=()):
+    dtype = out.ptr.dtype
     with tla.vec.func(mode="simd"):
         for i in tla.range(128):
             src = tla.tile_view(acc, tla.make_shape(64), tla.make_coord(i))
             dst = tla.tile_view(out, tla.make_shape(64), tla.make_coord(i))
-            value = tla.mul(src.load(), scale)
+            value = src.load()
+            if tla.const_expr(len(correction) > 0):
+                extra = tla.tile_view(correction[0], tla.make_shape(64), tla.make_coord(i))
+                value = tla.add(value, extra.load())
+            value = tla.mul(value, scale)
             converted = value.to(
                 dtype,
                 tla.params.CastParams(
@@ -120,6 +121,23 @@ def store_output(mem, base, stride, rows, acc_ptr, out_ptr, scale, stored):
                 tla.params.NormalStoreParams(store_dist=tla.params.StoreDist.DIST_PACK_B32),
                 mask=tla.create_mask(pattern=tla.mask.ALL, dtype=dtype),
             )
+
+
+@tla.jit
+def store_output(
+    mem, base, stride, rows, acc_ptr, out_ptr, scale, stored, addend, peak_max, release=()
+):
+    vi = tla.arch.sub_block_idx()
+    acc = tla.make_tensor(acc_ptr, tla.make_layout(tla.make_shape(8192), tla.make_stride(1)))
+    out = tla.make_tensor(out_ptr, tla.make_layout(tla.make_shape(8192), tla.make_stride(1)))
+    if peak_max >= 0:
+        extra = tla.make_tensor(
+            tla.recast_ptr(addend, dtype=tla.Float32),
+            tla.make_layout(tla.make_shape(8192), tla.make_stride(1)),
+        )
+        _cast_output(acc, out, scale, (extra,))
+    else:
+        _cast_output(acc, out, scale)
     tla.set_flag(stored)
     tla.wait_flag(stored)
     count = 64 if rows - vi * 64 > 64 else (rows - vi * 64 if rows > vi * 64 else 0)
@@ -133,7 +151,10 @@ def store_output(mem, base, stride, rows, acc_ptr, out_ptr, scale, stored):
             tla.make_layout(tla.make_shape(count, 128), tla.make_stride(128, 1)),
         )
         tla.copy(gm, ub)
-    tla.pipe_barrier(tla.pipes.ALL)
+    if tla.const_expr(len(release) > 0):
+        tla.set_flag(release[0])
+    else:
+        tla.pipe_barrier(tla.pipes.ALL)
 
 
 @tla.jit

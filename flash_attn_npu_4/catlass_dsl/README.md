@@ -50,6 +50,34 @@ out, lse = flash_attn_func(q, k, v, mask_mod=local_mask, return_lse=True)
 (out.float().square().mean() + lse.mean()).backward()
 ```
 
+## Concentrated BF16 attention
+
+When a single key accounts for almost all the probability in a row, the
+saved BF16 output can round to that key's value. Using it in the backward
+row dot product can then erase the gradient at that key.
+
+For an output-only loss with the identity score function, the softmax
+score gradients sum to zero within each row. On CATLASS builds with SIMT
+FP32 atomic addition and ExpSub (including 2.3.0), the DSL uses this identity for rows
+with a probability above 0.75. It accumulates the other score gradients
+in FP32 during the usual traversal and applies their negative sum at the
+dominant key. This works with masks and sparse blocks. Custom score
+derivatives and losses that also differentiate LSE keep their usual
+backward calculation.
+
+For up to 256 keys, kernels with vector scatter keep both score-gradient
+tiles in the on-chip buffer. Once the FP32 row sum is complete, they
+round the correction to the tile's BF16 format and use the usual dQ and
+dK matrix multiplies. The dV multiply can start as soon as P is ready.
+Longer dense sequences can use the same correction on the final tile.
+For peaks outside that tile, the kernel combines updates to one or two
+shared keys locally in FP32 before adding them to dK. Neither path
+allocates additional device workspace.
+
+For an independent gradient check, compute the attention output and its
+row dot product in FP32 before rounding the reference gradients. Using
+the saved BF16 output in that reference can hide the rounding error.
+
 ## Custom score and backward
 
 ```python
@@ -133,8 +161,13 @@ query heads sharing a KV head stay together. Launches on the current
 stream reuse the same two FP32 buffers and write the final dK/dV into
 the requested layout.
 
+For dense BSND inputs with both lengths at least 1,024 and divisible by
+128, the BF16 peak correction can also use a head-major layout for the
+two full accumulators. In this case one launch processes all KV heads
+and converts the results back to BSND during writeback.
+
 The two accumulators together use `2 * B * Sk * 8 * 128 * 4` bytes on
-this path. All other cases, including packed sequences, use
+the eight-head path. All other cases, including packed sequences, use
 `2 * K.numel() * 4` bytes. The formulas exclude gradient outputs,
 saved tensors and any copies required to make inputs contiguous.
 
