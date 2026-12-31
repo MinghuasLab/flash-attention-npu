@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Minghua Shen.
+
 name: NPU CI
 
 # 手动 NPU CI。PR 新建/push 不会自动跑, 可通过以下 GitHub 入口触发:
@@ -69,15 +71,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  allow:
-    name: 允许安全审计
+  authorize_allow:
+    name: 校验放行权限
     runs-on: ubuntu-latest
     if: |
       github.event_name == 'issue_comment' &&
       github.event.issue.pull_request != null &&
       startsWith(github.event.comment.body, '/allow')
+    outputs:
+      sha: ${{ steps.authorize.outputs.sha }}
     steps:
-      - name: Validate write permission and allow current head
+      - name: Validate write permission
+        id: authorize
         env:
           GH_TOKEN: ${{ secrets.NPU_CI_BOT_TOKEN || secrets.GITHUB_TOKEN }}
           COMMENT_BODY: ${{ github.event.comment.body }}
@@ -99,12 +104,34 @@ jobs:
               ;;
           esac
           sha="$(gh api "repos/$repo/pulls/$pr_number" --jq '.head.sha')"
-          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          gh api --method POST "repos/$repo/statuses/$sha" \
-            -f state=success \
-            -f context="Trusted PR Security Audit" \
-            -f description="Security audit manually allowed by @$COMMENT_USER" \
-            -f target_url="$run_url" >/dev/null
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  allow:
+    name: 允许安全审计
+    needs: authorize_allow
+    # Pin the authorized head before waiting for the review job in pr-review.yml.
+    concurrency:
+      group: pr-review-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    steps:
+      - &checkout_audit
+        name: Check out trusted audit code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: ci/pr_review.py
+          sparse-checkout-cone-mode: false
+
+      - name: Allow current head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT_USER: ${{ github.event.comment.user.login }}
+          HEAD_SHA: ${{ needs.authorize_allow.outputs.sha }}
+        run: |
+          python3 ci/pr_review.py gate --pr "${{ github.event.issue.number }}" \
+            --expected-head-sha "$HEAD_SHA" --allow-by "$COMMENT_USER"
 
   prepare:
     name: 手动验证
@@ -180,24 +207,15 @@ jobs:
           echo "base_ref=$base_ref" >> "$GITHUB_OUTPUT"
           echo "resolved pr=$pr_number sha=$sha base=$base_ref mode=$ci_mode actor=$actor"
 
+      - *checkout_audit
       - name: Require trusted security audit
         id: audit
         env:
-          GH_TOKEN: ${{ secrets.NPU_CI_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.resolve.outputs.sha }}
         run: |
-          set -euo pipefail
-          repo="$GITHUB_REPOSITORY"
-          sha="${{ steps.resolve.outputs.sha }}"
-          audit_state="$(gh api "repos/$repo/commits/$sha/status" \
-            --jq '[.statuses[] | select(.context == "Trusted PR Security Audit")] |
-              sort_by(.updated_at // .created_at // "") |
-              last |
-              (.state // "none")')"
-          if [ "$audit_state" != "success" ]; then
-            echo "Latest Trusted PR Security Audit is not successful for head=$sha (state=$audit_state)" >&2
-            exit 1
-          fi
-          echo "Trusted PR Security Audit passed for head=$sha"
+          python3 ci/pr_review.py gate --pr "$PR_NUMBER" --expected-head-sha "$HEAD_SHA"
 
       - name: Check existing NPU CI status for this commit
         id: check
