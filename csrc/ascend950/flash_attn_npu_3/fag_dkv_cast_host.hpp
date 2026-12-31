@@ -233,6 +233,103 @@ inline bool MayOwnTndHeads(const FAGInfo& info)
            info.maskType != MaskType::BAND && info.qSeqlen <= 384;
 }
 
+// Plans the fixed-dimension unmasked BSND/TND kernel. TND passes actual lengths.
+inline void PlanDenseBackward(FAGTilingData& t, const FAGInfo& info, const int64_t* seqQ, const int64_t* seqKv)
+{
+    const bool tnd = info.layout == Layout::TND;
+    const bool residentWide = tnd && t.wideDvResident != 0 && t.qkHeadDim == 256 && !t.wideHeadOwn;
+    const bool packedColumns = tnd && t.legacyVarlenSchedule == 1U && (t.columnPlanKind == 0 || t.columnPlanKind == 2U);
+    const bool dense = (tnd || info.layout == Layout::BSND) && !info.deterministic && !info.hasUsedLengths &&
+                       info.maskType == MaskType::NO_MASK && t.softcapValue <= 0 && t.qkHeadDim == t.vHeadDim &&
+                       (t.qkHeadDim == 128 || t.qkHeadDim == 256) && t.qTile >= 32 && t.usedCoreNum != 0 && !t.shortQ &&
+                       !t.shortBiDir && !t.earlyDkvCast && !t.dkCastInUb &&
+                       (residentWide || packedColumns || (!t.wideDvDirect && !t.wideDvResident)) && !t.wideHeadOwn &&
+                       (packedColumns || (!t.legacyVarlenSchedule && !t.columnPlanKind)) && !t.d512Partial &&
+                       !t.tinyVector;
+    const uint64_t kvBytes = t.totalKv * t.kvHeadNum * t.qkHeadDim * sizeof(float);
+    const bool fullWorkspace = t.dvOffset - t.dkOffset == kvBytes && t.deltaOffset - t.dvOffset == kvBytes;
+    if (!dense || !fullWorkspace || (tnd && (!seqQ || !seqKv)) || FagUbLayout::PipelineBytes(128) > t.ubSize) {
+        return;
+    }
+    const auto ceilDiv = [](uint64_t x, uint64_t y) { return (x + y - 1) / y; };
+    const auto qLen = [&](uint64_t b) { return tnd ? static_cast<uint64_t>(seqQ[b]) : t.qSeqlen; };
+    const auto kvLen = [&](uint64_t b) { return tnd ? static_cast<uint64_t>(seqKv[b]) : t.kvSeqlen; };
+    const uint64_t segments = tnd ? t.batch : 1;
+    const uint64_t repeat = tnd ? 1 : t.batch;
+
+    uint64_t columns = 0;
+    uint64_t tasks = 0;
+    uint64_t coveredKv = 0;
+    uint64_t longestKv = 0;
+    bool uniformKv = true;
+    for (uint64_t b = 0; b < segments; ++b) {
+        const uint64_t q = qLen(b);
+        const uint64_t kv = kvLen(b);
+        uniformKv &= kv == kvLen(0);
+        if (q == 0 || kv == 0) {
+            continue;
+        }
+        const uint64_t cols = repeat * t.kvHeadNum * ceilDiv(kv, DEFAULT_KV_TILE);
+        columns += cols;
+        tasks += cols * t.groupSize * ceilDiv(q, 128);
+        coveredKv += repeat * kv;
+        longestKv = std::max(longestKv, kv);
+    }
+    if (tasks == 0 || columns > UINT32_MAX) {
+        return;
+    }
+
+    const uint64_t wanted = t.qkHeadDim == 128 ? ceilDiv(tasks, 3) + 6 : tasks;
+    const uint64_t minCores = std::max<uint64_t>(1, t.usedCoreNum / 4);
+    const uint64_t cores = std::min<uint64_t>(t.usedCoreNum, std::max(minCores, wanted));
+
+    std::vector<uint64_t> load(cores, 0);
+    uint64_t column = 0;
+    for (uint64_t b = 0; b < segments; ++b) {
+        const uint64_t q = qLen(b);
+        const uint64_t kv = kvLen(b);
+        if (q == 0 || kv == 0) {
+            continue;
+        }
+        const uint64_t cols = repeat * t.kvHeadNum * ceilDiv(kv, DEFAULT_KV_TILE);
+        const uint64_t perCol = t.groupSize * ceilDiv(q, 128);
+        for (uint64_t c = 0; c < cores; ++c) {
+            const uint64_t offset = (c + cores - column % cores) % cores;
+            if (offset < cols) {
+                load[c] += perCol * ceilDiv(cols - offset, cores);
+            }
+        }
+        column += cols;
+    }
+    const uint64_t whole = *std::max_element(load.begin(), load.end());
+    const uint64_t saved = whole - ceilDiv(tasks, cores);
+    const bool split =
+        tasks > columns && (packedColumns || (columns < cores ? saved >= 1 : saved >= 2 && saved * 10 >= whole));
+
+    if (residentWide && !split) {
+        return;
+    }
+    t.legacyVarlenSchedule = 0;
+    t.columnPlanKind = 0;
+    t.wideDvResident = 0;
+    t.wideDvDirect = 0;
+    t.qTile = 128;
+    t.kvTile = DEFAULT_KV_TILE;
+    t.usedCoreNum = static_cast<uint32_t>(cores);
+    t.splitQColumns = split ? static_cast<uint32_t>(columns) : 0;
+    if (split && uniformKv && longestKv > DEFAULT_KV_TILE) {
+        const uint64_t tiles = ceilDiv(longestKv, DEFAULT_KV_TILE);
+        t.kvTile = static_cast<uint32_t>(std::max<uint64_t>(96, ceilDiv(ceilDiv(longestKv, tiles), 16) * 16));
+    }
+    t.skipDkvClear = !split && coveredKv == t.totalKv;
+    t.detMaxRound = tasks;
+}
+
+inline uint8_t DenseHalfDim(const FAGTilingData& t)
+{
+    return !t.deterministic && t.detMaxRound != 0 ? static_cast<uint8_t>(t.qkHeadDim / 2) : 0;
+}
+
 inline bool HeadOwned(const FAGTilingData& t)
 {
     return t.detSchedule == static_cast<uint32_t>(DetSchedule::HEAD_OWNED);

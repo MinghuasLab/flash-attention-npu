@@ -353,7 +353,37 @@ PYBIND11_MODULE(flash_attn_npu_4_950, m)
           py::arg("pack_gqa"), py::arg("learnable_sink"), py::arg("return_lse"), py::arg("scheduler_metadata"),
           py::arg("layout"), py::arg("q_descale"), py::arg("k_descale"), py::arg("v_descale"),
           py::arg("build_scheduler_metadata") = false);
-    m.def("bwd", &mha_bwd, "Backward pass (Ascend 950)");
+    m.def("_bwd_cross", fag_cross::Bind<FagTndUpload>(&mha_bwd));
+    m.def("_bwd_dense", &mha_bwd_dense);
+    m.def("_bwd_dense_replay",
+          [](const at::Tensor& dout, const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+             const at::Tensor& out, const at::Tensor& lse, std::optional<double> scale, FagTndUpload& upload) {
+              return fag_cross::TryReplayDense(upload.densePlan, upload.denseStream, upload.denseDevice,
+                                               upload.workspace, dout, q, k, v, out, lse, scale);
+          });
+    m.def("_bwd_cross_replay",
+          [](const at::Tensor& dout, const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+             const at::Tensor& out, const at::Tensor& lse, const at::Tensor& cq, const at::Tensor& ck, int64_t maxQ,
+             int64_t maxK, std::optional<double> scale, FagTndUpload& upload) {
+              if (!cq.device().is_cpu() || !ck.device().is_cpu()) {
+                  return std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>>{};
+              }
+              return fag_cross::TryReplayTnd(upload.plan, upload.stream, upload.device, upload.workspace, dout, q, k, v,
+                                             out, lse, maxQ, maxK, scale, cq, ck);
+          });
+    m.def("_bwd_allocating", &mha_bwd_allocating, py::arg("dout"), py::arg("q"), py::arg("k"), py::arg("v"),
+          py::arg("out"), py::arg("lse"), py::arg("cu_seqlens_q"), py::arg("cu_seqlens_k"), py::arg("seqused_q"),
+          py::arg("seqused_k"), py::arg("max_seqlen_q"), py::arg("max_seqlen_k"), py::arg("softmax_scale"),
+          py::arg("causal"), py::arg("window_size_left"), py::arg("window_size_right"), py::arg("softcap"),
+          py::arg("deterministic"), py::arg("layout"), py::arg("upload") = nullptr);
+    m.def("_fag_fits_core_budget", &fag_cross::FitsCoreBudget);
+    py::class_<FagTndUpload>(m, "_FagTndUpload").def(py::init<>());
+    m.def("bwd", &mha_bwd, "Backward pass (Ascend 950)", py::arg("dout"), py::arg("q"), py::arg("k"), py::arg("v"),
+          py::arg("out"), py::arg("softmax_lse"), py::arg("dq"), py::arg("dk"), py::arg("dv"), py::arg("cu_seqlens_q"),
+          py::arg("cu_seqlens_k"), py::arg("seqused_q"), py::arg("seqused_k"), py::arg("max_seqlen_q"),
+          py::arg("max_seqlen_k"), py::arg("softmax_scale"), py::arg("causal"), py::arg("window_size_left"),
+          py::arg("window_size_right"), py::arg("softcap"), py::arg("deterministic"), py::arg("sm_margin"),
+          py::arg("layout"), py::arg("upload") = nullptr);
     m.def("get_scheduler_metadata", &get_scheduler_metadata, "Precompute scheduler metadata", py::arg("batch_size"),
           py::arg("max_seqlen_q"), py::arg("max_seqlen_k"), py::arg("num_heads_q"), py::arg("num_heads_kv"),
           py::arg("headdim"), py::arg("headdim_v"), py::arg("cache_seqlens"), py::arg("cu_seqlens_q"),

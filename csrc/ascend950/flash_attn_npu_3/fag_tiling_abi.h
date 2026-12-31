@@ -10,6 +10,9 @@ namespace FAGTiling950 {
 constexpr uint64_t GM_ALIGNMENT = 512;
 constexpr uint64_t MULTI_CORE_SYNC_BYTES = 64 * 1024;
 constexpr uint32_t SOFTMAX_REDUCE_FLOATS = 8;
+constexpr uint32_t DEFAULT_KV_TILE = 128;
+// Packed TND prefixes sit in 32-byte GM slots after the tiling blob.
+constexpr int64_t TND_PREFIX_STRIDE = 32;
 constexpr uint32_t DEFAULT_CONTINUOUS_BLOCK_NUM = 2;
 // TND BN2S2 round prefix table capacity (max batches + 1), matching opst
 // TND_SWIZZLE_PREFIX_NUM.
@@ -100,6 +103,8 @@ struct FAGTilingData {
     // Column ownership by [core, packed batch/KV head]. Each set bit is a KV column.
     uint32_t legacyVarlenSchedule = 0;
     uint32_t legacyVarlenColumns[LEGACY_VARLEN_CORES][LEGACY_VARLEN_HEADS] = {};
+    // Upper bound on KV columns when splitting Q rows. Uses the alignment gap before inputStrides.
+    uint32_t splitQColumns = 0;
     FagInputStrides inputStrides{};
     uint32_t layout = 0;
     uint32_t maskType = 0;
@@ -166,7 +171,7 @@ struct FAGTilingData {
     uint32_t detColumnRounds = 0; // rounds per owned column
     uint32_t detBufNum = 1;       // private dk/dv buffers per core (2 for causal fold)
     uint32_t detPrivDkv = 0;      // 1: per-core private dk/dv + early AIV cast (g == 1)
-    uint64_t detMaxRound = 0;     // total schedule rounds
+    uint64_t detMaxRound = 0;     // total schedule rounds; dense task count when non-deterministic
     uint64_t dkPrivOffset = 0;    // per-core dk fp32 accumulation region
     uint64_t dvPrivOffset = 0;    // per-core dv fp32 accumulation region
     // HEAD_OWNED uses per-core batch boundaries. BN2S2 stores cumulative rounds or tile areas.

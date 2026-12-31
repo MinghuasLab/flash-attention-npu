@@ -244,7 +244,7 @@ bool PlanDenseGrouped(const FAGInfo& info, FAGTilingData& t)
                                                         (info.qSeqlen % 128 != 0 || info.layout == Layout::BSND))) ||
         info.qkHeadDim != 128 || info.vHeadDim != 128 || info.qSeqlen != info.kvSeqlen || info.qSeqlen < 1024 ||
         t.qTile != 128 || t.kvTile != 128 || t.usedCoreNum > LEGACY_VARLEN_CORES || info.batch == 0 ||
-        info.batch > LEGACY_VARLEN_HEADS / 2 || t.usedCoreNum != 32) {
+        info.batch > LEGACY_VARLEN_HEADS / 2 || t.usedCoreNum != LEGACY_VARLEN_CORES) {
         return false;
     }
     const uint64_t cols = CeilDivU64(info.qSeqlen, t.kvTile);
@@ -555,7 +555,7 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
     const uint64_t alignedV = RoundUpU64(info.vHeadDim, 16);
     tiling.d512Partial = 0;
     tiling.qTile = 128;
-    tiling.kvTile = 128;
+    tiling.kvTile = DEFAULT_KV_TILE;
     if (info.deterministic && info.layout == Layout::TND && info.batch == 1 && info.qkHeadDim == 192 &&
         info.vHeadDim == 128 && info.qHeadNum == 2 * info.kvHeadNum && info.qSeqlen == 256 && info.kvSeqlen == 256 &&
         info.maskType == MaskType::CAUSAL && !info.hasUsedLengths && info.totalQ == 256 && info.totalKv == 256) {
@@ -812,6 +812,49 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
              std::all_of(info.actualSeqKv, info.actualSeqKv + info.batch,
                          [&](int64_t length) { return static_cast<uint64_t>(length) == info.kvSeqlen; }));
 
+        // Dense cross-attention with too few KV columns to occupy the AICs.
+        // The kernel walks actual KV blocks across packed batches. Counting
+        // max-length padding here would leave lanes assigned to absent columns.
+        uint64_t columns = info.batch * info.kvHeadNum * CeilDivU64(info.kvSeqlen, tiling.kvTile);
+        constexpr uint64_t compactKv = 112;
+        bool compact = false;
+        if (info.layout == Layout::TND && (info.batch == 1 || info.batch == 2) && info.actualSeqKv &&
+            !info.hasUsedLengths && info.actualSeqKv[0] > 0 && (info.batch == 1 || info.actualSeqKv[1] > 0)) {
+            uint64_t tiles = 0;
+            uint64_t compactTiles = 0;
+            uint64_t longest = 0;
+            for (uint64_t b = 0; b < info.batch; ++b) {
+                const auto length = static_cast<uint64_t>(info.actualSeqKv[b]);
+                tiles += CeilDivU64(length, tiling.kvTile);
+                compactTiles += CeilDivU64(length, compactKv);
+                longest = std::max(longest, length);
+            }
+            columns = info.kvHeadNum * tiles;
+            // Redistribute a short tail of the longest KV sequence over its
+            // preceding tiles. A smaller width cannot reduce any segment's
+            // tile count, so equal totals preserve the assignment of every
+            // column. UB rows stay 128 wide and L1 receives seven NZ blocks.
+            const auto tail = longest % tiling.kvTile;
+            const bool supportsCompactKv = info.qkHeadDim == 128 || info.qkHeadDim == 256;
+            compact = supportsCompactKv && tiling.kvTile == DEFAULT_KV_TILE && tiles >= 4 && compactTiles == tiles &&
+                      tail > 0 && tail <= tiling.kvTile / 4;
+        }
+        // D512 already atomically adds dK/dV on every task, so Q-row split can
+        // occupy idle cores whenever KV columns leave cores unused.
+        const bool d512Split = tiling.d512Partial != 0 && columns < tiling.usedCoreNum && info.qSeqlen >= 1024;
+        if (!info.deterministic && info.maskType == MaskType::NO_MASK &&
+            (info.qSeqlen >= 2 * info.kvSeqlen || d512Split) && info.qSeqlen >= 1024 &&
+            info.qkHeadDim == info.vHeadDim && (columns <= tiling.usedCoreNum / 2 || d512Split) && !singleVec &&
+            !earlyDkv && !tiling.wideDvDirect && !tiling.dkCastInUb && !tiling.wideDvResident && !tiling.wideHeadOwn &&
+            !tiling.legacyVarlenSchedule && !tiling.columnPlanKind) {
+            tiling.splitQColumns = static_cast<uint32_t>(columns);
+            if (compact) {
+                tiling.kvTile = compactKv;
+            }
+            // Multiple writers must add to zeroed FP32 dK/dV, including the first stripe.
+            tiling.skipDkvClear = 0;
+        }
+
         uint64_t dqWsSize = tiling.totalQ * tiling.qHeadNum * tiling.qkHeadDim * FP32_BYTES;
         uint64_t dkWsSize = (earlyDkv || tiling.dkCastInUb != 0)
                                 ? 0ULL
@@ -902,7 +945,8 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
         const bool shortDenseCohorts = shortUniformMha && info.maskType == MaskType::NO_MASK && d128 &&
                                        info.aicNum == 28 && heads == 32 && info.kvHeadNum <= 16;
         const bool uniformWideDense =
-            fullPacked && wideMha && uniformTnd && info.maskType == MaskType::NO_MASK && info.aicNum <= 32 &&
+            fullPacked && wideMha && uniformTnd && info.maskType == MaskType::NO_MASK &&
+            info.aicNum <= LEGACY_VARLEN_CORES &&
             (info.qSeqlen == 4096 || (shortUniformMha && heads < 4ULL * info.aicNum) ||
              (info.qSeqlen == 1024 && heads == 32 && info.aicNum == 28 && info.kvHeadNum <= 16));
         const bool shortMlaGqa = fullPacked && info.qkHeadDim == 192 && info.vHeadDim == 128 && info.qSeqlen == 256 &&
@@ -1113,7 +1157,10 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
             info.maskType != MaskType::BAND && info.qkHeadDim <= 256 && info.vHeadDim <= 256) {
             sel.kind = causal ? fag_det_host::KIND_HEAD_CAUSAL : fag_det_host::KIND_HEAD_DENSE;
         }
-        const bool foldMha = info.layout == Layout::BSND && causal && squareGqa && g == 1 && bh % 2 == 0 && m >= 2 &&
+        // BNSD uses the same packed [B,S,N,D] task coordinates as BSND; the
+        // generic kernel already reads BNSD inputs through tensor strides.
+        const bool foldMha = (info.layout == Layout::BSND || info.layout == Layout::BNSD) && causal && squareGqa &&
+                             g == 1 && bh % 2 == 0 && m >= 2 &&
                              ((m >= 32 && bh >= 4 * k && info.qkHeadDim == 256 && info.vHeadDim == 256) ||
                               (bh < 4 * k && info.qkHeadDim == 128 && info.vHeadDim == 128) ||
                               (bh >= k && bh < 4 * k && m <= 32 && !info.hasUsedLengths && info.qkHeadDim == 256 &&

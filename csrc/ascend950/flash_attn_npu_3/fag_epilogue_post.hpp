@@ -82,6 +82,35 @@ class FagPost {
     }
 
   private:
+#ifdef FAG_DENSE_BSND_KERNEL
+    // Fused scale and narrowing cast over whole 128-element rows.
+    template <bool ApplyScale>
+    __simd_vf__ inline static void DenseCast(__ubuf__ float* src, __ubuf__ DataType* dst, uint32_t elems, float scale)
+    {
+        using namespace AscendC::MicroAPI;
+        constexpr static CastTrait even = {RegLayout::ZERO, SatMode::SAT, MaskMergeMode::ZEROING,
+                                           AscendC::RoundMode::CAST_RINT};
+        constexpr static CastTrait odd = {RegLayout::ONE, SatMode::SAT, MaskMergeMode::ZEROING,
+                                          AscendC::RoundMode::CAST_RINT};
+        MaskReg mf = CreateMask<float, MaskPattern::ALL>();
+        MaskReg mo = CreateMask<DataType, MaskPattern::ALL>();
+        for (uint32_t i = 0; i < elems / 128; ++i) {
+            RegTensor<float> a, b;
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(a, b, src + i * 128);
+            if constexpr (ApplyScale) {
+                Muls(a, a, scale, mf);
+                Muls(b, b, scale, mf);
+            }
+            RegTensor<DataType> lower, upper, packed;
+            Cast<DataType, float, even>(lower, a, mo);
+            Cast<DataType, float, odd>(upper, b, mo);
+            Or(reinterpret_cast<RegTensor<uint16_t>&>(packed), reinterpret_cast<RegTensor<uint16_t>&>(lower),
+               reinterpret_cast<RegTensor<uint16_t>&>(upper), mo);
+            StoreAlign<DataType, StoreDist::DIST_NORM_B16>(dst + i * 128, packed, mo);
+        }
+    }
+
+#endif
     template <bool ApplyScale>
     CATLASS_DEVICE void ProcessRegion(AscendC::GlobalTensor<DataType>& dst, AscendC::GlobalTensor<float>& src,
                                       uint64_t elementCount, float scale, uint32_t vectorCoreId, uint32_t vectorCoreNum,
@@ -92,7 +121,11 @@ class FagPost {
         constexpr uint32_t tileElements = 20U * 1024U;
         if (vectorCoreNum == 0U)
             return;
+#ifdef FAG_DENSE_BSND_KERNEL
+        const uint64_t perCore = ((elementCount + vectorCoreNum - 1U) / vectorCoreNum + 127U) / 128U * 128U;
+#else
         const uint64_t perCore = (elementCount + vectorCoreNum - 1U) / vectorCoreNum;
+#endif
         const uint64_t rangeBegin = static_cast<uint64_t>(vectorCoreId) * perCore;
         if (rangeBegin >= elementCount)
             return;
@@ -112,11 +145,16 @@ class FagPost {
             AscendC::DataCopyPad(srcUb_[slot], src[gmOffset], inputParams, inputPad);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToVEvent);
+#ifdef FAG_DENSE_BSND_KERNEL
+            DenseCast<ApplyScale>(reinterpret_cast<__ubuf__ float*>(srcUb_[slot].GetPhyAddr()),
+                                  reinterpret_cast<__ubuf__ DataType*>(dstUb_[slot].GetPhyAddr()), current, scale);
+#else
             if constexpr (ApplyScale) {
                 AscendC::Muls(srcUb_[slot], srcUb_[slot], scale, current);
                 AscendC::PipeBarrier<PIPE_V>();
             }
             AscendC::Cast(dstUb_[slot], srcUb_[slot], AscendC::RoundMode::CAST_RINT, current);
+#endif
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vToMte3Event);

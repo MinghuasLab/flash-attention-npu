@@ -74,6 +74,20 @@ def bwd_kernel(dtype_key: str, layout: tuple, deterministic: bool) -> Kernel:
     )
 
 
+def bwd_dense_kernel(dtype_key: str) -> Kernel:
+    ctype = DTYPE_MAP[dtype_key]
+    content = (
+        PRELUDE + f"// v3 (950) fixed-dimension backward kernels, {dtype_key} variant.\n"
+        '#include "fag_bwd_dense_dispatch.hpp"\n\n'
+        + "".join(
+            f"template void fag_bwd::LaunchDense<{ctype}, fag_bwd::Layout::{layout}, {dim}>(const fag_bwd::LaunchArgs&);\n"
+            for layout in ("BSND", "TND")
+            for dim in (128, 256)
+        )
+    )
+    return Kernel(dtype_key, "bsnd", f"bwd_dispatch_dense_{dtype_key}.cpp", content)
+
+
 def bwd_planned_kernel(dtype_key: str) -> Kernel:
     ctype = DTYPE_MAP[dtype_key]
     content = (
@@ -129,6 +143,7 @@ def get_all_kernels() -> List[Kernel]:
             for specialized in (False, True)
             if not specialized or dtype == "bf16"
         ]
+        + [bwd_dense_kernel(dtype) for dtype in bwd_dtypes]
         + [bwd_mla_kernel(dtype) for dtype in bwd_dtypes]
         + [bwd_planned_kernel(dtype) for dtype in bwd_dtypes]
     )

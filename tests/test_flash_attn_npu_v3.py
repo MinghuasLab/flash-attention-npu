@@ -16,6 +16,7 @@ from tests.common.attention_ref import (
 )
 from tests.common.compare import assert_fa_close
 from tests.common.test_utils import (
+    CrossPrefix950Mixin,
     gather_paged_kv,
     gather_paged_kv_batch,
     make_attention_inputs,
@@ -937,6 +938,8 @@ bwd_headdim_cases = [
     (torch.float16, 1, 2, 2, 128, 128, 256, True, 0.0, "fp16-d256-control"),
     (torch.bfloat16, 1, 2, 2, 128, 128, 512, True, 0.0, "bf16-d512-causal"),
     (torch.float16, 1, 4, 2, 128, 128, 512, True, 0.0, "fp16-gqa-causal"),
+    (torch.bfloat16, 1, 2, 1, 1537, 261, 512, False, 0.0, "split-q-d512-gqa"),
+    (torch.float16, 1, 1, 1, 1025, 187, 128, False, 0.0, "split-q-d128-mha"),
 ]
 
 
@@ -1398,6 +1401,8 @@ varlen_bwd_headdim_cases = [
     (torch.float16, 2, 2, [33, 32, 63], [48, 31, 49], 512, True, 0.0, "fp16-d512-causal"),
     (torch.bfloat16, 4, 2, [17, 47, 65], [31, 33, 65], 512, False, 30.0, "bf16-d512-gqa-softcap"),
     (torch.float16, 2, 2, [33, 32, 63], [48, 31, 49], 464, True, 0.0, "fp16-d464-align16"),
+    (torch.float16, 2, 1, [1537, 65], [261, 97], 256, False, 0.0, "split-q-d256-ragged"),
+    (torch.bfloat16, 1, 1, [1025, 33], [187, 49], 512, False, 0.0, "split-q-d512-ragged"),
 ]
 
 
@@ -3040,3 +3045,29 @@ def test_v3_mla_flash_attn_with_kvcache(case):
     )
     assert tuple(out.shape) == (batch, sq, heads, dv)
     assert_fa_close(out, out_ref, out_pt, name="v3_mla_kvcache_out")
+
+
+@pytest.mark.skipif("Ascend950" not in torch_npu.npu.get_device_name(), reason="Ascend950 only")
+class TestCrossPrefix950(CrossPrefix950Mixin):
+    dense = staticmethod(flash_attn_func)
+    varlen = staticmethod(flash_attn_varlen_func)
+    fusion = staticmethod(torch_npu.npu_fusion_attention)
+
+    def test_single_backward_needs_no_cache(self):
+        inp = tuple(self._tensor(n, 1, 128, torch.float16) for n in (1025, 187, 187))
+        out = self._forward(inp, self._prefix([1025]), self._prefix([187]), 1025, 187)
+        assert out.grad_fn.prefix_copy is None
+        dy = torch.randn_like(out)
+        grads = torch.autograd.grad(out, inp, dy)
+        assert out.grad_fn.prefix_copy is None
+        ref = torch_npu.npu_fusion_attention(
+            *inp,
+            1,
+            "TND",
+            scale=128**-0.5,
+            keep_prob=1.0,
+            actual_seq_qlen=(1025,),
+            actual_seq_kvlen=(187,),
+        )[0]
+        for got, target in zip(grads, torch.autograd.grad(ref, inp, dy)):
+            assert float((got.float() - target.float()).norm() / target.float().norm()) < 0.002

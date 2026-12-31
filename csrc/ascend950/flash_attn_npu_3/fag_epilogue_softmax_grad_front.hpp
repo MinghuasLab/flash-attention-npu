@@ -117,6 +117,15 @@ class FagSoftmaxGradFront {
             return;
         const uint64_t rangeCount = totalRows - rangeBegin < perCore ? totalRows - rangeBegin : perCore;
 
+#ifdef FAG_DENSE_BSND_KERNEL
+        const bool isTnd = tiling_->layout == static_cast<uint32_t>(FAGTiling950::Layout::TND);
+        const uint64_t plane = isTnd ? tiling_->totalQ : tiling_->qSeqlen;
+        const uint64_t heads = tiling_->qHeadNum;
+        const FagTensorStrides doStrides{tiling_->inputStrides.dout.batch, tiling_->inputStrides.dout.sequence,
+                                         tiling_->inputStrides.dout.head};
+        const FagTensorStrides outStrides{tiling_->inputStrides.out.batch, tiling_->inputStrides.out.sequence,
+                                          tiling_->inputStrides.out.head};
+#endif
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(mte3ToMte2Ping);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(mte3ToMte2Pong);
         uint64_t done = 0;
@@ -130,6 +139,12 @@ class FagSoftmaxGradFront {
             uint32_t rows = static_cast<uint32_t>(remaining < tileRows ? remaining : tileRows);
             const uint64_t rowBegin = rangeBegin + done;
             // Iterate BNS (or N,T for packed input), stopping at a head-plane boundary.
+#ifdef FAG_DENSE_BSND_KERNEL
+            const uint64_t token = rowBegin % plane;
+            const uint64_t head = rowBegin / plane % heads;
+            const uint64_t batch = isTnd ? 0 : rowBegin / plane / heads;
+            rows = rows < plane - token ? rows : static_cast<uint32_t>(plane - token);
+#else
             const bool isTnd = tiling_->layout == static_cast<uint32_t>(FAGTiling950::Layout::TND);
             const uint64_t plane = isTnd ? tiling_->totalQ : tiling_->qSeqlen;
             const uint64_t token = rowBegin % plane;
@@ -140,6 +155,7 @@ class FagSoftmaxGradFront {
                                              tiling_->inputStrides.dout.head};
             const FagTensorStrides outStrides{tiling_->inputStrides.out.batch, tiling_->inputStrides.out.sequence,
                                               tiling_->inputStrides.out.head};
+#endif
             const uint64_t doOffset = batch * doStrides.batch + token * doStrides.sequence + head * doStrides.head;
             const uint64_t outOffset = batch * outStrides.batch + token * outStrides.sequence + head * outStrides.head;
             AscendC::DataCopyExtParams doCopy{

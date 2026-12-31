@@ -23,6 +23,9 @@ bool TryLaunchBf16Columns(const LaunchArgs& args);
 template <typename DType, Layout L, bool Deterministic>
 void LaunchGeneric(const LaunchArgs& args, bool singleVec);
 
+template <typename DType, Layout L, unsigned Dim>
+void LaunchDense(const LaunchArgs& args);
+
 template <typename DType>
 void LaunchPlanned(const LaunchArgs& args, bool causalPlan);
 
