@@ -113,3 +113,32 @@ def test_fa3_seqused_padding_boundary(pad_q, pad_k, dim, dtype, empty_prefix):
         for expected, actual in zip(compact, run(size), strict=True):
             assert expected.norm() > 0
             assert (actual - expected).norm() < 1e-4 * expected.norm()
+
+
+def test_fa3_deterministic_kv_tail_unaligned_headdim():
+    """Issue 701: Sk=513 / D=147 DTM grads must stay bitwise-identical."""
+    generator = torch.Generator().manual_seed(798693450)
+    q = (torch.rand(4, 64, 16, 147, generator=generator) * 2 - 1).half()
+    k = (torch.rand(4, 513, 1, 147, generator=generator) * 2 - 1).half()
+    v = (torch.rand(4, 513, 1, 147, generator=generator) * 2 - 1).half()
+    dout = torch.randn(q.shape, generator=generator).half().npu()
+    q, k, v = (x.npu().requires_grad_() for x in (q, k, v))
+
+    def grads():
+        out = flash_attn_func(
+            q,
+            k,
+            v,
+            causal=False,
+            window_size=(730, -1),
+            softcap=48.44363020675343,
+            pack_gqa=False,
+            deterministic=True,
+        )
+        return [g.detach().cpu() for g in torch.autograd.grad(out, (q, k, v), dout)]
+
+    first = grads()
+    for _ in range(7):
+        current = grads()
+        for actual, expected in zip(current, first, strict=True):
+            assert torch.equal(actual, expected)

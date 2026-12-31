@@ -24,6 +24,7 @@
 
 using AscendC::CopyRepeatParams;
 using AscendC::DataCopyExtParams;
+using AscendC::DataCopyPadExtParams;
 using AscendC::DataCopyParams;
 using AscendC::GetBlockIdx;
 using AscendC::GlobalTensor;
@@ -32,6 +33,15 @@ using AscendC::QuePosition;
 using AscendC::RoundMode;
 using AscendC::TBuf;
 using AscendC::TQue;
+
+// DTM partials are packed with stride d, so a tail row of unaligned D is not
+// 32B-sized. DataCopy truncates that transfer; DataCopyPad keeps every lane.
+__aicore__ inline void CopyDtmPartialsGmToUb(const LocalTensor<float>& dst, const GlobalTensor<float>& src,
+                                             uint32_t elemCount)
+{
+    AscendC::DataCopyPad(dst, src, DataCopyExtParams(1, elemCount * sizeof(float), 0, 0, 0),
+                         DataCopyPadExtParams<float>(false, 0, 0, 0));
+}
 
 namespace Catlass::Epilogue::Block {
 
@@ -192,7 +202,7 @@ class BlockEpilogue<EpilogueAtlasA2FAGDtmAdd<INPUT_LAYOUT_>> {
                         static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE2));
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventIdVToMTE2);
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventIdVToMTE2);
-                    DataCopy(inBuf, srcTensor[srcOffset], s1CalcExtend * d);
+                    CopyDtmPartialsGmToUb(inBuf, srcTensor[srcOffset], s1CalcExtend * d);
                     event_t vWaitMte2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE2_V));
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(vWaitMte2);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(vWaitMte2);
@@ -288,7 +298,7 @@ class BlockEpilogue<EpilogueAtlasA2FAGDtmAdd<INPUT_LAYOUT_>> {
                         static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE2));
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventIdVToMTE2);
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventIdVToMTE2);
-                    DataCopy(inBuf, srcTensor[srcOffset], s2CalcExtend * d);
+                    CopyDtmPartialsGmToUb(inBuf, srcTensor[srcOffset], s2CalcExtend * d);
                     event_t vWaitMte2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE2_V));
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(vWaitMte2);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(vWaitMte2);
