@@ -1055,6 +1055,11 @@ class FlashAttentionScoreGrad {
                     SyncAll();
                     epilogueFAGDtmAdd(dbParams[(taskId - 2) % 3], dqWorkSpaceGm, dkWorkSpaceGm, dvWorkSpaceGm,
                                       dqDtmWsGm, dkDtmWsGm, dvDtmWsGm);
+                    // Tail lanes may only zero the DTM buffer. Finish those vector writes
+                    // before the next task loads QK into the same UB region via MTE2.
+                    const auto dtmDone = GetTPipePtr()->FetchEventID(AscendC::HardEvent::V_MTE2);
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(dtmDone);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(dtmDone);
                     SyncAll();
                 }
             }
