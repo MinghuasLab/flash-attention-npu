@@ -1531,3 +1531,1632 @@ def flash_decode_combine_kernel(
         tla.wait_flag(v_mte2)
         tla.wait_flag(mte3_v)
         tla.pipe_barrier(tla.pipes.ALL)
+
+
+# ==============================================================================
+# Stream-K Transposed BF16/FP16 FlashDecode Kernel (Single-Launch, In-Kernel Combine)
+# ==============================================================================
+
+
+@tla.jit
+def _sk_stage_q_to_l1_t(
+    q,
+    qbase,
+    q_seq_stride,
+    q_head_stride,
+    m_start,
+    valid_m,
+    sq,
+    ustage_ptr,
+    lq_ptr,
+    bm: tla.Constexpr,
+    qk_dim: tla.Constexpr,
+    seq_major_q: tla.Constexpr,
+):
+    """Vector0 stages valid_m rows of BF16/FP16 Q -> L1 zN(bm, cols) == nZ(cols, bm)."""
+    dtype = q.ptr.dtype
+    chunks = head_dim_chunks(qk_dim)
+    offs = chunk_offsets(chunks)
+    for c_idx in tla.range_constexpr(len(chunks)):
+        cols = chunks[c_idx]
+        off = offs[c_idx]
+        zero_vecs = (bm * cols) // 128
+        ub_zero = tla.make_tensor(
+            ustage_ptr,
+            tla.make_layout(tla.make_shape(zero_vecs, 128), tla.make_stride(128, 1)),
+        )
+        with tla.vec.func(mode="simd"):
+            z = tla.full(0.0, dtype=dtype)
+            for rr_z in tla.range(zero_vecs):
+                tla.tile_view(ub_zero, tla.make_shape(1, 128), tla.make_coord(rr_z, 0)).store(z)
+            tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
+        tla.pipe_barrier(tla.pipes.ALL)
+
+        ub = tla.make_tensor(
+            ustage_ptr, tla.make_layout(tla.make_shape(bm, cols), tla.make_stride(cols, 1))
+        )
+        if valid_m > 0:
+            if sq == 1:
+                gm = tla.make_tensor(
+                    q.ptr + qbase + m_start * q_head_stride + off,
+                    tla.make_layout(
+                        tla.make_shape(valid_m, cols), tla.make_stride(q_head_stride, 1)
+                    ),
+                )
+                tla.copy(
+                    tla.tile_view(ub, tla.make_shape(valid_m, cols), tla.make_coord(0, 0)), gm
+                )
+            else:
+                if tla.const_expr(not seq_major_q):
+                    gm = tla.make_tensor(
+                        q.ptr + qbase + m_start * qk_dim + off,
+                        tla.make_layout(tla.make_shape(valid_m, cols), tla.make_stride(qk_dim, 1)),
+                    )
+                    tla.copy(
+                        tla.tile_view(ub, tla.make_shape(valid_m, cols), tla.make_coord(0, 0)), gm
+                    )
+                else:
+                    for rr_q in tla.range(valid_m):
+                        pidx = m_start + rr_q
+                        g_idx = pidx // sq
+                        s_idx = pidx % sq
+                        gm_row = tla.make_tensor(
+                            q.ptr + qbase + s_idx * q_seq_stride + g_idx * q_head_stride + off,
+                            tla.make_layout(tla.make_shape(1, cols), tla.make_stride(cols, 1)),
+                        )
+                        tla.copy(
+                            tla.tile_view(ub, tla.make_shape(1, cols), tla.make_coord(rr_q, 0)),
+                            gm_row,
+                        )
+        tla.pipe_barrier(tla.pipes.ALL)
+        l1_dst = tla.make_tensor(
+            lq_ptr + off * bm, tla.make_layout_with_tag((bm, cols), dtype, tla.arch.zN)
+        )
+        tla.copy(l1_dst, ub)
+        tla.pipe_barrier(tla.pipes.ALL)
+
+
+@tla.jit
+def _sk_load_kv_zn(mem, base, stride, l1_ptr, bn: tla.Constexpr, dim: tla.Constexpr):
+    """Load K or V [BN, dim] RowMajor -> L1 zN (single 64KB copy for dim in {64,128,256})."""
+    dtype = mem.ptr.dtype
+    if tla.const_expr(dim == 64 or dim == 128 or dim == 256):
+        gm = tla.make_tensor(
+            mem.ptr + base,
+            tla.make_layout(tla.make_shape(bn, dim), tla.make_stride(stride, 1)),
+        )
+        l1_t = tla.make_tensor(l1_ptr, tla.make_layout_with_tag((bn, dim), dtype, tla.arch.zN))
+        tla.copy(l1_t, gm)
+    else:
+        chunks = head_dim_chunks(dim)
+        offs = chunk_offsets(chunks)
+        for c_idx in tla.range_constexpr(len(chunks)):
+            cols = chunks[c_idx]
+            off = offs[c_idx]
+            gm = tla.make_tensor(
+                mem.ptr + base + off,
+                tla.make_layout(tla.make_shape(bn, cols), tla.make_stride(stride, 1)),
+            )
+            l1_t = tla.make_tensor(
+                l1_ptr + off * bn, tla.make_layout_with_tag((bn, cols), dtype, tla.arch.zN)
+            )
+            tla.copy(l1_t, gm)
+
+
+@tla.jit
+def _sk_kq_mmad_t(
+    lk_ptr,
+    lq_ptr,
+    la0_ptr,
+    la1_ptr,
+    lb0_ptr,
+    lb1_ptr,
+    ls_ptr,
+    abfree0,
+    abfree1,
+    abload0,
+    abload1,
+    dtype: tla.Constexpr,
+    bm: tla.Constexpr,
+    bn: tla.Constexpr,
+    qk_dim: tla.Constexpr,
+):
+    """Compute S^T = K [BN, qk_dim] @ Q^T [qk_dim, BM] -> L0C [BN, BM]."""
+    chunks = head_dim_chunks(qk_dim)
+    offs = chunk_offsets(chunks)
+    l0_s = tla.make_tensor(
+        ls_ptr, tla.make_layout_with_tag((bn, bm), tla.Float32, tla.arch.L0Clayout)
+    )
+    step = 0
+    for c_idx in tla.range_constexpr(len(chunks)):
+        cols = chunks[c_idx]
+        off = offs[c_idx]
+        sk_sub = 64 if tla.const_expr(bn == 256 and cols == 128) else cols
+        for s_idx in tla.range_constexpr(cols // sk_sub):
+            sub_off = off + s_idx * sk_sub
+            l1_k = tla.make_tensor(
+                lk_ptr + sub_off * bn, tla.make_layout_with_tag((bn, sk_sub), dtype, tla.arch.zN)
+            )
+            l1_q = tla.make_tensor(
+                lq_ptr + sub_off * bm, tla.make_layout_with_tag((sk_sub, bm), dtype, tla.arch.nZ)
+            )
+            if tla.const_expr(step % 2 == 0):
+                tla.wait_flag(abfree0)
+                l0_a = tla.make_tensor(
+                    la0_ptr, tla.make_layout_with_tag((bn, sk_sub), dtype, tla.arch.zN)
+                )
+                l0_b = tla.make_tensor(
+                    lb0_ptr, tla.make_layout_with_tag((sk_sub, bm), dtype, tla.arch.nZ)
+                )
+                tla.copy(l0_a, l1_k)
+                tla.copy(l0_b, l1_q)
+                tla.set_flag(abload0)
+                tla.wait_flag(abload0)
+                tla.mmad(l0_s, l0_a, l0_b, init_c=(step == 0))
+                tla.set_flag(abfree0)
+            else:
+                tla.wait_flag(abfree1)
+                l0_a = tla.make_tensor(
+                    la1_ptr, tla.make_layout_with_tag((bn, sk_sub), dtype, tla.arch.zN)
+                )
+                l0_b = tla.make_tensor(
+                    lb1_ptr, tla.make_layout_with_tag((sk_sub, bm), dtype, tla.arch.nZ)
+                )
+                tla.copy(l0_a, l1_k)
+                tla.copy(l0_b, l1_q)
+                tla.set_flag(abload1)
+                tla.wait_flag(abload1)
+                tla.mmad(l0_s, l0_a, l0_b, init_c=(step == 0))
+                tla.set_flag(abfree1)
+            step = step + 1
+
+
+@tla.jit
+def _sk_vp_mmad_chunk_t(
+    lv_ptr,
+    lp_ptr,
+    la0_ptr,
+    la1_ptr,
+    lb0_ptr,
+    lb1_ptr,
+    lo_ptr,
+    abfree0,
+    abfree1,
+    abload0,
+    abload1,
+    dtype: tla.Constexpr,
+    bm: tla.Constexpr,
+    bn: tla.Constexpr,
+    v_cols: tla.Constexpr,
+    v_off: tla.Constexpr,
+):
+    """Compute O^T_chunk = V^T [v_cols, BN] @ P^T [BN, BM] -> L0C [v_cols, BM]."""
+    l1_vt = tla.make_tensor(
+        lv_ptr + v_off * bn, tla.make_layout_with_tag((v_cols, bn), dtype, tla.arch.nZ)
+    )
+    l1_p = tla.make_tensor(lp_ptr, tla.make_layout_with_tag((bn, bm), dtype, tla.arch.zN))
+    l0_o = tla.make_tensor(
+        lo_ptr, tla.make_layout_with_tag((v_cols, bm), tla.Float32, tla.arch.L0Clayout)
+    )
+    sk_v = 128
+    for ks in tla.range_constexpr(bn // sk_v):
+        l1_vt_s = tla.tile_view(l1_vt, tla.make_shape(v_cols, sk_v), tla.make_coord(0, ks))
+        l1_p_s = tla.tile_view(l1_p, tla.make_shape(sk_v, bm), tla.make_coord(ks, 0))
+        if tla.const_expr(ks % 2 == 0):
+            tla.wait_flag(abfree0)
+            l0_a = tla.make_tensor(
+                la0_ptr, tla.make_layout_with_tag((v_cols, sk_v), dtype, tla.arch.zN)
+            )
+            l0_b = tla.make_tensor(
+                lb0_ptr, tla.make_layout_with_tag((sk_v, bm), dtype, tla.arch.nZ)
+            )
+            tla.copy(l0_a, l1_vt_s)
+            tla.copy(l0_b, l1_p_s)
+            tla.set_flag(abload0)
+            tla.wait_flag(abload0)
+            tla.mmad(l0_o, l0_a, l0_b, init_c=(ks == 0))
+            tla.set_flag(abfree0)
+        else:
+            tla.wait_flag(abfree1)
+            l0_a = tla.make_tensor(
+                la1_ptr, tla.make_layout_with_tag((v_cols, sk_v), dtype, tla.arch.zN)
+            )
+            l0_b = tla.make_tensor(
+                lb1_ptr, tla.make_layout_with_tag((sk_v, bm), dtype, tla.arch.nZ)
+            )
+            tla.copy(l0_a, l1_vt_s)
+            tla.copy(l0_b, l1_p_s)
+            tla.set_flag(abload1)
+            tla.wait_flag(abload1)
+            tla.mmad(l0_o, l0_a, l0_b, init_c=(ks == 0))
+            tla.set_flag(abfree1)
+
+
+@tla.jit
+def _sk_softmax_cast_t(
+    us_ptr,
+    up_ptr,
+    um_ptr,
+    ul_ptr,
+    ualpha_ptr,
+    utmp_ptr,
+    ucenter_ptr,
+    scale,
+    kv_start,
+    dtype: tla.Constexpr,
+    bm: tla.Constexpr,
+    bn: tla.Constexpr,
+    implicit_window: tla.Constexpr,
+):
+    """Fully vertical SIMD online softmax + BF16/FP16 cast on S^T [BN, BM=32].
+
+    Every 64-lane FP32 vector holds 2 keys x all 32 Q-rows: zero horizontal reductions,
+    zero UnalignStore, zero DIST_BRC_B32!
+    """
+    n_vecs = (bn * bm) // 64
+    us = tla.make_tensor(us_ptr, tla.make_layout(tla.make_shape(bn * bm), tla.make_stride(1)))
+    up = tla.make_tensor(up_ptr, tla.make_layout(tla.make_shape(bn * bm), tla.make_stride(1)))
+    um = tla.make_tensor(
+        um_ptr, tla.make_layout(tla.make_shape(64), tla.make_stride(1), layoutTag=tla.arch.VectorLayout)
+    )
+    ul = tla.make_tensor(
+        ul_ptr, tla.make_layout(tla.make_shape(64), tla.make_stride(1), layoutTag=tla.arch.VectorLayout)
+    )
+    ualpha = tla.make_tensor(
+        ualpha_ptr,
+        tla.make_layout(tla.make_shape(64), tla.make_stride(1), layoutTag=tla.arch.VectorLayout),
+    )
+    utmp = tla.make_tensor(utmp_ptr, tla.make_layout(tla.make_shape(128), tla.make_stride(1)))
+    utmp_hi = tla.make_tensor(
+        utmp_ptr + 32,
+        tla.make_layout(tla.make_shape(64), tla.make_stride(1), layoutTag=tla.arch.VectorLayout),
+    )
+
+    has_window = len(implicit_window) > 0
+    if tla.const_expr(has_window):
+        win_left, win_right, _bottom_right = implicit_window
+        ucenter_v = tla.make_tensor(
+            ucenter_ptr,
+            tla.make_layout(tla.make_shape(64), tla.make_stride(1), layoutTag=tla.arch.VectorLayout),
+        )
+
+    with tla.vec.func(mode="simd"):
+        mask_io = tla.create_mask(pattern=tla.mask.ALL, dtype=dtype)
+        neginf = tla.full(float("-inf"), dtype=tla.Float32)
+        zero = tla.full(0.0, dtype=tla.Float32)
+        c_zero_i = tla.full(0, dtype=tla.Int32)
+
+        k0 = c_zero_i
+        if tla.const_expr(has_window):
+            lane = tla.arange(0, dtype=tla.Int32)
+            is_hi = tla.shift_right(lane, 5)
+            center = ucenter_v.load()
+            lo_bound = center - win_left
+            hi_bound = center + win_right
+            k0 = is_hi + kv_start
+            c_2 = tla.full(2, dtype=tla.Int32)
+            c_4 = tla.full(4, dtype=tla.Int32)
+            c_6 = tla.full(6, dtype=tla.Int32)
+            c_8 = tla.full(8, dtype=tla.Int32)
+
+        # Pass 1: 4-way unrolled vertical max
+        m0 = neginf
+        m1 = neginf
+        m2 = neginf
+        m3 = neginf
+        for vi1 in tla.range(n_vecs // 4):
+            base1 = vi1 * 4
+            sv0 = tla.tile_view(us, tla.make_shape(64), tla.make_coord(base1)).load() * scale
+            sv1 = tla.tile_view(us, tla.make_shape(64), tla.make_coord(base1 + 1)).load() * scale
+            sv2 = tla.tile_view(us, tla.make_shape(64), tla.make_coord(base1 + 2)).load() * scale
+            sv3 = tla.tile_view(us, tla.make_shape(64), tla.make_coord(base1 + 3)).load() * scale
+            if tla.const_expr(has_window):
+                k1 = k0 + c_2
+                k2 = k0 + c_4
+                k3 = k0 + c_6
+                if tla.const_expr(win_left >= 0):
+                    sv0 = tla.where(tla.cmp(k0, lo_bound, mode="ge"), sv0, neginf)
+                    sv1 = tla.where(tla.cmp(k1, lo_bound, mode="ge"), sv1, neginf)
+                    sv2 = tla.where(tla.cmp(k2, lo_bound, mode="ge"), sv2, neginf)
+                    sv3 = tla.where(tla.cmp(k3, lo_bound, mode="ge"), sv3, neginf)
+                if tla.const_expr(win_right >= 0):
+                    sv0 = tla.where(tla.cmp(k0, hi_bound, mode="le"), sv0, neginf)
+                    sv1 = tla.where(tla.cmp(k1, hi_bound, mode="le"), sv1, neginf)
+                    sv2 = tla.where(tla.cmp(k2, hi_bound, mode="le"), sv2, neginf)
+                    sv3 = tla.where(tla.cmp(k3, hi_bound, mode="le"), sv3, neginf)
+                k0 = k0 + c_8
+                tla.tile_view(us, tla.make_shape(64), tla.make_coord(base1)).store(sv0)
+                tla.tile_view(us, tla.make_shape(64), tla.make_coord(base1 + 1)).store(sv1)
+                tla.tile_view(us, tla.make_shape(64), tla.make_coord(base1 + 2)).store(sv2)
+                tla.tile_view(us, tla.make_shape(64), tla.make_coord(base1 + 3)).store(sv3)
+            m0 = tla.max(m0, sv0)
+            m1 = tla.max(m1, sv1)
+            m2 = tla.max(m2, sv2)
+            m3 = tla.max(m3, sv3)
+        max64 = tla.max(tla.max(m0, m1), tla.max(m2, m3))
+
+        # Fold [a0..31, b0..31] -> [max(a,b)0..31, max(a,b)0..31]
+        tla.tile_view(utmp, tla.make_shape(64), tla.make_coord(0)).store(max64)
+        tla.tile_view(utmp, tla.make_shape(64), tla.make_coord(1)).store(max64)
+        tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
+        blk_m = tla.max(
+            tla.tile_view(utmp, tla.make_shape(64), tla.make_coord(0)).load(),
+            utmp_hi.load(),
+        )
+        tla.local_mem_bar(tla.params.MemType.VEC_LOAD, tla.params.MemType.VEC_STORE)
+
+        old_m = um.load()
+        old_l = ul.load()
+        new_m = tla.max(old_m, blk_m)
+        safe_m = tla.where(tla.cmp(new_m, neginf, mode="eq"), zero, new_m)
+        alpha = tla.where(tla.cmp(old_l, zero, mode="gt"), tla.exp(old_m - safe_m), zero)
+        um.store(new_m)
+        ualpha.store(alpha)
+
+        # Pass 2: 4-way unrolled vertical exp + sum + cast BF16/FP16
+        s0 = zero
+        s1 = zero
+        s2 = zero
+        s3 = zero
+        for vi2 in tla.range(n_vecs // 4):
+            base2 = vi2 * 4
+            src0 = tla.tile_view(us, tla.make_shape(64), tla.make_coord(base2)).load()
+            src1 = tla.tile_view(us, tla.make_shape(64), tla.make_coord(base2 + 1)).load()
+            src2 = tla.tile_view(us, tla.make_shape(64), tla.make_coord(base2 + 2)).load()
+            src3 = tla.tile_view(us, tla.make_shape(64), tla.make_coord(base2 + 3)).load()
+            if tla.const_expr(not has_window):
+                src0 = src0 * scale
+                src1 = src1 * scale
+                src2 = src2 * scale
+                src3 = src3 * scale
+            pv0 = tla.exp(src0 - safe_m)
+            pv1 = tla.exp(src1 - safe_m)
+            pv2 = tla.exp(src2 - safe_m)
+            pv3 = tla.exp(src3 - safe_m)
+            s0 = s0 + pv0
+            s1 = s1 + pv1
+            s2 = s2 + pv2
+            s3 = s3 + pv3
+            p0 = pv0.to(
+                dtype,
+                tla.params.CastParams(
+                    sat_mode=tla.params.SatMode.NOSAT,
+                    round_mode=tla.params.RoundMode.CAST_ROUND,
+                    reg_slot=tla.params.RegSlot.ZERO,
+                ),
+            )
+            p1 = pv1.to(
+                dtype,
+                tla.params.CastParams(
+                    sat_mode=tla.params.SatMode.NOSAT,
+                    round_mode=tla.params.RoundMode.CAST_ROUND,
+                    reg_slot=tla.params.RegSlot.ZERO,
+                ),
+            )
+            p2 = pv2.to(
+                dtype,
+                tla.params.CastParams(
+                    sat_mode=tla.params.SatMode.NOSAT,
+                    round_mode=tla.params.RoundMode.CAST_ROUND,
+                    reg_slot=tla.params.RegSlot.ZERO,
+                ),
+            )
+            p3 = pv3.to(
+                dtype,
+                tla.params.CastParams(
+                    sat_mode=tla.params.SatMode.NOSAT,
+                    round_mode=tla.params.RoundMode.CAST_ROUND,
+                    reg_slot=tla.params.RegSlot.ZERO,
+                ),
+            )
+            tla.tile_view(up, tla.make_shape(64), tla.make_coord(base2)).store(
+                p0,
+                tla.params.NormalStoreParams(store_dist=tla.params.StoreDist.DIST_PACK_B32),
+                mask=mask_io,
+            )
+            tla.tile_view(up, tla.make_shape(64), tla.make_coord(base2 + 1)).store(
+                p1,
+                tla.params.NormalStoreParams(store_dist=tla.params.StoreDist.DIST_PACK_B32),
+                mask=mask_io,
+            )
+            tla.tile_view(up, tla.make_shape(64), tla.make_coord(base2 + 2)).store(
+                p2,
+                tla.params.NormalStoreParams(store_dist=tla.params.StoreDist.DIST_PACK_B32),
+                mask=mask_io,
+            )
+            tla.tile_view(up, tla.make_shape(64), tla.make_coord(base2 + 3)).store(
+                p3,
+                tla.params.NormalStoreParams(store_dist=tla.params.StoreDist.DIST_PACK_B32),
+                mask=mask_io,
+            )
+
+        sum64 = (s0 + s1) + (s2 + s3)
+        tla.tile_view(utmp, tla.make_shape(64), tla.make_coord(0)).store(sum64)
+        tla.tile_view(utmp, tla.make_shape(64), tla.make_coord(1)).store(sum64)
+        tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
+        blk_l = (
+            tla.tile_view(utmp, tla.make_shape(64), tla.make_coord(0)).load()
+            + utmp_hi.load()
+        )
+        ul.store(old_l * alpha + blk_l)
+        tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
+
+
+@tla.kernel
+def flash_decode_streamk_kernel(
+    q: tla.Tensor,
+    k: tla.Tensor,
+    v: tla.Tensor,
+    out: tla.Tensor,
+    lse: tla.Tensor,
+    o_part: tla.Tensor,
+    lse_part: tla.Tensor,
+    packed_dims: tla.Int64,
+    scale: tla.Float32,
+    seq_major_q: tla.Constexpr = True,
+    seq_major_k: tla.Constexpr = True,
+    qk_dim: tla.Constexpr = 128,
+    v_dim: tla.Constexpr = 128,
+    bn: tla.Constexpr = 256,
+    implicit_window: tla.Constexpr = (),
+):
+    """Single-launch Stream-K transposed BF16/FP16 FlashDecode kernel (BM=32).
+
+    Partitions total KV blocks continuously across all Cube cores (<= 1 block skew across chip),
+    writes full sequences directly to BF16/FP16 out/lse, and fuses the <= 27 boundary combines
+    inside the same launch via hardware mode=0 all-core barrier.
+    Requires: base_tasks = batch * kv_heads * m_blocks >= block_num and sk % bn == 0.
+    """
+    bm = 32
+    dtype = q.ptr.dtype
+    l0c_mode = tla.params.L0C2UBMode.NO_SPLIT_VEC_0
+
+    qk_chunks = head_dim_chunks(qk_dim)
+    v_chunks = head_dim_chunks(v_dim)
+    v_chunk_offs = chunk_offsets(v_chunks)
+    max_qk_chunk = max(qk_chunks)
+    max_v_chunk = max(v_chunks)
+    n_v_chunks = len(v_chunks)
+
+    # L1 (<= 296 KiB << 512 KiB)
+    lq_ptr = tla.allocate(bm * qk_dim, dtype, tla.AddressSpace.l1, 512)
+    lk0_ptr = tla.allocate(bn * qk_dim, dtype, tla.AddressSpace.l1, 512)
+    lk1_ptr = tla.allocate(bn * qk_dim, dtype, tla.AddressSpace.l1, 512)
+    lv0_ptr = tla.allocate(bn * v_dim, dtype, tla.AddressSpace.l1, 512)
+    lv1_ptr = tla.allocate(bn * v_dim, dtype, tla.AddressSpace.l1, 512)
+    lp0_ptr = tla.allocate(bn * bm, dtype, tla.AddressSpace.l1, 512)
+    lp1_ptr = tla.allocate(bn * bm, dtype, tla.AddressSpace.l1, 512)
+
+    # L0A (64 KiB), L0B (16 KiB), L0C (96 KiB)
+    l0a_slot_elems = 16384  # 32 KiB per slot (256*64 or 128*128 BF16/FP16)
+    la0_ptr = tla.allocate(l0a_slot_elems, dtype, tla.AddressSpace.l0a, 1024)
+    la1_ptr = tla.allocate(l0a_slot_elems, dtype, tla.AddressSpace.l0a, 1024)
+    lb0_ptr = tla.allocate(128 * bm, dtype, tla.AddressSpace.l0b, 1024)
+    lb1_ptr = tla.allocate(128 * bm, dtype, tla.AddressSpace.l0b, 1024)
+    ls0_ptr = tla.allocate(bn * bm, tla.Float32, tla.AddressSpace.l0c, 1024)
+    ls1_ptr = tla.allocate(bn * bm, tla.Float32, tla.AddressSpace.l0c, 1024)
+    lo0_ptr = tla.allocate(max_v_chunk * bm, tla.Float32, tla.AddressSpace.l0c, 1024)
+    lo1_ptr = tla.allocate(max_v_chunk * bm, tla.Float32, tla.AddressSpace.l0c, 1024)
+
+    # UB on vector0 (~140 KiB << 252 KiB); us0/us1 are also reused as >= 32 KiB combine buffers
+    us_elems = 8192 if tla.const_expr(bn * bm < 8192) else bn * bm  # >= 32 KiB (32 * 256 f32)
+    us0_ptr = tla.allocate(us_elems, tla.Float32, tla.AddressSpace.ub, 256)
+    us1_ptr = tla.allocate(us_elems, tla.Float32, tla.AddressSpace.ub, 256)
+    up_ptr = tla.allocate(bn * bm, dtype, tla.AddressSpace.ub, 256)
+    uo_ptr = tla.allocate(max_v_chunk * bm, tla.Float32, tla.AddressSpace.ub, 256)
+    uacc_ptr = tla.allocate(v_dim * bm, tla.Float32, tla.AddressSpace.ub, 256)
+    ustage_ptr = tla.allocate(bm * max_qk_chunk, dtype, tla.AddressSpace.ub, 256)
+    um_ptr = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 256)
+    ul_ptr = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 256)
+    ualpha_ptr = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 256)
+    utmp_ptr = tla.allocate(128, tla.Float32, tla.AddressSpace.ub, 256)
+    ucenter_ptr = tla.allocate(64, tla.Int32, tla.AddressSpace.ub, 256)
+    ulse_ptr = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 256)
+
+    # Cross-core flags (15 total <= 16 hardware limit)
+    q_req = tla.cross_flag("skd_q_req", mode=4)
+    q_done = tla.cross_flag("skd_q_done", mode=4)
+    s_ready0 = tla.cross_flag("skd_s_rdy0", mode=4)
+    s_ready1 = tla.cross_flag("skd_s_rdy1", mode=4)
+    s_free0 = tla.cross_flag("skd_s_fre0", mode=4)
+    s_free1 = tla.cross_flag("skd_s_fre1", mode=4)
+    p_ready0 = tla.cross_flag("skd_p_rdy0", mode=4)
+    p_ready1 = tla.cross_flag("skd_p_rdy1", mode=4)
+    p_free0 = tla.cross_flag("skd_p_fre0", mode=4)
+    p_free1 = tla.cross_flag("skd_p_fre1", mode=4)
+    o_ready0 = tla.cross_flag("skd_o_rdy0", mode=4)
+    o_ready1 = tla.cross_flag("skd_o_rdy1", mode=4)
+    o_free0 = tla.cross_flag("skd_o_fre0", mode=4)
+    o_free1 = tla.cross_flag("skd_o_fre1", mode=4)
+    bar_all = tla.cross_flag("skd_bar_all", mode=0)
+
+    mask16 = tla.Int64(0xFFFF)
+    mask12 = tla.Int64(0xFFF)
+    mask5 = tla.Int64(0x1F)
+    mask18 = tla.Int64(0x3FFFF)
+    batch = (packed_dims & mask16).to(tla.Int32)
+    q_heads = ((packed_dims >> tla.Int64(16)) & mask12).to(tla.Int32)
+    kv_heads = ((packed_dims >> tla.Int64(28)) & mask12).to(tla.Int32)
+    sq = ((packed_dims >> tla.Int64(40)) & mask5).to(tla.Int32)
+    total_kv_blocks = ((packed_dims >> tla.Int64(45)) & mask18).to(tla.Int32)
+    sk = total_kv_blocks * bn
+
+    g = q_heads // kv_heads
+    m_total = g * sq
+    m_blocks = (m_total + bm - 1) // bm
+    base_tasks = batch * kv_heads * m_blocks
+    total_work = base_tasks * total_kv_blocks
+
+    q_seq_stride = q_heads * qk_dim if tla.const_expr(seq_major_q) else qk_dim
+    q_head_stride = qk_dim if tla.const_expr(seq_major_q) else sq * qk_dim
+    k_seq_stride = kv_heads * qk_dim if tla.const_expr(seq_major_k) else qk_dim
+    k_head_stride = qk_dim if tla.const_expr(seq_major_k) else sk * qk_dim
+    v_seq_stride = kv_heads * v_dim if tla.const_expr(seq_major_k) else v_dim
+    v_head_stride = v_dim if tla.const_expr(seq_major_k) else sk * v_dim
+    out_seq_stride = q_heads * v_dim if tla.const_expr(seq_major_q) else v_dim
+    out_head_stride = v_dim if tla.const_expr(seq_major_q) else sq * v_dim
+
+    has_window = len(implicit_window) > 0
+    if tla.const_expr(has_window):
+        win_left, win_right, bottom_right = implicit_window
+
+    core_id = tla.arch.block_idx()
+    core_num = tla.arch.block_num()
+    g_begin = (core_id * total_work) // core_num
+    g_end = ((core_id + 1) * total_work) // core_num
+    seq_begin = g_begin // total_kv_blocks
+    seq_end = (g_end - 1) // total_kv_blocks
+
+    with tla.cube():
+        kload0 = tla.flag("skd_kld0", tla.pipes.MTE2, tla.pipes.MTE1)
+        kload1 = tla.flag("skd_kld1", tla.pipes.MTE2, tla.pipes.MTE1)
+        kfree0 = tla.flag("skd_kfr0", tla.pipes.MTE1, tla.pipes.MTE2)
+        kfree1 = tla.flag("skd_kfr1", tla.pipes.MTE1, tla.pipes.MTE2)
+        vload0 = tla.flag("skd_vld0", tla.pipes.MTE2, tla.pipes.MTE1)
+        vload1 = tla.flag("skd_vld1", tla.pipes.MTE2, tla.pipes.MTE1)
+        vfree0 = tla.flag("skd_vfr0", tla.pipes.MTE1, tla.pipes.MTE2)
+        vfree1 = tla.flag("skd_vfr1", tla.pipes.MTE1, tla.pipes.MTE2)
+        abload0 = tla.flag("skd_abld0", tla.pipes.MTE1, tla.pipes.CUBE)
+        abload1 = tla.flag("skd_abld1", tla.pipes.MTE1, tla.pipes.CUBE)
+        abfree0 = tla.flag("skd_abfr0", tla.pipes.CUBE, tla.pipes.MTE1)
+        abfree1 = tla.flag("skd_abfr1", tla.pipes.CUBE, tla.pipes.MTE1)
+        sready_l0c0 = tla.flag("skd_sr0", tla.pipes.CUBE, tla.pipes.FIX)
+        sready_l0c1 = tla.flag("skd_sr1", tla.pipes.CUBE, tla.pipes.FIX)
+        sfree_l0c0 = tla.flag("skd_sf0", tla.pipes.FIX, tla.pipes.CUBE)
+        sfree_l0c1 = tla.flag("skd_sf1", tla.pipes.FIX, tla.pipes.CUBE)
+        oready_l0c0 = tla.flag("skd_or0", tla.pipes.CUBE, tla.pipes.FIX)
+        oready_l0c1 = tla.flag("skd_or1", tla.pipes.CUBE, tla.pipes.FIX)
+        ofree_l0c0 = tla.flag("skd_of0", tla.pipes.FIX, tla.pipes.CUBE)
+        ofree_l0c1 = tla.flag("skd_of1", tla.pipes.FIX, tla.pipes.CUBE)
+
+        tla.set_flag(kfree0)
+        tla.set_flag(kfree1)
+        tla.set_flag(vfree0)
+        tla.set_flag(vfree1)
+        tla.set_flag(abfree0)
+        tla.set_flag(abfree1)
+        tla.set_flag(sfree_l0c0)
+        tla.set_flag(sfree_l0c1)
+        tla.set_flag(ofree_l0c0)
+        tla.set_flag(ofree_l0c1)
+        tla.cross_core_set_flag(p_free0, tla.pipes.MTE1, aiv_id=0)
+        tla.cross_core_set_flag(p_free1, tla.pipes.MTE1, aiv_id=0)
+
+        for seq_id in tla.range(seq_begin, seq_end + 1):
+            seg_g0 = seq_id * total_kv_blocks
+            seg_g1 = seg_g0 + total_kv_blocks
+            kb_begin = g_begin - seg_g0 if g_begin > seg_g0 else tla.Int32(0)
+            kb_end = g_end - seg_g0 if g_end < seg_g1 else total_kv_blocks
+
+            mb_idx = seq_id % m_blocks
+            rem1 = seq_id // m_blocks
+            kv_h = rem1 % kv_heads
+            b_idx = rem1 // kv_heads
+
+            if tla.const_expr(has_window):
+                q_min_pos = tla.Int32(0)
+                q_max_pos = sq - 1
+                if sq > 1:
+                    m_s0 = mb_idx * bm
+                    m_e0 = m_s0 + bm - 1
+                    if m_e0 >= m_total:
+                        m_e0 = m_total - 1
+                    if m_s0 // sq == m_e0 // sq:
+                        q_min_pos = m_s0 % sq
+                        q_max_pos = m_e0 % sq
+                if tla.const_expr(win_left >= 0):
+                    min_c = q_min_pos + sk - sq if tla.const_expr(bottom_right) else q_min_pos
+                    lo_kb = (min_c - win_left) // bn
+                    if lo_kb > kb_begin:
+                        kb_begin = lo_kb
+                if tla.const_expr(win_right >= 0):
+                    max_c = q_max_pos + sk - sq if tla.const_expr(bottom_right) else q_max_pos
+                    hi_kb = (max_c + win_right) // bn + 1
+                    if hi_kb < kb_end:
+                        kb_end = hi_kb
+
+            if kb_begin < kb_end:
+                tla.cross_core_set_flag(q_req, tla.pipes.MTE1, aiv_id=0)
+
+                k_head_base = b_idx * kv_heads * sk * qk_dim + kv_h * k_head_stride
+                v_head_base = b_idx * kv_heads * sk * v_dim + kv_h * v_head_stride
+
+                # Prologue: prefetch K[kb_begin] into slot 0 while AIV stages Q
+                tla.wait_flag(kfree0)
+                _sk_load_kv_zn(
+                    k, k_head_base + kb_begin * bn * k_seq_stride, k_seq_stride, lk0_ptr, bn, qk_dim
+                )
+                tla.set_flag(kload0)
+                tla.cross_core_wait_flag(q_done, tla.pipes.MTE1, aiv_id=0)
+
+                n_iters = kb_end - kb_begin
+                for it in tla.range(n_iters):
+                    kb = kb_begin + it
+                    slot = it % 2
+                    has_next = it + 1 < n_iters
+                    next_kb = kb + 1
+
+                    # Prefetch V[kb] into current slot
+                    if slot == 0:
+                        tla.wait_flag(vfree0)
+                        _sk_load_kv_zn(
+                            v, v_head_base + kb * bn * v_seq_stride, v_seq_stride, lv0_ptr, bn, v_dim
+                        )
+                        tla.set_flag(vload0)
+                    else:
+                        tla.wait_flag(vfree1)
+                        _sk_load_kv_zn(
+                            v, v_head_base + kb * bn * v_seq_stride, v_seq_stride, lv1_ptr, bn, v_dim
+                        )
+                        tla.set_flag(vload1)
+
+                    # Prefetch K[kb+1] into opposite slot while computing S^T[kb]
+                    if has_next:
+                        if slot == 0:
+                            tla.wait_flag(kfree1)
+                            _sk_load_kv_zn(
+                                k,
+                                k_head_base + next_kb * bn * k_seq_stride,
+                                k_seq_stride,
+                                lk1_ptr,
+                                bn,
+                                qk_dim,
+                            )
+                            tla.set_flag(kload1)
+                        else:
+                            tla.wait_flag(kfree0)
+                            _sk_load_kv_zn(
+                                k,
+                                k_head_base + next_kb * bn * k_seq_stride,
+                                k_seq_stride,
+                                lk0_ptr,
+                                bn,
+                                qk_dim,
+                            )
+                            tla.set_flag(kload0)
+
+                    # QK GEMM: S^T = K @ Q^T -> L0C -> UB (us0/us1)
+                    if slot == 0:
+                        tla.wait_flag(kload0)
+                        tla.wait_flag(sfree_l0c0)
+                        _sk_kq_mmad_t(
+                            lk0_ptr,
+                            lq_ptr,
+                            la0_ptr,
+                            la1_ptr,
+                            lb0_ptr,
+                            lb1_ptr,
+                            ls0_ptr,
+                            abfree0,
+                            abfree1,
+                            abload0,
+                            abload1,
+                            dtype,
+                            bm,
+                            bn,
+                            qk_dim,
+                        )
+                        tla.set_flag(kfree0)
+                        tla.set_flag(sready_l0c0)
+
+                        tla.wait_flag(sready_l0c0)
+                        tla.cross_core_wait_flag(s_free0, tla.pipes.FIX, aiv_id=0)
+                        l0_s0 = tla.make_tensor(
+                            ls0_ptr,
+                            tla.make_layout_with_tag((bn, bm), tla.Float32, tla.arch.L0Clayout),
+                        )
+                        ub_s0 = tla.make_tensor(
+                            us0_ptr,
+                            tla.make_layout(tla.make_shape(bn, bm), tla.make_stride(bm, 1)),
+                        )
+                        tla.copy(ub_s0, l0_s0, tla.params.CopyL0C2DstParams(l0c2ub_mode=l0c_mode))
+                        tla.set_flag(sfree_l0c0)
+                        tla.cross_core_set_flag(s_ready0, tla.pipes.FIX, aiv_id=0)
+                    else:
+                        tla.wait_flag(kload1)
+                        tla.wait_flag(sfree_l0c1)
+                        _sk_kq_mmad_t(
+                            lk1_ptr,
+                            lq_ptr,
+                            la0_ptr,
+                            la1_ptr,
+                            lb0_ptr,
+                            lb1_ptr,
+                            ls1_ptr,
+                            abfree0,
+                            abfree1,
+                            abload0,
+                            abload1,
+                            dtype,
+                            bm,
+                            bn,
+                            qk_dim,
+                        )
+                        tla.set_flag(kfree1)
+                        tla.set_flag(sready_l0c1)
+
+                        tla.wait_flag(sready_l0c1)
+                        tla.cross_core_wait_flag(s_free1, tla.pipes.FIX, aiv_id=0)
+                        l0_s1 = tla.make_tensor(
+                            ls1_ptr,
+                            tla.make_layout_with_tag((bn, bm), tla.Float32, tla.arch.L0Clayout),
+                        )
+                        ub_s1 = tla.make_tensor(
+                            us1_ptr,
+                            tla.make_layout(tla.make_shape(bn, bm), tla.make_stride(bm, 1)),
+                        )
+                        tla.copy(ub_s1, l0_s1, tla.params.CopyL0C2DstParams(l0c2ub_mode=l0c_mode))
+                        tla.set_flag(sfree_l0c1)
+                        tla.cross_core_set_flag(s_ready1, tla.pipes.FIX, aiv_id=0)
+
+                    # PV GEMM: O^T_chunk = V^T @ P^T -> L0C -> UB (uo)
+                    if slot == 0:
+                        tla.wait_flag(vload0)
+                        tla.cross_core_wait_flag(p_ready0, tla.pipes.MTE1, aiv_id=0)
+                        for vc_idx in tla.range_constexpr(n_v_chunks):
+                            v_cols = v_chunks[vc_idx]
+                            v_off = v_chunk_offs[vc_idx]
+                            if tla.const_expr(vc_idx % 2 == 0):
+                                tla.wait_flag(ofree_l0c0)
+                                _sk_vp_mmad_chunk_t(
+                                    lv0_ptr,
+                                    lp0_ptr,
+                                    la0_ptr,
+                                    la1_ptr,
+                                    lb0_ptr,
+                                    lb1_ptr,
+                                    lo0_ptr,
+                                    abfree0,
+                                    abfree1,
+                                    abload0,
+                                    abload1,
+                                    dtype,
+                                    bm,
+                                    bn,
+                                    v_cols,
+                                    v_off,
+                                )
+                                tla.set_flag(oready_l0c0)
+                            else:
+                                tla.wait_flag(ofree_l0c1)
+                                _sk_vp_mmad_chunk_t(
+                                    lv0_ptr,
+                                    lp0_ptr,
+                                    la0_ptr,
+                                    la1_ptr,
+                                    lb0_ptr,
+                                    lb1_ptr,
+                                    lo1_ptr,
+                                    abfree0,
+                                    abfree1,
+                                    abload0,
+                                    abload1,
+                                    dtype,
+                                    bm,
+                                    bn,
+                                    v_cols,
+                                    v_off,
+                                )
+                                tla.set_flag(oready_l0c1)
+                        tla.set_flag(vfree0)
+                        tla.cross_core_set_flag(p_free0, tla.pipes.MTE1, aiv_id=0)
+                    else:
+                        tla.wait_flag(vload1)
+                        tla.cross_core_wait_flag(p_ready1, tla.pipes.MTE1, aiv_id=0)
+                        for vc_idx in tla.range_constexpr(n_v_chunks):
+                            v_cols = v_chunks[vc_idx]
+                            v_off = v_chunk_offs[vc_idx]
+                            if tla.const_expr(vc_idx % 2 == 0):
+                                tla.wait_flag(ofree_l0c0)
+                                _sk_vp_mmad_chunk_t(
+                                    lv1_ptr,
+                                    lp1_ptr,
+                                    la0_ptr,
+                                    la1_ptr,
+                                    lb0_ptr,
+                                    lb1_ptr,
+                                    lo0_ptr,
+                                    abfree0,
+                                    abfree1,
+                                    abload0,
+                                    abload1,
+                                    dtype,
+                                    bm,
+                                    bn,
+                                    v_cols,
+                                    v_off,
+                                )
+                                tla.set_flag(oready_l0c0)
+                            else:
+                                tla.wait_flag(ofree_l0c1)
+                                _sk_vp_mmad_chunk_t(
+                                    lv1_ptr,
+                                    lp1_ptr,
+                                    la0_ptr,
+                                    la1_ptr,
+                                    lb0_ptr,
+                                    lb1_ptr,
+                                    lo1_ptr,
+                                    abfree0,
+                                    abfree1,
+                                    abload0,
+                                    abload1,
+                                    dtype,
+                                    bm,
+                                    bn,
+                                    v_cols,
+                                    v_off,
+                                )
+                                tla.set_flag(oready_l0c1)
+                        tla.set_flag(vfree1)
+                        tla.cross_core_set_flag(p_free1, tla.pipes.MTE1, aiv_id=0)
+
+                    for vc_idx2 in tla.range_constexpr(n_v_chunks):
+                        v_cols2 = v_chunks[vc_idx2]
+                        if tla.const_expr(vc_idx2 % 2 == 0):
+                            tla.wait_flag(oready_l0c0)
+                            tla.cross_core_wait_flag(o_free0, tla.pipes.FIX, aiv_id=0)
+                            l0_o0 = tla.make_tensor(
+                                lo0_ptr,
+                                tla.make_layout_with_tag(
+                                    (v_cols2, bm), tla.Float32, tla.arch.L0Clayout
+                                ),
+                            )
+                            ub_o0 = tla.make_tensor(
+                                uo_ptr,
+                                tla.make_layout(
+                                    tla.make_shape(v_cols2, bm), tla.make_stride(bm, 1)
+                                ),
+                            )
+                            tla.copy(
+                                ub_o0, l0_o0, tla.params.CopyL0C2DstParams(l0c2ub_mode=l0c_mode)
+                            )
+                            tla.set_flag(ofree_l0c0)
+                            tla.cross_core_set_flag(o_ready0, tla.pipes.FIX, aiv_id=0)
+                        else:
+                            tla.wait_flag(oready_l0c1)
+                            tla.cross_core_wait_flag(o_free1, tla.pipes.FIX, aiv_id=0)
+                            l0_o1 = tla.make_tensor(
+                                lo1_ptr,
+                                tla.make_layout_with_tag(
+                                    (v_cols2, bm), tla.Float32, tla.arch.L0Clayout
+                                ),
+                            )
+                            ub_o1 = tla.make_tensor(
+                                uo_ptr,
+                                tla.make_layout(
+                                    tla.make_shape(v_cols2, bm), tla.make_stride(bm, 1)
+                                ),
+                            )
+                            tla.copy(
+                                ub_o1, l0_o1, tla.params.CopyL0C2DstParams(l0c2ub_mode=l0c_mode)
+                            )
+                            tla.set_flag(ofree_l0c1)
+                            tla.cross_core_set_flag(o_ready1, tla.pipes.FIX, aiv_id=0)
+
+        tla.wait_flag(kfree0)
+        tla.wait_flag(kfree1)
+        tla.wait_flag(vfree0)
+        tla.wait_flag(vfree1)
+        tla.wait_flag(abfree0)
+        tla.wait_flag(abfree1)
+        tla.wait_flag(sfree_l0c0)
+        tla.wait_flag(sfree_l0c1)
+        tla.wait_flag(ofree_l0c0)
+        tla.wait_flag(ofree_l0c1)
+        tla.cross_core_wait_flag(s_free0, tla.pipes.FIX, aiv_id=0)
+        tla.cross_core_wait_flag(s_free1, tla.pipes.FIX, aiv_id=0)
+        tla.cross_core_wait_flag(o_free0, tla.pipes.FIX, aiv_id=0)
+        tla.cross_core_wait_flag(o_free1, tla.pipes.FIX, aiv_id=0)
+        tla.pipe_barrier(tla.pipes.ALL)
+
+    with tla.vector():
+        if tla.arch.sub_block_idx() == 0:
+            v_to_mte3 = tla.flag("skd_vm3", tla.pipes.VECTOR, tla.pipes.MTE3)
+            mte3_to_v = tla.flag("skd_m3v", tla.pipes.MTE3, tla.pipes.VECTOR)
+            tla.set_flag(mte3_to_v)
+            tla.cross_core_set_flag(s_free0, tla.pipes.VECTOR, aiv_id=0)
+            tla.cross_core_set_flag(s_free1, tla.pipes.VECTOR, aiv_id=0)
+            tla.cross_core_set_flag(o_free0, tla.pipes.VECTOR, aiv_id=0)
+            tla.cross_core_set_flag(o_free1, tla.pipes.VECTOR, aiv_id=0)
+
+            for seq_id in tla.range(seq_begin, seq_end + 1):
+                seg_g0 = seq_id * total_kv_blocks
+                seg_g1 = seg_g0 + total_kv_blocks
+                orig_kb_begin = g_begin - seg_g0 if g_begin > seg_g0 else tla.Int32(0)
+                orig_kb_end = g_end - seg_g0 if g_end < seg_g1 else total_kv_blocks
+                is_full = (orig_kb_begin == 0) and (orig_kb_end == total_kv_blocks)
+
+                kb_begin = orig_kb_begin
+                kb_end = orig_kb_end
+
+                mb_idx = seq_id % m_blocks
+                rem1 = seq_id // m_blocks
+                kv_h = rem1 % kv_heads
+                b_idx = rem1 // kv_heads
+
+                m_start = mb_idx * bm
+                valid_m = m_total - m_start
+                if valid_m > bm:
+                    valid_m = bm
+
+                if tla.const_expr(has_window):
+                    q_min_pos = tla.Int32(0)
+                    q_max_pos = sq - 1
+                    if sq > 1:
+                        m_e0 = m_start + valid_m - 1
+                        if m_start // sq == m_e0 // sq:
+                            q_min_pos = m_start % sq
+                            q_max_pos = m_e0 % sq
+                    if tla.const_expr(win_left >= 0):
+                        min_c = q_min_pos + sk - sq if tla.const_expr(bottom_right) else q_min_pos
+                        lo_kb = (min_c - win_left) // bn
+                        if lo_kb > kb_begin:
+                            kb_begin = lo_kb
+                    if tla.const_expr(win_right >= 0):
+                        max_c = q_max_pos + sk - sq if tla.const_expr(bottom_right) else q_max_pos
+                        hi_kb = (max_c + win_right) // bn + 1
+                        if hi_kb < kb_end:
+                            kb_end = hi_kb
+
+                if kb_begin >= kb_end:
+                    uacc_z = tla.make_tensor(
+                        uacc_ptr, tla.make_layout(tla.make_shape(v_dim * bm), tla.make_stride(1))
+                    )
+                    um_z = tla.make_tensor(
+                        um_ptr,
+                        tla.make_layout(
+                            tla.make_shape(64),
+                            tla.make_stride(1),
+                            layoutTag=tla.arch.VectorLayout,
+                        ),
+                    )
+                    ul_z = tla.make_tensor(
+                        ul_ptr,
+                        tla.make_layout(
+                            tla.make_shape(64),
+                            tla.make_stride(1),
+                            layoutTag=tla.arch.VectorLayout,
+                        ),
+                    )
+                    with tla.vec.func(mode="simd"):
+                        zf = tla.full(0.0, dtype=tla.Float32)
+                        nf = tla.full(float("-inf"), dtype=tla.Float32)
+                        um_z.store(nf)
+                        ul_z.store(zf)
+                        for zv in tla.range((v_dim * bm) // 64):
+                            tla.tile_view(uacc_z, tla.make_shape(64), tla.make_coord(zv)).store(zf)
+                        tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
+                else:
+                    tla.cross_core_wait_flag(q_req, tla.pipes.MTE3, aiv_id=0)
+                    q_base = b_idx * q_heads * sq * qk_dim + kv_h * g * q_head_stride
+                    _sk_stage_q_to_l1_t(
+                        q,
+                        q_base,
+                        q_seq_stride,
+                        q_head_stride,
+                        m_start,
+                        valid_m,
+                        sq,
+                        ustage_ptr,
+                        lq_ptr,
+                        bm,
+                        qk_dim,
+                        seq_major_q,
+                    )
+                    tla.cross_core_set_flag(q_done, tla.pipes.MTE3, aiv_id=0)
+
+                    if tla.const_expr(has_window):
+                        ucenter_flat = tla.make_tensor(
+                            ucenter_ptr, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+                        )
+                        for wc in tla.range(32):
+                            s_w = (m_start + wc) % sq
+                            c_w = s_w + sk - sq if tla.const_expr(bottom_right) else s_w
+                            ucenter_flat[wc] = c_w
+                            ucenter_flat[32 + wc] = c_w
+                        tla.pipe_barrier(tla.pipes.ALL)
+
+                    um_init = tla.make_tensor(
+                        um_ptr,
+                        tla.make_layout(
+                            tla.make_shape(64),
+                            tla.make_stride(1),
+                            layoutTag=tla.arch.VectorLayout,
+                        ),
+                    )
+                    ul_init = tla.make_tensor(
+                        ul_ptr,
+                        tla.make_layout(
+                            tla.make_shape(64),
+                            tla.make_stride(1),
+                            layoutTag=tla.arch.VectorLayout,
+                        ),
+                    )
+                    with tla.vec.func(mode="simd"):
+                        um_init.store(tla.full(float("-inf"), dtype=tla.Float32))
+                        ul_init.store(tla.full(0.0, dtype=tla.Float32))
+                        tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
+
+                    n_iters = kb_end - kb_begin
+                    for it in tla.range(n_iters):
+                        kb = kb_begin + it
+                        slot = it % 2
+                        kv_start = kb * bn
+                        first_blk = it == 0
+
+                        if slot == 0:
+                            tla.cross_core_wait_flag(s_ready0, tla.pipes.VECTOR, aiv_id=0)
+                            tla.wait_flag(mte3_to_v)
+                            _sk_softmax_cast_t(
+                                us0_ptr,
+                                up_ptr,
+                                um_ptr,
+                                ul_ptr,
+                                ualpha_ptr,
+                                utmp_ptr,
+                                ucenter_ptr,
+                                scale,
+                                kv_start,
+                                dtype,
+                                bm,
+                                bn,
+                                implicit_window,
+                            )
+                            tla.set_flag(v_to_mte3)
+                            tla.cross_core_set_flag(s_free0, tla.pipes.VECTOR, aiv_id=0)
+
+                            tla.cross_core_wait_flag(p_free0, tla.pipes.MTE3, aiv_id=0)
+                            tla.wait_flag(v_to_mte3)
+                            tla.copy(
+                                tla.make_tensor(
+                                    lp0_ptr, tla.make_layout_with_tag((bn, bm), dtype, tla.arch.zN)
+                                ),
+                                tla.make_tensor(
+                                    up_ptr,
+                                    tla.make_layout(tla.make_shape(bn, bm), tla.make_stride(bm, 1)),
+                                ),
+                            )
+                            tla.set_flag(mte3_to_v)
+                            tla.cross_core_set_flag(p_ready0, tla.pipes.MTE3, aiv_id=0)
+                        else:
+                            tla.cross_core_wait_flag(s_ready1, tla.pipes.VECTOR, aiv_id=0)
+                            tla.wait_flag(mte3_to_v)
+                            _sk_softmax_cast_t(
+                                us1_ptr,
+                                up_ptr,
+                                um_ptr,
+                                ul_ptr,
+                                ualpha_ptr,
+                                utmp_ptr,
+                                ucenter_ptr,
+                                scale,
+                                kv_start,
+                                dtype,
+                                bm,
+                                bn,
+                                implicit_window,
+                            )
+                            tla.set_flag(v_to_mte3)
+                            tla.cross_core_set_flag(s_free1, tla.pipes.VECTOR, aiv_id=0)
+
+                            tla.cross_core_wait_flag(p_free1, tla.pipes.MTE3, aiv_id=0)
+                            tla.wait_flag(v_to_mte3)
+                            tla.copy(
+                                tla.make_tensor(
+                                    lp1_ptr, tla.make_layout_with_tag((bn, bm), dtype, tla.arch.zN)
+                                ),
+                                tla.make_tensor(
+                                    up_ptr,
+                                    tla.make_layout(tla.make_shape(bn, bm), tla.make_stride(bm, 1)),
+                                ),
+                            )
+                            tla.set_flag(mte3_to_v)
+                            tla.cross_core_set_flag(p_ready1, tla.pipes.MTE3, aiv_id=0)
+
+                        # Accumulate O^T chunks [v_cols, 32] (100% vertical SIMD)
+                        for vc_idx3 in tla.range_constexpr(n_v_chunks):
+                            v_cols3 = v_chunks[vc_idx3]
+                            v_off3 = v_chunk_offs[vc_idx3]
+                            if tla.const_expr(vc_idx3 % 2 == 0):
+                                tla.cross_core_wait_flag(o_ready0, tla.pipes.VECTOR, aiv_id=0)
+                            else:
+                                tla.cross_core_wait_flag(o_ready1, tla.pipes.VECTOR, aiv_id=0)
+
+                            uacc_c = tla.make_tensor(
+                                uacc_ptr + v_off3 * bm,
+                                tla.make_layout(tla.make_shape(v_cols3 * bm), tla.make_stride(1)),
+                            )
+                            uo_c = tla.make_tensor(
+                                uo_ptr,
+                                tla.make_layout(tla.make_shape(v_cols3 * bm), tla.make_stride(1)),
+                            )
+                            ualpha_v = tla.make_tensor(
+                                ualpha_ptr,
+                                tla.make_layout(
+                                    tla.make_shape(64),
+                                    tla.make_stride(1),
+                                    layoutTag=tla.arch.VectorLayout,
+                                ),
+                            )
+                            with tla.vec.func(mode="simd"):
+                                av = ualpha_v.load()
+                                if first_blk:
+                                    for oi1 in tla.range((v_cols3 * bm) // 64):
+                                        ov1 = tla.tile_view(
+                                            uo_c, tla.make_shape(64), tla.make_coord(oi1)
+                                        ).load()
+                                        tla.tile_view(
+                                            uacc_c, tla.make_shape(64), tla.make_coord(oi1)
+                                        ).store(ov1)
+                                else:
+                                    for oi2 in tla.range((v_cols3 * bm) // 64):
+                                        ov2 = tla.tile_view(
+                                            uo_c, tla.make_shape(64), tla.make_coord(oi2)
+                                        ).load()
+                                        ac2 = tla.tile_view(
+                                            uacc_c, tla.make_shape(64), tla.make_coord(oi2)
+                                        ).load()
+                                        tla.tile_view(
+                                            uacc_c, tla.make_shape(64), tla.make_coord(oi2)
+                                        ).store(ac2 * av + ov2)
+                                tla.local_mem_bar(
+                                    tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD
+                                )
+
+                            if tla.const_expr(vc_idx3 % 2 == 0):
+                                tla.cross_core_set_flag(o_free0, tla.pipes.VECTOR, aiv_id=0)
+                            else:
+                                tla.cross_core_set_flag(o_free1, tla.pipes.VECTOR, aiv_id=0)
+
+                # Epilogue: normalize O^T, compute LSE, gather-transpose into us0_ptr [bm, v_dim]
+                um_e = tla.make_tensor(
+                    um_ptr,
+                    tla.make_layout(
+                        tla.make_shape(64), tla.make_stride(1), layoutTag=tla.arch.VectorLayout
+                    ),
+                )
+                ul_e = tla.make_tensor(
+                    ul_ptr,
+                    tla.make_layout(
+                        tla.make_shape(64), tla.make_stride(1), layoutTag=tla.arch.VectorLayout
+                    ),
+                )
+                ulse_e = tla.make_tensor(
+                    ulse_ptr,
+                    tla.make_layout(
+                        tla.make_shape(64), tla.make_stride(1), layoutTag=tla.arch.VectorLayout
+                    ),
+                )
+                uacc_all = tla.make_tensor(
+                    uacc_ptr, tla.make_layout(tla.make_shape(v_dim * bm), tla.make_stride(1))
+                )
+                uacc_g0 = tla.make_tensor(
+                    uacc_ptr, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+                )
+                uacc_g1 = tla.make_tensor(
+                    uacc_ptr + 64 * bm, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+                )
+                uacc_g2 = tla.make_tensor(
+                    uacc_ptr + 128 * bm, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+                )
+                uacc_g3 = tla.make_tensor(
+                    uacc_ptr + 192 * bm, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+                )
+                uacc_chunks = (uacc_g0, uacc_g1, uacc_g2, uacc_g3)
+                uout_all_f32 = tla.make_tensor(
+                    us0_ptr, tla.make_layout(tla.make_shape(bm, v_dim), tla.make_stride(v_dim, 1))
+                )
+                uout_all_io = tla.make_tensor(
+                    tla.recast_ptr(us0_ptr, dtype=dtype),
+                    tla.make_layout(tla.make_shape(bm, v_dim), tla.make_stride(v_dim, 1)),
+                )
+                n_v_vecs = v_dim // 64
+                with tla.vec.func(mode="simd"):
+                    mv = um_e.load()
+                    lv = ul_e.load()
+                    zf_e = tla.full(0.0, dtype=tla.Float32)
+                    nf_e = tla.full(float("-inf"), dtype=tla.Float32)
+                    one_e = tla.full(1.0, dtype=tla.Float32)
+                    valid_l = tla.cmp(lv, zf_e, mode="gt")
+                    inv_l = tla.where(valid_l, one_e / tla.where(valid_l, lv, one_e), zf_e)
+                    lse_v = tla.where(valid_l, mv + tla.log(tla.where(valid_l, lv, one_e)), nf_e)
+                    ulse_e.store(lse_v)
+                    for ne_i in tla.range((v_dim * bm) // 64):
+                        av_e = tla.tile_view(uacc_all, tla.make_shape(64), tla.make_coord(ne_i)).load()
+                        tla.tile_view(uacc_all, tla.make_shape(64), tla.make_coord(ne_i)).store(
+                            av_e * inv_l
+                        )
+                    tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
+
+                    base_idx = tla.arange(0, dtype=tla.Int32) * tla.full(bm, dtype=tla.Int32)
+                    mask_io_e = tla.create_mask(pattern=tla.mask.ALL, dtype=dtype)
+                    for rr_w in tla.range(valid_m):
+                        idx_r = base_idx + rr_w
+                        for ci in tla.range_constexpr(n_v_vecs):
+                            vf = tla.gather(uacc_chunks[ci], idx_r)
+                            if is_full:
+                                vb = vf.to(
+                                    dtype,
+                                    tla.params.CastParams(
+                                        sat_mode=tla.params.SatMode.NOSAT,
+                                        round_mode=tla.params.RoundMode.CAST_ROUND,
+                                        reg_slot=tla.params.RegSlot.ZERO,
+                                    ),
+                                )
+                                tla.tile_view(
+                                    uout_all_io, tla.make_shape(1, 64), tla.make_coord(rr_w, ci)
+                                ).store(
+                                    vb,
+                                    tla.params.NormalStoreParams(
+                                        store_dist=tla.params.StoreDist.DIST_PACK_B32
+                                    ),
+                                    mask=mask_io_e,
+                                )
+                            else:
+                                tla.tile_view(
+                                    uout_all_f32, tla.make_shape(1, 64), tla.make_coord(rr_w, ci)
+                                ).store(vf)
+                    tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
+
+                tla.set_flag(v_to_mte3)
+                tla.wait_flag(v_to_mte3)
+
+                if valid_m > 0:
+                    ulse_1d = tla.make_tensor(
+                        ulse_ptr, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+                    )
+                    if is_full:
+                        l_base = (b_idx * q_heads + kv_h * g) * sq + m_start
+                        tla.copy(
+                            tla.make_tensor(
+                                lse.ptr + l_base,
+                                tla.make_layout(tla.make_shape(valid_m), tla.make_stride(1)),
+                            ),
+                            tla.tile_view(ulse_1d, tla.make_shape(valid_m), tla.make_coord(0)),
+                        )
+                        if sq == 1:
+                            o_base = (
+                                b_idx * q_heads * v_dim + (kv_h * g + m_start) * out_head_stride
+                            )
+                            tla.copy(
+                                tla.make_tensor(
+                                    out.ptr + o_base,
+                                    tla.make_layout(
+                                        tla.make_shape(valid_m, v_dim),
+                                        tla.make_stride(out_head_stride, 1),
+                                    ),
+                                ),
+                                tla.tile_view(
+                                    uout_all_io, tla.make_shape(valid_m, v_dim), tla.make_coord(0, 0)
+                                ),
+                            )
+                        else:
+                            if tla.const_expr(not seq_major_q):
+                                o_base = (b_idx * q_heads * sq + kv_h * g * sq + m_start) * v_dim
+                                tla.copy(
+                                    tla.make_tensor(
+                                        out.ptr + o_base,
+                                        tla.make_layout(
+                                            tla.make_shape(valid_m, v_dim),
+                                            tla.make_stride(v_dim, 1),
+                                        ),
+                                    ),
+                                    tla.tile_view(
+                                        uout_all_io,
+                                        tla.make_shape(valid_m, v_dim),
+                                        tla.make_coord(0, 0),
+                                    ),
+                                )
+                            else:
+                                for rr_w in tla.range(valid_m):
+                                    pidx_w = m_start + rr_w
+                                    g_idx_w = pidx_w // sq
+                                    s_idx_w = pidx_w % sq
+                                    h_idx_w = kv_h * g + g_idx_w
+                                    o_off_f = (
+                                        b_idx * q_heads * sq * v_dim
+                                        + s_idx_w * out_seq_stride
+                                        + h_idx_w * out_head_stride
+                                    )
+                                    tla.copy(
+                                        tla.make_tensor(
+                                            out.ptr + o_off_f,
+                                            tla.make_layout(
+                                                tla.make_shape(1, v_dim), tla.make_stride(v_dim, 1)
+                                            ),
+                                        ),
+                                        tla.tile_view(
+                                            uout_all_io,
+                                            tla.make_shape(1, v_dim),
+                                            tla.make_coord(rr_w, 0),
+                                        ),
+                                    )
+                    else:
+                        part_slot = (
+                            (core_id - 1) * 2 + 1 if orig_kb_begin > 0 else core_id * 2
+                        )
+                        tla.copy(
+                            tla.make_tensor(
+                                o_part.ptr + part_slot * bm * v_dim,
+                                tla.make_layout(
+                                    tla.make_shape(valid_m, v_dim), tla.make_stride(v_dim, 1)
+                                ),
+                            ),
+                            tla.tile_view(
+                                uout_all_f32, tla.make_shape(valid_m, v_dim), tla.make_coord(0, 0)
+                            ),
+                        )
+                        tla.copy(
+                            tla.make_tensor(
+                                lse_part.ptr + part_slot * 64,
+                                tla.make_layout(tla.make_shape(64), tla.make_stride(1)),
+                            ),
+                            ulse_1d,
+                        )
+                tla.pipe_barrier(tla.pipes.ALL)
+
+            tla.wait_flag(mte3_to_v)
+            tla.cross_core_wait_flag(p_free0, tla.pipes.MTE3, aiv_id=0)
+            tla.cross_core_wait_flag(p_free1, tla.pipes.MTE3, aiv_id=0)
+            tla.pipe_barrier(tla.pipes.ALL)
+
+        # In-kernel all-AIV barrier: all 28 cores' boundary partial writes visible before combine!
+        tla.cross_core_set_flag(bar_all, tla.pipes.MTE3)
+        tla.cross_core_wait_flag(bar_all, tla.pipes.MTE2)
+
+        # In-kernel 2-way boundary combine on cores 0..(core_num-2) (<= 27 boundaries, 100% L2 hit!)
+        if tla.arch.sub_block_idx() == 0:
+            if core_id < core_num - 1:
+                b_pos = ((core_id + 1) * total_work) // core_num
+                if (b_pos % total_kv_blocks) != 0:
+                    b_seq = b_pos // total_kv_blocks
+                    mb_c = b_seq % m_blocks
+                    rem_c = b_seq // m_blocks
+                    kv_h_c = rem_c % kv_heads
+                    b_idx_c = rem_c // kv_heads
+                    m_start_c = mb_c * bm
+                    valid_m_c = m_total - m_start_c
+                    if valid_m_c > bm:
+                        valid_m_c = bm
+
+                    slot0 = core_id * 2
+                    slot1 = core_id * 2 + 1
+                    u_o0 = tla.make_tensor(
+                        us0_ptr,
+                        tla.make_layout(tla.make_shape(bm, v_dim), tla.make_stride(v_dim, 1)),
+                    )
+                    u_o1 = tla.make_tensor(
+                        us1_ptr,
+                        tla.make_layout(tla.make_shape(bm, v_dim), tla.make_stride(v_dim, 1)),
+                    )
+                    u_l0_1d = tla.make_tensor(
+                        um_ptr, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+                    )
+                    u_l1_1d = tla.make_tensor(
+                        ul_ptr, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+                    )
+                    tla.copy(
+                        tla.tile_view(u_o0, tla.make_shape(valid_m_c, v_dim), tla.make_coord(0, 0)),
+                        tla.make_tensor(
+                            o_part.ptr + slot0 * bm * v_dim,
+                            tla.make_layout(
+                                tla.make_shape(valid_m_c, v_dim), tla.make_stride(v_dim, 1)
+                            ),
+                        ),
+                    )
+                    tla.copy(
+                        tla.tile_view(u_o1, tla.make_shape(valid_m_c, v_dim), tla.make_coord(0, 0)),
+                        tla.make_tensor(
+                            o_part.ptr + slot1 * bm * v_dim,
+                            tla.make_layout(
+                                tla.make_shape(valid_m_c, v_dim), tla.make_stride(v_dim, 1)
+                            ),
+                        ),
+                    )
+                    tla.copy(
+                        u_l0_1d,
+                        tla.make_tensor(
+                            lse_part.ptr + slot0 * 64,
+                            tla.make_layout(tla.make_shape(64), tla.make_stride(1)),
+                        ),
+                    )
+                    tla.copy(
+                        u_l1_1d,
+                        tla.make_tensor(
+                            lse_part.ptr + slot1 * 64,
+                            tla.make_layout(tla.make_shape(64), tla.make_stride(1)),
+                        ),
+                    )
+                    tla.pipe_barrier(tla.pipes.ALL)
+
+                    u_l0_v = tla.make_tensor(
+                        um_ptr,
+                        tla.make_layout(
+                            tla.make_shape(64), tla.make_stride(1), layoutTag=tla.arch.VectorLayout
+                        ),
+                    )
+                    u_l1_v = tla.make_tensor(
+                        ul_ptr,
+                        tla.make_layout(
+                            tla.make_shape(64), tla.make_stride(1), layoutTag=tla.arch.VectorLayout
+                        ),
+                    )
+                    u_c0_1d = tla.make_tensor(
+                        ualpha_ptr, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+                    )
+                    u_c1_1d = tla.make_tensor(
+                        utmp_ptr, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+                    )
+                    u_c0_v = tla.make_tensor(
+                        ualpha_ptr,
+                        tla.make_layout(
+                            tla.make_shape(64), tla.make_stride(1), layoutTag=tla.arch.VectorLayout
+                        ),
+                    )
+                    u_c1_v = tla.make_tensor(
+                        utmp_ptr,
+                        tla.make_layout(
+                            tla.make_shape(64), tla.make_stride(1), layoutTag=tla.arch.VectorLayout
+                        ),
+                    )
+                    u_lf_v = tla.make_tensor(
+                        ulse_ptr,
+                        tla.make_layout(
+                            tla.make_shape(64), tla.make_stride(1), layoutTag=tla.arch.VectorLayout
+                        ),
+                    )
+                    u_out_comb = tla.make_tensor(
+                        tla.recast_ptr(uacc_ptr, dtype=dtype),
+                        tla.make_layout(tla.make_shape(bm, v_dim), tla.make_stride(v_dim, 1)),
+                    )
+                    n_v_vecs_c = v_dim // 64
+                    with tla.vec.func(mode="simd"):
+                        zf_c = tla.full(0.0, dtype=tla.Float32)
+                        nf_c = tla.full(float("-inf"), dtype=tla.Float32)
+                        one_c = tla.full(1.0, dtype=tla.Float32)
+                        mask_io_c = tla.create_mask(pattern=tla.mask.ALL, dtype=dtype)
+                        lv0 = u_l0_v.load()
+                        lv1 = u_l1_v.load()
+                        mx = tla.max(lv0, lv1)
+                        any_v = tla.cmp(mx, nf_c, mode="gt")
+                        smx = tla.where(any_v, mx, zf_c)
+                        w0 = tla.where(tla.cmp(lv0, nf_c, mode="gt"), tla.exp(lv0 - smx), zf_c)
+                        w1 = tla.where(tla.cmp(lv1, nf_c, mode="gt"), tla.exp(lv1 - smx), zf_c)
+                        ws = w0 + w1
+                        inv_ws = tla.where(any_v, one_c / tla.where(any_v, ws, one_c), zf_c)
+                        lse_f = tla.where(any_v, smx + tla.log(tla.where(any_v, ws, one_c)), nf_c)
+                        u_c0_v.store(w0 * inv_ws)
+                        u_c1_v.store(w1 * inv_ws)
+                        u_lf_v.store(lse_f)
+                        tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
+
+                        for rr_c in tla.range(valid_m_c):
+                            c0_b = tla.tile_view(
+                                u_c0_1d, tla.make_shape(1), tla.make_coord(rr_c)
+                            ).load(
+                                tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B32)
+                            )
+                            c1_b = tla.tile_view(
+                                u_c1_1d, tla.make_shape(1), tla.make_coord(rr_c)
+                            ).load(
+                                tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B32)
+                            )
+                            for cc_c in tla.range_constexpr(n_v_vecs_c):
+                                v0_c = tla.tile_view(
+                                    u_o0, tla.make_shape(1, 64), tla.make_coord(rr_c, cc_c)
+                                ).load()
+                                v1_c = tla.tile_view(
+                                    u_o1, tla.make_shape(1, 64), tla.make_coord(rr_c, cc_c)
+                                ).load()
+                                res_c = (v0_c * c0_b + v1_c * c1_b).to(
+                                    dtype,
+                                    tla.params.CastParams(
+                                        sat_mode=tla.params.SatMode.NOSAT,
+                                        round_mode=tla.params.RoundMode.CAST_ROUND,
+                                        reg_slot=tla.params.RegSlot.ZERO,
+                                    ),
+                                )
+                                tla.tile_view(
+                                    u_out_comb, tla.make_shape(1, 64), tla.make_coord(rr_c, cc_c)
+                                ).store(
+                                    res_c,
+                                    tla.params.NormalStoreParams(
+                                        store_dist=tla.params.StoreDist.DIST_PACK_B32
+                                    ),
+                                    mask=mask_io_c,
+                                )
+                        tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
+
+                    tla.pipe_barrier(tla.pipes.ALL)
+                    ulse_c1d = tla.make_tensor(
+                        ulse_ptr, tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+                    )
+                    l_base_c = (b_idx_c * q_heads + kv_h_c * g) * sq + m_start_c
+                    tla.copy(
+                        tla.make_tensor(
+                            lse.ptr + l_base_c,
+                            tla.make_layout(tla.make_shape(valid_m_c), tla.make_stride(1)),
+                        ),
+                        tla.tile_view(ulse_c1d, tla.make_shape(valid_m_c), tla.make_coord(0)),
+                    )
+                    if sq == 1:
+                        o_base_c = (
+                            b_idx_c * q_heads * v_dim + (kv_h_c * g + m_start_c) * out_head_stride
+                        )
+                        tla.copy(
+                            tla.make_tensor(
+                                out.ptr + o_base_c,
+                                tla.make_layout(
+                                    tla.make_shape(valid_m_c, v_dim),
+                                    tla.make_stride(out_head_stride, 1),
+                                ),
+                            ),
+                            tla.tile_view(
+                                u_out_comb, tla.make_shape(valid_m_c, v_dim), tla.make_coord(0, 0)
+                            ),
+                        )
+                    else:
+                        if tla.const_expr(not seq_major_q):
+                            o_base_c = (
+                                b_idx_c * q_heads * sq + kv_h_c * g * sq + m_start_c
+                            ) * v_dim
+                            tla.copy(
+                                tla.make_tensor(
+                                    out.ptr + o_base_c,
+                                    tla.make_layout(
+                                        tla.make_shape(valid_m_c, v_dim),
+                                        tla.make_stride(v_dim, 1),
+                                    ),
+                                ),
+                                tla.tile_view(
+                                    u_out_comb,
+                                    tla.make_shape(valid_m_c, v_dim),
+                                    tla.make_coord(0, 0),
+                                ),
+                            )
+                        else:
+                            for rr_cw in tla.range(valid_m_c):
+                                pidx_cw = m_start_c + rr_cw
+                                g_idx_cw = pidx_cw // sq
+                                s_idx_cw = pidx_cw % sq
+                                h_idx_cw = kv_h_c * g + g_idx_cw
+                                o_off_cw = (
+                                    b_idx_c * q_heads * sq * v_dim
+                                    + s_idx_cw * out_seq_stride
+                                    + h_idx_cw * out_head_stride
+                                )
+                                tla.copy(
+                                    tla.make_tensor(
+                                        out.ptr + o_off_cw,
+                                        tla.make_layout(
+                                            tla.make_shape(1, v_dim), tla.make_stride(v_dim, 1)
+                                        ),
+                                    ),
+                                    tla.tile_view(
+                                        u_out_comb,
+                                        tla.make_shape(1, v_dim),
+                                        tla.make_coord(rr_cw, 0),
+                                    ),
+                                )
+                    tla.pipe_barrier(tla.pipes.ALL)

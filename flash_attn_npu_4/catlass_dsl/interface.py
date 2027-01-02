@@ -563,9 +563,7 @@ def _flash(q, k, v, *, input_requires_grad=None, autograd_func=None, **options):
         autograd_func = (
             FlashAttnVarlenFunc if cu_q is not None or cu_k is not None else FlashAttnFunc
         )
-    if config["mxfp8_scales"] is not None or (
-        not training and (q.shape[-1] != 128 or v.shape[-1] != 128)
-    ):
+    if not training or config["mxfp8_scales"] is not None:
         out, lse = _forward(q, k, v, config)
     else:
         out, lse = autograd_func.apply(q, k, v, config, *aux)
@@ -835,6 +833,80 @@ def _flash_attn_fixed(
     *,
     scales: TensorwiseScales | BlockScales | None = None,
 ):
+    # Low-overhead inference fast-path for standard BSND FP16/BF16 Decode (1 <= Sq <= 16).
+    if (
+        scales is None
+        and qv is None
+        and gather_kv_indices is None
+        and learnable_sink is None
+        and score_mod is None
+        and score_mod_bwd is None
+        and mask_mod is None
+        and aux_tensors is None
+        and aux_scalars is None
+        and block_sparse_tensors is None
+        and block_sparse_tensors_bwd is None
+        and pack_gqa is None
+        and gather_bwd_token_chunk is None
+        and type(num_splits) is int
+        and num_splits == 1
+        and type(deterministic) is bool
+        and not deterministic
+        and type(gather_bwd_recompute_p) is bool
+        and not gather_bwd_recompute_p
+        and type(softcap) in (int, float)
+        and softcap == 0.0
+        and type(window_size) is tuple
+        and window_size == (None, None)
+        and type(causal) is bool
+        and (softmax_scale is None or type(softmax_scale) in (int, float))
+        and type(q) is torch.Tensor
+        and type(k) is torch.Tensor
+        and type(v) is torch.Tensor
+        and q.ndim == 4
+        and k.ndim == 4
+        and v.ndim == 4
+        and not (q.requires_grad or k.requires_grad or v.requires_grad)
+        and not torch.compiler.is_compiling()
+    ):
+        B, Sq, H, Dqk = q.shape
+        Bk, Sk, KH, Dk = k.shape
+        Bv, Sv, KHv, Dv = v.shape
+        if (
+            1 <= Sq <= 16
+            and B > 0
+            and Sk > 0
+            and B == Bk == Bv
+            and Sk == Sv
+            and KH == KHv
+            and H >= 1
+            and KH >= 1
+            and (H % KH) == 0
+            and Dqk == Dk
+            and Dqk in _SUPPORTED_HEAD_DIMS
+            and Dv in _SUPPORTED_HEAD_DIMS
+            and q.device.type == "npu"
+            and k.device == q.device
+            and v.device == q.device
+            and q.dtype in (torch.float16, torch.bfloat16)
+            and k.dtype == q.dtype
+            and v.dtype == q.dtype
+            and q.is_contiguous()
+            and k.is_contiguous()
+            and v.is_contiguous()
+            and ((q.data_ptr() | k.data_ptr() | v.data_ptr()) & 15) == 0
+            and max(q.numel(), k.numel(), v.numel(), B * Sq * H * Dv) < 2**31
+        ):
+            scale_val = Dqk**-0.5 if softmax_scale is None else float(softmax_scale)
+            if math.isfinite(scale_val) and abs(scale_val) <= _FLOAT32_MAX:
+                from .runtime import launch_decode_fast
+
+                fast_res = launch_decode_fast(
+                    q, k, v, B, H, KH, Sq, Sk, scale_val, causal, return_lse
+                )
+                if fast_res is not None:
+                    return fast_res
+
     gather_bwd_token_chunk = _validate_gather_bwd_kwargs(
         gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk
     )

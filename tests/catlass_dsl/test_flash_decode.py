@@ -117,6 +117,74 @@ def test_decode_fp16_bf16_accuracy(
 
 @pytest.mark.npu
 @pytest.mark.parametrize(
+    "dtype,layout,B,Sq,Sk,Hq,Hkv,Dqk,Dv,causal,window_size,return_lse",
+    [
+        (torch.bfloat16, "BSND", 32, 1, 2048, 64, 4, 128, 128, False, None, True),
+        (torch.float16, "BSND", 32, 1, 2048, 64, 4, 128, 128, False, None, False),
+        (torch.bfloat16, "BNSD", 32, 1, 1024, 32, 4, 128, 128, False, None, True),
+        (torch.bfloat16, "BSND", 32, 1, 1024, 16, 4, 256, 256, False, None, True),
+        (torch.float16, "BSND", 32, 1, 1024, 16, 2, 256, 256, False, None, False),
+        (torch.bfloat16, "BSND", 32, 1, 1024, 32, 4, 192, 128, False, None, True),
+        (torch.float16, "BSND", 32, 1, 1024, 32, 4, 64, 64, False, None, True),
+        (torch.bfloat16, "BSND", 32, 4, 1024, 16, 4, 128, 128, True, None, True),
+        (torch.bfloat16, "BSND", 32, 4, 1024, 16, 4, 128, 128, False, (256, 0), True),
+    ],
+)
+def test_decode_streamk_accuracy(
+    device, dtype, layout, B, Sq, Sk, Hq, Hkv, Dqk, Dv, causal, window_size, return_lse
+):
+    """Exercise single-launch Stream-K FlashDecode and in-kernel boundary combine (B * Hkv >= 28)."""
+    if layout == "BSND":
+        q = torch.randn(B, Sq, Hq, Dqk, dtype=dtype, device=device) * 0.25
+        k = torch.randn(B, Sk, Hkv, Dqk, dtype=dtype, device=device) * 0.25
+        v = torch.randn(B, Sk, Hkv, Dv, dtype=dtype, device=device) * 0.25
+    else:
+        q = torch.randn(B, Hq, Sq, Dqk, dtype=dtype, device=device) * 0.25
+        k = torch.randn(B, Hkv, Sk, Dqk, dtype=dtype, device=device) * 0.25
+        v = torch.randn(B, Hkv, Sk, Dv, dtype=dtype, device=device) * 0.25
+
+    scale = Dqk**-0.5
+    if layout == "BNSD":
+        out, lse = interface._flash(
+            q,
+            k,
+            v,
+            layout="BNSD",
+            softmax_scale=scale,
+            causal=causal,
+            window_size=window_size if window_size is not None else (None, None),
+            softcap=0.0,
+            score_mod=None,
+            score_mod_bwd=None,
+            mask_mod=None,
+            aux_tensors=None,
+            aux_scalars=None,
+            block_sparse_tensors=None,
+            block_sparse_tensors_bwd=None,
+            return_lse=return_lse,
+        )
+    else:
+        kwargs = dict(softmax_scale=scale, causal=causal, return_lse=return_lse)
+        if window_size is not None:
+            kwargs["window_size"] = window_size
+        out, lse = flash_attn_func(q, k, v, **kwargs)
+    torch.npu.synchronize()
+
+    ref_out, ref_lse = _run_fp_ref(
+        q, k, v, scale=scale, causal=causal, window_size=window_size, layout=layout
+    )
+    o_err = (out.cpu().float() - ref_out).abs().max().item()
+    o_tol = 2e-2 if dtype == torch.bfloat16 else 5e-3
+    assert o_err < o_tol, f"Stream-K output max err {o_err} >= {o_tol}"
+    if return_lse:
+        lse_err = (lse.cpu().float() - ref_lse).abs().max().item()
+        assert lse_err < 2e-3, f"Stream-K LSE max err {lse_err} >= 2e-3"
+    else:
+        assert lse is None
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize(
     "layout,B,Sq,Sk,Hq,Hkv,Dqk,Dv,causal,window_size",
     [
         ("BSND", 2, 1, 512, 16, 1, 128, 128, False, None),
