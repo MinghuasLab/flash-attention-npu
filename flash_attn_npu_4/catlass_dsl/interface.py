@@ -27,6 +27,28 @@ from .block_sparsity import (
 from .utils import require_mxfp8_runtime, require_mxfp8_scales
 
 
+_SUPPORTED_HEAD_DIMS = (64, 128, 192, 256)
+_MXFP8_HEAD_DIMS = _SUPPORTED_HEAD_DIMS
+
+
+def _validate_head_dims(q, k, v):
+    """Validate Q/K/V head dimensions shared by FP16/BF16 and MXFP8 paths."""
+    if k.ndim != v.ndim or k.shape[:-1] != v.shape[:-1]:
+        raise ValueError("k/v shapes must match except for the head dimension")
+    if q.shape[-1] != k.shape[-1] or any(
+        t.shape[-1] not in _SUPPORTED_HEAD_DIMS for t in (q, k, v)
+    ):
+        raise ValueError(
+            "Q/K head dimensions must match and Q/K/V dimensions must be one of 64, 128, 192, 256"
+        )
+
+
+def _mxfp8_qk_scale_shape(tensor, head_dim):
+    """Return the group32 Q/K scale shape for the input's logical layout."""
+    # MXFP8 stores two adjacent group32 exponents in the final dimension.
+    return tensor.shape[:-1] + (head_dim // 64, 2)
+
+
 class SchedulerMetadataTensorsTorch(NamedTuple):
     """Signature-compatible metadata declaration; NPU scheduling is not implemented."""
 
@@ -58,8 +80,9 @@ def _resolve_mxfp8_scales(q, k, v, scales, *, layout="BSND", canonical=False):
         raise ValueError("MXFP8 q/k/v must be on the same device")
     if layout not in ("BSND", "BNSD") or any(t.ndim not in (3, 4) for t in (q, k, v)):
         raise ValueError("MXFP8 inputs require BSND, BNSD or packed TND layout")
-    if k.shape != v.shape or any(t.shape[-1] != 128 for t in (q, k, v)):
-        raise ValueError("MXFP8 k/v shapes must match and head dimension must be 128")
+    # K and V use the same sequence/head layout.  Q may have a different
+    # sequence length and head count for causal attention and GQA.
+    _validate_head_dims(q, k, v)
     for t in scales:
         if t.dtype not in (torch.uint8, torch.float8_e8m0fnu):
             raise ValueError("MXFP8 dequant scales must be uint8 or float8_e8m0fnu")
@@ -68,25 +91,25 @@ def _resolve_mxfp8_scales(q, k, v, scales, *, layout="BSND", canonical=False):
         if t.numel() >= 2**31:
             raise ValueError("MXFP8 scale tensors exceed the int32 device offset range")
     qs, ks, vs = scales
-    if qs.shape != q.shape[:-1] + (2, 2) or ks.shape != k.shape[:-1] + (2, 2):
-        raise ValueError("MXFP8 Q/K scale shapes must replace the last input dimension with (2, 2)")
+    if qs.shape != _mxfp8_qk_scale_shape(q, q.shape[-1]) or ks.shape != _mxfp8_qk_scale_shape(k, k.shape[-1]):
+        raise ValueError("MXFP8 Q/K scale shapes must use one E8M0 pair per 64 channels")
     if k.ndim == 3:
         # Each sequence starts a new group. Extra capacity is permitted; the
         # caller guarantees enough entries for sum(ceil(segment_length / 64)).
         if (
             vs.ndim != 4
-            or vs.shape[1:] != (k.shape[1], 128, 2)
+            or vs.shape[1:] != (k.shape[1], v.shape[-1], 2)
             or vs.shape[0] < (k.shape[0] + 63) // 64
         ):
             raise ValueError(
-                "packed MXFP8 V scales require [capacity, Hkv, 128, 2] with sufficient capacity"
+                "packed MXFP8 V scales require [capacity, Hkv, Dv, 2] with sufficient capacity"
             )
     else:
         heads, length = (k.shape[2], k.shape[1]) if layout == "BSND" else (k.shape[1], k.shape[2])
         shape = (
-            (k.shape[0], (length + 63) // 64, heads, 128, 2)
+            (k.shape[0], (length + 63) // 64, heads, v.shape[-1], 2)
             if layout == "BSND"
-            else (k.shape[0], heads, (length + 63) // 64, 128, 2)
+            else (k.shape[0], heads, (length + 63) // 64, v.shape[-1], 2)
         )
         if vs.shape != shape:
             raise ValueError(
@@ -136,8 +159,7 @@ def _validate(
         for t in (q, k, v)
     ):
         raise ValueError("q/k/v must be contiguous BSND, BNSD or TND with matching dtype/device")
-    if k.shape != v.shape or any(t.shape[-1] != 128 for t in (q, k, v)):
-        raise ValueError("k/v shapes must match and all head dimensions must be 128")
+    _validate_head_dims(q, k, v)
 
     def side(t, cu, maximum):
         if t.ndim == 4:
@@ -170,7 +192,8 @@ def _validate(
             "nonnegative batch size, positive heads and Hq divisible by Hkv are required"
         )
     _check_maximum_lengths(Sq, Sk)
-    if max(q.numel(), k.numel(), B * H * ((Sq + 127) // 128)) >= 2**31:
+    out_numel = (q.numel() // q.shape[-1]) * v.shape[-1] if q.shape[-1] else 0
+    if max(q.numel(), k.numel(), v.numel(), out_numel, B * H * ((Sq + 127) // 128)) >= 2**31:
         raise ValueError("v1 uses int32 device offsets; inputs exceed the supported range")
     for t in aux_tensors:
         if (
@@ -184,7 +207,7 @@ def _validate(
             )
         _check_aux_dtype(t)
     _check_aux_scalars(aux_scalars)
-    value = 128**-0.5 if scale is None else float(scale)
+    value = q.shape[-1] ** -0.5 if scale is None else float(scale)
     if not math.isfinite(value) or abs(value) > _FLOAT32_MAX:
         raise ValueError("scale must be finite and within the float32 range")
     return dict(
@@ -217,7 +240,8 @@ def _forward(q, k, v, config, *, out=None, lse=None):
 
     if out is None:
         output_dtype = torch.bfloat16 if config.get("mxfp8_scales") is not None else q.dtype
-        out = torch.empty_like(q, dtype=output_dtype)
+        output_shape = q.shape[:-1] + (v.shape[-1],)
+        out = torch.empty(output_shape, dtype=output_dtype, device=q.device)
     if lse is None:
         lse = torch.empty(_lse_shape(q, config), dtype=torch.float32, device=q.device)
     if q.numel() == 0 or k.numel() == 0:
@@ -260,6 +284,8 @@ def _backward(q, k, v, out, lse, config, dout, dlse, *, dq=None, dk=None, dv=Non
 
     if config.get("mxfp8_scales") is not None:
         raise NotImplementedError("MXFP8 supports inference forward only")
+    if q.shape[-1] != 128 or v.shape[-1] != 128:
+        raise NotImplementedError("FP16/BF16 backward currently supports head_dim=128 only")
     if not config.get("return_lse", False):
         dlse = None
     if q.numel() == 0 or k.numel() == 0 or (dout is None and dlse is None):
@@ -473,6 +499,8 @@ def _prepare_config(
             if left is not None or right is not None:
                 mask = builtin.local_window(left, right)
         callback_mode(score, mask, grad if training else None)
+    if training and mxfp8_scales is None and (q.shape[-1] != 128 or v.shape[-1] != 128):
+        raise NotImplementedError("FP16/BF16 backward currently supports head_dim=128 only")
     config = _validate(
         q,
         k,
@@ -535,7 +563,7 @@ def _flash(q, k, v, *, input_requires_grad=None, autograd_func=None, **options):
         autograd_func = (
             FlashAttnVarlenFunc if cu_q is not None or cu_k is not None else FlashAttnFunc
         )
-    if config["mxfp8_scales"] is not None:
+    if not training or config["mxfp8_scales"] is not None:
         out, lse = _forward(q, k, v, config)
     else:
         out, lse = autograd_func.apply(q, k, v, config, *aux)
@@ -573,32 +601,39 @@ def flash_attn_func(
 ):
     """Compute fixed-length BSND attention with optional MXFP8 scales.
 
-    With ``scales=None``, Q/K/V use the FP16/BF16 path. For inference-only
-    MXFP8, pass prequantized E4M3FN Q/K/V and
+    With ``scales=None``, Q/K/V use the FP16/BF16 path. Both FP16/BF16 forward
+    and MXFP8 forward support head dimensions 64, 128, 192, and 256 with Q/K
+    sharing ``Dqk`` and V independently selecting ``Dv`` (FP16/BF16 backward
+    currently supports ``Dqk = Dv = 128`` only). For inference-only MXFP8, pass
+    prequantized E4M3FN Q/K/V and
     ``scales=BlockScales(q=..., k=..., v=...)`` containing E8M0 tensors
     (uint8 or float8_e8m0fnu) on the same Ascend 950 device. Q/K scale shapes
-    replace the head dimension 128 with (2, 2). V scales have shape
-    (B, ceil(Sk/64), Hkv, 128, 2) for BSND or (capacity, Hkv, 128, 2) for TND;
-    capacity covers sum(ceil(segment_length/64)), with groups restarted per
-    segment. Inputs/scales must not require gradients. Output is BF16 and
-    optional LSE is FP32.
+    end in ``(ceil(Dqk / 64), 2)``. V scales have shape
+    ``(B, ceil(Sk/64), Hkv, Dv, 2)`` for BSND or ``(capacity, Hkv, Dv, 2)``
+    for TND. Capacity covers the sum of ``ceil(segment_length / 64)`` with
+    groups restarted per segment. MXFP8 inputs and scales must not require
+    gradients. Output has final dimension ``Dv`` (matching ``q`` dtype for
+    FP16/BF16, BF16 for MXFP8) and optional LSE is FP32. All supported
+    dimensions use native CATLASS kernels.
 
     Parameters
     ----------
     q : torch.Tensor
-        Queries of shape ``(B, Sq, Hq, 128)`` in BSND layout.
+        Queries of shape ``(B, Sq, Hq, Dqk)`` in BSND layout, where ``Dqk`` is
+        64, 128, 192, or 256.
     k : torch.Tensor
-        Keys of shape ``(B, Sk, Hkv, 128)`` in BSND layout, with the same
-        dtype and device as ``q``.
+        Keys of shape ``(B, Sk, Hkv, Dqk)`` in BSND layout, with the same dtype
+        and device as ``q``.
     v : torch.Tensor
-        Values with the same shape, dtype, and device as ``k``.
+        Values of shape ``(B, Sk, Hkv, Dv)`` with the same dtype and device as
+        ``k``. ``Dv`` is independently selected from 64, 128, 192, and 256.
     qv : None, optional
         Reserved MLA argument; only ``None`` is supported.
     gather_kv_indices : None, optional
         Reserved gather argument; only ``None`` is supported.
     softmax_scale : float or None, optional
         Finite scale within the FP32 range, applied to QK before score
-        modification. Defaults to ``1 / sqrt(128)``. Zero and negative
+        modification. Defaults to ``1 / sqrt(Dqk)``. Zero and negative
         scales are allowed.
     causal : bool, optional
         Apply bottom-right causal masking: ``kv_idx <= q_idx + Sk - Sq``.
@@ -674,8 +709,9 @@ def flash_attn_func(
     Returns
     -------
     out : torch.Tensor
-        Attention output with the same shape and device as ``q``. Dtype matches
-        ``q`` for FP16/BF16 and is BF16 for MXFP8.
+        Attention output with Q's leading dimensions, device, and layout. Its
+        final dimension is ``Dv`` for MXFP8. Dtype matches ``q`` for FP16/BF16
+        and is BF16 for MXFP8.
     lse : torch.Tensor or None
         Contiguous FP32 natural-log log-sum-exp of shape ``(B, Hq, Sq)``.
         Returned when ``return_lse`` is true or any original Q/K/V input
@@ -797,6 +833,80 @@ def _flash_attn_fixed(
     *,
     scales: TensorwiseScales | BlockScales | None = None,
 ):
+    # Low-overhead inference fast-path for standard BSND FP16/BF16 Decode (1 <= Sq <= 16).
+    if (
+        scales is None
+        and qv is None
+        and gather_kv_indices is None
+        and learnable_sink is None
+        and score_mod is None
+        and score_mod_bwd is None
+        and mask_mod is None
+        and aux_tensors is None
+        and aux_scalars is None
+        and block_sparse_tensors is None
+        and block_sparse_tensors_bwd is None
+        and pack_gqa is None
+        and gather_bwd_token_chunk is None
+        and type(num_splits) is int
+        and num_splits == 1
+        and type(deterministic) is bool
+        and not deterministic
+        and type(gather_bwd_recompute_p) is bool
+        and not gather_bwd_recompute_p
+        and type(softcap) in (int, float)
+        and softcap == 0.0
+        and type(window_size) is tuple
+        and window_size == (None, None)
+        and type(causal) is bool
+        and (softmax_scale is None or type(softmax_scale) in (int, float))
+        and type(q) is torch.Tensor
+        and type(k) is torch.Tensor
+        and type(v) is torch.Tensor
+        and q.ndim == 4
+        and k.ndim == 4
+        and v.ndim == 4
+        and not (q.requires_grad or k.requires_grad or v.requires_grad)
+        and not torch.compiler.is_compiling()
+    ):
+        B, Sq, H, Dqk = q.shape
+        Bk, Sk, KH, Dk = k.shape
+        Bv, Sv, KHv, Dv = v.shape
+        if (
+            1 <= Sq <= 16
+            and B > 0
+            and Sk > 0
+            and B == Bk == Bv
+            and Sk == Sv
+            and KH == KHv
+            and H >= 1
+            and KH >= 1
+            and (H % KH) == 0
+            and Dqk == Dk
+            and Dqk in _SUPPORTED_HEAD_DIMS
+            and Dv in _SUPPORTED_HEAD_DIMS
+            and q.device.type == "npu"
+            and k.device == q.device
+            and v.device == q.device
+            and q.dtype in (torch.float16, torch.bfloat16)
+            and k.dtype == q.dtype
+            and v.dtype == q.dtype
+            and q.is_contiguous()
+            and k.is_contiguous()
+            and v.is_contiguous()
+            and ((q.data_ptr() | k.data_ptr() | v.data_ptr()) & 15) == 0
+            and max(q.numel(), k.numel(), v.numel(), B * Sq * H * Dv) < 2**31
+        ):
+            scale_val = Dqk**-0.5 if softmax_scale is None else float(softmax_scale)
+            if math.isfinite(scale_val) and abs(scale_val) <= _FLOAT32_MAX:
+                from .runtime import launch_decode_fast
+
+                fast_res = launch_decode_fast(
+                    q, k, v, B, H, KH, Sq, Sk, scale_val, causal, return_lse
+                )
+                if fast_res is not None:
+                    return fast_res
+
     gather_bwd_token_chunk = _validate_gather_bwd_kwargs(
         gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk
     )
@@ -882,23 +992,27 @@ def flash_attn_varlen_func(
     With ``scales=None``, Q/K/V use the FP16/BF16 path. For inference-only
     MXFP8, pass prequantized E4M3FN Q/K/V and
     ``scales=BlockScales(q=..., k=..., v=...)`` containing E8M0 tensors
-    (uint8 or float8_e8m0fnu) on the same Ascend 950 device. Q/K scale shapes
-    replace the head dimension 128 with (2, 2). V scales have shape
-    (B, ceil(Sk/64), Hkv, 128, 2) for BSND or (capacity, Hkv, 128, 2) for TND;
-    capacity covers sum(ceil(segment_length/64)), with groups restarted per
-    segment. Inputs/scales must not require gradients. Output is BF16 and
-    optional LSE is FP32.
+    (uint8 or float8_e8m0fnu) on the same Ascend 950 device. Q and K use the
+    same head dimension, while V may use a different one. Supported head
+    dimensions are 64, 128, 192, and 256. Q/K scale shapes end in
+    ``(ceil(Dqk / 64), 2)``. V scales have shape
+    ``(B, ceil(Sk/64), Hkv, Dv, 2)`` for BSND or ``(capacity, Hkv, Dv, 2)``
+    for TND. Capacity covers the sum of ``ceil(segment_length / 64)`` with
+    groups restarted per segment. Inputs and scales must not require
+    gradients. Output is BF16 with final dimension ``Dv`` and optional LSE is
+    FP32. All supported dimensions use the native CATLASS MXFP8 kernel.
 
     Parameters
     ----------
     q : torch.Tensor
-        Queries of shape ``(Tq, Hq, 128)`` for packed TND or
-        ``(B, Sq, Hq, 128)`` for fixed BSND.
+        Queries of shape ``(Tq, Hq, Dqk)`` for packed TND or
+        ``(B, Sq, Hq, Dqk)`` for fixed BSND.
     k : torch.Tensor
-        Keys of shape ``(Tk, Hkv, 128)`` for packed TND or
-        ``(B, Sk, Hkv, 128)`` for fixed BSND. Dtype and device must match ``q``.
+        Keys of shape ``(Tk, Hkv, Dqk)`` for packed TND or
+        ``(B, Sk, Hkv, Dqk)`` for fixed BSND. Dtype and device must match ``q``.
     v : torch.Tensor
-        Values with the same shape, dtype, and device as ``k``.
+        Values with shape ``(Tk, Hkv, Dv)`` or ``(B, Sk, Hkv, Dv)`` and the
+        same dtype and device as ``k``. ``Dv`` may differ from ``Dqk``.
     qv : None, optional
         Reserved MLA argument; only ``None`` is supported.
     cu_seqlens_q : torch.Tensor or None, optional
@@ -929,7 +1043,7 @@ def flash_attn_varlen_func(
         Reserved paged-KV argument; only ``None`` is supported.
     softmax_scale : float or None, optional
         Finite scale within the FP32 range, applied to QK before score
-        modification. Defaults to ``1 / sqrt(128)``; zero and negative
+        modification. Defaults to ``1 / sqrt(Dqk)``; zero and negative
         scales are allowed.
     causal : bool, optional
         Apply bottom-right causal masking using each segment's actual lengths:
@@ -1007,8 +1121,9 @@ def flash_attn_varlen_func(
     Returns
     -------
     out : torch.Tensor
-        Output with the same shape, device, and layout as ``q``. Dtype matches
-        ``q`` for FP16/BF16 and is BF16 for MXFP8.
+        Output with Q's leading dimensions, device, and layout. Its final
+        dimension is ``Dv`` for MXFP8. Dtype matches ``q`` for FP16/BF16 and is
+        BF16 for MXFP8.
     lse : torch.Tensor or None
         Contiguous FP32 natural-log log-sum-exp: ``(Hq, Tq)`` for packed Q
         or ``(B, Hq, Sq)`` for fixed Q. Returned when ``return_lse`` is true
@@ -1388,8 +1503,9 @@ def _flash_attn_fwd(
     output = None
     if out is not None:
         dtype = torch.bfloat16 if scales is not None else q.dtype
+        out_shape = q.shape[:-1] + (v.shape[-1],)
         output = _launch_tensor(
-            out, "out", q.shape, dtype, q.device, transpose=transposed, writable=True
+            out, "out", out_shape, dtype, q.device, transpose=transposed, writable=True
         )
     if lse is not None:
         lse = _launch_tensor(

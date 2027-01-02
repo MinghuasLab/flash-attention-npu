@@ -36,6 +36,7 @@ from flash_attn_npu_4.catlass_dsl import (
 from flash_attn_npu_4.catlass_dsl.block_sparsity import BlockSparseTensorsTorch
 from flash_attn_npu_4.catlass_dsl.cache_utils import get_jit_cache
 from flash_attn_npu_4.catlass_dsl.kernels.flash_fwd_mxfp8_arch35 import (
+    _mx_build_mem_plan,
     _mx_fill_ready,
     _mx_fill_scales,
     _mx_group_scale,
@@ -265,6 +266,19 @@ def test_scale_metadata_layouts():
         result = interface._resolve_mxfp8_scales(q, k, v, scales, layout=layout)
         assert all(actual is expected for actual, expected in zip(result, scales))
         assert interface._resolve_mxfp8_scales(q, k, v, None) is None
+
+
+@pytest.mark.parametrize("qk_dim,v_dim", [(64, 64), (192, 128), (256, 192), (128, 256)])
+def test_extended_mxfp8_dimensions_and_unequal_value_dim(qk_dim, v_dim):
+    batch, sq, sk, q_heads, kv_heads = 1, 5, 7, 4, 2
+    q = torch.empty((batch, sq, q_heads, qk_dim), dtype=torch.float8_e4m3fn)
+    k = torch.empty((batch, sk, kv_heads, qk_dim), dtype=torch.float8_e4m3fn)
+    v = torch.empty((batch, sk, kv_heads, v_dim), dtype=torch.float8_e4m3fn)
+    qs = torch.empty((*q.shape[:-1], qk_dim // 64, 2), dtype=torch.uint8)
+    ks = torch.empty((*k.shape[:-1], qk_dim // 64, 2), dtype=torch.uint8)
+    vs = torch.empty((batch, (sk + 63) // 64, kv_heads, v_dim, 2), dtype=torch.uint8)
+    resolved = interface._resolve_mxfp8_scales(q, k, v, (qs, ks, vs))
+    assert tuple(t.shape for t in resolved) == (qs.shape, ks.shape, vs.shape)
 
 
 def test_all_three_scales_are_required():
@@ -1912,3 +1926,291 @@ def test_full_tile_group_aux_cache_budget(device, monkeypatch, count, dtype):
         assert 0 < used[0] <= 248 * 1024
     finally:
         runtime.clear_compile_cache()
+
+
+# Extended head dimensions (64/128/192/256) and unequal Dqk/Dv.
+
+
+def test_mxfp8_mem_plan_all_dims_and_ub_limits():
+    dims = (64, 128, 192, 256)
+    wide_aux_4 = tuple((i * 3072, (None,), (None,), True) for i in range(4))
+    for qk_dim in dims:
+        for v_dim in dims:
+            for ring in (6, 8):
+                for generic, indexed, aux_meta, ub_limit in (
+                    (False, False, (), 252928),
+                    (False, True, (), 252928),
+                    (False, True, wide_aux_4, 252928),
+                    (True, False, (), 252928),
+                    (True, True, (), 219136),
+                ):
+                    plan = _mx_build_mem_plan(qk_dim, v_dim, ring, generic, aux_meta, indexed)
+                    assert plan.l1_bytes <= 512 * 1024
+                    assert plan.l0a_bytes <= 64 * 1024
+                    assert plan.l0b_bytes <= 64 * 1024
+                    assert plan.l0c_bytes <= 256 * 1024
+                    assert plan.ub_bytes <= ub_limit
+                    assert plan.q_resident_l0b == (qk_dim <= 192)
+                    assert sum(plan.qk_chunks) == qk_dim
+                    assert sum(plan.v_chunks) == v_dim
+                    assert plan.op_slots in (1, 2)
+                    if not generic and not aux_meta:
+                        assert plan.op_slots == 2
+
+
+@pytest.mark.parametrize("qk_dim,v_dim", [(64, 64), (192, 128), (128, 256), (256, 192)])
+def test_mxfp8_plan_propagates_unequal_dims(monkeypatch, qk_dim, v_dim):
+    q = torch.empty((1, 128, 4, qk_dim), dtype=torch.float8_e4m3fn)
+    k = torch.empty((1, 256, 2, qk_dim), dtype=torch.float8_e4m3fn)
+    v = torch.empty((1, 256, 2, v_dim), dtype=torch.float8_e4m3fn)
+    qs = torch.full((1, 128, 4, qk_dim // 64, 2), 127, dtype=torch.uint8)
+    ks = torch.full((1, 256, 2, qk_dim // 64, 2), 127, dtype=torch.uint8)
+    vs = torch.full((1, 4, 2, v_dim, 2), 127, dtype=torch.uint8)
+    out = torch.empty((1, 128, 4, v_dim), dtype=torch.bfloat16)
+    lse = torch.empty((1, 4, 128), dtype=torch.float32)
+    config = dict(
+        B=1,
+        H=4,
+        KH=2,
+        Sq=128,
+        Sk=256,
+        layout="BSND",
+        mxfp8_scales=(qs, ks, vs),
+        score_mod=None,
+        mask_mod=None,
+        block_sparse_tensors=None,
+        scale=qk_dim**-0.5,
+        cu_q=None,
+        cu_k=None,
+        aux_tensors=(),
+        aux_scalars=(),
+    )
+    compiler = Mock(side_effect=lambda *args: SimpleNamespace())
+    monkeypatch.setattr(runtime, "compile_cache", get_jit_cache())
+    monkeypatch.setattr(runtime, "_compile_mxfp8", compiler)
+    monkeypatch.setattr(runtime, "_cores", lambda device: 28)
+    monkeypatch.setattr(
+        torch.npu, "get_device_properties", lambda device: SimpleNamespace(L2_cache_size=128 << 20)
+    )
+    runtime._make_mxfp8_plan(q, k, v, out, lse, config)
+    features = compiler.call_args.args[0][-2]
+    assert features.qk_dim == qk_dim
+    assert features.v_dim == v_dim
+    assert compiler.call_count == 1
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize(
+    "qk_dim,v_dim,layout,q_packed,k_packed,options",
+    [
+        (64, 64, "BSND", False, False, {"causal": True}),
+        (192, 128, "BSND", False, False, {"causal": True, "softcap": 15.0}),
+        (128, 256, "BNSD", False, False, {"causal": True}),
+        (256, 192, "BSND", True, True, {"causal": True}),
+        (64, 256, "BSND", False, True, {"causal": True}),
+        (256, 64, "BSND", True, False, {}),
+        (256, 256, "BSND", True, True, {"softcap": 10.0}),
+    ],
+)
+def test_mxfp8_extended_and_unequal_dims_layouts(
+    device, qk_dim, v_dim, layout, q_packed, k_packed, options
+):
+    case = make_case(
+        q_lengths=(65, 140) if q_packed else (135, 135),
+        k_lengths=(90, 200) if k_packed else (197, 197),
+        q_heads=4,
+        kv_heads=2,
+        qk_dim=qk_dim,
+        v_dim=v_dim,
+        q_packed=q_packed,
+        k_packed=k_packed,
+        layout=layout,
+        seed=1300 + qk_dim + v_dim,
+    )
+    if layout == "BNSD":
+        inputs, kwargs = to_device(case, device)
+        output, lse = interface._flash(
+            *inputs,
+            scales=kwargs["scales"],
+            layout="BNSD",
+            softmax_scale=None,
+            causal=options.get("causal", False),
+            window_size=(None, None),
+            softcap=options.get("softcap", 0.0),
+            score_mod=None,
+            score_mod_bwd=None,
+            mask_mod=None,
+            aux_tensors=None,
+            aux_scalars=None,
+            block_sparse_tensors=None,
+            block_sparse_tensors_bwd=None,
+            return_lse=True,
+        )
+        expected, expected_lse = reference(case, **options)
+        check(output, expected)
+        check(lse, expected_lse)
+    else:
+        verify(case, device, options=options, reference_options=options)
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("qk_dim,v_dim", [(64, 64), (192, 128), (256, 256)])
+def test_mxfp8_extended_dims_simt_sparse(device, qk_dim, v_dim):
+    case = make_case(
+        q_lengths=(135,),
+        k_lengths=(260,),
+        q_heads=4,
+        kv_heads=2,
+        qk_dim=qk_dim,
+        v_dim=v_dim,
+        seed=1400 + qk_dim + v_dim,
+    )
+    sparse = sparse_example(case)
+    verify(
+        case,
+        device,
+        options=dict(
+            score_mod=scalar_score,
+            mask_mod=scalar_mask,
+            aux_scalars=(0.7,),
+            block_sparse_tensors=_device_sparse(sparse, device),
+        ),
+        reference_options=dict(
+            score_mod=score_reference,
+            mask_mod=mask_reference,
+            scalars=(0.7,),
+            sparse=sparse,
+        ),
+    )
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("qk_dim,v_dim,causal", [(192, 128, False), (192, 128, True), (256, 256, False)])
+def test_mxfp8_extended_dims_long_seq_sync(device, qk_dim, v_dim, causal):
+    case = make_case(
+        q_lengths=(1024,),
+        k_lengths=(1024,),
+        q_heads=4,
+        kv_heads=2,
+        qk_dim=qk_dim,
+        v_dim=v_dim,
+        seed=1500 + qk_dim + v_dim + int(causal),
+    )
+    rows = [0, 63, 127, 128, 511, 512, 1023]
+    inputs, kwargs = to_device(case, device)
+    output, lse = flash_attn_func(
+        *inputs, scales=kwargs["scales"], causal=causal, return_lse=True
+    )
+    expected, expected_lse = reference(case, causal=causal, query_rows=[rows])
+    check(output.cpu()[:, rows], expected[:, rows])
+    check_quantized_lse(lse.cpu()[:, :, rows], expected_lse[:, :, rows])
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("qk_dim,v_dim", [(192, 128), (128, 256)])
+def test_mxfp8_extended_dims_tnd_bsa(device, qk_dim, v_dim):
+    case = make_case(
+        q_lengths=(192, 320),
+        k_lengths=(192, 320),
+        q_heads=4,
+        kv_heads=2,
+        qk_dim=qk_dim,
+        v_dim=v_dim,
+        q_packed=True,
+        k_packed=True,
+        seed=1600 + qk_dim + v_dim,
+    )
+    p_cnt = torch.zeros((2, 4, 3), dtype=torch.int32)
+    p_idx = torch.zeros((2, 4, 3, 1), dtype=torch.int32)
+    f_cnt = torch.ones((2, 4, 3), dtype=torch.int32)
+    f_idx = torch.arange(3, dtype=torch.int32).view(1, 1, 3, 1).expand(2, 4, 3, 1).contiguous()
+    sparse = BlockSparseTensorsTorch(p_cnt, p_idx, f_cnt, f_idx, block_size=(128, 128))
+    verify(
+        case,
+        device,
+        options=dict(block_sparse_tensors=_device_sparse(sparse, device)),
+        reference_options=dict(sparse=sparse),
+    )
+
+
+@pytest.mark.npu
+@pytest.mark.usefixtures("isolated_compile_cache")
+def test_mxfp8_extended_dims_specialize_aux_no_fallback(device, monkeypatch):
+    # Dv=256 with 4x int64 aux tensors (12 KiB) must compile on the specialized
+    # SIMD path (generic=False, ub_limit=252928) without falling back to generic.
+    case = make_case(
+        q_lengths=(1024,),
+        k_lengths=(1024,),
+        q_heads=4,
+        kv_heads=2,
+        qk_dim=192,
+        v_dim=256,
+        seed=1701,
+    )
+    labels = torch.arange(1024, dtype=torch.int64) // 256
+    aux = tuple(labels + (1 << (34 + i)) for i in range(4))
+
+    def mask(b, h, q, k, info, tensors, scalars):
+        same = q == q
+        for tensor in tensors:
+            same = same & (tensor[q] == tensor[k])
+        return (q >= k) | same
+
+    sparse = _blocks(case, mask, aux)
+    inputs, options = to_device(case, device)
+    original = runtime._compile_mxfp8
+    compiled_generic = []
+
+    def capture(args, *rest):
+        compiled_generic.append(args[-4])
+        return original(args, *rest)
+
+    monkeypatch.setattr(runtime, "_compile_mxfp8", capture)
+    runtime.clear_compile_cache()
+    try:
+        rows = [0, 63, 127, 128, 511, 512, 1023]
+        expected, logs = reference(case, mask_mod=mask, sparse=sparse, aux=aux, query_rows=[rows])
+        actual, lse = flash_attn_func(
+            *inputs,
+            scales=options["scales"],
+            mask_mod=prefix_or_same_labels,
+            aux_tensors=tuple(t.to(device) for t in aux),
+            block_sparse_tensors=_device_sparse(sparse, device),
+            return_lse=True,
+        )
+        check(actual.cpu()[:, rows], expected[:, rows])
+        check_quantized_lse(lse.cpu()[:, :, rows], logs[:, :, rows])
+        assert compiled_generic == [False]
+    finally:
+        runtime.clear_compile_cache()
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("kind", ["empty_q", "empty_kv", "empty_batch", "all_masked"])
+def test_mxfp8_extended_dims_empty_and_all_masked(device, kind):
+    qlens = () if kind == "empty_batch" else (0,) if kind == "empty_q" else (65,)
+    klens = () if kind == "empty_batch" else (0,) if kind == "empty_kv" else (65,)
+    case = make_case(
+        q_lengths=qlens,
+        k_lengths=klens,
+        q_heads=4,
+        kv_heads=2,
+        qk_dim=192,
+        v_dim=256,
+        q_packed=True,
+        k_packed=True,
+        seed=1750,
+    )
+    options = {}
+    if kind == "all_masked":
+        p_cnt = torch.zeros((1, 4, 1), dtype=torch.int32)
+        p_idx = torch.zeros((1, 4, 1, 1), dtype=torch.int32)
+        sparse = BlockSparseTensorsTorch(
+            p_cnt, p_idx, p_cnt.clone(), p_idx.clone(), block_size=(128, 128)
+        )
+        options["block_sparse_tensors"] = _device_sparse(sparse, device)
+    inputs, kwargs = to_device(case, device)
+    out, lse = flash_attn_varlen_func(*inputs, **kwargs, **options, return_lse=True)
+    assert out.shape == (sum(qlens), 4, 256)
+    assert not out.count_nonzero()
+    assert torch.isneginf(lse).all()

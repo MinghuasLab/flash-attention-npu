@@ -80,6 +80,19 @@ class _TensorBinding:
         )
 
 
+class _PtrBinding:
+    """Minimal pointer-only launch provider for kernels using raw .ptr addressing."""
+
+    __slots__ = ("source", "ptrs")
+
+    def __init__(self, source):
+        self.source = source
+        self.ptrs = (source.data_ptr(),)
+
+    def __c_pointers__(self):
+        return self.ptrs
+
+
 @lru_cache(maxsize=1)
 def _prepared_tensor_binding():
     from .utils import catlass_version
@@ -200,11 +213,16 @@ def _index_shapes(sparse, first=10, second=12):
     }
 
 
-def _compile_kernel(kernel, args, tensor_shapes=None):
+def _compile_kernel(kernel, args, tensor_shapes=None, *, pointer_tensors=False):
     tla = _tla()
     shapes = tensor_shapes or {}
     samples = tuple(
-        _sample(arg, shapes.get(i), logical=i in (6, 15) and isinstance(arg, tuple))
+        _sample(
+            arg,
+            shapes.get(i),
+            logical=(pointer_tensors and isinstance(arg, torch.Tensor))
+            or (i in (6, 15) and isinstance(arg, tuple)),
+        )
         for i, arg in enumerate(args)
     )
     return tla.compile(kernel, *samples, options="--npu-arch 3510")
@@ -214,15 +232,22 @@ def _compile(key, kernel, args, tensor_shapes=None):
     return compile_cache.get_or_compile(key, lambda: _compile_kernel(kernel, args, tensor_shapes))
 
 
-def _same_stream_eraser():
-    """Use the native allocator's allocation-stream check, never guess ownership."""
+@lru_cache(maxsize=1)
+def _native_erase_stream():
     import torch_npu
 
-    # A custom allocator need not implement the native eraseStream guard.
-    # Leave graph capture's allocator bookkeeping unchanged as well.
-    if torch.npu.get_allocator_backend() != "native" or torch.npu.is_current_stream_capturing():
+    if torch.npu.get_allocator_backend() != "native":
         return None
     return getattr(torch_npu, "erase_stream", None)
+
+
+def _same_stream_eraser(*, capturing=None):
+    """Use the native allocator's allocation-stream check, never guess ownership."""
+    # A custom allocator need not implement the native eraseStream guard.
+    # Leave graph capture's allocator bookkeeping unchanged as well.
+    if torch.npu.is_current_stream_capturing() if capturing is None else capturing:
+        return None
+    return _native_erase_stream()
 
 
 def _launch(executor, runtime, *, block_num, device, tensor_shapes=None, fp8=False):
@@ -455,6 +480,376 @@ class _AttentionPlan:
         )
 
 
+def _decode_num_splits(B, KH, m_blocks, total_kv_blocks, core_count):
+    """Select Split-KV factor minimizing wave quantization tail and core underutilization."""
+    base_tasks = B * KH * m_blocks
+    if total_kv_blocks < 8 or base_tasks <= 0:
+        return 1
+    max_splits = min(16, total_kv_blocks // 4)
+    best_s = 1
+    best_cost = float("inf")
+    for s in range(1, max_splits + 1):
+        tasks = base_tasks * s
+        waves = (tasks + core_count - 1) // core_count
+        # Exact average block work per wave under balanced split bounds
+        work = waves * (total_kv_blocks / s)
+        # Account for Split-KV combine kernel + extra task prologue/epilogue overhead
+        overhead = 0.0 if s == 1 else (0.03 * total_kv_blocks + 0.5 * waves)
+        cost = work + overhead
+        if cost < best_cost:
+            best_cost = cost
+            best_s = s
+    return best_s
+
+
+@lru_cache(maxsize=256)
+def _decode_streamk_scalars(packed_dims, scale):
+    tla = _tla()
+    return (tla.Int64(packed_dims), tla.Float32(scale))
+
+
+_STREAMK_WORKSPACES = {}
+_DECODE_SCRATCH_LSE = {}
+
+
+def _decode_streamk_workspace(device, cube_cores, *, capturing=False):
+    """Reusable tiny L2-resident boundary workspace (~1.8 MiB) for Stream-K Decode."""
+    if capturing:
+        o_p = torch.empty((cube_cores * 2 * 32 * 256,), dtype=torch.float32, device=device)
+        l_p = torch.empty((cube_cores * 2 * 64,), dtype=torch.float32, device=device)
+        return o_p, l_p, _PtrBinding(o_p), _PtrBinding(l_p)
+    key = (device, cube_cores)
+    ws = _STREAMK_WORKSPACES.get(key)
+    if ws is None:
+        o_p = torch.empty((cube_cores * 2 * 32 * 256,), dtype=torch.float32, device=device)
+        l_p = torch.empty((cube_cores * 2 * 64,), dtype=torch.float32, device=device)
+        ws = (o_p, l_p, _PtrBinding(o_p), _PtrBinding(l_p))
+        _STREAMK_WORKSPACES[key] = ws
+    return ws
+
+
+def _decode_scratch_lse(device, numel, stream_id):
+    """Reusable scratch LSE buffer for inference calls with return_lse=False."""
+    key = (device, stream_id)
+    entry = _DECODE_SCRATCH_LSE.get(key)
+    if entry is None or entry[0].numel() < numel:
+        buf = torch.empty((max(numel, 8192),), dtype=torch.float32, device=device)
+        entry = (buf, _PtrBinding(buf))
+        _DECODE_SCRATCH_LSE[key] = entry
+    return entry
+
+
+def _launch_streamk_fast(
+    executor,
+    q,
+    k,
+    v,
+    out,
+    lse,
+    o_part,
+    lse_part,
+    scalars,
+    block_num,
+    device,
+    *,
+    caller_out_lse,
+    stream=None,
+    capturing=False,
+    o_part_bind=None,
+    lse_part_bind=None,
+    lse_bind=None,
+):
+    """Minimal-overhead Stream-K launch using pointer-only tensor bindings."""
+    if stream is None:
+        stream = torch.npu.current_stream(device)
+    erase_stream = _same_stream_eraser(capturing=capturing) if device.type == "npu" else None
+    q.record_stream(stream)
+    k.record_stream(stream)
+    v.record_stream(stream)
+    if erase_stream is not None:
+        erase_stream(q, stream)
+        erase_stream(k, stream)
+        erase_stream(v, stream)
+    if caller_out_lse:
+        out.record_stream(stream)
+        lse.record_stream(stream)
+        if erase_stream is not None:
+            erase_stream(out, stream)
+            erase_stream(lse, stream)
+    if _prepared_tensor_binding():
+        pb = _PtrBinding
+        bound = (
+            pb(q),
+            pb(k),
+            pb(v),
+            pb(out),
+            pb(lse) if lse_bind is None else lse_bind,
+            pb(o_part) if o_part_bind is None else o_part_bind,
+            pb(lse_part) if lse_part_bind is None else lse_part_bind,
+            *scalars,
+        )
+    else:
+        bound = (
+            _tensor(q, logical=True),
+            _tensor(k, logical=True),
+            _tensor(v, logical=True),
+            _tensor(out, logical=True),
+            _tensor(lse, logical=True),
+            _tensor(o_part, logical=True),
+            _tensor(lse_part, logical=True),
+            *scalars,
+        )
+    executor(*bound, block_num=block_num, stream=stream)
+
+
+def launch_decode_fast(q, k, v, B, H, KH, Sq, Sk, scale, causal, return_lse):
+    """Low-overhead BSND inference fast-path directly into Stream-K FlashDecode.
+
+    Returns (out, lse_or_None) if handled by Stream-K, else None so caller falls back.
+    """
+    qk_dim, v_dim = q.shape[3], v.shape[3]
+    bn = 256 if (qk_dim <= 128 and v_dim <= 128) else 128
+    sk_blocks = Sk // bn
+    if (
+        sk_blocks < 2
+        or (Sk % bn) != 0
+        or B >= 65536
+        or H >= 4096
+        or KH >= 4096
+        or sk_blocks >= 262144
+    ):
+        return None
+    dev = q.device
+    cube_cores = _cores(dev, mixed=True)
+    m_total = (H // KH) * Sq
+    sk_m_blocks = (m_total + 31) // 32
+    if (B * KH * sk_m_blocks) < cube_cores:
+        return None
+
+    dev_idx = dev.index
+    need_switch = dev_idx is not None and torch.npu.current_device() != dev_idx
+    if need_switch:
+        prev_dev = torch.npu.current_device()
+        torch.npu.set_device(dev_idx)
+    try:
+        stream = torch.npu.current_stream(dev_idx if dev_idx is not None else dev)
+        capturing = torch.npu.is_current_stream_capturing()
+        out = torch.empty((B, Sq, H, v_dim), dtype=q.dtype, device=dev)
+        if return_lse or capturing:
+            lse = torch.empty((B, H, Sq), dtype=torch.float32, device=dev)
+            lse_bind = None
+        else:
+            lse, lse_bind = _decode_scratch_lse(dev, B * H * Sq, stream.npu_stream)
+        o_part, lse_part, o_part_bind, lse_part_bind = _decode_streamk_workspace(
+            dev, cube_cores, capturing=capturing
+        )
+        packed_dims = B | (H << 16) | (KH << 28) | (Sq << 40) | (sk_blocks << 45)
+        scalars = _decode_streamk_scalars(packed_dims, scale)
+        implicit_window = (-1, 0, True) if causal else ()
+        static = (True, True, qk_dim, v_dim, bn, implicit_window)
+        key = ("decode_streamk_ptr", dev, q.dtype, "3510", static)
+        executor = compile_cache.get(key)
+        if executor is None:
+            from .kernels.flash_decode_arch35 import flash_decode_streamk_kernel
+
+            tensors = (q, k, v, out, lse, o_part, lse_part)
+            executor = compile_cache.get_or_compile(
+                key,
+                lambda: _compile_kernel(
+                    flash_decode_streamk_kernel,
+                    (*tensors, *scalars, *static),
+                    pointer_tensors=True,
+                ),
+            )
+        _launch_streamk_fast(
+            executor,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            o_part,
+            lse_part,
+            scalars,
+            cube_cores,
+            dev,
+            caller_out_lse=False,
+            stream=stream,
+            capturing=capturing,
+            o_part_bind=o_part_bind,
+            lse_part_bind=lse_part_bind,
+            lse_bind=lse_bind,
+        )
+        return out, (lse if return_lse else None)
+    finally:
+        if need_switch:
+            torch.npu.set_device(prev_dev)
+
+
+def _try_launch_decode(q, k, v, out, lse, config):
+    """Route eligible small-Sq dense/window forward calls to the dedicated Decode kernel."""
+    if config["block_sparse_tensors"] is not None:
+        return False
+    if config["cu_q"] is not None or config["cu_k"] is not None:
+        return False
+    B, H, KH, Sq, Sk = (config[n] for n in ("B", "H", "KH", "Sq", "Sk"))
+    if Sq <= 0 or Sq > 16 or Sk <= 0:
+        return False
+
+    score_mod = config["score_mod"]
+    mask_mod = config.get("mask_mod")
+    implicit_window = ()
+    if score_mod is not None or mask_mod is not None:
+        from .builtin import all_visible, identity
+        from .mods import builtin_info, callback_mode
+
+        program = score_mod or identity
+        mask_program = mask_mod or all_visible
+        if score_mod is not None and program is not identity:
+            return False
+        if mask_program is not all_visible:
+            mode = callback_mode(program, mask_program)
+            if mode == "simt":
+                return False
+            known_mask = builtin_info(mask_program)
+            if known_mask is None:
+                return False
+            if known_mask[0] == "local_window" and all(x is None or x >= 0 for x in known_mask[1]):
+                implicit_window = (*(-1 if x is None else x for x in known_mask[1]), True)
+            elif known_mask[0] in ("causal", "causal_bottom_right"):
+                implicit_window = (-1, 0, known_mask[0] == "causal_bottom_right")
+            elif known_mask[0] == "window":
+                implicit_window = (known_mask[1] - 1, 0, False)
+            else:
+                return False
+
+    tla = _tla()
+    qk_dim, v_dim = q.shape[-1], v.shape[-1]
+    seq_major = config.get("layout", "BNSD") == "BSND"
+    g = H // KH
+    m_total = g * Sq
+    bn = 256 if max(qk_dim, v_dim) <= 128 else 128
+    cube_cores = _cores(q.device, mixed=True)
+
+    # Single-launch Stream-K transposed path when base_tasks >= cube_cores and Sk is bn-aligned.
+    sk_m_blocks = (m_total + 31) // 32
+    sk_blocks = Sk // bn
+    if (
+        sk_blocks >= 2
+        and (Sk % bn) == 0
+        and (B * KH * sk_m_blocks) >= cube_cores
+        and B < 65536
+        and H < 4096
+        and KH < 4096
+        and sk_blocks < 262144
+    ):
+        capturing = torch.npu.is_current_stream_capturing()
+        o_part, lse_part, o_part_bind, lse_part_bind = _decode_streamk_workspace(
+            q.device, cube_cores, capturing=capturing
+        )
+        packed_dims = B | (H << 16) | (KH << 28) | (Sq << 40) | (sk_blocks << 45)
+        scalars = _decode_streamk_scalars(packed_dims, config["scale"])
+        static = (seq_major, seq_major, qk_dim, v_dim, bn, implicit_window)
+        key = ("decode_streamk_ptr", q.device, q.dtype, "3510", static)
+        executor = compile_cache.get(key)
+        if executor is None:
+            from .kernels.flash_decode_arch35 import flash_decode_streamk_kernel
+
+            tensors = (q, k, v, out, lse, o_part, lse_part)
+            executor = compile_cache.get_or_compile(
+                key,
+                lambda: _compile_kernel(
+                    flash_decode_streamk_kernel,
+                    (*tensors, *scalars, *static),
+                    pointer_tensors=True,
+                ),
+            )
+        _launch_streamk_fast(
+            executor,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            o_part,
+            lse_part,
+            scalars,
+            cube_cores,
+            q.device,
+            caller_out_lse=True,
+            capturing=capturing,
+            o_part_bind=o_part_bind,
+            lse_part_bind=lse_part_bind,
+        )
+        return True
+
+    from .kernels.flash_decode_arch35 import (
+        flash_decode_combine_kernel,
+        flash_decode_kernel,
+    )
+
+    bm = 32 if m_total > 16 else 16
+    m_blocks = (m_total + bm - 1) // bm
+    total_kv_blocks = (Sk + bn - 1) // bn
+    num_splits = _decode_num_splits(B, KH, m_blocks, total_kv_blocks, cube_cores)
+    split_kv = num_splits > 1
+
+    if split_kv:
+        o_part = torch.empty((B, num_splits, H, Sq, v_dim), dtype=torch.float32, device=q.device)
+        lse_part = torch.empty((B, num_splits, H, Sq), dtype=torch.float32, device=q.device)
+        dec_out, dec_lse = o_part, lse_part
+    else:
+        dec_out, dec_lse = out, lse
+
+    static = (seq_major, seq_major, qk_dim, v_dim, bm, bn, split_kv, implicit_window)
+    runtime_args = (
+        _buffer(q),
+        _buffer(k),
+        _buffer(v),
+        _buffer(dec_out),
+        _buffer(dec_lse),
+        tla.Int32(B),
+        tla.Int32(H),
+        tla.Int32(KH),
+        tla.Int32(Sq),
+        tla.Int32(Sk),
+        tla.Int32(num_splits),
+        tla.Float32(config["scale"]),
+    )
+    key = ("decode_fwd", q.device, str(q.dtype), "3510", static)
+    executor = _compile(key, flash_decode_kernel, (*runtime_args, *static))
+    total_tasks = B * KH * m_blocks * num_splits
+    _launch(
+        executor,
+        runtime_args,
+        block_num=max(1, min(total_tasks, cube_cores)),
+        device=q.device,
+    )
+
+    if split_kv:
+        comb_static = (v_dim, seq_major)
+        comb_args = (
+            _buffer(o_part),
+            _buffer(lse_part),
+            _buffer(out),
+            _buffer(lse),
+            tla.Int32(B),
+            tla.Int32(H),
+            tla.Int32(Sq),
+            tla.Int32(num_splits),
+        )
+        comb_key = ("decode_comb", q.device, str(out.dtype), "3510", comb_static)
+        comb_exec = _compile(comb_key, flash_decode_combine_kernel, (*comb_args, *comb_static))
+        vec_cores = _cores(q.device, mixed=False)
+        _launch(
+            comb_exec,
+            comb_args,
+            block_num=max(1, min(B * H * Sq, vec_cores)),
+            device=q.device,
+        )
+    return True
+
+
 @_on_tensor_device
 def launch_attention(
     q,
@@ -479,6 +874,8 @@ def launch_attention(
     if q.numel() == 0 and dout is None:
         return
     backward = dout is not None
+    if not backward and _try_launch_decode(q, k, v, out, lse, config):
+        return
     sparse = (config.get("block_sparse_tensors_bwd") if backward else None) or config[
         "block_sparse_tensors"
     ]
@@ -513,6 +910,8 @@ def _attention_specialization(
     uniform_layout,
     mha,
     aligned,
+    qk_dim=128,
+    v_dim=128,
 ):
     """Only code-generation choices. Never retain a launch tensor or executor."""
     from .builtin import identity, identity_bwd, all_visible, pipeline_adapter
@@ -615,7 +1014,7 @@ def _attention_specialization(
             vector_score = pipeline_adapter(program, "score", specs, mode="simd", varlen=varlen)
         # Preserve unsigned storage metadata across the signed auxiliary ABI.
         temporal_aux = bool(specs) and all(spec[2] for spec in specs)
-        static += (vector_score, temporal_aux)
+        static += (vector_score, temporal_aux, qk_dim, v_dim)
     return kernel, static
 
 
@@ -675,6 +1074,8 @@ def _make_attention_plan(
         uniform_layout,
         H == KH,
         Sq % 128 == 0 and Sk % 128 == 0,
+        q.shape[-1],
+        v.shape[-1],
     )
     core_count = _cores(q.device)
     integers, tokens, workspace = _geometry(
@@ -755,6 +1156,8 @@ class _MXFP8Features(NamedTuple):
     key_aux_scope: tuple = ()
     periodic_prefix: bool = False
     schedule_l2_bytes: int = 0
+    qk_dim: int = 128
+    v_dim: int = 128
 
 
 @dataclass(frozen=True)
@@ -975,6 +1378,8 @@ def _make_mxfp8_plan(q, k, v, out, lse, config):
         and mask_tree is not None
         and not aux_scalars
         and _mx_is_periodic_prefix(mask_program.simt, len(aux_scalars), packed),
+        qk_dim=q.shape[-1],
+        v_dim=v.shape[-1],
     )
     static = (
         varlen,
@@ -1019,6 +1424,123 @@ def _make_mxfp8_plan(q, k, v, out, lse, config):
     return replace(plan, executor=executor, pack_kv=pack_kv)
 
 
+def _try_launch_decode_mxfp8(q, k, v, scales, out, lse, config):
+    """Route eligible small-Sq MXFP8 forward calls to the dedicated MXFP8 Decode kernel."""
+    if config["block_sparse_tensors"] is not None:
+        return False
+    if config["cu_q"] is not None or config["cu_k"] is not None:
+        return False
+    B, H, KH, Sq, Sk = (config[n] for n in ("B", "H", "KH", "Sq", "Sk"))
+    if Sq <= 0 or Sq > 16 or Sk < 256 or (Sk % 256) != 0:
+        return False
+    from .builtin import all_visible, identity
+    from .mods import builtin_info, callback_mode
+
+    program = config["score_mod"] or identity
+    mask_program = config.get("mask_mod") or all_visible
+    if config["score_mod"] is not None and program is not identity:
+        return False
+    implicit_window = ()
+    if mask_program is not all_visible:
+        mode = callback_mode(program, mask_program)
+        if mode == "simt":
+            return False
+        known_mask = builtin_info(mask_program)
+        if known_mask is None:
+            return False
+        if known_mask[0] == "local_window" and all(x is None or x >= 0 for x in known_mask[1]):
+            implicit_window = (*(-1 if x is None else x for x in known_mask[1]), True)
+        elif known_mask[0] in ("causal", "causal_bottom_right"):
+            implicit_window = (-1, 0, known_mask[0] == "causal_bottom_right")
+        elif known_mask[0] == "window":
+            implicit_window = (known_mask[1] - 1, 0, False)
+        else:
+            return False
+
+    from .kernels.flash_decode_arch35 import flash_decode_combine_kernel
+    from .kernels.flash_decode_mxfp8_arch35 import flash_decode_mxfp8_kernel
+
+    tla = _tla()
+    qk_dim, v_dim = q.shape[-1], v.shape[-1]
+    seq_major = config.get("layout", "BNSD") == "BSND"
+    g = H // KH
+    m_total = g * Sq
+    bm = 32
+    bn = 256
+    m_blocks = (m_total + bm - 1) // bm
+    total_kv_blocks = Sk // bn
+    cube_cores = _cores(q.device, mixed=True)
+    num_splits = _decode_num_splits(B, KH, m_blocks, total_kv_blocks, cube_cores)
+    split_kv = num_splits > 1
+
+    if split_kv:
+        o_part = torch.empty((B, num_splits, H, Sq, v_dim), dtype=torch.float32, device=q.device)
+        lse_part = torch.empty((B, num_splits, H, Sq), dtype=torch.float32, device=q.device)
+        dec_out, dec_lse = o_part, lse_part
+    else:
+        dec_out, dec_lse = out, lse
+
+    static = (seq_major, seq_major, qk_dim, v_dim, split_kv, implicit_window)
+    runtime_args = (
+        _buffer(q),
+        _buffer(k),
+        _buffer(v),
+        _buffer(scales[0]),
+        _buffer(scales[1]),
+        _buffer(scales[2]),
+        _buffer(dec_out),
+        _buffer(dec_lse),
+        tla.Int32(B),
+        tla.Int32(H),
+        tla.Int32(KH),
+        tla.Int32(Sq),
+        tla.Int32(Sk),
+        tla.Int32(num_splits),
+        tla.Float32(config["scale"]),
+    )
+    key = (
+        "decode_mxfp8",
+        q.device,
+        str(q.dtype),
+        str(out.dtype),
+        "3510",
+        static,
+        tuple(str(t.dtype) for t in scales),
+    )
+    executor = _compile(key, flash_decode_mxfp8_kernel, (*runtime_args, *static))
+    total_tasks = B * KH * m_blocks * num_splits
+    _launch(
+        executor,
+        runtime_args,
+        block_num=max(1, min(total_tasks, cube_cores)),
+        device=q.device,
+        fp8=True,
+    )
+
+    if split_kv:
+        comb_static = (v_dim, seq_major)
+        comb_args = (
+            _buffer(o_part),
+            _buffer(lse_part),
+            _buffer(out),
+            _buffer(lse),
+            tla.Int32(B),
+            tla.Int32(H),
+            tla.Int32(Sq),
+            tla.Int32(num_splits),
+        )
+        comb_key = ("decode_comb", q.device, str(out.dtype), "3510", comb_static)
+        comb_exec = _compile(comb_key, flash_decode_combine_kernel, (*comb_args, *comb_static))
+        vec_cores = _cores(q.device, mixed=False)
+        _launch(
+            comb_exec,
+            comb_args,
+            block_num=max(1, min(B * H * Sq, vec_cores)),
+            device=q.device,
+        )
+    return True
+
+
 def launch_mxfp8(q, k, v, out, lse, config):
     from .interface import _resolve_mxfp8_scales
     from .utils import require_mxfp8_runtime
@@ -1034,6 +1556,8 @@ def launch_mxfp8(q, k, v, out, lse, config):
     if any(t.requires_grad for t in config["aux_tensors"]):
         raise NotImplementedError("MXFP8 auxiliary inputs must not require gradients")
     if q.numel() == 0:
+        return
+    if _try_launch_decode_mxfp8(q, k, v, scales, out, lse, config):
         return
     sparse = config["block_sparse_tensors"]
     plan = _make_mxfp8_plan(q, k, v, out, lse, config)
@@ -1069,4 +1593,7 @@ def clear_compile_cache(*, persistent=False):
     """Drop executors; optionally purge this frontend cache namespace on disk."""
     _attention_specialization.cache_clear()
     _geometry.cache_clear()
+    _decode_streamk_scalars.cache_clear()
+    _STREAMK_WORKSPACES.clear()
+    _DECODE_SCRATCH_LSE.clear()
     compile_cache.clear(persistent=persistent)

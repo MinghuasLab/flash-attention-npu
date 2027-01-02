@@ -204,13 +204,16 @@ def _attention_fwd_fake(
     return_lse,
     training,
 ):
+    if training and (q.shape[-1] != 128 or v.shape[-1] != 128):
+        raise NotImplementedError("FP16/BF16 backward currently supports head_dim=128 only")
     if q.ndim == 3:
         shape = (q.shape[1], q.shape[0])
     else:
         shape = (q.shape[0], q.shape[2], q.shape[1]) if layout == "BSND" else q.shape[:-1]
+    out_shape = q.shape[:-1] + (v.shape[-1],)
     # Real launches canonicalize inputs and always allocate contiguous results.
     return (
-        torch.empty(q.shape, dtype=q.dtype, device=q.device),
+        torch.empty(out_shape, dtype=q.dtype, device=q.device),
         torch.empty(shape, dtype=torch.float32, device=q.device),
     )
 
